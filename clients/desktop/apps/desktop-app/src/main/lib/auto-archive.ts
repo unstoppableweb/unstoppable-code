@@ -10,7 +10,11 @@ import { isErrnoException } from './type-guards';
 import type { AutoDeleteAttention } from '@canopy/protocol/remote-control/shell/auto-delete-attention';
 import { AutoDeleteInspectionError } from './auto-delete-inspection-error';
 import { autoArchiveAppError } from './auto-archive-error';
-import type { AppError } from '@canopy/protocol/app-errors';
+import {
+  AppErrorErrnoSchema,
+  type AppError,
+} from '@canopy/protocol/app-errors';
+import { readIpcOperationFailure } from '@canopy/desktop-shared/ipc/operation-failure';
 import { W5CommitRefusedError } from '@canopy/desktop-shared/node/w5-commit-log/errors';
 import { logMainProcessWarn } from './main-process-logging';
 import type { WorktreeRecoveryDescription } from '@canopy/protocol/remote-control/shell/worktree-recovery';
@@ -244,6 +248,21 @@ function targetKey(workspaceId: string, targetId: string): string {
   return `${workspaceId}\0${targetId}`;
 }
 
+/** Allowlisted failure category for main.log; never logs raw messages or paths. */
+function appAdvisorReadFailureCategory(error: unknown): string {
+  try {
+    const failure = readIpcOperationFailure(error);
+    if (failure !== undefined) return failure.status;
+    if (isErrnoException(error)) {
+      const errno = AppErrorErrnoSchema.safeParse(error.code);
+      if (errno.success) return errno.data;
+    }
+  } catch {
+    // Untrusted rejections may have throwing accessors.
+  }
+  return 'unknown';
+}
+
 function isValidTimestamp(value: string | undefined): boolean {
   return value !== undefined && Number.isFinite(Date.parse(value));
 }
@@ -329,27 +348,39 @@ export async function collectAutoArchiveCandidates(
     }
   }
 
-  const appAdvisorSettings = await deps.readAppAdvisorSettings();
-  const appAdvisorDays = resolveAutoArchiveDays(
-    'app-advisor',
-    appAdvisorSettings.archiveRetentionDays,
-    appAdvisorSettings.autoArchiveDays,
-  );
-  if (appAdvisorDays !== null) {
-    const entries = await deps.readWorkEntries(APP_ADVISOR_PROJECT_ID);
-    for (const entry of entries.entries) {
-      if (entry.id === APP_ADVISOR_WORKTREE_ID) continue;
-      candidates.push({
-        surface: 'app-advisor',
-        workspaceId: APP_ADVISOR_PROJECT_ID,
-        workspaceName: ORCHESTRATOR_LABEL,
-        targetId: entry.id,
-        targetName: workEntryDisplayName(entry),
-        createdAt: entry.createdAt,
-        ...(entry.lastTouchedAt ? { lastTouchedAt: entry.lastTouchedAt } : {}),
-        inactivityDays: appAdvisorDays,
-      });
+  // The Orchestrator settings are read from core-daemon (CAN-9910). A failed
+  // or timed-out read skips only the Orchestrator's chats this sweep; it
+  // never aborts Auto Delete for the other workspaces collected above.
+  try {
+    const appAdvisorSettings = await deps.readAppAdvisorSettings();
+    const appAdvisorDays = resolveAutoArchiveDays(
+      'app-advisor',
+      appAdvisorSettings.archiveRetentionDays,
+      appAdvisorSettings.autoArchiveDays,
+    );
+    if (appAdvisorDays !== null) {
+      const entries = await deps.readWorkEntries(APP_ADVISOR_PROJECT_ID);
+      for (const entry of entries.entries) {
+        if (entry.id === APP_ADVISOR_WORKTREE_ID) continue;
+        candidates.push({
+          surface: 'app-advisor',
+          workspaceId: APP_ADVISOR_PROJECT_ID,
+          workspaceName: ORCHESTRATOR_LABEL,
+          targetId: entry.id,
+          targetName: workEntryDisplayName(entry),
+          createdAt: entry.createdAt,
+          ...(entry.lastTouchedAt
+            ? { lastTouchedAt: entry.lastTouchedAt }
+            : {}),
+          inactivityDays: appAdvisorDays,
+        });
+      }
     }
+  } catch (error) {
+    logMainProcessWarn(
+      `Skipped ${ORCHESTRATOR_LABEL} Auto Delete this sweep: its settings could not be read`,
+      { reason: appAdvisorReadFailureCategory(error) },
+    );
   }
   // A committed cleanup can fail after its row has already left the list.
   // The incident names the incarnation, but only current finish admission can run it.

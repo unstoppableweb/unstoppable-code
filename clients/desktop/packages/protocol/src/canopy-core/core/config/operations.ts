@@ -4,7 +4,11 @@ import {
   CanopyRequestMetadataSchema,
   CanopyWorkspaceScopeSchema,
 } from '../../common';
-import { CANOPY_NOT_ADMITTED_CODE, CanopyJsonValueSchema } from '../../errors';
+import {
+  CANOPY_NOT_ADMITTED_CODE,
+  CANOPY_OUTCOME_UNKNOWN_CODE,
+  CanopyJsonValueSchema,
+} from '../../errors';
 import {
   defineCanopyInstruction,
   defineCanopyInstructionRegistry,
@@ -18,6 +22,7 @@ import {
 import { PROFILE_ROLES } from '../../../plugin-catalog';
 import { SUGGESTION_IDS, type SuggestionsState } from '../../../suggestions';
 import { THINKING_LEVELS } from '../../../thinking';
+import type { UsageDataPolicySnapshot } from '../../../usage-data';
 import {
   inherentOperationErrorSchema,
   keyedOperationErrorSchema,
@@ -312,6 +317,93 @@ export const CORE_CONFIG_INSTRUCTION_DEFINITIONS =
         'core.config.invalidState',
         'core.config.revisionConflict',
         'core.config.notFound',
+        CANOPY_OUTCOME_UNKNOWN_CODE,
       ]),
+    }),
+  });
+
+/**
+ * Local-only desktop peer grant for `core.config.usageDataPolicy.get`
+ * (CAN-9905). Granted only to the launching desktop's proven peer, never to
+ * renderer windows, ordinary peers, or remote callers.
+ */
+export const CORE_CONFIG_USAGE_DATA_POLICY_GRANTS = {
+  read: 'core.config.usageDataPolicy.read',
+} as const;
+
+/**
+ * Invalidation event published on the `core.config` event family when a
+ * daemon-side input to `core.config.usageDataPolicy.get` changes outside
+ * `preferences.json` (cloud-account custody or workspace context). Carries no
+ * secrets or policy values; subscribers re-read `core.config.usageDataPolicy.get`.
+ */
+export const CORE_CONFIG_USAGE_DATA_POLICY_CHANGED_EVENT =
+  'core.config.usageDataPolicy.changed';
+
+export const ConfigUsageDataPolicyGetParamsSchema = z.strictObject({
+  /**
+   * Trusted confirmation from the launching desktop peer that cloud-account
+   * custody reconciliation observed empty (`inactive`) daemon custody while
+   * the desktop account store is confirmed signed out. Only applies when
+   * daemon custody is `inactive`; never overrides `active` or `unavailable`
+   * custody.
+   */
+  custodySignedOutConfirmed: z.boolean().optional(),
+});
+export type ConfigUsageDataPolicyGetParams = z.output<
+  typeof ConfigUsageDataPolicyGetParamsSchema
+>;
+
+export const ConfigUsageDataPreferencesSchema = z.object({
+  productAnalytics: z.boolean(),
+  sessionReplay: z.boolean(),
+  errorReports: z.boolean(),
+  activeUseSignal: z.boolean(),
+  featureFlagIdentity: z.boolean(),
+  skillSafetyCheck: z.boolean(),
+});
+
+export const ConfigUsageDataProhibitionSourceSchema = z.object({
+  organizationName: z.string().nullable(),
+  preferencesUnreadable: z.literal(true).optional(),
+});
+
+export const ConfigUsageDataProhibitedBySchema = z.object({
+  productAnalytics: ConfigUsageDataProhibitionSourceSchema.optional(),
+  sessionReplay: ConfigUsageDataProhibitionSourceSchema.optional(),
+  errorReports: ConfigUsageDataProhibitionSourceSchema.optional(),
+  activeUseSignal: ConfigUsageDataProhibitionSourceSchema.optional(),
+  featureFlagIdentity: ConfigUsageDataProhibitionSourceSchema.optional(),
+});
+
+export const ConfigUsageDataPolicyGetResultSchema = z.object({
+  preferences: ConfigUsageDataPreferencesSchema,
+  effective: ConfigUsageDataPreferencesSchema,
+  prohibitedBy: ConfigUsageDataProhibitedBySchema,
+  consentPending: z.literal(true).optional(),
+});
+
+export type ConfigUsageDataPolicyGetResult = MutuallyAssignable<
+  z.output<typeof ConfigUsageDataPolicyGetResultSchema>,
+  UsageDataPolicySnapshot
+>;
+
+export const ConfigUsageDataPolicyGetErrorSchema = inherentOperationErrorSchema(
+  [CANOPY_NOT_ADMITTED_CODE],
+);
+
+/** Daemon-only effective usage-data policy read (CAN-9905). */
+export const CORE_CONFIG_USAGE_DATA_POLICY_QUERY_DEFINITIONS =
+  defineCanopyQueryRegistry('core', {
+    'core.config.usageDataPolicy.get': defineCanopyQuery({
+      plane: 'core',
+      domain: 'config',
+      version: 1,
+      placement: 'core-only',
+      idempotency: 'inherent',
+      requiredGrants: [CORE_CONFIG_USAGE_DATA_POLICY_GRANTS.read],
+      params: ConfigUsageDataPolicyGetParamsSchema,
+      result: ConfigUsageDataPolicyGetResultSchema,
+      error: ConfigUsageDataPolicyGetErrorSchema,
     }),
   });

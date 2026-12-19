@@ -1,4 +1,5 @@
 import { stat } from 'node:fs/promises';
+import { WorktreeRegistryUnreadableError } from '@canopy/core-runtime/node/w5/worktree-list-repository';
 import {
   CanopyOperationError,
   defineRuntimeModule,
@@ -6,6 +7,8 @@ import {
   type RuntimeModule,
 } from '@canopy/core-runtime';
 import {
+  RECORDED_WORKTREE_LIST_ABSENT,
+  RECORDED_WORKTREE_LIST_UNREADABLE,
   readFilesystemScope,
   worktreeFenceKey,
   type FilesystemScopeResolver,
@@ -806,6 +809,20 @@ function scopeOf(params: unknown): CanopyWorkspaceScope | undefined {
   return parsed.success ? parsed.data : undefined;
 }
 
+/** `core.worktree.create`'s workspace (CAN-10304), from its top-level params. */
+function createWorkspaceIdOf(params: unknown): string | undefined {
+  if (
+    typeof params !== 'object' ||
+    params === null ||
+    !('workspaceId' in params)
+  )
+    return undefined;
+  const parsed = CanopyWorkspaceScopeSchema.safeParse({
+    workspaceId: params.workspaceId,
+  });
+  return parsed.success ? parsed.data.workspaceId : undefined;
+}
+
 /**
  * Hosted worktree writes (`core.worktree.hooks.setPaused`, CAN-8885;
  * `core.worktree.branch.rename`, CAN-3820; `core.worktree.repair`,
@@ -988,12 +1005,18 @@ const WORKTREE_ADD_PASSES_SIBLING_HOLDS: ReadonlySet<MutationFenceHold> =
 
 /**
  * A workspace's recorded worktree ids, from the same trusted records the
- * Files reads use; `null` when the list is absent, unreadable, incomplete or
- * has unreadable rows.
+ * Files reads use; `RECORDED_WORKTREE_LIST_ABSENT` when the list is missing,
+ * `RECORDED_WORKTREE_LIST_UNREADABLE` when it is unreadable, incomplete or
+ * has unreadable rows, and `null` when anything else can't be read.
  */
 export type RecordedWorktreeList = (
   workspaceId: string,
-) => Promise<readonly string[] | null>;
+) => Promise<
+  | readonly string[]
+  | null
+  | typeof RECORDED_WORKTREE_LIST_ABSENT
+  | typeof RECORDED_WORKTREE_LIST_UNREADABLE
+>;
 
 function unresolvedWrite(message: string): CanopyOperationError {
   return new CanopyOperationError({
@@ -1038,11 +1061,22 @@ async function admitRepository(
   registry: MutationFenceRegistry,
   lookupWorktreeRoot: WorktreeRootLookup<string | undefined>,
   siblingsPassing?: ReadonlySet<MutationFenceHold>,
+  /**
+   * A worktree create (CAN-10304): a missing list is no worktrees (a
+   * project's first create), and an unreadable one answers as the create
+   * module's own `WorktreeRegistryUnreadableError` (`worktrees-unavailable`).
+   * Every other write stays fenced for both (heron).
+   */
+  create = false,
 ): Promise<() => void> {
-  const worktreeIds = listRecordedWorktrees
+  const read = listRecordedWorktrees
     ? await listRecordedWorktrees(workspaceId).catch(() => null)
     : null;
-  if (worktreeIds === null)
+  if (create && read === RECORDED_WORKTREE_LIST_UNREADABLE)
+    throw new WorktreeRegistryUnreadableError();
+  const worktreeIds =
+    create && read === RECORDED_WORKTREE_LIST_ABSENT ? [] : read;
+  if (typeof worktreeIds === 'symbol' || worktreeIds === null)
     throw unresolvedWrite(
       "This workspace's worktrees could not be read, so the write is treated as fenced.",
     );
@@ -1085,6 +1119,34 @@ export function createMutationFenceGuard(options: {
   readonly listRecordedWorktrees?: RecordedWorktreeList;
 }): RuntimeInstructionGuard {
   return async (operation, params) => {
+    // CAN-10304: a worktree create names no worktree yet. The module calls
+    // this guard after its key is admitted and before it reserves the row,
+    // so a held workspace refuses before the first effect (the key is freed)
+    // instead of answering recoveryRequired after the reservation. Every
+    // recorded worktree of the workspace is admitted fence-only, as a branch
+    // list's repair is.
+    if (operation === 'core.worktree.create') {
+      const workspaceId = createWorkspaceIdOf(params);
+      if (workspaceId === undefined)
+        throw unresolvedWrite(
+          'This write names no workspace, so it is treated as fenced.',
+        );
+      if (MUTATION_FENCE_RESERVED_WORKSPACE_IDS.has(workspaceId))
+        throw new CanopyOperationError({
+          kind: 'permission_denied',
+          message: 'This scope is read-only.',
+          retry: { kind: 'never' },
+        });
+      return admitRepository(
+        workspaceId,
+        { workspaceId },
+        options.listRecordedWorktrees,
+        options.registry,
+        options.lookupWorktreeRoot,
+        undefined,
+        true,
+      );
+    }
     const hookPause = HOOK_PAUSE_OPERATIONS.has(operation);
     const branchRename = operation === 'core.worktree.branch.rename';
     // CAN-10303: a repair's checkouts and root files are its worktree's.

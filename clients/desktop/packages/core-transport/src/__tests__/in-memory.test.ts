@@ -4,10 +4,14 @@ import type {
   CanopyErrorPayload,
   CanopyJsonRpcMessage,
 } from '@canopy/protocol/canopy-core';
-import { CanopyErrorPayloadSchema } from '@canopy/protocol/canopy-core';
+import {
+  CanopyErrorPayloadSchema,
+  VAULT_FAMILY_SEED_MATERIAL_MAX_LENGTH,
+} from '@canopy/protocol/canopy-core';
 import {
   createCipheriv,
   createDecipheriv,
+  createHmac,
   hkdfSync,
   randomBytes,
 } from 'node:crypto';
@@ -15,12 +19,18 @@ import { once } from 'node:events';
 import { duplexPair } from 'node:stream';
 
 import {
+  CANOPY_DAEMON_SERVER_PROOF_LABEL,
   CANOPY_DESKTOP_PEER_PROOF_LABEL,
   CANOPY_OWNER_PROOF_LABEL,
   CanopyFrameDecoder,
   CanopyTransportError,
   createCanopyAuthProof,
+  createCanopyDaemonServerProof,
   createCanopyFramedConnection,
+  deriveVaultSeedKey,
+  openVaultFamilySeed,
+  sealVaultFamilySeed,
+  VAULT_SEED_SEAL_LABEL,
   createInMemoryFramedPair,
   encodeCanopyChannelDataFrame,
   encodeCanopyJsonFrame,
@@ -2166,5 +2176,296 @@ describe('migration channel records (CAN-5865 Unit B)', () => {
       expect(label).not.toBe(CANOPY_OWNER_PROOF_LABEL);
       expect(label).not.toBe(CANOPY_DESKTOP_PEER_PROOF_LABEL);
     }
+  });
+});
+
+describe('vault family seed seal and server proof (CAN-5865 L10)', () => {
+  const secret = Buffer.alloc(32, 7);
+  const dataRootHash = 'b'.repeat(64);
+  const family = 'remote-control-device-key.mirror';
+  const generation = 'c'.repeat(64);
+  const material = Buffer.from('device key pkcs8 bytes');
+  const sealed = async (
+    overrides: Partial<{
+      secret: Uint8Array;
+      dataRootHash: string;
+      family: string;
+      generation: string;
+    }> = {},
+  ): Promise<string> =>
+    sealVaultFamilySeed({
+      key: await deriveVaultSeedKey(
+        overrides.secret ?? secret,
+        overrides.dataRootHash ?? dataRootHash,
+        overrides.family ?? family,
+      ),
+      family: overrides.family ?? family,
+      generation: overrides.generation ?? generation,
+      material,
+    });
+  let key: Buffer = Buffer.alloc(0);
+  beforeAll(async () => {
+    key = await deriveVaultSeedKey(secret, dataRootHash, family);
+  });
+  const open = (envelope: string | Uint8Array): Buffer =>
+    openVaultFamilySeed({ key, family, generation, envelope });
+  /**
+   * An envelope built by hand under the right key, with a valid tag for
+   * whatever it binds, so only the opener's own checks can refuse it.
+   */
+  const handSealed = (
+    plaintext: Uint8Array,
+    bound: { family?: string; generation?: string } = {},
+  ): string => {
+    const nonce = randomBytes(12);
+    const cipher = createCipheriv('aes-256-gcm', key, nonce);
+    cipher.setAAD(
+      Buffer.from(
+        `${VAULT_SEED_SEAL_LABEL}\n${bound.family ?? family}\n${bound.generation ?? generation}`,
+      ),
+    );
+    const body = Buffer.concat([
+      nonce,
+      cipher.update(plaintext),
+      cipher.final(),
+      cipher.getAuthTag(),
+    ]);
+    return `cvs1.${body.toString('base64url')}`;
+  };
+
+  it('round-trips under HKDF-SHA256 and AES-256-GCM as specified, as text or bytes', async () => {
+    const envelope = await sealed();
+    expect(envelope).toMatch(/^cvs1\.[A-Za-z0-9_-]+$/);
+    expect(open(envelope)).toEqual(material);
+    expect(open(Buffer.from(envelope, 'utf8'))).toEqual(material);
+    // Independently: the key, the body layout and the additional data.
+    const expected = Buffer.from(
+      hkdfSync(
+        'sha256',
+        secret,
+        Buffer.from(dataRootHash, 'hex'),
+        `${VAULT_SEED_SEAL_LABEL}\n${family}`,
+        32,
+      ),
+    );
+    expect(key).toEqual(expected);
+    // The caller may zero-fill its secret as soon as the call returns.
+    const handoff = Buffer.from(secret);
+    const deriving = deriveVaultSeedKey(handoff, dataRootHash, family);
+    handoff.fill(0);
+    await expect(deriving).resolves.toEqual(expected);
+    const body = Buffer.from(envelope.slice('cvs1.'.length), 'base64url');
+    expect(body.length).toBe(12 + material.length + 16);
+    const decipher = createDecipheriv('aes-256-gcm', key, body.subarray(0, 12));
+    decipher.setAAD(
+      Buffer.from(`${VAULT_SEED_SEAL_LABEL}\n${family}\n${generation}`),
+    );
+    decipher.setAuthTag(body.subarray(body.length - 16));
+    expect(
+      Buffer.concat([
+        decipher.update(body.subarray(12, body.length - 16)),
+        decipher.final(),
+      ]),
+    ).toEqual(material);
+    // A fresh nonce per seal.
+    expect(await sealed()).not.toBe(envelope);
+  });
+
+  it('opens only for the secret, data root, family and generation it was sealed for', async () => {
+    const refusals = await Promise.all([
+      sealed({ secret: Buffer.alloc(32, 8) }),
+      sealed({ dataRootHash: 'd'.repeat(64) }),
+      sealed({ family: 'remote-control-device-key' }),
+      sealed({ generation: 'e'.repeat(64) }),
+    ]);
+    for (const envelope of refusals)
+      expect(() => open(envelope)).toThrow('Vault family seed seal refused.');
+    // The family and generation are bound even under the right key.
+    const envelope = await sealed();
+    expect(() =>
+      openVaultFamilySeed({
+        key,
+        family,
+        generation: 'e'.repeat(64),
+        envelope,
+      }),
+    ).toThrow('Vault family seed seal refused.');
+  });
+
+  it('refuses a tampered, truncated, non-canonical or foreign envelope', async () => {
+    const envelope = await sealed();
+    const body = Buffer.from(envelope.slice('cvs1.'.length), 'base64url');
+    const at = (index: number): string => {
+      const copy = Buffer.from(body);
+      copy[index] ^= 1;
+      return `cvs1.${copy.toString('base64url')}`;
+    };
+    // The same bytes with the last character's unused low bits set.
+    const alphabet =
+      'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+    const last = alphabet.indexOf(envelope.slice(-1));
+    const nonCanonical = `${envelope.slice(0, -1)}${alphabet[last ^ 1]}`;
+    expect(
+      Buffer.from(nonCanonical.slice('cvs1.'.length), 'base64url'),
+    ).toEqual(body);
+    const tampered = [
+      nonCanonical,
+      at(0),
+      at(12),
+      at(body.length - 1),
+      `cvs1.${body.subarray(0, body.length - 1).toString('base64url')}`,
+      `cvs1.${body.subarray(0, 28).toString('base64url')}`,
+      `cvs2.${body.toString('base64url')}`,
+      envelope.slice('cvs1.'.length),
+      `${envelope}=`,
+      `${envelope}A`,
+      `cvs1.${body.toString('base64')}`,
+      'cvs1.',
+      `${envelope.slice(0, -1)}é`,
+      material.toString('utf8'),
+      `cvs1.${'A'.repeat(1_000_000)}`,
+    ];
+    for (const candidate of tampered)
+      expect(() => open(candidate)).toThrow('Vault family seed seal refused.');
+    expect(() => open(Buffer.from([...Buffer.from(envelope), 0xff]))).toThrow(
+      'Vault family seed seal refused.',
+    );
+    // A nonce and a valid tag over nothing: only the body bound refuses it.
+    expect(open(handSealed(material))).toEqual(material);
+    expect(() => open(handSealed(new Uint8Array(0)))).toThrow(
+      'Vault family seed seal refused.',
+    );
+  });
+
+  it('refuses an unusable secret, data root, family, generation or material', async () => {
+    for (const unusable of [
+      Buffer.alloc(32),
+      Buffer.alloc(31, 7),
+      Buffer.alloc(33, 7),
+      Buffer.alloc(0),
+    ])
+      await expect(
+        deriveVaultSeedKey(unusable, dataRootHash, family),
+      ).rejects.toThrow('Vault family seed seal refused.');
+    for (const hash of ['B'.repeat(64), 'b'.repeat(63), ''])
+      await expect(deriveVaultSeedKey(secret, hash, family)).rejects.toThrow(
+        'Vault family seed seal refused.',
+      );
+    for (const name of ['', '../vault', 'Remote', 'a'.repeat(65)])
+      await expect(
+        deriveVaultSeedKey(secret, dataRootHash, name),
+      ).rejects.toThrow('Vault family seed seal refused.');
+    expect(() =>
+      sealVaultFamilySeed({
+        key,
+        family,
+        generation,
+        material: new Uint8Array(0),
+      }),
+    ).toThrow('Vault family seed seal refused.');
+    expect(() =>
+      sealVaultFamilySeed({
+        key,
+        family,
+        generation: 'C'.repeat(64),
+        material,
+      }),
+    ).toThrow('Vault family seed seal refused.');
+    expect(() =>
+      sealVaultFamilySeed({
+        key: key.subarray(0, 16),
+        family,
+        generation,
+        material,
+      }),
+    ).toThrow('Vault family seed seal refused.');
+    expect(() =>
+      sealVaultFamilySeed({ key, family: 'Remote', generation, material }),
+    ).toThrow('Vault family seed seal refused.');
+    // The largest material whose envelope fits the seed's field seals and
+    // opens; one byte more is refused before it reaches the wire.
+    const largest = new Uint8Array(
+      Math.floor(((VAULT_FAMILY_SEED_MATERIAL_MAX_LENGTH - 5) * 3) / 4) - 28,
+    ).fill(1);
+    const fits = sealVaultFamilySeed({
+      key,
+      family,
+      generation,
+      material: largest,
+    });
+    expect(fits.length).toBeLessThanOrEqual(
+      VAULT_FAMILY_SEED_MATERIAL_MAX_LENGTH,
+    );
+    expect(open(fits).equals(largest)).toBe(true);
+    expect(() =>
+      sealVaultFamilySeed({
+        key,
+        family,
+        generation,
+        material: new Uint8Array(largest.length + 1).fill(1),
+      }),
+    ).toThrow('Vault family seed seal refused.');
+    // The opener's own checks: a short key, and a malformed family or
+    // generation even when the tag binds it.
+    const envelope = await sealed();
+    expect(() =>
+      openVaultFamilySeed({
+        key: key.subarray(0, 16),
+        family,
+        generation,
+        envelope,
+      }),
+    ).toThrow('Vault family seed seal refused.');
+    for (const bound of [{ family: 'Remote' }, { generation: 'C'.repeat(64) }])
+      expect(() =>
+        openVaultFamilySeed({
+          key,
+          family: bound.family ?? family,
+          generation: bound.generation ?? generation,
+          envelope: handSealed(material, bound),
+        }),
+      ).toThrow('Vault family seed seal refused.');
+  });
+
+  it('proves the spawn secret per connection and challenge under its own label', () => {
+    const challenge = randomBytes(32).toString('base64url');
+    const proof = createCanopyDaemonServerProof(
+      secret,
+      'connection-1',
+      dataRootHash,
+      challenge,
+    );
+    expect(proof).toBe(
+      createHmac('sha256', secret)
+        .update(
+          `${CANOPY_DAEMON_SERVER_PROOF_LABEL}\nconnection-1\n${dataRootHash}\n${challenge}`,
+        )
+        .digest('base64url'),
+    );
+    expect(proof).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    expect(
+      createCanopyDaemonServerProof(
+        secret,
+        'connection-2',
+        dataRootHash,
+        challenge,
+      ),
+    ).not.toBe(proof);
+    expect(
+      createCanopyDaemonServerProof(
+        secret,
+        'connection-1',
+        dataRootHash,
+        randomBytes(32).toString('base64url'),
+      ),
+    ).not.toBe(proof);
+    const labels = [
+      CANOPY_DAEMON_SERVER_PROOF_LABEL,
+      VAULT_SEED_SEAL_LABEL,
+      CANOPY_OWNER_PROOF_LABEL,
+      CANOPY_DESKTOP_PEER_PROOF_LABEL,
+      ...Object.values(MIGRATION_RECORD_LABELS),
+    ];
+    expect(new Set(labels).size).toBe(labels.length);
   });
 });

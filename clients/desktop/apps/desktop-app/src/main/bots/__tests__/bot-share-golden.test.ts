@@ -3568,7 +3568,7 @@ describe('Bot share: reviewed version only, confirmed state only (CAN-9525)', ()
           },
           labs_off: {
             reason: 'experiment_off',
-            message: 'Bots are turned off in Labs.',
+            message: "Bots aren't available.",
           },
           archived: { reason: 'failed', message: 'This Bot is archived.' },
         };

@@ -407,7 +407,7 @@ export function createDaemonBotShareClient(
           401,
         );
       if (!enabled || !labs.isEnabled(credential))
-        throw new DaemonBotShareCloudError('Bots are turned off in Labs.', 403);
+        throw new DaemonBotShareCloudError("Bots aren't available.", 403);
       const left =
         init.endsAt === undefined
           ? Number.POSITIVE_INFINITY
@@ -429,7 +429,7 @@ export function createDaemonBotShareClient(
           401,
         );
       if (!labs.isEnabled(credential))
-        throw new DaemonBotShareCloudError('Bots are turned off in Labs.', 403);
+        throw new DaemonBotShareCloudError("Bots aren't available.", 403);
       // The probe fence for this request's answer, taken as it is sent: a
       // probe result that landed before the send can't make its 401 stale.
       requestProbe = cloudAccount.authority.beginProbe();

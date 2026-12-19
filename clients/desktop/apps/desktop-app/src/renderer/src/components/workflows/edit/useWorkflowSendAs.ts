@@ -7,6 +7,7 @@ import {
   unionPluginSelections,
   withoutAccountsPickedOver,
 } from '@canopy/desktop-shared/lib/effective-plugin-selections';
+import { pluginChoicesSaveFailureMessage } from '@canopy/desktop-shared/lib/pipeline-preference-save';
 import type {
   ChatTabPluginSelections,
   PluginSelectionTombstones,
@@ -832,8 +833,13 @@ export function useWorkflowSendAs({
           preferences: { ...fresh, ...next },
           basePreferences: fresh,
         });
+        // A save main couldn't confirm may have been written: show its
+        // message, which asks the user to check before saving again.
         if (!result.success || !result.data || !result.data.ok)
-          return { ok: false, message: SAVE_FAILED };
+          return {
+            ok: false,
+            message: pluginChoicesSaveFailureMessage(result, SAVE_FAILED),
+          };
         const now = result.data.preferences ?? { ...fresh, ...next };
         setResolved((previous) =>
           previous ? { ...previous, stored: now } : previous,

@@ -85,7 +85,7 @@ import {
   getWorktreeStats,
 } from '../lib/worktree-service';
 import { createWorktreeFromSelection } from '../lib/worktree-creation';
-import { resolveWorktreeCreationSelection } from '../lib/worktree-creation-selection';
+import { resolveWorktreeCreationSelection } from '@canopy/core-runtime/node/worktree/worktree-creation-selection';
 import { mapWithConcurrency } from '../lib/concurrency';
 import { startProjectWorktreePostCreateSetup } from '../lib/project-worktree-runtime';
 import { sendToWindow } from '../lib/window-send';

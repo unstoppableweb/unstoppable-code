@@ -151,12 +151,54 @@ it('claims only the Codex seed directory shape for the seed row', () => {
     expect(admittedStorageRowForPath(path, ROOT)).toBeUndefined();
 });
 
+// CAN-9909 W-a1': a worker folder's staged files only, with or without a root.
+it('claims only the Claude worker runtime folder shape for the worker row', () => {
+  const workers = join(ROOT, 'claude-workers');
+  const folder = join(workers, '3b9f0a6e-1c2d-4e5f-8a7b-9c0d1e2f3a4b');
+  for (const path of [
+    workers,
+    folder,
+    join(folder, 'canopy-settings.json'),
+    join(folder, 'canopy-mcp.json'),
+    join(folder, 'canopy-hook-callback.cmd'),
+    join(folder, 'transcript-cursor.json'),
+    join(folder, '.transcript-cursor.json.id-1.tmp'),
+    join(folder, 'bin', 'caffeinate'),
+  ]) {
+    expect(admittedStorageRowForPath(path, ROOT)).toBe('claude_worker_runtime');
+    expect(admittedStorageRowForSyncWrite(path)).toBe('claude_worker_runtime');
+  }
+  // A folder of the same name elsewhere keeps its own files' rows.
+  const elsewhere = join(
+    resolve('/volumes/claude-workers/canopy'),
+    'pipeline-local-metadata.json',
+  );
+  expect(admittedStorageRowForSyncWrite(elsewhere)).toBe(
+    'pipeline_local_metadata',
+  );
+  for (const path of [
+    join(folder, 'notes.txt'),
+    join(folder, 'bin', 'other'),
+    join(folder, 'nested', 'deeper', 'runtime.json'),
+  ])
+    expect(admittedStorageRowForPath(path, ROOT)).toBeUndefined();
+});
+
 it('classifies delegation records by native segments, binding synchronous writes to the data root (CAN-9909 B4-0)', () => {
   const scope = join(ROOT, 'app-workspaces', 'p', 'worktree-data', 'w');
   const runs = join(scope, 'delegation', 'runs');
   expect(admittedStorageRowForPath(join(runs, 'id.json'), ROOT, SECURE)).toBe(
     'delegation_records',
   );
+  // Under an explicit data root, a data-root file basename inside a valid
+  // delegation directory falls through to delegation_records.
+  expect(
+    admittedStorageRowForPath(
+      join(runs, 'turn-feedback-outbox.json'),
+      ROOT,
+      SECURE,
+    ),
+  ).toBe('delegation_records');
   for (const path of [
     join(runs, 'nested', 'id.json'),
     join(runs, '.json'),
@@ -774,6 +816,110 @@ describe('Labs store paths (CAN-9905 follow-up A)', () => {
   });
 });
 
+describe('Turn feedback outbox paths (CAN-9905)', () => {
+  const OUTBOX_STORE =
+    'packages/core-runtime/src/node/feedback/turn-feedback-outbox.ts';
+  const OUTBOX_FILES = [
+    'turn-feedback-outbox.json',
+    '.turn-feedback-outbox.json.id-1.tmp',
+  ] as const;
+  let base = '';
+  let data = '';
+  const saved = {
+    data: process.env.CANOPY_DATA_DIR,
+    secure: process.env.CANOPY_SECURE_DATA_DIR,
+  };
+
+  beforeAll(() => {
+    base = realpathSync(mkdtempSync(join(tmpdir(), 'feedback-outbox-')));
+    data = join(base, 'data');
+    mkdirSync(data, { recursive: true });
+    process.env.CANOPY_DATA_DIR = data;
+    process.env.CANOPY_SECURE_DATA_DIR = join(base, 'secure');
+    registerCanopyDataRootResolver(() => data);
+    registerCanopySecureRootResolver(() => join(base, 'secure'));
+  });
+  afterAll(() => {
+    if (saved.data === undefined) delete process.env.CANOPY_DATA_DIR;
+    else process.env.CANOPY_DATA_DIR = saved.data;
+    if (saved.secure === undefined) delete process.env.CANOPY_SECURE_DATA_DIR;
+    else process.env.CANOPY_SECURE_DATA_DIR = saved.secure;
+    rmSync(base, { recursive: true, force: true });
+  });
+
+  it('binds synchronous writes to the registered data root without fencing unrelated checkout files', async () => {
+    const checkout = join(base, 'checkout');
+    mkdirSync(checkout, { recursive: true });
+
+    for (const name of OUTBOX_FILES) {
+      const checkoutFile = join(checkout, name);
+      expect(admittedStorageRowForSyncWrite(checkoutFile)).toBeUndefined();
+      writeFileAtomicallySync(checkoutFile, '{"checkout":true}');
+      expect(readFileSync(checkoutFile, 'utf8')).toBe('{"checkout":true}');
+      await writeFileAtomically(checkoutFile, '{"checkout":"async"}');
+      expect(readFileSync(checkoutFile, 'utf8')).toBe('{"checkout":"async"}');
+
+      const dataFile = join(data, name);
+      expect(admittedStorageRowForSyncWrite(dataFile)).toBe(
+        'turn_feedback_outbox',
+      );
+      expect(() => writeFileAtomicallySync(dataFile, '{}')).toThrow(
+        /turn_feedback_outbox.*unadmitted_writer/,
+      );
+      await expect(writeFileAtomically(dataFile, '{}')).rejects.toThrow(
+        /turn_feedback_outbox.*unadmitted_writer/,
+      );
+      expect(() =>
+        writeFileAtomicallySync(dataFile, '{}', {
+          admittedWriter: {
+            namespace: 'turn_feedback_outbox',
+            writer: 'electron_main',
+            module: OUTBOX_STORE,
+          },
+        }),
+      ).toThrow(/turn_feedback_outbox.*daemon_owned/);
+      expect(existsSync(dataFile)).toBe(false);
+
+      await writeFileAtomically(dataFile, '{"version":1,"entries":[]}', {
+        admittedWriter: {
+          namespace: 'turn_feedback_outbox',
+          writer: 'daemon',
+          module: OUTBOX_STORE,
+        },
+      });
+      expect(readFileSync(dataFile, 'utf8')).toBe('{"version":1,"entries":[]}');
+    }
+
+    // Inside a valid delegation directory under the data root, the outbox
+    // basename falls through to delegation_records for sync writes too.
+    expect(
+      admittedStorageRowForSyncWrite(
+        join(
+          data,
+          'app-workspaces',
+          'p',
+          'worktree-data',
+          'w',
+          'delegation',
+          'runs',
+          'turn-feedback-outbox.json',
+        ),
+      ),
+    ).toBe('delegation_records');
+
+    // Before canopy-paths registers a root, the sync writer stays unfenced.
+    jest.isolateModules(() => {
+      const fresh = jest.requireActual<{
+        admittedStorageRowForSyncWrite: typeof admittedStorageRowForSyncWrite;
+      }>('@canopy/execution-engine/node/lib/admitted-storage-paths');
+      for (const name of OUTBOX_FILES)
+        expect(
+          fresh.admittedStorageRowForSyncWrite(join(data, name)),
+        ).toBeUndefined();
+    });
+  });
+});
+
 /*
  * CAN-6995 S7a: clients route chat commands to the daemon only when the daemon
  * composes the chat host, from the same compiled rows. A client that routed
@@ -877,10 +1023,10 @@ describe('agent host route selector (CAN-9129)', () => {
         : entry,
     );
 
-    // CAN-9909 Proposal S: only the PID rows and the Codex seeds (P4a) flip
-    // ahead of the others, with the daemon their only writer; hosting still
-    // needs every row.
-    it('keeps compiled agent host rows unflipped except the early-flipped PID and Codex seed rows (chat_search_index and delegation_records are legacy)', () => {
+    // CAN-9909 Proposal S: only the PID rows, the Codex seeds (P4a) and the
+    // Claude worker runtime folders (W-a1') flip ahead of the others, with the
+    // daemon their only writer; hosting still needs every row.
+    it('keeps compiled agent host rows unflipped except the early-flipped PID, Codex seed and Claude worker runtime rows (chat_search_index and delegation_records are legacy)', () => {
       const pidRow = (id: string): StorageOwnershipRow => ({
         id,
         transitionOwner: 'daemon',
@@ -904,6 +1050,16 @@ describe('agent host route selector (CAN-9129)', () => {
           backupPolicy: 'none',
         },
         pidRow('claude_process_pids'),
+        {
+          id: 'claude_worker_runtime',
+          transitionOwner: 'daemon',
+          currentWriters: ['daemon'],
+          schemaVersion: 'none',
+          backupPolicy: 'none',
+          admittedWriters: [
+            'packages/core-runtime/src/node/agent/claude-worker-runtime-files.ts',
+          ],
+        },
         pidRow('codex_app_server_pids'),
         {
           id: 'codex_reconstruction_seeds',
@@ -993,11 +1149,13 @@ describe('agent host route selector (CAN-9129)', () => {
           return;
         }
         // CAN-9909 Proposal S: the daemon alone writes the PID rows and,
-        // since P4a, the Codex reconstruction seeds.
+        // since P4a, the Codex reconstruction seeds and, since W-a1', the
+        // Claude worker runtime folders.
         if (
           namespace === 'claude_process_pids' ||
           namespace === 'codex_app_server_pids' ||
-          namespace === 'codex_reconstruction_seeds'
+          namespace === 'codex_reconstruction_seeds' ||
+          namespace === 'claude_worker_runtime'
         ) {
           expect(evaluateStorageWrite(namespace, 'daemon', rows)).toEqual({
             allowed: true,

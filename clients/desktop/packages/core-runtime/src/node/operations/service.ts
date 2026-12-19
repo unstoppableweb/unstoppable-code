@@ -484,8 +484,17 @@ export class OperationService {
    */
   async admitInitiatedRuns(
     batch: OperationAdmissionBatch,
+    options: {
+      /**
+       * Called synchronously once the ledger is ready, right before the
+       * transaction. A throw admits nothing (CAN-9912: the source's
+       * observation no longer stands).
+       */
+      beforeCommit?: () => void;
+    } = {},
   ): Promise<OperationAdmissionOutcome[]> {
     const ledger = await this.ready();
+    options.beforeCommit?.();
     const events: (OperationLedgerEvent | null)[] = [];
     const outcomes = ledger.atomically(() => {
       const { head } = batch;

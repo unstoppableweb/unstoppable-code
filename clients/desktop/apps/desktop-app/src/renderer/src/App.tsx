@@ -15,6 +15,11 @@ import {
   useWindowsGitRequirement,
 } from '@/hooks/useWindowsGitRequirement';
 import { isCanopyCloudConnected } from '@/lib/canopy-cloud';
+import { useShellReadiness, type ShellInputs } from '@/hooks/useShellReadiness';
+import {
+  preloadablePalette,
+  schedulePalettePreload,
+} from '@/lib/preloadable-palette';
 import {
   localPlatform,
   shellDrawsTitlebarDragRegion,
@@ -409,7 +414,7 @@ const LegalConsentGate = lazy(() =>
   })),
 );
 
-const CommandPalette = lazy(() =>
+const CommandPalette = preloadablePalette(() =>
   import('./components/command-palette/CommandPalette').then((m) => ({
     default: m.CommandPalette,
   })),
@@ -421,7 +426,7 @@ const AppAdvisorQuickPromptModal = lazy(() =>
   })),
 );
 
-const FileSearchPalette = lazy(() =>
+const FileSearchPalette = preloadablePalette(() =>
   import('./components/file-search-palette/FileSearchPalette').then((m) => ({
     default: m.FileSearchPalette,
   })),
@@ -494,6 +499,18 @@ function BillingGatedReleaseHighlightsHost({
 }): JSX.Element {
   const billingGateShown = useDesktopBillingGate().gate.shown;
   return <ReleaseHighlightsHost ready={ready && !billingGateShown} />;
+}
+
+function ShellIdleWork(inputs: ShellInputs): null {
+  const readiness = useShellReadiness(inputs);
+  useLayoutEffect(() => {
+    if (readiness !== 'ready') return undefined;
+    return schedulePalettePreload(
+      CommandPalette.preload,
+      FileSearchPalette.preload,
+    );
+  }, [readiness]);
+  return null;
 }
 
 function App(): JSX.Element {
@@ -1834,6 +1851,16 @@ function App(): JSX.Element {
       <AppLoadingScreen
         handoff={startupPhase === 'waiting' ? 'waiting' : 'leaving'}
         onReveal={setStartupPhase}
+      />
+      <ShellIdleWork
+        startupUnlockReady={startupUnlockReady}
+        hasHydratedProjects={hasHydratedProjects}
+        shellLocked={shellLocked}
+        git={gitGate.state.kind}
+        revealed={startupPhase === 'revealed'}
+        home={visiblePage === 'home'}
+        split={splitStepOnboarding}
+        replaying={onboardingReplaying}
       />
       <div
         inert={!shellInteractive}

@@ -160,6 +160,11 @@ import {
   boundAppAdvisorInterfaceTools,
   presentAppAdvisorAction,
 } from './presentation-tools';
+import {
+  isPresentationDeferred,
+  presentationHeldBackNote,
+  questionPresentationFields,
+} from './presentation-held-back';
 import { getAppAdvisorHomeDir, getBotHomeDirForProjectId } from '../lib/paths';
 import { appAdvisorActionDisposition } from '@canopy/desktop-shared/lib/app-advisor-action-dispositions';
 import { APP_ADVISOR_ACTION_TEXTS } from './action-router';
@@ -791,6 +796,8 @@ export function createAppAdvisorToolRuntime(
       options?: { toolUseId?: string; signal?: AbortSignal },
     ) => {
       const answers: McpQuestionAnswer[] = [];
+      // CAN-10533: read once, before any wait, from the turn that asks.
+      const presentationFieldsAtAsk = questionPresentationFields(destination);
       for (const question of questions) {
         const requestId = randomUUID();
         // CAN-5827: the wait pauses the canonical turn, the one source of the
@@ -837,6 +844,8 @@ export function createAppAdvisorToolRuntime(
                 ...(isBotProjectId(destination.projectId)
                   ? { originProjectId: destination.projectId }
                   : {}),
+                // CAN-10533: unless the person didn't start this turn.
+                ...presentationFieldsAtAsk,
               },
               surfaces,
               options?.signal ? { signal: options.signal } : undefined,
@@ -1244,6 +1253,8 @@ export function createAppAdvisorToolRuntime(
             action,
             mainAdvisorCredentialActionHost({
               getMainWindow: surfaces.getMainWindow,
+              // Best effort: held back for a turn the person didn't start
+              // (CAN-10533), which then shows nothing.
               revealOllamaSettings: async () => {
                 await presentAppAdvisorAction({
                   action: {
@@ -1437,6 +1448,8 @@ export function createAppAdvisorToolRuntime(
               },
             );
           },
+          // Best effort: held back for a turn the person didn't start
+          // (CAN-10533), which then shows nothing.
           revealChat: async (target) => {
             await presentAppAdvisorAction({
               action: {
@@ -1753,6 +1766,9 @@ export function createAppAdvisorToolRuntime(
             action.type === 'standalone-chat.send_message';
           let sendAction: ChatSendAction;
           let legacySettings: AppAdvisorJson | undefined;
+          // CAN-10533: a turn the person didn't start sends without opening
+          // the chat, so no window reports its settings.
+          let navigationHeldBack = false;
           if (legacy) {
             const owner =
               action.type === 'standalone-chat.send_message'
@@ -1826,13 +1842,16 @@ export function createAppAdvisorToolRuntime(
               ...(signal ? { signal } : {}),
             });
             if (!response.ok) return { ...response, requestId };
+            navigationHeldBack = isPresentationDeferred(response);
             if (
               action.type === 'standalone-chat.send_message' &&
+              !navigationHeldBack &&
               isRecord(response.result)
             )
               legacySettings = response.result.settings;
             if (
               action.type === 'standalone-chat.send_message' &&
+              !navigationHeldBack &&
               !isRecord(legacySettings)
             )
               return {
@@ -1874,6 +1893,7 @@ export function createAppAdvisorToolRuntime(
             ...(isRecord(legacySettings) ? legacySettings : {}),
             ...(inlineWatcherSetup ? { inlineWatcherSetup } : {}),
             ...(legacyHeld ? { held: legacyHeld } : {}),
+            ...(navigationHeldBack ? presentationHeldBackNote() : {}),
           };
           return Object.keys(legacyResult).length > 0
             ? { requestId, ok: true, result: legacyResult }
@@ -2088,7 +2108,8 @@ export function createAppAdvisorToolRuntime(
                 ...(signal ? { signal } : {}),
               });
             } catch {
-              // Selecting is presentation; the action's result never depends on it.
+              // Selecting is presentation (held back for a turn the person
+              // didn't start, CAN-10533); the action's result never depends on it.
             }
           },
         });

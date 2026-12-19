@@ -12,6 +12,10 @@ export {
   deriveRemoteControlDeviceId,
 } from './remote-control-device-key';
 export * from './remote-control-device-id-record';
+export {
+  createRemoteControlDeviceKeyMirrorFamily,
+  type RemoteControlDeviceKeyMirrorEpoch,
+} from './remote-control-device-key-mirror';
 export * from './daemon-vault';
 export * from './families';
 export * from './paths';

@@ -1,4 +1,3 @@
-import { STEER_BY_DEFAULT_EXPERIMENT } from '@canopy/protocol/experiments';
 import { labsListed } from './search-facts';
 import type { DesktopSettingsSearchEntry } from './types';
 
@@ -183,14 +182,6 @@ export const ADVANCED_SEARCH_ENTRIES: readonly DesktopSettingsSearchEntry[] = [
     scrollTo: 'settings-mcp-port-input',
   },
   {
-    id: 'labs-bots',
-    label: 'Bots',
-    tabId: 'labs',
-    keywords: 'Experiments orchestrator',
-    scrollTo: 'labs-experiment-toggle-bots',
-    shown: labsListed('bots'),
-  },
-  {
     id: 'labs-statistics',
     label: 'Statistics',
     tabId: 'labs',
@@ -205,14 +196,6 @@ export const ADVANCED_SEARCH_ENTRIES: readonly DesktopSettingsSearchEntry[] = [
     keywords: 'Experiments history log',
     scrollTo: 'labs-experiment-toggle-audit-trail-page',
     shown: labsListed('audit-trail-page'),
-  },
-  {
-    id: 'labs-steer-by-default',
-    label: STEER_BY_DEFAULT_EXPERIMENT.name,
-    tabId: 'labs',
-    keywords: 'Experiments steer message turn',
-    scrollTo: 'labs-experiment-toggle-steer-by-default',
-    shown: labsListed('steer-by-default'),
   },
   {
     id: 'general-sidebar-style',

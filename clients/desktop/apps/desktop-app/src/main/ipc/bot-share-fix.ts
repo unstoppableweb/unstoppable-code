@@ -116,8 +116,7 @@ export function createBotShareFixHandler(
     const botId = customBotId.safeParse(parsed.data?.botId);
     if (!parsed.success || !botId.success)
       throw new Error('Invalid Bot fix request.');
-    if (!dependencies.isEnabled())
-      throw new Error('Bots are turned off in Labs.');
+    if (!dependencies.isEnabled()) throw new Error("Bots aren't available.");
     if (parsed.data.lines.length === 0) {
       // The check is bounded too, and never touches the window's run.
       const controller = new AbortController();

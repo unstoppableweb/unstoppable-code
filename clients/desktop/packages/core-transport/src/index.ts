@@ -1,5 +1,6 @@
 export * from './codec';
 export * from './connection';
+export * from './node/vault-seed-seal';
 export * from './frames';
 export * from './in-memory';
 export type * from './types';

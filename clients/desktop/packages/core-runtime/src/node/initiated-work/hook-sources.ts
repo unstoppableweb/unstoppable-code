@@ -1,4 +1,5 @@
 import {
+  CORE_INITIATED_WORK_SOURCE_UNSAFE_CONFIG,
   CoreHookActionSchema,
   type CanopyQueryHandler,
   type CoreHookAction,
@@ -64,9 +65,19 @@ export interface HookOwnerBinding<TAction> {
   owner: { readonly organizationId: string } | undefined;
 }
 
+export interface BindLocalHooksOptions {
+  /**
+   * When true on a read-only host (core-daemon), detect unbound organization
+   * source hooks and refuse with `core.initiatedWork.source.bindingPending`
+   * instead of writing during a query.
+   */
+  readonly bindOrganizationHooks?: boolean;
+}
+
 /** Applies the host's ownership decision to the local layer before it is overlaid. */
 export type BindLocalHooks<TAction> = (
   resolvedSoFar: HookSourceMap<TAction>,
+  options?: BindLocalHooksOptions,
 ) => Promise<HookOwnerBinding<TAction>>;
 
 export interface HookSourceLayer<TAction> {
@@ -429,6 +440,33 @@ function toCoreHookActions(
     : null;
 }
 
+function isUnsafeConfigRefusal(error: unknown): boolean {
+  return (
+    error instanceof CanopyOperationError &&
+    error.payload.code === CORE_INITIATED_WORK_SOURCE_UNSAFE_CONFIG
+  );
+}
+
+/**
+ * Both canopy.json reads of a workspace repository, settled together: an
+ * unsafe candidate in either refuses as `unsafeConfig` however the reads
+ * interleave, so a malformed sibling can never answer first as an untyped
+ * failure that sends a caller to an in-process re-read. Otherwise the repo
+ * read's failure, then the workspace root's.
+ */
+export async function settleManifestReads<TRepo, TRoot>(
+  repoRead: Promise<TRepo>,
+  rootRead: Promise<TRoot>,
+): Promise<[TRepo, TRoot]> {
+  const [repo, root] = await Promise.allSettled([repoRead, rootRead]);
+  if (repo.status === 'fulfilled' && root.status === 'fulfilled')
+    return [repo.value, root.value];
+  const failures: unknown[] = [];
+  if (repo.status === 'rejected') failures.push(repo.reason);
+  if (root.status === 'rejected') failures.push(root.reason);
+  throw failures.find(isUnsafeConfigRefusal) ?? failures[0];
+}
+
 // The original error stays the runtime cause so in-process projections can
 // rethrow it with its exact message.
 function typedError<TAction extends PortableHookAction>(
@@ -456,12 +494,19 @@ export function createCoreInitiatedWorkSourceHandlers<
     queries: {
       'core.initiatedWork.source.list': async ({
         target,
+        bindOrganizationHooks,
       }): Promise<CoreInitiatedWorkSourceListResult> => {
         try {
           const read = await host.readLayers(target);
           const resolved = await resolveLayeredHookSources(
             read.layers,
-            read.bindLocalHooks,
+            (resolvedSoFar) =>
+              read.bindLocalHooks(
+                resolvedSoFar,
+                bindOrganizationHooks === undefined
+                  ? undefined
+                  : { bindOrganizationHooks },
+              ),
           );
           host.observeResolved?.(resolved);
           return {

@@ -20,6 +20,7 @@ import type {
 } from '../agents/ai-credits-routing';
 import { createDesktopStructuredHelperPorts } from '../helper-runs/structured-helper-ports';
 import type { WakeLockService } from '../power/wake-lock-service';
+import type * as ClaudeWorkerApprovalsModule from './daemon-claude-worker-approvals';
 
 import { setTimeout as sleep } from 'node:timers/promises';
 import { app } from 'electron';
@@ -644,6 +645,7 @@ export async function disposeDaemonPipelineOwner(): Promise<void> {
   owner.abort();
   releaseAllLeases();
   releaseAllWakeLocks();
+  releaseAllClaudeWorkerApprovals();
   const current = service;
   service = undefined;
   await current?.dispose();
@@ -671,6 +673,11 @@ export async function disposeDaemonPipelineOwner(): Promise<void> {
  *   ephemeral gateway proxy session is unregistered immediately in `finally`
  *   so no proxy route leaks and no credentials/URLs cross the channel.
  *   (Leased proxy routes for real daemon turns arrive with provider spawn.)
+ * - `claudeWorker.approval.open` / `.check` / `.close` (CAN-9909 B2): Claude
+ *   worker tool approvals on the shared approval service, one unattended
+ *   session per worker session (daemon-claude-worker-approvals.ts). Every
+ *   session is dropped when the subscription ends, so a later check is
+ *   denied. Inert until the daemon Claude worker runner (B4).
  * It starts with the owner session's settlement and stops with the owner's
  * lifetime, so it needs no quit stage of its own.
  */
@@ -711,6 +718,20 @@ const wakeLocks = new Map<string, { applied: boolean; pending: Set<string> }>();
 let wakeLockServiceLoader: Promise<() => WakeLockService> | undefined;
 let wakeLockServiceGetter: (() => WakeLockService) | undefined;
 let modelRoutingInFlight = 0;
+type ClaudeWorkerApprovals = typeof ClaudeWorkerApprovalsModule;
+let claudeWorkerApprovalsLoaded: ClaudeWorkerApprovals | undefined;
+
+// Loaded on the first approval request: the approval service's graph stays
+// out of the owner's startup.
+async function claudeWorkerApprovals(): Promise<ClaudeWorkerApprovals> {
+  claudeWorkerApprovalsLoaded ??=
+    await import('./daemon-claude-worker-approvals');
+  return claudeWorkerApprovalsLoaded;
+}
+
+function releaseAllClaudeWorkerApprovals(): void {
+  claudeWorkerApprovalsLoaded?.disposeDaemonClaudeWorkerApprovals();
+}
 
 async function loadWakeLockService(): Promise<WakeLockService> {
   if (wakeLockServiceGetter) return wakeLockServiceGetter();
@@ -784,12 +805,9 @@ async function open(lifetime: AbortSignal): Promise<void> {
   try {
     opened.stream = await client.openStream(
       'worker.agent.hostRequests',
-      // This owner answers proxy routes `unavailable` (QR-4); say so only to
-      // a worker whose schema admits it.
-      (client.manifest.schemaRevisions?.get('worker.agent.hostRequests') ??
-        1) >= 2
-        ? { proxyFreeHelperRoutes: true }
-        : {},
+      hostRequestsOpenParams(
+        client.manifest.schemaRevisions?.get('worker.agent.hostRequests') ?? 1,
+      ),
       {
         onFrame: (frame) => {
           if (subscription !== opened) return;
@@ -817,6 +835,21 @@ async function open(lifetime: AbortSignal): Promise<void> {
   if (client.signal.aborted || lifetime.aborted) stop();
 }
 
+/**
+ * What this owner promises a worker whose schema admits it: proxy routes
+ * answered `unavailable` (revision 2, QR-4), and Claude worker tool
+ * approvals (revision 3, CAN-9909 B2).
+ */
+function hostRequestsOpenParams(revision: number): {
+  proxyFreeHelperRoutes?: true;
+  claudeWorkerToolApprovals?: true;
+} {
+  return {
+    ...(revision >= 2 ? { proxyFreeHelperRoutes: true } : {}),
+    ...(revision >= 3 ? { claudeWorkerToolApprovals: true } : {}),
+  };
+}
+
 /** The stream ended, its connection dropped, or the owner was disposed. */
 function closed(ended: Subscription): void {
   if (subscription !== ended) return;
@@ -828,6 +861,8 @@ function closed(ended: Subscription): void {
   // The daemon that held these leases and wake locks is gone or replaced its subscription.
   releaseAllLeases();
   releaseAllWakeLocks();
+  // Its worker sessions too: a later check for one is denied.
+  releaseAllClaudeWorkerApprovals();
   retryLater();
 }
 
@@ -928,8 +963,23 @@ async function answer(
   result: WorkerAgentHostResult;
   lease?: [string, HelperRouteLease];
   wakeLockKey?: string;
+  /** Drops the Claude worker approval session this answer opened. */
+  approvalRelease?: () => void;
 }> {
   switch (request.kind) {
+    case 'claudeWorker.approval.open': {
+      const { result, release } = await (
+        await claudeWorkerApprovals()
+      ).openDaemonClaudeWorkerApproval(request, signal);
+      return { result, approvalRelease: release };
+    }
+    case 'claudeWorker.approval.check':
+    case 'claudeWorker.approval.close':
+      return {
+        result: await (
+          await claudeWorkerApprovals()
+        ).answerDaemonClaudeWorkerApproval(request),
+      };
     case 'helper.policy.check': {
       const { policy } = helperPorts();
       const blocked = await policy.isBlocked({
@@ -1108,6 +1158,8 @@ async function settle(
       leases.delete(settled.lease[0]);
       settled.lease[1].release();
     }
+    // The daemon never learned this session opened: no check reaches it.
+    settled.approvalRelease?.();
     if (settled.wakeLockKey) {
       const entry = wakeLocks.get(settled.wakeLockKey);
       if (entry) {

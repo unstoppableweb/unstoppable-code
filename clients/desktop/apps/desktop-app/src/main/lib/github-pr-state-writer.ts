@@ -44,6 +44,7 @@ export const writeFile: typeof writer.writeFile = (path, data, encoding) =>
 export const rename: typeof writer.rename = (from, to) =>
   writer.rename(from, to);
 export const rm: typeof writer.rm = (path, options) => writer.rm(path, options);
+export const promote: typeof writer.promote = (set) => writer.promote(set);
 
 export function observeGitHubPrStateWritesForTests(
   observer: (write: GitHubPrStateWrite) => void,

@@ -50,6 +50,12 @@ export interface PrTrackingReadOptions {
   priority?: 'high' | 'normal';
   caller?: string;
   signal?: AbortSignal;
+  /**
+   * Checked where each GitHub request of the read is actually made (and
+   * again before its data is used): once false, nothing more is sent and
+   * the read aborts. It needs no notification from anyone.
+   */
+  requestStands?: () => boolean;
   dispatchScope?: PrTrackingDispatchScope;
 }
 export interface TrackedPullRequestSeed {

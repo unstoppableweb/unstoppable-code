@@ -23,7 +23,7 @@ import { getElectronDaemonHealth } from '../canopy-runtime/electron-daemon-healt
 import { noteCloudWriteSent } from '../canopy-cloud/cloud-write-tracking';
 import { peekCanopyCloudAccountId } from './canopy-cloud-account-store';
 import { daemonUnavailableError } from './daemon-mcp-curated-route';
-import { getDataDir } from './paths';
+import { getDataDir, isSameDataRoot } from './paths';
 
 /**
  * CAN-9911 T04: hosted Collection sharing is served by core-daemon on macOS,
@@ -162,7 +162,7 @@ async function routeCollectionShared<T>(
     } catch (error) {
       throw markUnreachable(error, 'host_unavailable');
     }
-    if (context.canonicalDataRoot === getDataDir()) {
+    if (await isSameDataRoot(context.canonicalDataRoot, getDataDir())) {
       const candidate = await getElectronDaemonConnections().get(
         {
           principalId: 'local-desktop-user',

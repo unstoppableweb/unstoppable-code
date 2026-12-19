@@ -1618,6 +1618,7 @@ const mockDisposeListeners: Array<() => void> = [];
 let mockOs: 'darwin' | 'linux' | 'win32' = 'linux';
 // CAN-9913 PR 7.11y: set to fail main's daemon host lookup before any dial.
 let mockHostLookupFailure: Error | null = null;
+let mockCanonicalDataRoot: string | undefined;
 jest.mock('@canopy/core-platform', () => ({
   ...jest.requireActual<typeof CorePlatform>('@canopy/core-platform'),
   hostPlatformOperatingSystem: (): 'darwin' | 'linux' | 'win32' => mockOs,
@@ -1633,10 +1634,18 @@ jest.mock('../main/canopy-runtime/electron-daemon-access', () => ({
         connectClaim: jest.fn(),
       },
     }),
-  getElectronDaemonFilesContext: (): Promise<{ authorityId: string }> =>
+  getElectronDaemonFilesContext: (): Promise<{
+    authorityId: string;
+    canonicalDataRoot?: string;
+  }> =>
     mockHostLookupFailure
       ? Promise.reject(mockHostLookupFailure)
-      : Promise.resolve({ authorityId: 'local' }),
+      : Promise.resolve({
+          authorityId: 'local',
+          ...(mockCanonicalDataRoot !== undefined
+            ? { canonicalDataRoot: mockCanonicalDataRoot }
+            : {}),
+        }),
   getElectronDaemonConnections: (): { get: typeof mockGet } => ({
     get: mockGet,
   }),
@@ -10484,5 +10493,900 @@ describe('main runs no background memory consolidation (CAN-9910 O6)', () => {
       'utf8',
     );
     expect(index).not.toMatch(/ConsolidationScheduler/);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// CAN-9910: org-memory:feedback-get routes exclusively to core-daemon via
+// core.memory.orgFeedback.get on darwin, linux, and win32. Fails closed with
+// typed refusals and typed unconfirmed outcomes on lost reply, lapsed lease,
+// outcomeUnknown, or post-dispatch cancellation; zero in-process fallback.
+// ---------------------------------------------------------------------------
+describe('org-memory:feedback-get routed to core-daemon (CAN-9910)', () => {
+  releaseIsolatedRegistriesAfterAll();
+  const ORG = '11111111-1111-4111-8111-111111111111';
+  const SEARCH_ID = '55555555-5555-4555-8555-555555555555';
+  const FACT_ID = '66666666-6666-4666-8666-666666666666';
+
+  interface RouteHarness {
+    platform: 'darwin' | 'linux' | 'win32' | null;
+    latched: boolean;
+    accountId: string | null;
+    apiKey: string;
+    cold: boolean;
+    publicStateRead: 'ok' | 'unavailable';
+    guest: boolean;
+    sessionExpired: boolean;
+    admitted: string | undefined;
+    admissionDelayMs: number;
+    admissionRefused: boolean;
+    hasCloudRoute: boolean;
+    otherRoot: boolean;
+    hostUnavailable: boolean;
+    offersOp: boolean;
+    adoptGrantsOp: boolean;
+    ownerAdoptions: number;
+    sessionAbort: AbortController;
+    queryImpl: (
+      op: string,
+      params: unknown,
+      options: { signal?: AbortSignal; metadata?: Record<string, unknown> },
+    ) => Promise<unknown>;
+    callers: unknown[];
+    getOwnerSignals: AbortSignal[];
+    sent: Array<{
+      op: string;
+      params: unknown;
+      options: { signal?: AbortSignal; metadata?: Record<string, unknown> };
+    }>;
+    fallbacks: Array<{ consumer: string; reason: string }>;
+  }
+
+  function makeHarness(): RouteHarness {
+    return {
+      platform: 'linux',
+      latched: false,
+      accountId: 'acct-1',
+      apiKey: 'key-1',
+      cold: false,
+      publicStateRead: 'ok',
+      guest: false,
+      sessionExpired: false,
+      admitted: 'acct-1',
+      admissionDelayMs: 0,
+      admissionRefused: false,
+      hasCloudRoute: true,
+      otherRoot: false,
+      hostUnavailable: false,
+      offersOp: true,
+      adoptGrantsOp: true,
+      ownerAdoptions: 0,
+      sessionAbort: new AbortController(),
+      queryImpl: () =>
+        Promise.resolve({
+          feedback: {
+            rating: 'like',
+            comment: 'helpful',
+            createdAt: '2026-12-18T10:00:00.000Z',
+          },
+          canSubmit: false,
+        }),
+      callers: [],
+      getOwnerSignals: [],
+      sent: [],
+      fallbacks: [],
+    };
+  }
+
+  let h: RouteHarness = makeHarness();
+  let invokeIpc: (request: unknown) => Promise<unknown> = RELEASED;
+  let callRoute: (
+    request: {
+      organizationExternalId: string;
+      searchId: string;
+      factId: string;
+    },
+    options?: { signal?: AbortSignal },
+  ) => Promise<unknown> = RELEASED;
+  let ClientError: typeof CanopyClientError = RELEASED;
+  let admissionTimeoutMs = 0;
+  let cloudRetryBudgetMs = 0;
+  const sameRoot = join(tmpdir(), 'org-memory-same-root');
+
+  function applyHarness(next: RouteHarness): void {
+    h = next;
+  }
+
+  beforeAll(async () => {
+    applyHarness(makeHarness());
+
+    const MOCKED = [
+      '../main/lib/daemon-mcp-curated-route',
+      '../main/canopy-runtime/electron-daemon-access',
+      '../main/canopy-runtime/electron-daemon-health',
+      '../main/canopy-runtime/electron-daemon-owner',
+      '../main/lib/paths',
+      '../main/ipc/register',
+      '../main/canopy-runtime/electron-daemon-runtime-client',
+      '../main/canopy-cloud/session-status',
+      '../main/lib/canopy-cloud-account-store',
+    ];
+
+    try {
+      jest.resetModules();
+      await jest.isolateModulesAsync(async () => {
+        const actualStore = jest.requireActual<Record<string, unknown>>(
+          '../main/lib/canopy-cloud-account-store',
+        );
+        const actualRuntimeClient = jest.requireActual<Record<string, unknown>>(
+          '../main/canopy-runtime/electron-daemon-runtime-client',
+        );
+
+        const registered = new Map<
+          string,
+          (event: unknown, ...args: unknown[]) => Promise<unknown>
+        >();
+
+        jest.doMock('../main/lib/daemon-mcp-curated-route', () => ({
+          daemonHostPlatform: (): 'darwin' | 'linux' | 'win32' | null =>
+            h.platform,
+        }));
+        jest.doMock('../main/canopy-runtime/electron-daemon-owner', () => ({
+          getDaemonOwnerSession: (): Promise<unknown> => {
+            h.ownerAdoptions += 1;
+            if (h.adoptGrantsOp) h.offersOp = true;
+            return Promise.resolve({
+              signal: h.sessionAbort.signal,
+              close: (): Promise<void> => Promise.resolve(),
+            });
+          },
+        }));
+        jest.doMock('../main/canopy-runtime/electron-daemon-access', () => ({
+          getElectronDaemonFilesContext: (): Promise<{
+            authorityId: string;
+            canonicalDataRoot: string;
+          }> =>
+            h.hostUnavailable
+              ? Promise.reject(new Error('host missing'))
+              : Promise.resolve({
+                  authorityId: 'local',
+                  canonicalDataRoot: h.otherRoot
+                    ? join(tmpdir(), 'org-memory-foreign-root')
+                    : sameRoot,
+                }),
+          isAdmittedAnotherBuildDaemon: (): boolean => false,
+          onElectronDaemonLeaseActive: (): (() => void) => (): void =>
+            undefined,
+          getElectronDaemonConnections: (): {
+            get: (
+              caller: unknown,
+              ownerSignal: AbortSignal,
+            ) => Promise<{
+              signal: AbortSignal;
+              close: () => Promise<void>;
+              client: {
+                signal: AbortSignal;
+                manifest: { has: (kind: string, name: string) => boolean };
+                query: (
+                  op: string,
+                  params: unknown,
+                  options: {
+                    signal?: AbortSignal;
+                    metadata?: Record<string, unknown>;
+                  },
+                ) => Promise<unknown>;
+              };
+            }>;
+          } => ({
+            get: (caller: unknown, ownerSignal: AbortSignal) => {
+              h.callers.push(caller);
+              h.getOwnerSignals.push(ownerSignal);
+              const offered = h.offersOp;
+              return Promise.resolve({
+                signal: h.sessionAbort.signal,
+                close: (): Promise<void> => Promise.resolve(),
+                client: {
+                  signal: h.sessionAbort.signal,
+                  manifest: {
+                    has: (kind: string, name: string): boolean =>
+                      offered &&
+                      kind === 'operations' &&
+                      name === 'core.memory.orgFeedback.get',
+                  },
+                  query: (
+                    op: string,
+                    params: unknown,
+                    options: {
+                      signal?: AbortSignal;
+                      metadata?: Record<string, unknown>;
+                    },
+                  ): Promise<unknown> => {
+                    h.sent.push({ op, params, options });
+                    return h.queryImpl(op, params, options);
+                  },
+                },
+              });
+            },
+          }),
+          onElectronDaemonConnectionsDisposed: (): (() => void) => (): void =>
+            undefined,
+        }));
+        jest.doMock('../main/canopy-runtime/electron-daemon-health', () => ({
+          getElectronDaemonHealth: (): {
+            getHold: () => 'none';
+            isLatched: () => boolean;
+            setConsumerEnabled: () => void;
+            noteFallback: (consumer: unknown, reason: unknown) => void;
+          } => ({
+            getHold: (): 'none' => 'none',
+            isLatched: (): boolean => h.latched,
+            setConsumerEnabled: (): void => undefined,
+            noteFallback: (consumer: unknown, reason: unknown): void => {
+              if (typeof consumer === 'string' && typeof reason === 'string') {
+                h.fallbacks.push({ consumer, reason });
+              }
+            },
+          }),
+        }));
+        jest.doMock('../main/lib/paths', () => ({
+          getDataDir: (): string => sameRoot,
+          isSameDataRoot: (
+            daemonRoot: string,
+            dataDir: string,
+          ): Promise<boolean> => Promise.resolve(daemonRoot === dataDir),
+        }));
+        jest.doMock('../main/ipc/register', () => ({
+          registerIpcHandler: (
+            channel: string,
+            handler: (event: unknown, ...args: unknown[]) => Promise<unknown>,
+          ): void => {
+            registered.set(channel, handler);
+          },
+        }));
+        jest.doMock(
+          '../main/canopy-runtime/electron-daemon-runtime-client',
+          () => ({
+            ...actualRuntimeClient,
+            getDaemonDomainRoute: (): {
+              admissionIdentity: () => Promise<string | undefined>;
+              admissionRefused: () => boolean;
+            } | null =>
+              h.hasCloudRoute
+                ? {
+                    admissionIdentity: (): Promise<string | undefined> =>
+                      h.admissionDelayMs > 0
+                        ? new Promise((resolve) => {
+                            const admitted = h.admitted;
+                            setTimeout(
+                              () => resolve(admitted),
+                              h.admissionDelayMs,
+                            );
+                          })
+                        : Promise.resolve(h.admitted),
+                    admissionRefused: (): boolean => h.admissionRefused,
+                  }
+                : null,
+          }),
+        );
+        jest.doMock('../main/canopy-cloud/session-status', () => ({
+          isCanopyCloudSessionExpired: (): boolean => h.sessionExpired,
+        }));
+        jest.doMock('../main/lib/canopy-cloud-account-store', () => ({
+          ...actualStore,
+          peekCanopyCloudAccountId: (): string | null | undefined =>
+            h.cold ? undefined : h.accountId,
+          peekCanopyCloudAccount: (): {
+            account: { id: string };
+            apiKey: string;
+            authMode: 'guest' | 'oauth';
+            credentialSource: 'guest' | 'oauth_desktop';
+          } | null =>
+            h.cold || h.accountId === null
+              ? null
+              : {
+                  account: { id: h.accountId },
+                  apiKey: h.apiKey,
+                  authMode: h.guest ? 'guest' : 'oauth',
+                  credentialSource: h.guest ? 'guest' : 'oauth_desktop',
+                },
+          readCanopyCloudAccountWithStatus: (): Promise<
+            | {
+                status: 'ok';
+                entry: {
+                  account: { id: string };
+                  apiKey: string;
+                  authMode: 'guest' | 'oauth';
+                  credentialSource: 'guest' | 'oauth_desktop';
+                } | null;
+              }
+            | { status: 'unavailable'; error: Error }
+          > =>
+            Promise.resolve(
+              h.publicStateRead === 'ok'
+                ? {
+                    status: 'ok',
+                    entry:
+                      h.accountId === null
+                        ? null
+                        : {
+                            account: { id: h.accountId },
+                            apiKey: h.apiKey,
+                            authMode: h.guest ? 'guest' : 'oauth',
+                            credentialSource: h.guest
+                              ? 'guest'
+                              : 'oauth_desktop',
+                          },
+                  }
+                : {
+                    status: 'unavailable',
+                    error: new Error('secure storage unavailable'),
+                  },
+            ),
+        }));
+
+        const { IPC_CHANNELS } = await import('@canopy/desktop-shared/types');
+        const { CanopyClientError: IsolatedClientError } =
+          await import('@canopy/core-client');
+        const { registerOrgMemoryHandlers } =
+          await import('../main/ipc/org-memory');
+        const { getOrgMemoryFeedbackInDaemon } =
+          await import('../main/lib/daemon-org-memory-feedback-route');
+        ({ DAEMON_ACCOUNT_ADMISSION_TIMEOUT_MS: admissionTimeoutMs } =
+          await import('../main/canopy-cloud/daemon-account-route'));
+        ({ ORG_MEMORY_FEEDBACK_CLOUD_RETRY_BUDGET_MS: cloudRetryBudgetMs } =
+          await import('@canopy/protocol/canopy-core'));
+
+        registerOrgMemoryHandlers({
+          instruction: jest.fn(),
+        } as never);
+        const handler = registered.get(IPC_CHANNELS.orgMemoryFeedbackGet);
+        if (!handler) throw new Error('org-memory:feedback-get not registered');
+
+        invokeIpc = (request: unknown): Promise<unknown> =>
+          handler({}, request);
+        callRoute = getOrgMemoryFeedbackInDaemon;
+        ClientError = IsolatedClientError;
+      });
+    } finally {
+      for (const path of MOCKED) jest.dontMock(path);
+    }
+  });
+
+  beforeEach(() => {
+    applyHarness(makeHarness());
+  });
+
+  afterAll(() => {
+    invokeIpc = RELEASED;
+    callRoute = RELEASED;
+    ClientError = RELEASED;
+  });
+
+  it('routes org-memory:feedback-get to core-daemon on darwin, linux, and win32 with pinned account and proven memory-reads session', async () => {
+    for (const platform of ['darwin', 'linux', 'win32'] as const) {
+      const next = makeHarness();
+      next.platform = platform;
+      applyHarness(next);
+      await expect(
+        invokeIpc({
+          organizationExternalId: ORG.toUpperCase(),
+          searchId: SEARCH_ID.toUpperCase(),
+          factId: FACT_ID.toUpperCase(),
+        }),
+      ).resolves.toEqual({
+        feedback: {
+          rating: 'like',
+          comment: 'helpful',
+          createdAt: '2026-12-18T10:00:00.000Z',
+        },
+        canSubmit: false,
+      });
+      expect(h.callers).toEqual([
+        expect.objectContaining({
+          clientInstanceId: 'electron-main:memory-reads',
+          grants: ['core.memory.read'],
+        }),
+      ]);
+      expect(h.sent).toHaveLength(1);
+      expect(h.sent[0]?.op).toBe('core.memory.orgFeedback.get');
+      expect(h.sent[0]?.params).toEqual({
+        organizationExternalId: ORG,
+        searchId: SEARCH_ID,
+        factId: FACT_ID,
+      });
+      expect(h.sent[0]?.options.metadata).toMatchObject({
+        expectedCloudAccountId: 'acct-1',
+      });
+    }
+  });
+
+  it('reattaches through owner handover when a relaunched desktop initially opens an ordinary session', async () => {
+    const next = makeHarness();
+    next.offersOp = false;
+    next.adoptGrantsOp = true;
+    applyHarness(next);
+    await expect(
+      invokeIpc({
+        organizationExternalId: ORG,
+        searchId: SEARCH_ID,
+        factId: FACT_ID,
+      }),
+    ).resolves.toEqual({
+      feedback: {
+        rating: 'like',
+        comment: 'helpful',
+        createdAt: '2026-12-18T10:00:00.000Z',
+      },
+      canSubmit: false,
+    });
+    expect(next.ownerAdoptions).toBe(1);
+    expect(next.sent).toHaveLength(1);
+  });
+
+  it('keeps legacy pre-validation and confirmed sign-out/guest compatibility without calling daemon', async () => {
+    await expect(
+      invokeIpc({
+        organizationExternalId: undefined,
+        searchId: SEARCH_ID,
+        factId: FACT_ID,
+      }),
+    ).resolves.toEqual({ feedback: null, canSubmit: false });
+    await expect(
+      invokeIpc({
+        organizationExternalId: ORG,
+        searchId: 'not-a-uuid',
+        factId: FACT_ID,
+      }),
+    ).resolves.toEqual({ feedback: null, canSubmit: false });
+    // UUID-shaped invalid variant fails strict isUuid at IPC ingress without acquiring daemon.
+    await expect(
+      invokeIpc({
+        organizationExternalId: ORG,
+        searchId: '11111111-1111-4111-7111-111111111111',
+        factId: FACT_ID,
+      }),
+    ).resolves.toEqual({ feedback: null, canSubmit: false });
+    await expect(
+      invokeIpc({
+        organizationExternalId: ORG,
+        searchId: '../traversal',
+        factId: FACT_ID,
+      }),
+    ).rejects.toThrow();
+    expect(h.sent).toHaveLength(0);
+
+    // Confirmed signed-out and guest return empty without calling daemon or logging IPC defect,
+    // even when daemon health is latched.
+    for (const mutate of [
+      (target: RouteHarness): void => {
+        target.accountId = null;
+      },
+      (target: RouteHarness): void => {
+        target.accountId = null;
+        target.latched = true;
+      },
+      (target: RouteHarness): void => {
+        target.guest = true;
+        target.latched = true;
+      },
+    ]) {
+      const next = makeHarness();
+      mutate(next);
+      applyHarness(next);
+      await expect(
+        invokeIpc({
+          organizationExternalId: ORG,
+          searchId: SEARCH_ID,
+          factId: FACT_ID,
+        }),
+      ).resolves.toEqual({ feedback: null, canSubmit: false });
+      expect(next.callers).toHaveLength(0);
+      expect(next.sent).toHaveLength(0);
+    }
+  });
+
+  it('fails closed before dispatch on outages, foreign root, unreadable cold storage, expired session, or unadmitted daemon', async () => {
+    const cases: Array<{
+      label: string;
+      mutate: (target: RouteHarness) => void;
+      expectedKind: string;
+    }> = [
+      {
+        label: 'unknown platform',
+        mutate: (target) => {
+          target.platform = null;
+        },
+        expectedKind: 'unavailable',
+      },
+      {
+        label: 'latched daemon health',
+        mutate: (target) => {
+          target.latched = true;
+        },
+        expectedKind: 'unavailable',
+      },
+      {
+        label: 'cold cache unreadable',
+        mutate: (target) => {
+          target.cold = true;
+          target.publicStateRead = 'unavailable';
+        },
+        expectedKind: 'unavailable',
+      },
+      {
+        label: 'host unavailable',
+        mutate: (target) => {
+          target.hostUnavailable = true;
+        },
+        expectedKind: 'unavailable',
+      },
+      {
+        label: 'foreign data root',
+        mutate: (target) => {
+          target.otherRoot = true;
+        },
+        expectedKind: 'unavailable',
+      },
+      {
+        label: 'operation unoffered even after owner adoption',
+        mutate: (target) => {
+          target.offersOp = false;
+          target.adoptGrantsOp = false;
+        },
+        expectedKind: 'capability_unavailable',
+      },
+      {
+        label: 'unadmitted account',
+        mutate: (target) => {
+          target.admitted = undefined;
+        },
+        expectedKind: 'unavailable',
+      },
+      {
+        label: 'admitted different account',
+        mutate: (target) => {
+          target.admitted = 'acct-other';
+        },
+        expectedKind: 'failed_precondition',
+      },
+      {
+        label: 'expired session refused',
+        mutate: (target) => {
+          target.admitted = undefined;
+          target.admissionRefused = true;
+          target.sessionExpired = true;
+        },
+        expectedKind: 'unauthenticated',
+      },
+    ];
+
+    for (const testCase of cases) {
+      const next = makeHarness();
+      testCase.mutate(next);
+      applyHarness(next);
+      await expect(
+        invokeIpc({
+          organizationExternalId: ORG,
+          searchId: SEARCH_ID,
+          factId: FACT_ID,
+        }),
+      ).rejects.toMatchObject({
+        payload: { kind: testCase.expectedKind },
+      });
+      expect(h.sent).toHaveLength(0);
+    }
+  });
+
+  it('refuses post-dispatch account switch, warm or deferred cold-cache key replacement, and capability_unavailable without falling back', async () => {
+    // Account switch while in flight
+    const hSwitch = makeHarness();
+    hSwitch.queryImpl = (): Promise<unknown> => {
+      hSwitch.accountId = 'acct-2';
+      return Promise.resolve({ feedback: null, canSubmit: true });
+    };
+    applyHarness(hSwitch);
+    await expect(
+      invokeIpc({
+        organizationExternalId: ORG,
+        searchId: SEARCH_ID,
+        factId: FACT_ID,
+      }),
+    ).rejects.toMatchObject({
+      payload: { kind: 'failed_precondition', retry: { kind: 'never' } },
+    });
+
+    // Same account, replaced API key while in flight
+    const hKey = makeHarness();
+    hKey.queryImpl = (): Promise<unknown> => {
+      hKey.apiKey = 'key-2';
+      return Promise.resolve({ feedback: null, canSubmit: true });
+    };
+    applyHarness(hKey);
+    await expect(
+      invokeIpc({
+        organizationExternalId: ORG,
+        searchId: SEARCH_ID,
+        factId: FACT_ID,
+      }),
+    ).rejects.toMatchObject({
+      payload: { kind: 'failed_precondition', retry: { kind: 'never' } },
+    });
+
+    // Deferred cold-cache migration: cache starts cold, same account replaces key in flight
+    const hColdReplace = makeHarness();
+    hColdReplace.cold = true;
+    hColdReplace.queryImpl = (): Promise<unknown> => {
+      hColdReplace.cold = false;
+      hColdReplace.apiKey = 'key-replaced-while-cold';
+      return Promise.resolve({ feedback: null, canSubmit: true });
+    };
+    applyHarness(hColdReplace);
+    await expect(
+      invokeIpc({
+        organizationExternalId: ORG,
+        searchId: SEARCH_ID,
+        factId: FACT_ID,
+      }),
+    ).rejects.toMatchObject({
+      payload: { kind: 'failed_precondition', retry: { kind: 'never' } },
+    });
+
+    // Same account, replaced API key while in flight (even if old key gets 401)
+    const hKeyReject = makeHarness();
+    hKeyReject.queryImpl = (): Promise<unknown> => {
+      hKeyReject.apiKey = 'key-3';
+      return Promise.reject(
+        new ClientError({
+          kind: 'unauthenticated',
+          message: 'old key expired',
+          retry: { kind: 'never' },
+        }),
+      );
+    };
+    applyHarness(hKeyReject);
+    await expect(
+      invokeIpc({
+        organizationExternalId: ORG,
+        searchId: SEARCH_ID,
+        factId: FACT_ID,
+      }),
+    ).rejects.toMatchObject({
+      payload: { kind: 'failed_precondition', retry: { kind: 'never' } },
+    });
+
+    // Daemon without the operation refuses capability_unavailable (never falls back)
+    const hCap = makeHarness();
+    hCap.queryImpl = (): Promise<unknown> =>
+      Promise.reject(
+        new ClientError({
+          kind: 'capability_unavailable',
+          message: 'not offered',
+          retry: { kind: 'never' },
+        }),
+      );
+    applyHarness(hCap);
+    await expect(
+      invokeIpc({
+        organizationExternalId: ORG,
+        searchId: SEARCH_ID,
+        factId: FACT_ID,
+      }),
+    ).rejects.toMatchObject({
+      payload: { kind: 'capability_unavailable', retry: { kind: 'never' } },
+    });
+  });
+
+  it('leaves core-daemon its full Cloud retry budget after a slow successful admission, so a valid third attempt still answers', async () => {
+    expect(admissionTimeoutMs).toBeGreaterThan(0);
+    expect(cloudRetryBudgetMs).toBeGreaterThan(0);
+    jest.useFakeTimers();
+    try {
+      const next = makeHarness();
+      // Admission succeeds just inside its own launch budget.
+      next.admissionDelayMs = admissionTimeoutMs - 1;
+      let dispatchedAt = 0;
+      // core-daemon answers just inside its worst-case Cloud window: three
+      // timed-out attempts and two maximum Retry-After waits, then success.
+      next.queryImpl = (_op, _params, options): Promise<unknown> => {
+        dispatchedAt = Date.now();
+        return new Promise((resolve, reject) => {
+          const timer = setTimeout(
+            () => resolve({ feedback: null, canSubmit: true }),
+            cloudRetryBudgetMs - 1,
+          );
+          options.signal?.addEventListener(
+            'abort',
+            () => {
+              clearTimeout(timer);
+              reject(options.signal?.reason as Error);
+            },
+            { once: true },
+          );
+        });
+      };
+      applyHarness(next);
+
+      const outcome = expect(
+        callRoute({
+          organizationExternalId: ORG,
+          searchId: SEARCH_ID,
+          factId: FACT_ID,
+        }),
+      ).resolves.toEqual({ feedback: null, canSubmit: true });
+      await jest.advanceTimersByTimeAsync(
+        admissionTimeoutMs + cloudRetryBudgetMs,
+      );
+      await outcome;
+
+      expect(next.sent).toHaveLength(1);
+      // The deadline core-daemon receives still covers its whole Cloud
+      // window measured from dispatch, after admission consumed its share.
+      const deadlineAt = Date.parse(
+        String(next.sent[0]?.options.metadata?.deadlineAt),
+      );
+      expect(deadlineAt - dispatchedAt).toBeGreaterThanOrEqual(
+        cloudRetryBudgetMs,
+      );
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('maps lost reply, lapsed lease, outcomeUnknown, and post-dispatch cancel to the typed unconfirmed outcome without passing callerSignal to connections.get', async () => {
+    // 0. Protocol error schema accepts core.runtime.outcomeUnknown on the wire.
+    const { CORE_MEMORY_ORG_FEEDBACK_QUERY_DEFINITIONS } =
+      await import('@canopy/protocol/canopy-core');
+    const errorSchema =
+      CORE_MEMORY_ORG_FEEDBACK_QUERY_DEFINITIONS['core.memory.orgFeedback.get']
+        .error;
+    expect(
+      errorSchema.safeParse({
+        kind: 'unavailable',
+        code: 'core.runtime.outcomeUnknown',
+        message: 'deadline elapsed',
+        retry: { kind: 'same_request' },
+      }).success,
+    ).toBe(true);
+
+    // 1. Lost reply: session closes while query is in flight
+    const hLost = makeHarness();
+    hLost.queryImpl = (): Promise<unknown> => {
+      hLost.sessionAbort.abort(new Error('socket closed'));
+      return Promise.reject(new Error('socket closed'));
+    };
+    applyHarness(hLost);
+    await expect(
+      invokeIpc({
+        organizationExternalId: ORG,
+        searchId: SEARCH_ID,
+        factId: FACT_ID,
+      }),
+    ).rejects.toMatchObject({
+      payload: {
+        kind: 'unavailable',
+        details: { reason: 'outcome_unconfirmed' },
+        retry: { kind: 'same_request' },
+      },
+    });
+    expect(hLost.fallbacks).toEqual([
+      { consumer: 'memory_reads', reason: 'connection_lost' },
+    ]);
+
+    // 2. Lapsed lease in flight (code-free not_found from control plane)
+    const hLease = makeHarness();
+    hLease.queryImpl = (): Promise<unknown> =>
+      Promise.reject(
+        new ClientError({
+          kind: 'not_found',
+          message: 'This operation requires a live client lease.',
+          retry: { kind: 'never' },
+        }),
+      );
+    applyHarness(hLease);
+    await expect(
+      invokeIpc({
+        organizationExternalId: ORG,
+        searchId: SEARCH_ID,
+        factId: FACT_ID,
+      }),
+    ).rejects.toMatchObject({
+      payload: {
+        kind: 'unavailable',
+        details: { reason: 'outcome_unconfirmed' },
+        retry: { kind: 'same_request' },
+      },
+    });
+
+    // 3. Dispatcher outcomeUnknown after dispatch
+    const hUnknown = makeHarness();
+    hUnknown.queryImpl = (): Promise<unknown> =>
+      Promise.reject(
+        new ClientError({
+          kind: 'unavailable',
+          code: 'core.runtime.outcomeUnknown',
+          message: 'deadline elapsed',
+          retry: { kind: 'same_request' },
+        }),
+      );
+    applyHarness(hUnknown);
+    await expect(
+      invokeIpc({
+        organizationExternalId: ORG,
+        searchId: SEARCH_ID,
+        factId: FACT_ID,
+      }),
+    ).rejects.toMatchObject({
+      payload: {
+        kind: 'unavailable',
+        details: { reason: 'outcome_unconfirmed' },
+        retry: { kind: 'same_request' },
+      },
+    });
+
+    // 3b. Post-dispatch RPC client deadline_exceeded maps to unconfirmed outcome.
+    const hDeadline = makeHarness();
+    hDeadline.queryImpl = (): Promise<unknown> =>
+      Promise.reject(
+        new ClientError({
+          kind: 'deadline_exceeded',
+          message: 'rpc deadline elapsed',
+          retry: { kind: 'same_request' },
+        }),
+      );
+    applyHarness(hDeadline);
+    await expect(
+      invokeIpc({
+        organizationExternalId: ORG,
+        searchId: SEARCH_ID,
+        factId: FACT_ID,
+      }),
+    ).rejects.toMatchObject({
+      payload: {
+        kind: 'unavailable',
+        details: { reason: 'outcome_unconfirmed' },
+        retry: { kind: 'same_request' },
+      },
+    });
+
+    // 4. Post-dispatch caller cancellation (and callerSignal never passed to connections.get)
+    const hCancel = makeHarness();
+    const callerAbort = new AbortController();
+    hCancel.queryImpl = (_op, _params, opts): Promise<unknown> =>
+      new Promise((_resolve, reject) => {
+        opts.signal?.addEventListener('abort', () => {
+          reject(new DOMException('aborted', 'AbortError'));
+        });
+        callerAbort.abort();
+      });
+    applyHarness(hCancel);
+    await expect(
+      callRoute(
+        {
+          organizationExternalId: ORG,
+          searchId: SEARCH_ID,
+          factId: FACT_ID,
+        },
+        { signal: callerAbort.signal },
+      ),
+    ).rejects.toMatchObject({
+      payload: {
+        kind: 'cancelled',
+        details: { reason: 'outcome_unconfirmed' },
+        retry: { kind: 'same_request' },
+      },
+    });
+    expect(hCancel.getOwnerSignals).toHaveLength(1);
+    expect(hCancel.getOwnerSignals[0]).not.toBe(callerAbort.signal);
+    expect(hCancel.getOwnerSignals[0]?.aborted).toBe(false);
+  });
+
+  it('removes getOrgMemoryFeedback from Electron main memory-client so no in-process fallback remains', async () => {
+    const fsPromises =
+      jest.requireActual<typeof NodeFsPromises>('node:fs/promises');
+    const source = await fsPromises.readFile(
+      join(__dirname, '..', 'main', 'memory', 'memory-client.ts'),
+      'utf8',
+    );
+    expect(source).not.toMatch(/\bgetOrgMemoryFeedback\b/);
   });
 });

@@ -1072,7 +1072,7 @@ export const COMPONENTS_LAB_ENTRIES: readonly ComponentsLabEntry[] = [
     id: 'onboarding-bot-identity',
     name: 'First-run Make it yours',
     group: 'Unified',
-    note: 'The Orchestrator’s name and avatar in first run: the name field with suggestions and Keep Orchestrator, tile avatars in a circle with Shuffle, and Describe one when a generator is passed. Empty, picked, taken name, failed save, saving, a long name and no generator.',
+    note: 'The Orchestrator’s name and avatar in first run: the name field with suggestions (the step draws them at random and fills the field with the first), tile avatars in a circle with Shuffle, and Describe one when a generator is passed. As it opens, cleared, picked, taken name, failed save, saving, a long name and no generator.',
     source:
       'packages/ui-shared/src/components/onboarding/OnboardingBotIdentity.tsx',
     components: ['OnboardingBotIdentity'],

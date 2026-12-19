@@ -557,7 +557,7 @@ export async function executeAgentSharingHostRequest(
       }
 
       case 'package.cancel': {
-        cancelPackageAnalysis(payload.analysisId);
+        await cancelPackageAnalysis(payload.analysisId);
         return undefined;
       }
 

@@ -732,6 +732,7 @@ export class RemoteOperationService implements OperationServicePort {
    */
   async admitInitiatedRuns(
     batch: Parameters<OperationService['admitInitiatedRuns']>[0],
+    options: Parameters<OperationService['admitInitiatedRuns']>[1] = {},
   ): ReturnType<OperationService['admitInitiatedRuns']> {
     if (
       batch.head &&
@@ -757,6 +758,11 @@ export class RemoteOperationService implements OperationServicePort {
           ...(last && batch.head ? { head: batch.head } : {}),
           runs: runs.slice(start, start + size),
         },
+        undefined,
+        // The owner's ledger is in another process: the last in-process
+        // check runs once the connection is ready, right before each part
+        // is sent.
+        options.beforeCommit,
       );
       outcomes.push(...part.outcomes);
     }
@@ -2246,9 +2252,15 @@ export class RemoteOperationService implements OperationServicePort {
     name: N,
     params: CanopySchemaInput<Instructions[N]['params']>,
     within?: number,
+    /**
+     * Runs once the connection is ready, right before the request is sent;
+     * a throw sends nothing.
+     */
+    beforeSend?: () => void,
   ): Promise<CanopySchemaOutput<Instructions[N]['result']>> {
     const clock: QuitCallClock = {};
     const transport = await this.connected(within, clock);
+    beforeSend?.();
     return this.request(() => transport.instruction(name, params), name, clock);
   }
 

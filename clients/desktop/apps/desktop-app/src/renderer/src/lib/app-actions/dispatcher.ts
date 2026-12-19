@@ -946,7 +946,7 @@ interface PipelineInputSummary {
   min: AppAdvisorJson;
   max: AppAdvisorJson;
   // Plus `picker` when the Run form shows one (`hint-picker`, declared or
-  // inferred; only `project` renders today), carried by the index signature.
+  // inferred; `project` and `task` render today), carried by the index signature.
 }
 
 interface PipelineListRow {
@@ -8728,13 +8728,12 @@ async function shareCustomSkillResult(
 
 const BOTS_OFF_SHARE_REFUSAL: AppAdvisorActionError = {
   code: 'missing_capability',
-  message:
-    'Bots is off in Labs, so a Bot cannot be shared. The person can turn on Bots in Settings, then ask again.',
+  message: "Bots aren't available on this computer, so a Bot cannot be shared.",
 };
 
 /**
  * Opens a Bot's Share dialog for an agent (CAN-9548). Only the person's own
- * active custom Bots open, and only while Bots is on in Labs; the default Bot
+ * active custom Bots open, and only while Bots are on; the default Bot
  * is never shared. Opening shares nothing: the person picks who can see it
  * and confirms in the dialog. Refusals never repeat the requested id.
  */

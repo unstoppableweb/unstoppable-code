@@ -37,6 +37,23 @@ export interface ClaudeTerminalLaunchConfigInput {
   claudeEnvOverride?: Record<string, string>;
   /** Install the Canopy approval callback only when the caller owns a session. */
   approvalHookEnabled?: boolean;
+  /**
+   * Writes the runtime files where the host does not own `runtimeDir`
+   * (CAN-9909 W-a1': a Claude worker's folder is core-daemon's). The builder
+   * then neither creates the folder nor writes into it; it hands every file
+   * here in one call. Unset, it writes them itself.
+   */
+  writeRuntimeFiles?: (
+    files: readonly ClaudeTerminalRuntimeFile[],
+  ) => Promise<void>;
+}
+
+/** One launch file, named relative to the runtime folder with `/`. */
+export interface ClaudeTerminalRuntimeFile {
+  path: string;
+  content: string;
+  /** `private` is owner read/write; `executable` adds owner execute (POSIX). */
+  mode: 'private' | 'executable';
 }
 
 export interface ClaudeTerminalPermission {

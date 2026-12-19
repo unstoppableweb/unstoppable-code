@@ -6,9 +6,11 @@ import {
   withShareStage,
 } from '../sharing/share-operation-result';
 import { isRemoteBridgeSender } from '../remote-control/host/bridge-window';
-import type {
-  CatalogCollectionSharedListResult,
-  CatalogCollectionSharedWriteResult,
+import {
+  CatalogPackageAnalysisCancelParamsSchema,
+  CatalogPackageAnalysisCommitParamsSchema,
+  type CatalogCollectionSharedListResult,
+  type CatalogCollectionSharedWriteResult,
 } from '@canopy/protocol/canopy-core';
 import type {
   SharedCollectionDetail,
@@ -21,6 +23,12 @@ import {
   CollectionSharedOutageError,
   daemonCollectionShared,
 } from '../lib/daemon-collection-shared-route';
+import {
+  cancelPackageAnalysisInDaemon,
+  commitPackageAnalysisInDaemon,
+} from '../lib/daemon-package-analysis-route';
+import { CanopyOperationError } from '@canopy/core-runtime';
+import { sendToWebContents } from '../lib/web-contents-send';
 import { notifyDesktopInventoryChanged } from '../services/desktop-inventory-sync-signals';
 import type {
   ApplyCollectionUpdateRequest,
@@ -74,8 +82,6 @@ import {
 } from './canopy-server-client';
 import {
   analyzeSubjectCapabilityPackage,
-  cancelPackageAnalysis,
-  createSubjectCapabilityPackage,
   evaluatePipelinePackageRequirements,
   probePipelinePackageRequirement,
 } from '../pipelines/pipeline-package-service';
@@ -1138,16 +1144,111 @@ export function registerCollectionHandlers(): void {
   );
   registerIpcHandler(
     COLLECTIONS_CHANNELS.PACKAGE_CANCEL_ANALYSIS,
-    (_event, analysisId: string) => cancelPackageAnalysis(analysisId),
+    (_event, analysisId: unknown) => {
+      if (
+        typeof analysisId !== 'string' ||
+        analysisId.trim().length === 0 ||
+        !CatalogPackageAnalysisCancelParamsSchema.safeParse({ analysisId })
+          .success
+      ) {
+        return Promise.reject(new Error('Invalid package analysis id.'));
+      }
+      return cancelPackageAnalysisInDaemon({ analysisId }).then(
+        () => undefined,
+      );
+    },
   );
   registerIpcHandler(
     COLLECTIONS_CHANNELS.PACKAGE_COMMIT,
     (event, request: CommitCollectionCapabilityPackageRequest) =>
       toShareOperationResult(async () => {
-        await assertCollectionsSupported();
-        return createSubjectCapabilityPackage(request, () =>
-          BrowserWindow.fromWebContents(event.sender),
-        );
+        if (
+          typeof request !== 'object' ||
+          request === null ||
+          Array.isArray(request)
+        ) {
+          throw new ShareOperationError(
+            'unknown',
+            'Invalid package commit request.',
+            'prepare',
+          );
+        }
+        const raw: Record<string, unknown> = { ...request };
+        // The protocol schema bounds every field the daemon would refuse, so
+        // a local refusal never reaches progress, the daemon session, or the
+        // uncertain-publish classification below.
+        const parsed = CatalogPackageAnalysisCommitParamsSchema.safeParse({
+          analysisId: raw['analysisId'],
+          ...(raw['selectedOptionalResourceIds'] !== undefined
+            ? {
+                selectedOptionalResourceIds: raw['selectedOptionalResourceIds'],
+              }
+            : {}),
+          requiredCapability: COLLECTIONS_CAPABILITY,
+        });
+        if (!parsed.success || parsed.data.analysisId.trim().length === 0) {
+          throw new ShareOperationError(
+            'unknown',
+            'Invalid package commit request.',
+            'prepare',
+          );
+        }
+        const { analysisId, selectedOptionalResourceIds: rawOptional } =
+          parsed.data;
+        const win = BrowserWindow.fromWebContents(event.sender);
+        if (win && !win.isDestroyed()) {
+          sendToWebContents(win.webContents, 'pipelines:package-progress', {
+            stage: 'Preparing files…',
+          });
+        }
+        try {
+          return await commitPackageAnalysisInDaemon({
+            analysisId,
+            ...(rawOptional !== undefined
+              ? { selectedOptionalResourceIds: [...rawOptional] }
+              : {}),
+            requiredCapability: COLLECTIONS_CAPABILITY,
+          });
+        } catch (error) {
+          if (
+            error instanceof CanopyOperationError &&
+            !error.payload.code?.startsWith('core.catalog.packageAnalysis.')
+          ) {
+            if (error.payload.kind === 'capability_unavailable') {
+              throw new ShareOperationError(
+                'unavailable',
+                error.message,
+                'prepare',
+              );
+            }
+            // Only a request the transport handed off can have reached
+            // Cloud; the route marks that case `writeSent` and keeps the
+            // package upload's uncertainty in its details. The collection
+            // itself is created or updated only after this receipt returns,
+            // so even then nothing was shared: the commit stage is
+            // not-committed and retryable. Anything else was refused locally
+            // and is a prepare failure.
+            const { details } = error.payload;
+            const lostAfterDispatch =
+              typeof details === 'object' &&
+              details !== null &&
+              !Array.isArray(details) &&
+              details['writeSent'] === true;
+            if (lostAfterDispatch) {
+              throw new ShareOperationError(
+                'connection',
+                "The app's background service disconnected while uploading the package. The collection wasn't shared. Try again.",
+                'commit',
+              );
+            }
+            throw new ShareOperationError(
+              'connection',
+              error.message,
+              'prepare',
+            );
+          }
+          throw error;
+        }
       }, 'prepare'),
   );
   registerIpcHandler(

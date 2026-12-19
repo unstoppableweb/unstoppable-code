@@ -3333,8 +3333,8 @@ describe('Bot and App Advisor chat scopes under the daemon route (CAN-9909 8a-H 
       );
       await mkdir(path.join(dataRoot, 'labs-experiments'), { recursive: true });
       await writeFile(
-        path.join(dataRoot, 'labs-experiments', 'choices.json'),
-        JSON.stringify({ version: 1, desktop: { bots: true }, accounts: {} }),
+        path.join(dataRoot, 'labs-experiments', 'bots-effective.json'),
+        JSON.stringify({ version: 1, enabled: true }),
       );
       const store = createBotRegistryStore({
         filePath: path.join(dataRoot, 'bots.json'),

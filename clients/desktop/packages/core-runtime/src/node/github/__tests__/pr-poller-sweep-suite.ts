@@ -17,6 +17,7 @@ import {
   type PullRequestSweptEvent,
   type SweepRepoRead,
 } from '../pr-poller-sweep-read';
+import { prPollerGuardFor } from '../pr-poller-guard';
 import type { SweepReadMark, SweptTarget } from '../pr-poller-refresh';
 import {
   createPrPollerSweep,
@@ -210,6 +211,8 @@ function harness(): Harness {
   return h;
 }
 
+const STANDS = (): boolean => true;
+
 export function registerPrPollerSweepSuite(): void {
   describe('fetchPullRequestSweep over the daemon broker (CAN-9912 S3e-1)', () => {
     let calls: {
@@ -219,15 +222,25 @@ export function registerPrPollerSweepSuite(): void {
     }[];
     let respond: (branches: string[]) => Response;
     let broker: DaemonGitHubBroker;
+    // Runs where the host transport delivers the credential, before it sends.
+    let atDelivery: () => void;
 
     beforeEach(() => {
       calls = [];
+      atDelivery = (): void => undefined;
       broker = createDaemonGitHubBroker({
         documents: {
           'core.pullRequest.poller.poll': [OPEN_PR_GRAPHQL_STATE_QUERY],
         } as unknown as GitHubReadDocuments,
         log: () => undefined,
         transport: (r) => {
+          // As the daemon's transport: the caller's check, made after the
+          // credential wait, sends nothing once it falls.
+          atDelivery();
+          if (r.stands && !r.stands())
+            return Promise.reject(
+              new GitHubBrokerError('cancelled', 'no longer stands'),
+            );
           const body: unknown = r.body ? JSON.parse(r.body) : undefined;
           const variables =
             isRecord(body) && isRecord(body.variables) ? body.variables : {};
@@ -279,6 +292,71 @@ export function registerPrPollerSweepSuite(): void {
           branches: ['feat/a', 'feat/b'],
         },
       ]);
+    });
+
+    it('sends no branch whose worktrees no longer stand, and no chunk once none stands', async () => {
+      const branches = Array.from({ length: 27 }, (_, i) => `feat/${i}`);
+      respond = (chunk): Response =>
+        json({ data: { repository: repository(chunk, chunk) } });
+      let stopped = false;
+      const lookups = await fetchPullRequestSweep(broker, REMOTE, branches, {
+        dispatchScope: { credentialScope: 'pat-scope' },
+        branchStands: (branch) => {
+          if (calls.length === 1) stopped = true;
+          return !stopped && branch !== 'feat/3';
+        },
+      });
+      // The first chunk leaves out the stale branch; the stop after it
+      // sends nothing more.
+      expect(calls).toHaveLength(1);
+      expect(calls[0]?.branches).not.toContain('feat/3');
+      expect(calls[0]?.branches).toHaveLength(25);
+      expect(lookups.has('feat/3')).toBe(false);
+      expect(lookups.has('feat/25')).toBe(true);
+      expect(lookups.has('feat/26')).toBe(false);
+    });
+
+    it('rechecks a chunk where the broker makes its request, and asks again for the branches that still stand', async () => {
+      respond = (chunk): Response =>
+        json({ data: { repository: repository(chunk, chunk) } });
+      let asked = 0;
+      const lookups = await fetchPullRequestSweep(
+        broker,
+        REMOTE,
+        ['feat/a', 'feat/b'],
+        {
+          dispatchScope: { credentialScope: 'pat-scope' },
+          // feat/b stands when the chunk is built, then its worktree goes
+          // while the request waits in the broker.
+          branchStands: (branch) => branch !== 'feat/b' || (asked += 1) < 2,
+        },
+      );
+      expect(calls.map((call) => call.branches)).toEqual([['feat/a']]);
+      expect(lookups.has('feat/a')).toBe(true);
+      expect(lookups.has('feat/b')).toBe(false);
+    });
+
+    it('hands the chunk check to the transport: a branch whose last worktree goes during the credential wait is never sent, and the chunk is asked again without it (CAN-9912)', async () => {
+      respond = (chunk): Response =>
+        json({ data: { repository: repository(chunk, chunk) } });
+      let removed = false;
+      // No change notification: feat/b's worktree is removed while the
+      // credential is minted, after every check before the broker.
+      atDelivery = (): void => {
+        removed = true;
+      };
+      const lookups = await fetchPullRequestSweep(
+        broker,
+        REMOTE,
+        ['feat/a', 'feat/b'],
+        {
+          dispatchScope: { credentialScope: 'pat-scope' },
+          branchStands: (branch) => branch !== 'feat/b' || !removed,
+        },
+      );
+      expect(calls.map((call) => call.branches)).toEqual([['feat/a']]);
+      expect(lookups.get('feat/a')?.kind).toBe('found');
+      expect(lookups.has('feat/b')).toBe(false);
     });
 
     it('leaves only a failed chunk unresolved and keeps the other chunks', async () => {
@@ -400,6 +478,7 @@ export function registerPrPollerSweepSuite(): void {
         read({ remote: null, dispatchScope: undefined }),
         { kind: 'none' },
         staged,
+        STANDS,
       );
       expect(result).toEqual({
         status: null,
@@ -422,6 +501,7 @@ export function registerPrPollerSweepSuite(): void {
           read(overrides),
           { kind: 'none' },
           new Map(),
+          STANDS,
         ),
       ).rejects.toThrow('GitHub credential unavailable.');
       expect(h.remembered).toEqual([]);
@@ -435,6 +515,7 @@ export function registerPrPollerSweepSuite(): void {
           read(),
           { kind: 'none' },
           new Map(),
+          STANDS,
         ),
       ).rejects.toThrow('Invalid worktree key.');
       expect(h.lookups).toEqual([]);
@@ -448,6 +529,7 @@ export function registerPrPollerSweepSuite(): void {
         read(),
         { kind: 'none' },
         staged,
+        STANDS,
       );
       expect(result).toEqual({
         status: null,
@@ -475,6 +557,7 @@ export function registerPrPollerSweepSuite(): void {
         read({ includeCommentCollections: true }),
         { kind: 'unresolved' },
         new Map(),
+        STANDS,
       );
       expect(h.forRemote).toHaveBeenCalledWith(
         REMOTE,
@@ -513,6 +596,7 @@ export function registerPrPollerSweepSuite(): void {
         read(),
         { kind: 'found', pullRequest: pr },
         new Map(),
+        STANDS,
       );
       expect(h.lookups).toEqual([['p/w', 'repo-1']]);
       const call = h.tracked.mock.calls[0] as unknown as [
@@ -542,6 +626,66 @@ export function registerPrPollerSweepSuite(): void {
       ]);
     });
 
+    it.each(['found', 'unresolved'] as const)(
+      'stages nothing and emits no pr_swept once the worktree guard falls during a %s read',
+      async (kind) => {
+        const h = harness();
+        let stands = true;
+        h.verify.mockImplementation(() => {
+          // A re-sync, stop or removal lands while the read is verified.
+          stands = false;
+          return Promise.resolve();
+        });
+        await expect(
+          createPrPollerSweepRead(h.ports).readSwept(
+            'p/w',
+            read(),
+            kind === 'found'
+              ? { kind: 'found', pullRequest: swept() }
+              : { kind: 'unresolved' },
+            new Map(),
+            () => stands,
+          ),
+        ).rejects.toThrow('The PR read no longer stands');
+        expect(h.remembered).toEqual([]);
+        expect(h.emitted).toEqual([]);
+      },
+    );
+
+    it('passes the guard signal to every GitHub read it makes', async () => {
+      const h = harness();
+      const controller = new AbortController();
+      await createPrPollerSweepRead(h.ports).readSwept(
+        'p/w',
+        read(),
+        { kind: 'unresolved' },
+        new Map(),
+        STANDS,
+        controller.signal,
+      );
+      const [, , options] = h.forRemote.mock.calls[0] as [
+        unknown,
+        unknown,
+        { signal?: AbortSignal },
+      ];
+      expect(options.signal).toBe(controller.signal);
+    });
+
+    it('starts no read for a worktree whose guard already fell', async () => {
+      const h = harness();
+      await expect(
+        createPrPollerSweepRead(h.ports).readSwept(
+          'p/w',
+          read(),
+          { kind: 'found', pullRequest: swept() },
+          new Map(),
+          () => false,
+        ),
+      ).rejects.toThrow('The PR read no longer stands');
+      expect(h.tracked).not.toHaveBeenCalled();
+      expect(h.forRemote).not.toHaveBeenCalled();
+    });
+
     it('records an incomplete read without its pull request, so the next sweep reads again', async () => {
       const h = harness();
       h.tracked.mockResolvedValueOnce({
@@ -553,6 +697,7 @@ export function registerPrPollerSweepSuite(): void {
         read(),
         { kind: 'found', pullRequest: swept() },
         new Map(),
+        STANDS,
       );
       expect(h.remembered[0]?.mark.pullRequest).toBeNull();
       expect(h.emitted[0]).not.toHaveProperty('status');
@@ -566,6 +711,7 @@ export function registerPrPollerSweepSuite(): void {
         read(),
         { kind: 'found', pullRequest: swept() },
         new Map(),
+        STANDS,
       );
       expect(h.tracked).not.toHaveBeenCalled();
       expect(result.snapshot?.capturedAt).toBe(new Date(NOW).toISOString());
@@ -584,6 +730,7 @@ export function registerPrPollerSweepSuite(): void {
         read(),
         { kind: 'found', pullRequest: swept() },
         new Map(),
+        STANDS,
       );
       const call = h.tracked.mock.calls[0] as unknown as [
         { reuseGraphQlState?: unknown },
@@ -606,6 +753,7 @@ export function registerPrPollerSweepSuite(): void {
           pullRequest: swept({ fingerprint: { status: 's1', remarks: 'r2' } }),
         },
         new Map(),
+        STANDS,
       );
       const call = h.tracked.mock.calls[0] as unknown as [
         { options: PrTrackingReadOptions; reuseGraphQlState?: unknown },
@@ -630,6 +778,7 @@ export function registerPrPollerSweepSuite(): void {
         read(),
         { kind: 'found', pullRequest: swept() },
         new Map(),
+        STANDS,
       );
       expect(h.tracked).toHaveBeenCalledTimes(1);
       expect(h.remembered[0]?.mark.fullRead).toBe(true);
@@ -645,6 +794,7 @@ export function registerPrPollerSweepSuite(): void {
         read(),
         { kind: 'found', pullRequest: swept() },
         new Map(),
+        STANDS,
       );
       expect(h.tracked).toHaveBeenCalledTimes(1);
       expect(h.remembered[0]?.mark.fullRead).toBe(true);
@@ -662,8 +812,41 @@ export function registerPrPollerSweepSuite(): void {
           read(),
           { kind: 'found', pullRequest: swept() },
           new Map(),
+          STANDS,
         ),
       ).rejects.toThrow('GitHub acquisition identity changed.');
+      expect(h.emitted).toEqual([]);
+    });
+
+    it('latches the read guard: an identity that fell during the read and came back stages and emits nothing', async () => {
+      const h = harness();
+      const tracked = h.ports.reader.fetchTrackedPullRequestData;
+      const ports: PrPollerSweepReadPorts<SweepRepoRead> = {
+        ...h.ports,
+        reader: {
+          ...h.ports.reader,
+          fetchTrackedPullRequestData: (
+            args: Parameters<typeof tracked>[0],
+          ): ReturnType<typeof tracked> => {
+            // A request check sees the switch; the account switches back
+            // before the read is used.
+            h.identityCurrent = false;
+            expect(args.options?.requestStands?.()).toBe(false);
+            h.identityCurrent = true;
+            return tracked(args);
+          },
+        },
+      };
+      await expect(
+        createPrPollerSweepRead(ports).readSwept(
+          'p/w',
+          read(),
+          { kind: 'found', pullRequest: swept() },
+          new Map(),
+          STANDS,
+        ),
+      ).rejects.toThrow();
+      expect(h.remembered).toEqual([]);
       expect(h.emitted).toEqual([]);
     });
 
@@ -676,10 +859,29 @@ export function registerPrPollerSweepSuite(): void {
           read(),
           { kind: 'unresolved' },
           new Map(),
+          STANDS,
         ),
       ).rejects.toThrow('GitHub acquisition identity changed.');
       expect(h.verify).toHaveBeenCalledTimes(1);
       expect(h.remembered).toEqual([]);
+    });
+
+    it('reports its own failed identity check to the caller, whose latch then falls (CAN-9912)', async () => {
+      const h = harness();
+      h.identityCurrent = false;
+      const lapse = jest.fn();
+      await expect(
+        createPrPollerSweepRead(h.ports).readSwept(
+          'p/w',
+          read(),
+          { kind: 'unresolved' },
+          new Map(),
+          STANDS,
+          undefined,
+          lapse,
+        ),
+      ).rejects.toThrow('GitHub acquisition identity changed.');
+      expect(lapse).toHaveBeenCalled();
     });
 
     it('never reuses a target read without a credential scope', async () => {
@@ -690,10 +892,34 @@ export function registerPrPollerSweepSuite(): void {
         read({ credentialScope: undefined }),
         { kind: 'found', pullRequest: swept() },
         new Map(),
+        STANDS,
       );
       expect(h.tracked).toHaveBeenCalledTimes(1);
       expect(h.remembered[0]?.mark.fullRead).toBe(true);
     });
+
+    it.each(['found', 'unresolved'] as const)(
+      'latches a rejected async verifier for a %s sweep read',
+      async (kind) => {
+        const h = harness();
+        const lapse = jest.fn();
+        h.verify.mockRejectedValueOnce(new Error('identity changed'));
+        await expect(
+          createPrPollerSweepRead(h.ports).readSwept(
+            'p/w',
+            read(),
+            kind === 'found' ? { kind, pullRequest: swept() } : { kind },
+            new Map(),
+            STANDS,
+            undefined,
+            lapse,
+          ),
+        ).rejects.toThrow('identity changed');
+        expect(lapse).toHaveBeenCalledTimes(1);
+        expect(h.remembered).toEqual([]);
+        expect(h.emitted).toEqual([]);
+      },
+    );
 
     it('emits nothing when the read identity changed during the read', async () => {
       const h = harness();
@@ -706,6 +932,7 @@ export function registerPrPollerSweepSuite(): void {
           read(),
           { kind: 'found', pullRequest: swept() },
           new Map(),
+          STANDS,
         ),
       ).rejects.toThrow('GitHub acquisition identity changed.');
       expect(h.emitted).toEqual([]);
@@ -722,6 +949,7 @@ export function registerPrPollerSweepSuite(): void {
           read(),
           { kind: 'found', pullRequest: swept() },
           new Map(),
+          STANDS,
         ),
       ).rejects.toMatchObject({ code: 'rate_limited' });
       expect(h.remembered).toEqual([]);
@@ -731,7 +959,7 @@ export function registerPrPollerSweepSuite(): void {
 
   describe('PR poller batch sweep (CAN-9912 S3e-2)', () => {
     type Read = SweepRepoRead & SweepReadIdentity;
-    type Entry = SweepTrackedEntry & { tag?: string };
+    type Entry = SweepTrackedEntry & { tag?: string; createdAt?: string };
     const IDENTITY: SweepReadIdentity = {
       dispatchScope: { credentialScope: 'pat-scope' },
       authenticationScope: 'pat:1',
@@ -853,7 +1081,13 @@ export function registerPrPollerSweepSuite(): void {
             h.paused.push(error);
           },
         },
-        trackedEntry: (key): Entry | undefined => h.tracked.get(key),
+        // The composition's one guard: the same tracked entry, sampled now.
+        sampleGuard: (entry): (() => boolean) => {
+          const key = `${entry.projectId}/${entry.worktreeId}`;
+          const { createdAt } = entry;
+          return (): boolean =>
+            h.tracked.get(key) === entry && entry.createdAt === createdAt;
+        },
         isStopped: (): boolean => h.stopped,
         resolveRefreshTargets: (p, w): Promise<string[]> =>
           Promise.resolve([`${p}/${w}`]),
@@ -876,7 +1110,7 @@ export function registerPrPollerSweepSuite(): void {
           refresh,
           isCurrent,
         ): Promise<string | null> =>
-          isCurrent() ? refresh() : Promise.resolve(null),
+          isCurrent() ? refresh(() => undefined) : Promise.resolve(null),
         applyRepoRefreshes: (p, w, reads): Promise<string | null> => {
           h.events.push(`apply:${p}/${w}`);
           h.applied.push({ ids: `${p}/${w}`, reads });
@@ -1046,6 +1280,138 @@ export function registerPrPollerSweepSuite(): void {
       expect(calls).toContain('recordRefresh:failed');
     });
 
+    it('latches the worktree guard: an identity that fell during a read and came back applies and commits nothing', async () => {
+      const h = sweepHarness();
+      h.readSwept.mockImplementationOnce(
+        (_key, _read, _lookup, _staged, stands: () => boolean) => {
+          h.identityCurrent = false;
+          expect(stands()).toBe(false);
+          h.identityCurrent = true;
+          return Promise.resolve(tracking());
+        },
+      );
+      await createPrPollerSweep(h.ports).sweep([track(h, 'p', 'a')]);
+      expect(h.events).not.toContain('apply:p/a');
+      expect(h.committed).toBe(0);
+    });
+
+    it('carries one latched guard into the apply: an identity the advance saw fall, back before it settled, commits nothing and records no success (CAN-9912)', async () => {
+      const h = sweepHarness();
+      let bound: (() => boolean) | undefined;
+      h.ports.recordedRefresh = (
+        _p,
+        _w,
+        refresh,
+        isCurrent,
+      ): Promise<string | null> =>
+        isCurrent()
+          ? refresh((readGuard) => {
+              bound = readGuard;
+            })
+          : Promise.resolve(null);
+      h.ports.applyRepoRefreshes = (
+        _p,
+        _w,
+        reads,
+        _timeout,
+        isCurrent,
+      ): Promise<string | null> => {
+        // As the advance: each read's own guard when the sweep passed one,
+        // else the worktree guard and the read's identity, checked at the
+        // row write while the identity is briefly invalid.
+        h.identityCurrent = false;
+        const read = reads[0];
+        const stood = read?.stands?.() ?? (isCurrent() && h.identityCurrent);
+        h.identityCurrent = true;
+        return Promise.resolve(stood ? 'status' : null);
+      };
+      await createPrPollerSweep(h.ports).sweep([track(h, 'p', 'a')]);
+      expect(h.committed).toBe(0);
+      // The recorder's outcome check sees the same fallen guard.
+      expect(bound?.()).toBe(false);
+    });
+
+    it('fails the shared latch when a read lapses on its own identity check: the recorder sees a recovered attempt as stale (CAN-9912)', async () => {
+      const h = sweepHarness();
+      let bound: (() => boolean) | undefined;
+      let outcomeCurrent: boolean | undefined;
+      h.ports.recordedRefresh = (
+        _p,
+        _w,
+        refresh,
+        isCurrent,
+      ): Promise<string | null> =>
+        isCurrent()
+          ? refresh((readGuard) => {
+              bound = readGuard;
+            }).catch((error: unknown) => {
+              // The recorder's error path: failure backoff only while current.
+              outcomeCurrent = isCurrent();
+              throw error;
+            })
+          : Promise.resolve(null);
+      h.readSwept.mockImplementationOnce(
+        (
+          _key: string,
+          _read: Read,
+          _lookup: unknown,
+          _staged: unknown,
+          _stands: unknown,
+          _signal: unknown,
+          lapse?: () => void,
+        ) => {
+          // The read's identity lapses and comes back before the recorder.
+          lapse?.();
+          return Promise.reject(
+            new Error('GitHub acquisition identity changed.'),
+          );
+        },
+      );
+      await createPrPollerSweep(h.ports).sweep([track(h, 'p', 'a')]);
+      expect(outcomeCurrent).toBe(false);
+      expect(bound?.()).toBe(false);
+    });
+
+    it('latches the guard when it samples: a worktree whose removal is pending then is never prepared, read, applied or committed, even once the removal rolls back (CAN-9912)', async () => {
+      const h = sweepHarness();
+      const b = track(h, 'p', 'b');
+      let removalPending = true;
+      // The composition's guard: no generation bump, the removal rolls back.
+      h.ports.sampleGuard = (entry): (() => boolean) =>
+        prPollerGuardFor(
+          {
+            isStopped: () => h.stopped,
+            trackedEntry: (p, w) => h.tracked.get(`${p}/${w}`),
+            isRemovalPending: () => removalPending,
+            removalGeneration: () => 0,
+          },
+          entry.projectId,
+          entry.worktreeId,
+          entry,
+          entry.createdAt,
+          0,
+        );
+      const resolve = h.ports.resolveRefreshTargets.bind(h.ports);
+      h.ports.resolveRefreshTargets = (p, w): Promise<string[]> => {
+        removalPending = false;
+        return resolve(p, w);
+      };
+      const calls: string[] = [];
+      h.ports.beginRun = (): SweepRunRecorder => ({
+        ...recorder(calls),
+        endPhase1: (): void => {
+          removalPending = false;
+        },
+      });
+      await createPrPollerSweep(h.ports).sweep([b]);
+      expect(h.events).not.toContain('prepare:p/b');
+      expect(h.sweepCalls).toEqual([]);
+      expect(h.readSwept).not.toHaveBeenCalled();
+      expect(h.applied).toEqual([]);
+      expect(h.committed).toBe(0);
+      expect(calls).toContain('recordRefreshSkipped');
+    });
+
     it('commits nothing when an identity generation moved during the apply', async () => {
       const h = sweepHarness();
       h.ports.applyRepoRefreshes = (): Promise<string | null> => {
@@ -1086,7 +1452,7 @@ export function registerPrPollerSweepSuite(): void {
             h.tracked.set('p/a', { projectId: 'p', worktreeId: 'a' });
           else if (how === 'removed') h.tracked.delete('p/a');
           else h.stopped = true;
-          return refresh();
+          return refresh(() => undefined);
         };
         await expect(createPrPollerSweep(h.ports).sweep([a])).resolves.toBe(
           undefined,
@@ -1135,6 +1501,8 @@ export function registerPrPollerSweepSuite(): void {
           return Promise.resolve('status');
         };
         await createPrPollerSweep(h.ports).sweep([track(h, 'p', 'a')]);
+        // The apply's guard is the worktree's latched guard with the sampled
+        // identity, the same one the reads, commit and recorder use.
         expect(seen).toEqual([true, false]);
         expect(h.committed).toBe(0);
       },
@@ -1173,7 +1541,7 @@ export function registerPrPollerSweepSuite(): void {
       });
       h.readSwept.mockRejectedValueOnce(limit);
       h.ports.recordedRefresh = (_p, _w, refresh): Promise<string | null> =>
-        refresh().catch(() => null);
+        refresh(() => undefined).catch(() => null);
       const calls: string[] = [];
       h.ports.beginRun = (): SweepRunRecorder => recorder(calls);
       await createPrPollerSweep(h.ports).sweep([
@@ -1191,6 +1559,21 @@ export function registerPrPollerSweepSuite(): void {
       await createPrPollerSweep(h.ports).sweep([track(h, 'p', 'a')]);
       expect(h.events).toContain('read:p/a:unresolved:pat:1');
     });
+
+    it.each(['batch', 'detail'])(
+      'ignores a late %s rate limit from the previous identity',
+      async (phase) => {
+        const h = sweepHarness();
+        const fail = (): Promise<never> => {
+          h.identityCurrent = false;
+          return Promise.reject(new GitHubBrokerError('rate_limited', 'x'));
+        };
+        if (phase === 'batch') h.sweepResponse = fail;
+        else h.readSwept.mockImplementationOnce(fail);
+        await createPrPollerSweep(h.ports).sweep([track(h, 'p', 'a')]);
+        expect(h.paused).toEqual([]);
+      },
+    );
 
     it('stops the sweep and pauses the scheduler on a sweep rate limit', async () => {
       const h = sweepHarness();
@@ -1281,6 +1664,44 @@ export function registerPrPollerSweepSuite(): void {
       expect(calls.filter((c) => c === 'recordRefreshSkipped')).toHaveLength(2);
       expect(h.readSwept).not.toHaveBeenCalled();
       expect(h.tracked.has('p/b')).toBe(true);
+    });
+
+    it('M2: skips a worktree a re-sync regenerated in place before its refresh', async () => {
+      const h = sweepHarness();
+      const a: Entry = track(h, 'p', 'a');
+      a.createdAt = '2026-12-01T00:00:00Z';
+      const prepare = h.ports.prepareRepoRefreshes.bind(h.ports);
+      h.ports.prepareRepoRefreshes = async (p, w, t): Promise<Read[]> => {
+        const reads = await prepare(p, w, t);
+        // The same entry object now names a newer worktree.
+        a.createdAt = '2026-12-17T00:00:00Z';
+        return reads;
+      };
+      const calls: string[] = [];
+      h.ports.beginRun = (): SweepRunRecorder => recorder(calls);
+      await createPrPollerSweep(h.ports).sweep([a]);
+      expect(calls.filter((c) => c === 'recordRefreshSkipped')).toHaveLength(1);
+      expect(h.readSwept).not.toHaveBeenCalled();
+    });
+
+    it('hands the recorder the worktree and sampled identity guard before its preflight', async () => {
+      const h = sweepHarness();
+      const guards: Array<() => boolean> = [];
+      const recorded = h.ports.recordedRefresh.bind(h.ports);
+      h.ports.recordedRefresh = (
+        p,
+        w,
+        refresh,
+        isCurrent,
+      ): Promise<string | null> => {
+        guards.push(isCurrent);
+        return recorded(p, w, refresh, isCurrent);
+      };
+      await createPrPollerSweep(h.ports).sweep([track(h, 'p', 'a')]);
+      expect(guards).toHaveLength(1);
+      expect(guards[0]?.()).toBe(true);
+      h.identityCurrent = false;
+      expect(guards[0]?.()).toBe(false);
     });
 
     it('M2: commits no swept targets for a worktree removed during its read', async () => {

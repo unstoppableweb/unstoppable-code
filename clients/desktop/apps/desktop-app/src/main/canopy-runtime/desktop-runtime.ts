@@ -206,6 +206,7 @@ import {
 import type { FileBrowserRoot } from '../lib/file-browser-roots';
 import { validateId } from '../lib/validation';
 import { logMainProcessError } from '../lib/main-process-logging';
+import { drainDaemonCoworkCreates } from '../lib/daemon-worktree-settings-route';
 import { getChatStateCommandPort } from '../ipc/chat-state';
 import {
   createCoreChatCommandAdapter,
@@ -404,10 +405,7 @@ import {
   createCoreReviewAdapter,
   type CoreReviewAdapter,
 } from './core-review-adapter';
-import {
-  createCorePublicationAdapter,
-  type CorePublicationAdapter,
-} from './core-publication-adapter';
+import { createDaemonPublicationCommentHandlers } from '../lib/daemon-publication-comment-route';
 import { type CoreOperationAdapter } from './core-operation-adapter';
 import { LocalWorkerExecution } from '@canopy/core-runtime/node/operations/local-worker';
 import { requireDaemonOperationAdapter } from './daemon-operations-cutover';
@@ -808,8 +806,6 @@ export interface CreateDesktopRuntimeOptions {
   annotationAdapter?: CoreAnnotationAdapter;
   /** Handler logic for `core.review.*`; tests may inject an isolated adapter. */
   reviewAdapter?: CoreReviewAdapter;
-  /** Handler logic for `core.publication.*`; tests may inject an isolated adapter. */
-  publicationAdapter?: CorePublicationAdapter;
   /** Handler logic for `core.featureFlag.*`; tests may inject an isolated adapter. */
   featureFlagAdapter?: CoreFeatureFlagHandlers;
   /** Handler logic for `core.feedback.*`; tests may inject an isolated adapter. */
@@ -2149,8 +2145,7 @@ export function createDesktopRuntime(
     createCoreAnnotationAdapter({ publish: publishFileAnnotationsUpdated });
   const planAdapter = createCorePlanAdapter();
   const reviewAdapter = options.reviewAdapter ?? createCoreReviewAdapter();
-  const publicationAdapter =
-    options.publicationAdapter ?? createCorePublicationAdapter();
+  const publicationComments = createDaemonPublicationCommentHandlers();
   const featureFlagAdapter =
     options.featureFlagAdapter ?? createCoreFeatureFlagAdapter();
   const feedbackAdapter =
@@ -2336,7 +2331,6 @@ export function createDesktopRuntime(
     annotationAdapter,
     planAdapter,
     reviewAdapter,
-    publicationAdapter,
     operationQueriesAndInstructions,
     ...(options.adapters ?? []),
   ];
@@ -2354,6 +2348,7 @@ export function createDesktopRuntime(
       ...builtInHandlers,
       ...workspaceAdapter,
       ...pipelineExecutionReadQueries,
+      ...publicationComments.queries,
       'core.workspace.repoRules.scan': localRepoRulesHandler((r) => r.scan),
       'core.workspace.repoRules.preview': localRepoRulesHandler(
         (r) => r.preview,
@@ -2378,6 +2373,7 @@ export function createDesktopRuntime(
   const instructions: Partial<
     CanopyDispatcherInstructionHandlerMap<DesktopInstructionDefinitions>
   > = {
+    ...publicationComments.instructions,
     'core.workspace.repoRules.apply': localRepoRulesHandler((r) => r.apply),
     'core.workspace.cowork.send.rollback':
       coworkFolderAdapter['core.workspace.cowork.send.rollback'],
@@ -2643,7 +2639,11 @@ export function createDesktopRuntime(
       ownedAdapter('core.annotation', annotationAdapter),
       ownedAdapter('core.plan', planAdapter),
       ownedAdapter('core.review', reviewAdapter),
-      ownedAdapter('core.publication', publicationAdapter),
+      owned(
+        'core.publication',
+        publicationComments.queries,
+        publicationComments.instructions,
+      ),
       owned(
         'core.operation',
         operationAdapter.queries,
@@ -3747,13 +3747,20 @@ export function createDesktopRuntime(
       // An open stream is an active call that shutdown would wait out.
       closeFileTreeWatchesForLegacyIpc();
       (await stopSettlingHostRequests)?.();
+      // CAN-9912 L6 S2: admitted chat project creates first, under their
+      // own bound, while the daemon sessions their effects need are open.
+      const unsettledCreates = await drainDaemonCoworkCreates();
+      if (unsettledCreates > 0)
+        logMainProcessWarn('[shutdown] Chat project creates unsettled', {
+          count: unsettledCreates,
+        });
       // A timed-out markSeen and the daemon-routed file mutations, which the
       // dispatcher does not track, bounded as the dispatcher's own drain is
       // and finished before the daemon sessions close.
       let closeTimer: ReturnType<typeof setTimeout> | undefined;
       await Promise.race([
         Promise.all([
-          publicationAdapter.close(),
+          publicationComments.close(),
           Promise.allSettled([...routedMutations]),
           Promise.allSettled([...routedMetadataSaves]),
           Promise.allSettled([...routedSettingsSaves]),

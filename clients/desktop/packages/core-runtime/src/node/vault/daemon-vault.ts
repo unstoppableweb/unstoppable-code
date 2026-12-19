@@ -19,7 +19,11 @@ import {
   canopyUnavailableError,
 } from '../../runtime/errors';
 import type { VaultRepository, VaultFamilyWriter } from '../../vault/contracts';
-import { daemonVaultFamilyRow, type DaemonVaultFamily } from './families';
+import {
+  daemonVaultFamilyRow,
+  type DaemonVaultFamily,
+  type DaemonVaultFamilyRow,
+} from './families';
 import { resolveDaemonVaultFolder } from './paths';
 import { mapVaultKeySlotOutcome } from './repository/key-slot-outcome';
 import {
@@ -77,6 +81,13 @@ export interface DaemonVaultOptions {
   readonly cloudAccountSelected?: boolean;
   /** Trusted composition only; never an RPC grant or environment switch. */
   readonly migrationSlots?: readonly DaemonVaultMigrationFamily[];
+  /**
+   * Trusted composition only; never an RPC grant or environment switch. The
+   * active `selection: 'composition'` rows whose writer and journal it mints
+   * (CAN-5865: the Windows device-key mirror). The Cloud account keeps its
+   * own flag.
+   */
+  readonly selectedFamilies?: readonly DaemonVaultFamily[];
   /** Tests only; production reads within 5 s. */
   readonly readTimeoutMs?: number;
 }
@@ -108,6 +119,14 @@ export function createDaemonVault(options: DaemonVaultOptions): DaemonVault {
 
   function refused(): Error {
     return canopyUnavailableError();
+  }
+
+  /** A composition-selected row is minted only when trusted composition selected it. */
+  function composed(row: DaemonVaultFamilyRow): boolean {
+    if (row.selection !== 'composition') return true;
+    return row.family === 'cloud-account'
+      ? options.cloudAccountSelected === true
+      : options.selectedFamilies?.includes(row.family) === true;
   }
 
   async function refineInitialization(
@@ -300,15 +319,14 @@ export function createDaemonVault(options: DaemonVaultOptions): DaemonVault {
     writer: async (family): Promise<VaultFamilyWriter> => {
       // The closed family table (families.ts): an active row, or the Cloud
       // account's row once trusted CAN-6997 composition selects it. The
-      // selection flag names that one family, never another composition row.
+      // selection flag names that one family, never another composition row;
+      // an active composition row needs its own selection.
       const row = daemonVaultFamilyRow(family);
       if (
-        row?.state !== 'active' &&
-        !(
-          row?.family === 'cloud-account' &&
-          row.selection === 'composition' &&
-          options.cloudAccountSelected === true
-        )
+        !row ||
+        !composed(row) ||
+        (row.state !== 'active' &&
+          !(row.family === 'cloud-account' && row.selection === 'composition'))
       )
         throw new CanopyOperationError(
           vaultError('core.vault.entry.writerRefused', {
@@ -350,6 +368,7 @@ export function createDaemonVault(options: DaemonVaultOptions): DaemonVault {
       const row = daemonVaultFamilyRow(family);
       if (
         row?.state !== 'active' ||
+        !composed(row) ||
         row.journalSlot !== family ||
         issuedJournals.has(family)
       )

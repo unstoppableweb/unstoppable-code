@@ -5,13 +5,21 @@ import {
 } from '@canopy/app-state/bots';
 import type { WorkflowBotInput } from '@canopy/desktop-shared/lib/shared-workflow-inputs';
 import { ORCHESTRATOR_LABEL } from '@canopy/protocol';
+import type { PipelineInputTaskPlace } from '@canopy/execution-engine/pipelines/input-pickers';
 import {
   PIPELINE_PROJECT_INPUT_LABEL,
+  PIPELINE_TASK_INPUT_LABEL,
   PipelineProjectSelect,
+  PipelineTaskSelect,
+  pipelineTaskEntries,
   usePipelineProjectEntries,
   type PipelineProjectKind,
 } from '@canopy/ui-app/workflows';
 import { FormField, TextInput } from '@canopy/ui-shared/components';
+import {
+  useWorkflowTaskChoices,
+  workflowTaskProjectId,
+} from '@/lib/workflowTaskChoices';
 import { BotPickerField } from '../../automations/form/AutomationFormBotField';
 import {
   botPickerShown,
@@ -21,45 +29,98 @@ import {
 /** A workflow input a step takes as its Bot, as `workflowBotInputs` reads it. */
 export type ScheduleBotInput = WorkflowBotInput;
 
-export interface ScheduleProjectInput {
-  readonly projectKind: PipelineProjectKind | undefined;
-}
+/**
+ * An input that shows a picker in place of a text box: a project, or a task
+ * of the place its steps post to (`placeDefault` is that place input's
+ * declared default, which a run takes while the schedule leaves it blank).
+ */
+export type SchedulePickerInput =
+  | {
+      readonly picker: 'project';
+      readonly projectKind: PipelineProjectKind | undefined;
+    }
+  | {
+      readonly picker: 'task';
+      readonly place: PipelineInputTaskPlace;
+      readonly placeDefault: string;
+    };
+
+/** The plain name a picker's conventional input (`project_id`, `task_id`) shows. */
+const PICKER_LABELS: Readonly<Record<string, string>> = {
+  project_id: PIPELINE_PROJECT_INPUT_LABEL,
+  task_id: PIPELINE_TASK_INPUT_LABEL,
+};
 
 function ScheduleValueField({
   name,
   value,
+  values,
   required,
   disabled,
-  project,
+  picker,
   onChange,
 }: {
   readonly name: string;
   readonly value: string;
+  /** Every input's value, for the place a task input's tasks belong to. */
+  readonly values: ReadonlyMap<string, string>;
   readonly required: boolean;
   readonly disabled: boolean;
-  readonly project: ScheduleProjectInput | undefined;
+  readonly picker: SchedulePickerInput | undefined;
   readonly onChange: (value: string) => void;
 }): JSX.Element {
-  const entries = usePipelineProjectEntries(project !== undefined, {
-    value,
-    required,
-    projectKind: project?.projectKind,
-  });
+  const projectEntries = usePipelineProjectEntries(
+    picker?.picker === 'project',
+    {
+      value,
+      required,
+      projectKind:
+        picker?.picker === 'project' ? picker.projectKind : undefined,
+    },
+  );
+  const taskChoices = useWorkflowTaskChoices(
+    picker?.picker === 'task'
+      ? workflowTaskProjectId(
+          picker.place,
+          (input) => values.get(input) || picker.placeDefault,
+        )
+      : null,
+  );
+  const taskEntries =
+    taskChoices === undefined || taskChoices === null
+      ? taskChoices
+      : pipelineTaskEntries(taskChoices, { value, required });
   const testId = `workflow-schedule-input-${name}`;
-  const showPicker = project !== undefined && entries !== null;
-  const label = showPicker
-    ? `${name === 'project_id' ? PIPELINE_PROJECT_INPUT_LABEL : name}${required ? '' : ' (optional)'}`
-    : required
-      ? `${name} (required)`
-      : name;
+  const shown =
+    picker?.picker === 'project' && projectEntries !== null
+      ? { picker: 'project' as const, entries: projectEntries }
+      : picker?.picker === 'task' && taskEntries !== null
+        ? { picker: 'task' as const, entries: taskEntries }
+        : null;
+  const label =
+    shown === null
+      ? required
+        ? `${name} (required)`
+        : name
+      : `${PICKER_LABELS[name] ?? name}${required ? '' : ' (optional)'}`;
   return (
     <FormField label={label}>
       {(control) =>
-        showPicker ? (
+        shown?.picker === 'project' ? (
           <PipelineProjectSelect
             {...control}
             data-testid={testId}
-            entries={entries}
+            entries={shown.entries}
+            value={value}
+            onChange={onChange}
+            disabled={disabled}
+            required={required}
+          />
+        ) : shown?.picker === 'task' ? (
+          <PipelineTaskSelect
+            {...control}
+            data-testid={testId}
+            entries={shown.entries}
             value={value}
             onChange={onChange}
             disabled={disabled}
@@ -107,14 +168,15 @@ function botLock(
 /**
  * The inputs a workflow schedule runs with (CAN-5782). A saved Bot schedule's
  * owned workflow takes its Bot as an input (CAN-7401): that input shows as
- * the Bot picker, or its notice, never as the raw id.
+ * the Bot picker, or its notice, never as the raw id. A project or task input
+ * shows its picker where the host can list the choices.
  */
 export function ScheduleInputFields({
   keys,
   values,
   requiredInputs,
   botInputs,
-  projectInputs,
+  pickerInputs,
   disabled,
   ownerDocument,
   onChange,
@@ -123,7 +185,7 @@ export function ScheduleInputFields({
   readonly values: ReadonlyMap<string, string>;
   readonly requiredInputs: ReadonlySet<string>;
   readonly botInputs: ReadonlyMap<string, ScheduleBotInput>;
-  readonly projectInputs: ReadonlyMap<string, ScheduleProjectInput> | undefined;
+  readonly pickerInputs: ReadonlyMap<string, SchedulePickerInput> | undefined;
   readonly disabled: boolean;
   readonly ownerDocument?: Document;
   readonly onChange: (key: string, value: string) => void;
@@ -161,9 +223,10 @@ export function ScheduleInputFields({
             key={key}
             name={key}
             value={values.get(key) ?? ''}
+            values={values}
             required={requiredInputs.has(key)}
             disabled={disabled}
-            project={projectInputs?.get(key)}
+            picker={pickerInputs?.get(key)}
             onChange={(value): void => onChange(key, value)}
           />
         );

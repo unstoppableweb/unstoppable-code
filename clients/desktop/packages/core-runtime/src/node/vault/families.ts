@@ -9,7 +9,8 @@ export type DaemonVaultFamily =
   | 'user-environment-secrets'
   | 'copilot-account'
   | 'cloud-account'
-  | 'remote-control-device-key';
+  | 'remote-control-device-key'
+  | 'remote-control-device-key.mirror';
 
 export type VaultCredentialKind =
   CoreIntegrationCredentialSetParams['credentialKind'];
@@ -210,9 +211,39 @@ export const USER_ENVIRONMENT_SECRETS_FAMILY_ROW: DaemonVaultFamilyRow =
   } as const);
 
 /**
+ * CAN-5865 q-11 route B (Windows only): Electron main's Remote Control device
+ * key, sealed to the spawn secret over core.vault.family.seed and served only
+ * in the daemon's spawn owner epoch. wire: family, so unlike macOS's B3 copy
+ * slot it has no exact-build-principal guarantee. Selected only by win32
+ * composition. See the CAN-5865 decision note (q-11).
+ */
+export const REMOTE_CONTROL_DEVICE_KEY_MIRROR_FAMILY_ROW: DaemonVaultFamilyRow =
+  Object.freeze({
+    family: 'remote-control-device-key.mirror',
+    state: 'active',
+    owner: 'CAN-5865',
+    wire: Object.freeze({ op: 'family' }),
+    custody: 'mirror',
+    seed: 'converge',
+    clear: 'never',
+    codec: 'secret',
+    label: 'Remote Control device key',
+    // Documents the file only; the daemon composes its path.
+    legacy: Object.freeze({ fileName: 'remote-control-identity.key' }),
+    readPurposes: Object.freeze([]),
+    epoch: false,
+    selection: 'composition',
+    executionRead: 'none',
+    maxBytes: VAULT_SECRET_MAX_BYTES,
+    journalSlot: 'remote-control-device-key.mirror',
+  } as const);
+
+/**
  * Closed custody table; reserving a family does not move its legacy writer.
  * `cloud-account` stays reserved unless trusted CAN-6997 composition selects
- * the daemon's independent login record. No client writer is transferred.
+ * the daemon's independent login record. An active `selection: 'composition'`
+ * row mints a writer only when composition selects it too. No client writer
+ * is transferred.
  */
 export const DAEMON_VAULT_FAMILY_ROWS: readonly DaemonVaultFamilyRow[] =
   Object.freeze([
@@ -256,6 +287,9 @@ export const DAEMON_VAULT_FAMILY_ROWS: readonly DaemonVaultFamilyRow[] =
       maxBytes: VAULT_SECRET_MAX_BYTES,
       journalSlot: null,
     } as const),
+    // macOS: ADR 7 copy slot over the B3 channel, keeping its
+    // exact-build-principal guarantee. Windows uses
+    // remote-control-device-key.mirror (q-11).
     Object.freeze({
       family: 'remote-control-device-key',
       state: 'reserved',
@@ -274,6 +308,7 @@ export const DAEMON_VAULT_FAMILY_ROWS: readonly DaemonVaultFamilyRow[] =
       maxBytes: VAULT_SECRET_MAX_BYTES,
       journalSlot: null,
     } as const),
+    REMOTE_CONTROL_DEVICE_KEY_MIRROR_FAMILY_ROW,
   ]);
 
 /**

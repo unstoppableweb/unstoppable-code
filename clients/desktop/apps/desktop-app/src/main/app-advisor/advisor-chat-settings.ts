@@ -1,4 +1,8 @@
 import { normalizePluginSelections } from '@canopy/execution-engine/lib/plugin-selections-normalization';
+import {
+  isPresentationDeferred,
+  settingHeldBackNote,
+} from './presentation-held-back';
 import { BRAND } from '@canopy/brand/current';
 import {
   chatSettingsResult,
@@ -435,6 +439,10 @@ async function present(
       ok: false,
       error: presented.error ?? GUARD_REASONS[guard],
     };
+  // CAN-10533: a turn the person didn't start never changes the window; the
+  // setting stays as it was and the agent is told why.
+  if (isPresentationDeferred(presented))
+    return { ok: true, result: { ...settingHeldBackNote(), guard } };
   const result =
     typeof presented.result === 'object' &&
     presented.result !== null &&

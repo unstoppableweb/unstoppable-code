@@ -34,7 +34,6 @@ import {
 import { OAuthLoginEndedError } from '../canopy-cloud/oauth-login-errors';
 import { mkdir, rm } from 'node:fs/promises';
 import { dirname } from 'node:path';
-import { parseLinearIdentifier } from '@canopy/desktop-shared/lib/create-from-reference';
 import { parseLinearIssueSearchQuery } from '@canopy/protocol/reference-previews';
 import { BRAND } from '@canopy/brand/current';
 import { parseCanopyCloudSignInRequest } from '../canopy-cloud/sign-in-request';
@@ -183,12 +182,6 @@ import {
   readStoredLinearTokenWithStatus,
 } from '../lib/linear-auth';
 import {
-  isLinearApiError,
-  readLinearIssueAttachments,
-  searchLinearIssues as searchLinearApiIssues,
-  type LinearIssueSearchResult,
-} from '../lib/linear-api';
-import {
   getLegacyLinearTokenFilePath,
   getLinearTokenFilePath,
 } from '../lib/paths';
@@ -200,6 +193,7 @@ import {
   starSourceRepository,
 } from '../canopy-runtime/github-integration-dispatch';
 import { validateLinearTokenForIpc } from '../canopy-runtime/linear-integration-dispatch';
+import { searchLinearIssuesInDaemon } from '../canopy-runtime/daemon-linear-issue-search-route';
 import { daemonCredentialRoute } from '../canopy-runtime/daemon-credential-route';
 import { legacyPatCiphertextGeneration } from '@canopy/core-runtime/node/vault';
 import {
@@ -1705,55 +1699,6 @@ function formatErrorMessage(error: unknown): string {
   return String(error);
 }
 
-function logLinearSearchError(error: unknown): void {
-  const details = isLinearApiError(error)
-    ? `operation=${error.operation} status=${error.status ?? 'null'} type=${error.type}`
-    : 'type unknown';
-  process.stderr.write(
-    `[settings] Failed to search Linear issues: ${details}\n`,
-  );
-}
-
-function mapLinearIssueSearchResult(
-  issue: LinearIssueSearchResult,
-): LinearTicketSearchResult {
-  return {
-    id: issue.id,
-    identifier: issue.identifier,
-    title: issue.title,
-    description: issue.description ?? null,
-    url: issue.url,
-    priority: issue.priority,
-    priorityLabel: issue.priorityLabel,
-    branchName: issue.branchName,
-  };
-}
-
-async function withLinearIssueAttachments(
-  token: string,
-  result: LinearTicketSearchResult,
-): Promise<LinearTicketSearchResult> {
-  try {
-    // Bounded to one page of 50. A further page is incomplete evidence, never
-    // proof that this issue belongs to the one repository found so far.
-    const payload = await readLinearIssueAttachments(token, result.id);
-    return {
-      ...result,
-      attachments: payload.attachments.map((attachment) => ({
-        url: attachment.url,
-        ...(attachment.sourceType !== undefined
-          ? { source: attachment.sourceType }
-          : {}),
-        ...(attachment.title !== undefined ? { title: attachment.title } : {}),
-      })),
-      attachmentsComplete: payload.complete,
-    };
-  } catch (error: unknown) {
-    logLinearSearchError(error);
-    return { ...result, attachmentsComplete: false };
-  }
-}
-
 function credentialReadResult(
   result: StoredSecretReadResult<string>,
 ): string | CredentialReadFailure {
@@ -2320,79 +2265,6 @@ export function broadcastModelGatewayCredentialChanged(
       IPC_CHANNELS.modelGatewayCredentialChanged,
       organizationId,
     );
-}
-
-async function searchLinearIssues(
-  query: string,
-): Promise<LinearTicketSearchResult[]> {
-  const normalizedQuery = query.trim();
-  if (!normalizedQuery) {
-    return [];
-  }
-
-  const identifier =
-    parseLinearIdentifier(normalizedQuery) ??
-    parseLinearIdentifier(normalizedQuery.toUpperCase());
-
-  const token = (await resolveLinearToken()).trim();
-  if (!token) {
-    if (identifier) throw new Error('Connect Linear to look up this issue.');
-    return [];
-  }
-
-  try {
-    const issues = await searchLinearApiIssues(
-      token,
-      identifier ?? normalizedQuery,
-    );
-
-    // Keyword autocomplete keeps its existing single-request behavior. Fetch
-    // evidence only for the exact identifier, never a fuzzy search neighbor.
-    const exactIssues = identifier
-      ? issues.filter((issue) => issue.identifier.toUpperCase() === identifier)
-      : [];
-    const otherIssues = identifier
-      ? issues.filter((issue) => issue.identifier.toUpperCase() !== identifier)
-      : issues;
-    const results = [...exactIssues, ...otherIssues]
-      .slice(0, 20)
-      .map(mapLinearIssueSearchResult);
-    return await Promise.all(
-      results.map(
-        (result): Promise<LinearTicketSearchResult> =>
-          identifier && result.identifier.toUpperCase() === identifier
-            ? withLinearIssueAttachments(token, result)
-            : Promise.resolve(result),
-      ),
-    );
-  } catch (error: unknown) {
-    logLinearSearchError(error);
-    if (identifier) {
-      if (
-        isLinearApiError(error) &&
-        (error.type === 'authentication' || error.type === 'forbidden')
-      ) {
-        throw Object.defineProperty(
-          new Error('Reconnect Linear to look up this issue.'),
-          'cause',
-          { value: error, configurable: true },
-        );
-      }
-      if (isLinearApiError(error) && error.type === 'ratelimited') {
-        throw Object.defineProperty(
-          new Error('Linear is rate limiting requests. Try again shortly.'),
-          'cause',
-          { value: error, configurable: true },
-        );
-      }
-      throw Object.defineProperty(
-        new Error('Couldn’t reach Linear. Try again.'),
-        'cause',
-        { value: error, configurable: true },
-      );
-    }
-    return [];
-  }
 }
 
 async function saveLinearToken(token: string): Promise<void> {
@@ -3530,7 +3402,7 @@ export function registerSettingsHandlers(runtime: {
     async (_event, query: unknown): Promise<LinearTicketSearchResult[]> => {
       const parsedQuery = parseLinearIssueSearchQuery(query);
       if (parsedQuery === null) return [];
-      return searchLinearIssues(parsedQuery);
+      return searchLinearIssuesInDaemon(parsedQuery);
     },
   );
 }

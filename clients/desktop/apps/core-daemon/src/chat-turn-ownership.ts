@@ -4,6 +4,7 @@ import {
   createChatTurnOwnershipSource,
   type ChatTurnStateSource,
 } from '@canopy/core-runtime/node/chat/queue/chat-turn-ownership';
+import { evaluateTurnAdmission } from '@canopy/core-runtime/node/chat/queue/chat-turn-phase';
 import type {
   ChatTurnStateChange,
   ChatTurnStateScope,
@@ -109,11 +110,15 @@ export function daemonChatTurnParking(
   ownership: DaemonChatTurnOwnership,
 ): Pick<
   DaemonChatTurnAttemptsOptions,
-  'wakeBlocker' | 'handBack' | 'ownershipKnown'
+  'wakeBlocker' | 'handBack' | 'ownershipKnown' | 'ownershipAllowsAdmissionNow'
 > {
   return {
     wakeBlocker: daemonChatQueueWakeBlocker(ownership.port),
     handBack: daemonChatQueueHandBack(),
+    ownershipAllowsAdmissionNow: ({ scope, chatId }) =>
+      ownership.port.isBound() &&
+      evaluateTurnAdmission(ownership.port.getSnapshot({ ...scope, chatId }))
+        .kind === 'allow',
     ownershipKnown: ({ scope, chatId }) =>
       ownership.known({ ...scope, chatId }),
   };

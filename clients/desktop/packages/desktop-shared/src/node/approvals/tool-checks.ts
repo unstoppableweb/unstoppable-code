@@ -343,10 +343,47 @@ function webSearchDomainHost(value: unknown): string | undefined {
   }
 }
 
+/** A search query as an approval card shows it, or an empty string. */
+function webSearchQueryForCard(query: unknown): string {
+  if (typeof query !== 'string') return '';
+  // Model text on an app card: no control, format or bidi characters, and no
+  // double quotes, so the query can't close its quotes and add text that
+  // reads as the app's. Cut by code point so a character is never split.
+  const characters = Array.from(
+    query
+      .replace(/[\p{Cc}\p{Cf}]/gu, ' ')
+      .replace(/["“”]/gu, "'")
+      .replace(/\s+/gu, ' ')
+      .trim(),
+  );
+  return characters.length > 200
+    ? `${characters.slice(0, 199).join('')}…`
+    : characters.join('');
+}
+
 function checkForWebSearch(
   input: Record<string, unknown>,
 ): ClaudeToolCheckResult {
+  const query = webSearchQueryForCard(input.query);
+  const searches = query ? `Searches the web for "${query}".` : undefined;
   const allowedDomains = input.allowed_domains;
+  // A null bound names no domains, as an omitted one does.
+  if (allowedDomains === undefined || allowedDomains === null) {
+    // An ordinary search names no domains: the search engine chooses them.
+    // Ask for every host as a grant, as Cursor's web search does, so any
+    // network deny blocks it and no generic WebSearch tool allow answers it.
+    return {
+      check: { kind: 'network', host: '*', isGrant: true },
+      details: {
+        kind: 'network',
+        host: '*',
+        // The remembered rule is a network allow for every host, so it also
+        // answers fetches and other network requests: say so before "Always".
+        reason: `${searches ? `${searches} The search engine chooses the domains.` : 'Web search chooses its own domains.'} Remembering it allows network access to every site.`,
+      },
+      suggestedTarget: { kind: 'network', host: '*' },
+    };
+  }
   if (!Array.isArray(allowedDomains) || allowedDomains.length === 0) {
     return {
       ...toolFallback('WebSearch'),
@@ -363,7 +400,18 @@ function checkForWebSearch(
     };
   }
   const hosts = Array.from(new Set(parsedHosts));
-  const [first, ...additional] = hosts.map(networkRequirement);
+  const [first, ...additional] = hosts.map(
+    (host): ClaudeToolApprovalRequirement => {
+      const requirement = networkRequirement(host);
+      if (!searches) return requirement;
+      const details: ApprovalRequestDetails = {
+        kind: 'network',
+        host,
+        reason: searches,
+      };
+      return { ...requirement, details };
+    },
+  );
   return {
     ...first,
     ...(additional.length > 0 ? { additionalRequirements: additional } : {}),

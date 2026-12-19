@@ -1,6 +1,6 @@
 import type { BigIntStats } from 'node:fs';
 import { lstat, open, unlink } from 'node:fs/promises';
-import { basename, join } from 'node:path';
+import { basename, join, sep } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 import type { PlatformOperatingSystem } from '../../platform/platform-services';
@@ -11,8 +11,10 @@ import {
   type SqliteStoreDefinition,
 } from './definition';
 import { SqliteStoreError, toSqliteStoreError } from './errors';
+import type { CopyMainFile } from './main-file-copier';
 import {
   classifyExistingStoreMetadata,
+  type ExistingStoreMetadata,
   FOUNDATION_VERSION,
   META_TABLE,
   OWNERSHIP_MARK_SQL,
@@ -21,6 +23,30 @@ import {
 import { applySqliteStoreMigration } from './migrations';
 import { isLosslessAbsolutePath, losslessRealpath } from './path-identity';
 import { refuseUnsupportedPlatform } from './platform-gate';
+import {
+  copySourceChanged,
+  SQLITE_STORE_RECOVERY_FOLDER_PREFIX,
+} from './private-image-copy';
+import {
+  copyRouteRefused,
+  type OpenPrefixSteps,
+  type RecoveryHooks,
+  recoverPrivateImage,
+  requireRecoveryHooks,
+  requireRecoveryTime,
+  type TakeImageGrant,
+} from './recovery-copy';
+import {
+  mapOnChange,
+  type OriginalSnapshot,
+  type OriginalStep,
+  probeStoreOwnership,
+  requireSideSnapshot,
+  sameFileFacts,
+  requireSnapshotSync,
+  type SideSnapshot,
+  takeStoreInventory,
+} from './recovery-inventory';
 import { createStatementCache } from './statement-cache';
 import {
   assertTrustedFileFacts,
@@ -63,6 +89,19 @@ export interface StoreOpenOptions {
     file: string,
     observed: BigIntStats,
   ) => Promise<boolean>;
+  /** Copy route only: the process image grant, held for the copy. */
+  readonly takeImageGrant?: TakeImageGrant;
+  /** Copy route only: the main-file copier port (the host owns the launch). */
+  readonly copyMainFile?: CopyMainFile;
+  /** Copy route only: milliseconds left in the call's deadline. */
+  readonly remainingMs?: () => number;
+  /** Copy route only: throws when the call is no longer live. */
+  readonly requireCallLive?: () => void;
+  /**
+   * Store database names in the folder. Required on the copy route; the
+   * other routes default to `fileName` alone.
+   */
+  readonly folderDatabaseNames?: ReadonlySet<string>;
 }
 
 interface WritableStoreConnection {
@@ -129,23 +168,6 @@ async function statIfPresent(file: string): Promise<BigIntStats | undefined> {
   }
 }
 
-// A WAL, journal or shared-memory file means that the store needs crash
-// recovery. Open refuses it and leaves every file unchanged until the
-// recovery slice lands. Nothing is known to be damaged.
-async function requireAbsentSideFile(path: string): Promise<void> {
-  if ((await statIfPresent(path)) !== undefined) {
-    throw new SqliteStoreError('STORE_UNAVAILABLE', undefined, {
-      step: 'recovery_not_supported',
-    });
-  }
-}
-
-async function requireNoSideFiles(file: string): Promise<void> {
-  for (const suffix of ['-journal', '-wal', '-shm']) {
-    await requireAbsentSideFile(`${file}${suffix}`);
-  }
-}
-
 async function trustedFile(
   file: string,
   verifyAcl?: StoreOpenOptions['verifyDarwinFileAcl'],
@@ -191,7 +213,7 @@ const quarantinedProtectedStores = new Set<DatabaseSync>();
 
 async function closeProtectedStore(
   db: DatabaseSync,
-  file: string,
+  checkSides: () => Promise<void>,
   checkLive: () => Promise<void>,
   checkIdentity: () => Promise<void>,
   openRefusal?: SqliteStoreError,
@@ -215,7 +237,7 @@ async function closeProtectedStore(
   }
   if (nativeClosed) {
     try {
-      await requireNoSideFiles(file);
+      await checkSides();
     } catch {
       failures.push('post_close_side_files');
     }
@@ -365,6 +387,7 @@ function requireLockingMode(
 function configureWritable(
   db: DatabaseSync,
   definition: SqliteStoreDefinition,
+  beforeTransaction: () => void,
 ): void {
   if (
     db.prepare('PRAGMA main.journal_mode = WAL').get()?.['journal_mode'] !==
@@ -373,7 +396,96 @@ function configureWritable(
     throw new SqliteStoreError('STORE_UNAVAILABLE');
   }
   db.exec(`PRAGMA main.cache_size = -${definition.cacheSizeKiB}`);
+  beforeTransaction();
   db.exec('BEGIN IMMEDIATE; COMMIT');
+}
+
+/**
+ * The open prefix. The same statements run on the private recovery copy and
+ * on the original, so SQLite decides both from the same bytes. The first
+ * pager operation is `BEGIN EXCLUSIVE`; `locking_mode` reads nothing.
+ */
+function runOpenPrefix(
+  db: DatabaseSync,
+  definition: SqliteStoreDefinition,
+  steps: OpenPrefixSteps,
+): ExistingStoreMetadata {
+  requireLockingMode(db, 'EXCLUSIVE');
+  steps.beforeBegin();
+  db.exec('BEGIN EXCLUSIVE');
+  let metadata: ExistingStoreMetadata;
+  try {
+    metadata = classifyExistingStoreMetadata(
+      createStatementCache(db),
+      definition,
+    );
+    steps.check(metadata);
+    db.exec('COMMIT');
+  } catch (error) {
+    try {
+      db.exec('ROLLBACK');
+    } catch {
+      // Preserve the classification refusal if rollback is unnecessary.
+    }
+    throw error;
+  }
+  steps.afterCommit();
+  configureWritable(db, definition, steps.beforeTransaction);
+  return metadata;
+}
+
+interface CopyRoute {
+  readonly hooks: RecoveryHooks;
+  readonly platform: PlatformOperatingSystem;
+  readonly wal: BigIntStats;
+  readonly names: ReadonlySet<string>;
+}
+
+/**
+ * Every copy-route option, or `copy_route_refused` before any effect. The
+ * copy route needs the folder's full set of database names for its
+ * side-file and sibling checks; the default is only the one name.
+ */
+function requireCopyRoute(
+  options: StoreOpenOptions,
+  platform: PlatformOperatingSystem | undefined,
+  sides: SideSnapshot,
+): CopyRoute {
+  const hooks = requireRecoveryHooks(options);
+  const wal = sides.get('-wal');
+  const names = options.folderDatabaseNames;
+  if (platform === undefined || wal === undefined || names === undefined) {
+    throw copyRouteRefused();
+  }
+  return { hooks, platform, wal, names };
+}
+
+function requireLiveMetadata(
+  live: ExistingStoreMetadata,
+  schemaVersion: number,
+  recovered: boolean,
+): void {
+  if (recovered) {
+    // The live classification must equal the proven copy result.
+    if (live.kind !== 'supported' || live.schemaVersion !== schemaVersion) {
+      throw new SqliteStoreError('STORE_DAMAGED', undefined, {
+        step: 'recovery_live_mismatch',
+      });
+    }
+    return;
+  }
+  if (live.kind === 'newer_foundation') {
+    throw new SqliteStoreError('STORE_UNAVAILABLE', undefined, {
+      step: 'foundation_version',
+    });
+  }
+  if (live.kind !== 'supported' || live.schemaVersion !== schemaVersion) {
+    throw new SqliteStoreError(
+      live.kind === 'newer_schema' ? 'STORE_READ_ONLY' : 'STORE_UNAVAILABLE',
+      undefined,
+      { step: 'schema_version' },
+    );
+  }
 }
 
 export async function openSqliteStore(
@@ -404,15 +516,23 @@ export async function openSqliteStore(
     fileName === '.' ||
     fileName === '..' ||
     basename(fileName) !== fileName ||
-    !isLosslessAbsolutePath(file)
+    !isLosslessAbsolutePath(file) ||
+    // Recovery folders carry this prefix and count toward the copy limit,
+    // so no store may live in one.
+    file
+      .split(sep)
+      .some((part) => part.startsWith(SQLITE_STORE_RECOVERY_FOLDER_PREFIX))
   ) {
     throw new SqliteStoreError('INVALID_REQUEST', undefined, { step: 'path' });
   }
 
+  const folderDatabaseNames =
+    options.folderDatabaseNames ?? new Set([fileName]);
   let chain = plan.existing;
+  let sides: SideSnapshot = new Map();
   const checkCleanPath = async (): Promise<void> => {
     await requireSameCheckedChain(root, chain);
-    await requireNoSideFiles(file);
+    await requireSideSnapshot(file, sides);
   };
   const inspectCleanFile = async (
     acl?: StoreOpenOptions['verifyDarwinFileAcl'],
@@ -431,8 +551,27 @@ export async function openSqliteStore(
   try {
     const resolved = await resolveExistingCheckedChain(root, dataRoot, folder);
     chain = resolved.chain;
-    const needsCreation =
-      !resolved.complete || (await statIfPresent(file)) === undefined;
+    const mainEntry = resolved.complete ? await statIfPresent(file) : undefined;
+    const inventory = resolved.complete
+      ? await takeStoreInventory(file, mainEntry, folderDatabaseNames, (side) =>
+          trustedFile(side, verifyAcl),
+        )
+      : undefined;
+    sides = inventory?.sides ?? new Map();
+    const needsCreation = mainEntry === undefined;
+    // On a recovery route, every read or verification of the original maps a
+    // failure through the first snapshot.
+    const snapshot: OriginalSnapshot | undefined =
+      mainEntry !== undefined &&
+      inventory !== undefined &&
+      inventory.route !== 'clean'
+        ? { file, main: mainEntry, sides }
+        : undefined;
+    const original = <T>(
+      step: OriginalStep,
+      fn: () => Promise<T>,
+    ): Promise<T> =>
+      snapshot === undefined ? fn() : mapOnChange(snapshot, step, fn);
     let before: BigIntStats;
     let schemaVersion = 0;
     if (needsCreation) {
@@ -470,8 +609,20 @@ export async function openSqliteStore(
       ) {
         throw pathChanged();
       }
-      before = await inspectCleanFile(verifyAcl);
+      before = await original('main_trust', () => inspectCleanFile(verifyAcl));
+      // The inventory `lstat` is the snapshot; later reads only compare.
+      if (mainEntry === undefined || !sameFileFacts(mainEntry, before)) {
+        throw inventory?.route === 'clean'
+          ? pathChanged()
+          : copySourceChanged();
+      }
     }
+    // The copy route needs every option; they are checked before the
+    // identity grant, so this refusal reserves nothing.
+    const copyRoute =
+      !needsCreation && inventory?.route === 'copy'
+        ? requireCopyRoute(options, platform, sides)
+        : undefined;
     if (options.takeIdentityGrant !== undefined) {
       await options.takeIdentityGrant(file, before);
       requireSameFile(before, await inspectCleanFile());
@@ -480,7 +631,43 @@ export async function openSqliteStore(
       requireSameFile(before, await inspectCleanFile());
     };
 
-    if (!needsCreation) {
+    let recovered = false;
+    let recoveryGateNow = (): void => undefined;
+    if (copyRoute !== undefined) {
+      await original('probe', async (): Promise<void> => {
+        probeStoreOwnership(file, definition);
+        await checkBeforeWrite();
+      });
+      const { hooks, wal } = copyRoute;
+      const bytes = before.size + wal.size;
+      // The one gate of every recovery step boundary: the snapshot, then the
+      // call liveness and the deadline in the same turn.
+      recoveryGateNow = (): void => {
+        requireSnapshotSync(file, before, sides, copySourceChanged);
+        hooks.requireCallLive();
+        requireRecoveryTime(hooks.remainingMs, bytes);
+      };
+      const gateNow = recoveryGateNow;
+      schemaVersion = await recoverPrivateImage({
+        platform: copyRoute.platform,
+        root,
+        chain,
+        file,
+        main: before,
+        wal,
+        folderDatabaseNames: copyRoute.names,
+        hooks,
+        ...(verifyAcl === undefined ? {} : { verifyDarwinFileAcl: verifyAcl }),
+        gate: (): Promise<void> =>
+          original('gate', async (): Promise<void> => {
+            await checkBeforeWrite();
+            gateNow();
+          }),
+        gateNow,
+        runOpenPrefix: (copy, steps) => runOpenPrefix(copy, definition, steps),
+      });
+      recovered = true;
+    } else if (!needsCreation) {
       const probe = pathToFileURL(file);
       probe.searchParams.set('mode', 'ro');
       probe.searchParams.set('immutable', '1');
@@ -511,7 +698,7 @@ export async function openSqliteStore(
         const close = (openRefusal?: SqliteStoreError): Promise<void> =>
           closeProtectedStore(
             protectedDb,
-            file,
+            () => requireSideSnapshot(file, sides),
             checkLive,
             checkIdentity,
             openRefusal,
@@ -536,49 +723,52 @@ export async function openSqliteStore(
 
     const url = pathToFileURL(file);
     url.searchParams.set('mode', 'rw');
-    await checkBeforeWrite();
-    db = new DatabaseSync(url, {
-      readOnly: false,
-      enableForeignKeyConstraints: true,
-    });
-    await checkBeforeWrite();
-    db.exec('PRAGMA main.synchronous = FULL');
+    await original('live_open', checkBeforeWrite);
+    db = await original(
+      'live_open',
+      (): Promise<DatabaseSync> =>
+        Promise.resolve(
+          new DatabaseSync(url, {
+            readOnly: false,
+            enableForeignKeyConstraints: true,
+          }),
+        ),
+    );
+    const live = db;
+    await original('live_open', checkBeforeWrite);
     if (needsCreation) {
-      writeOwnershipMark(db, definition);
+      live.exec('PRAGMA main.synchronous = FULL');
+      writeOwnershipMark(live, definition);
       delete creation.unmarkedFile;
-      requireIdleStoreWorker(db);
+      requireIdleStoreWorker(live);
     }
-    requireLockingMode(db, 'EXCLUSIVE');
-    db.exec('BEGIN EXCLUSIVE');
-    try {
-      const live = classifyExistingStoreMetadata(
-        createStatementCache(db),
-        definition,
-      );
-      if (live.kind === 'newer_foundation') {
-        throw new SqliteStoreError('STORE_UNAVAILABLE', undefined, {
-          step: 'foundation_version',
+    const liveVersion = schemaVersion;
+    // No pager operation before `BEGIN EXCLUSIVE`, so SQLite reads the
+    // `-wal` there, after the final gate of the same turn: the deadline, the
+    // call liveness and the snapshot. `synchronous` loads the schema, so it
+    // runs after the live check.
+    await original(
+      recovered ? 'live_check' : 'live_open',
+      (): Promise<void> => {
+        runOpenPrefix(live, definition, {
+          beforeBegin: (): void => {
+            if (recovered) {
+              recoveryGateNow();
+            } else if (!needsCreation) {
+              requireSnapshotSync(file, before, sides, pathChanged);
+            }
+          },
+          check: (metadata): void => {
+            requireLiveMetadata(metadata, liveVersion, recovered);
+          },
+          afterCommit: (): void => {
+            live.exec('PRAGMA main.synchronous = FULL');
+          },
+          beforeTransaction: (): void => undefined,
         });
-      }
-      if (live.kind !== 'supported' || live.schemaVersion !== schemaVersion) {
-        throw new SqliteStoreError(
-          live.kind === 'newer_schema'
-            ? 'STORE_READ_ONLY'
-            : 'STORE_UNAVAILABLE',
-          undefined,
-          { step: 'schema_version' },
-        );
-      }
-      db.exec('COMMIT');
-    } catch (error) {
-      try {
-        db.exec('ROLLBACK');
-      } catch {
-        // Preserve the live classification refusal if rollback is unnecessary.
-      }
-      throw error;
-    }
-    configureWritable(db, definition);
+        return Promise.resolve();
+      },
+    );
     while (schemaVersion < definition.schemaVersion) {
       schemaVersion = applySqliteStoreMigration(
         db,

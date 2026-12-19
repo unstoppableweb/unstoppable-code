@@ -33,7 +33,8 @@ async function loadExecutionAccounting(): Promise<DesktopExecutionAccounting> {
   return getExecutionAccounting();
 }
 
-type DaemonStatus = Pick<DaemonExecutionStatusSource, 'current' | 'subscribe'>;
+type DaemonStatus = Pick<DaemonExecutionStatusSource, 'current' | 'subscribe'> &
+  Partial<Pick<DaemonExecutionStatusSource, 'read'>>;
 
 /** Electron main's accounting with the daemon's current status merged in. */
 function daemonExecutionStatusView(
@@ -57,19 +58,29 @@ export function createCoreExecutionAdapter(
   accounting: () => Promise<DesktopExecutionAccounting> = loadExecutionAccounting,
   daemon: () => DaemonStatus = getDaemonExecutionStatus,
 ): CoreExecutionHandlers {
+  let daemonStatus: DaemonStatus | undefined;
+  const getDaemon = (): DaemonStatus => (daemonStatus ??= daemon());
   let handlers: Promise<CoreExecutionHandlers> | null = null;
   const resolve = (): Promise<CoreExecutionHandlers> => {
     handlers ??= accounting().then((source) =>
       createCoreExecutionHandlers(source, {
-        view: daemonExecutionStatusView(daemon()),
+        view: daemonExecutionStatusView(getDaemon()),
       }),
     );
     return handlers;
   };
   return {
     queries: {
-      'core.execution.status.get': async (params, context) =>
-        (await resolve()).queries['core.execution.status.get'](params, context),
+      'core.execution.status.get': async (params, context) => {
+        const statusSource = getDaemon();
+        if (statusSource.read) {
+          await statusSource.read({ signal: context.signal });
+        }
+        return (await resolve()).queries['core.execution.status.get'](
+          params,
+          context,
+        );
+      },
     },
     streams: {
       'core.execution.status.events': async (params, context, sink) =>

@@ -15,6 +15,10 @@
 // renderer and main process.
 
 import { buildDesktopIntegrationRoutes } from '@canopy/protocol/brand';
+import {
+  CLAUDE_HOOK_EVENT_NAMES,
+  type ClaudeHookEventName,
+} from '@canopy/protocol/canopy-core';
 import { BRAND } from '@canopy/brand/current';
 import type { CanopyInjectedToolKey } from '@canopy/execution-engine/lib/canopy-injected-tools';
 import {
@@ -190,39 +194,18 @@ export function extractDesktopIntegrationToken(
 
 /**
  * Discriminated set of Claude Code hook event names the wrapper script
- * forwards. The list mirrors the upstream Claude Code hook taxonomy. The
- * wrapper passes the raw upstream payload through unmodified, so the
- * backend can stay defensive against future hook event additions; new
- * names should be appended here as they become officially supported.
+ * forwards. The list mirrors the upstream Claude Code hook taxonomy and lives
+ * in the protocol (CAN-9909 B1), so core-daemon's worker hook route accepts
+ * the same events. The wrapper passes the raw upstream payload through
+ * unmodified, so the backend can stay defensive against future hook event
+ * additions; new names should be appended there as they become officially
+ * supported.
  */
-export type ClaudeTerminalHookEventName =
-  | 'SessionStart'
-  | 'UserPromptSubmit'
-  | 'PreToolUse'
-  | 'PostToolUse'
-  | 'Stop'
-  | 'StopFailure'
-  | 'SubagentStart'
-  | 'SubagentStop'
-  | 'Notification'
-  | 'SessionEnd'
-  | 'PostCompact';
+export type ClaudeTerminalHookEventName = ClaudeHookEventName;
 
 /** Frozen list of known hook event names. */
 export const CLAUDE_TERMINAL_HOOK_EVENT_NAMES: readonly ClaudeTerminalHookEventName[] =
-  [
-    'SessionStart',
-    'UserPromptSubmit',
-    'PreToolUse',
-    'PostToolUse',
-    'Stop',
-    'StopFailure',
-    'SubagentStart',
-    'SubagentStop',
-    'Notification',
-    'SessionEnd',
-    'PostCompact',
-  ];
+  CLAUDE_HOOK_EVENT_NAMES;
 
 export function isClaudeTerminalHookEventName(
   value: unknown,

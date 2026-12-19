@@ -486,6 +486,12 @@ export class InitiatedWorkEngine {
   async acceptOccurrence(input: {
     head?: { source: string; subject: string; value: string };
     runs: readonly InitiatedWorkAdmission[];
+    /**
+     * Called synchronously after the requests are built, right before the
+     * ledger admission. A throw admits nothing and rejects with it: the
+     * source's observation no longer stands (CAN-9912).
+     */
+    beforeSubmit?: () => void;
   }): Promise<InitiatedWorkAcceptance[]> {
     // Each run that may be accepted takes its place on its target now, in
     // call order, so nothing submitted after this call can go ahead of it;
@@ -507,18 +513,27 @@ export class InitiatedWorkEngine {
       const requests = pending.every(isReadyAcceptRequest)
         ? pending
         : await Promise.all(pending.map((request) => Promise.resolve(request)));
-      const outcomes = await this.operations.admitInitiatedRuns({
-        ...(input.head && { head: input.head }),
-        runs: input.runs.map((admission, index) => {
-          const stopped = admission.stopped;
-          return {
-            request: requests[index],
-            ...(stopped && {
-              finishAs: this.stoppedTerminal([], stopped.gate, stopped.verdict),
-            }),
-          };
-        }),
-      });
+      input.beforeSubmit?.();
+      const outcomes = await this.operations.admitInitiatedRuns(
+        {
+          ...(input.head && { head: input.head }),
+          runs: input.runs.map((admission, index) => {
+            const stopped = admission.stopped;
+            return {
+              request: requests[index],
+              ...(stopped && {
+                finishAs: this.stoppedTerminal(
+                  [],
+                  stopped.gate,
+                  stopped.verdict,
+                ),
+              }),
+            };
+          }),
+        },
+        // Checked again where the ledger is ready, right before it commits.
+        input.beforeSubmit ? { beforeCommit: input.beforeSubmit } : {},
+      );
       // Outcomes are matched to runs by position, so a count that differs
       // can't be attributed and fails closed.
       if (outcomes.length !== input.runs.length)

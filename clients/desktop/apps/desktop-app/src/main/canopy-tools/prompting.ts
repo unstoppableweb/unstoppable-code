@@ -44,6 +44,14 @@ export function buildBrowserToolSteering(searchToolName: string): string {
   ].join(' ');
 }
 
+/**
+ * How an agent gets information that changes over time. Without it, a model
+ * that finds no tool named for the topic (no "weather" tool) answers that it
+ * can't look it up, even when its shell or browser can reach a live source.
+ */
+export const LIVE_INFORMATION_STEERING =
+  "Current information: for anything that changes over time, such as the weather, news, prices, schedules or a service's status, you don't need a tool named for it. Get it from a reputable live source with the tools you have: a web search or fetch tool, a shell command that fetches a public website or API (for example with curl), or the in-app browser. Approvals and network permissions still apply; when a command needs network access, request it the usual way. Use the date or time the source gives to confirm it is current, and say which source you used and how current it is. Before saying you couldn't get it, try at least one source; if every attempt fails, say what you tried and the error it gave. Never answer that you can't look something up because no tool is named for it. When a turn's own guidance limits what you may run, such as a read-only turn, follow that instead.";
+
 export function buildAutomationSchedulingSteering(options: {
   dispatchToolName: string;
   searchToolName: string;
@@ -236,6 +244,7 @@ export function buildWorktreeInjectedToolPrompt(
     `- When asked to share a visual you showed or a workspace file as a link (a shared artifact), publish it yourself. Before publishing a source for the first time, ask the person who should be able to open it (only them, one of their teams, or their organization; ${dispatchToolName} with shared_artifact.list_audiences lists the teams and organizations) and whether anyone with the link may open it, unless they already said; never pick an audience or turn on a public link they did not ask for. Then use ${dispatchToolName} with shared_artifact.publish, source { type: "visual", visualId } or { type: "file", path } (a file, or a folder with index.html for a site), audience and, only when asked, public: true. It publishes with no dialog and answers the link; give the person the url. Publishing the same source again updates the same link. To keep it updated on a schedule, bind the schedule with artifactRepublish: { artifactId }. Use sharing.open_dialog with an artifact target only when the person wants to pick the audience themselves in the app.`,
     `- Use ${dispatchToolName} with tracked-plan.import to import a local plan document into this worktree's tracked-plan system. Provide filePath and repoId; use __workspace_root__ for the project root. ${appName} returns the created plan plus the managed tracked-plan file path.`,
     `- Use ${dispatchToolName} for in-app browser inspection and automation in this worktree. ${buildBrowserToolSteering(searchToolName)}`,
+    `- ${LIVE_INFORMATION_STEERING}`,
     '- Only create or arm watchers when the user explicitly asks to watch, wait, or be notified. Do not add inline watchers merely because an action supports them.',
     `- For watch/notify/wait-until-done requests about pipeline executions, do not poll pipeline status in a loop and do not keep the turn open just to wait. Use ${searchWatchersToolName} before ${setupWatchersToolName}, arm a watcher, then tell the user the watcher is set. The watcher will re-open this same chat with a paused or terminal execution event when it fires.`,
     ...gitHubWatcherPromptLines(
@@ -380,6 +389,7 @@ export function buildCoworkInjectedToolPrompt(
     `- ${buildAutomationSchedulingSteering({ dispatchToolName, searchToolName, scheduleWakeupToolName, appName })}`,
     `- After an ambiguous create, share, import, or pipeline.run failure, re-list or re-read before retrying so you do not accidentally create a duplicate resource or execution.`,
     `- Use ${dispatchToolName} for in-app browser inspection and automation in this cowork project. ${buildBrowserToolSteering(searchToolName)}`,
+    `- ${LIVE_INFORMATION_STEERING}`,
     '- Only create or arm watchers when the user explicitly asks to watch, wait, or be notified. Do not add inline watchers merely because an action supports them.',
     `- For watch/notify/wait-until-done requests about pipeline executions, do not poll pipeline status in a loop and do not keep the turn open just to wait. Use ${searchWatchersToolName} before ${setupWatchersToolName}, arm a watcher, then tell the user the watcher is set. The watcher will re-open this same chat with a paused or terminal execution event when it fires. Pipeline watchers cover executions throughout this cowork project; hook watchers are unavailable here. automation_run watchers use an authorized automationId.`,
     ...gitHubWatcherPromptLines(

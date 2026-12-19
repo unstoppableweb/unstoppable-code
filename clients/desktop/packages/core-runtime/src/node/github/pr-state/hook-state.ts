@@ -1,6 +1,6 @@
 import { readFile, readdir, stat } from 'node:fs/promises';
 import { createHash, randomUUID } from 'node:crypto';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import type { HookTriggerName } from '@canopy/protocol/hook-triggers';
 import {
   WORKSPACE_ROOT_REPO_ID,
@@ -19,6 +19,11 @@ import {
   currentRenameRetryExhaustedSeq,
   waitForWindowsRenameRetry,
 } from '../../rename-replacing';
+import { PrPollerStaleReadError } from '../pr-poller-guard';
+import {
+  withoutPrStateWriteGuard,
+  withPrStateWriteGuard,
+} from '../pr-state-store';
 import {
   getExecutionObservabilityIngest,
   getGitHubPrStateDir,
@@ -26,6 +31,7 @@ import {
   interpretPrMergeQueueHookSample,
   logMainProcessWarn,
   mkdir,
+  promote,
   readPrMergeQueueSnapshot,
   rename,
   renamePlatform,
@@ -591,7 +597,10 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-function isTrackingStateFile(value: unknown): value is PrTrackingStateFile {
+// Private to the poller. Older v1 baselines have no outstanding retarget.
+type TrackingState = PrTrackingStateFile & { pendingRetarget?: unknown };
+
+function isTrackingStateFile(value: unknown): value is TrackingState {
   if (!isRecord(value) || !isRecord(value.snapshotCompleteness)) {
     return false;
   }
@@ -1193,7 +1202,7 @@ async function readTrackingFiles(
   worktreeId: string,
   repoStorageKey: string,
 ): Promise<{
-  state: PrTrackingStateFile | null;
+  state: TrackingState | null;
   currentSnapshot: PersistedPrSnapshotFileV1 | null;
 }> {
   const [state, currentSnapshot] = await Promise.all([
@@ -1279,6 +1288,21 @@ export async function advancePrTrackingState(args: {
    * holds up the advance.
    */
   observe?: (advance: PrAdvanceObservation) => Promise<void>;
+  /**
+   * Reconcile dependents still based on the merged branch. Runs under
+   * the repository lock after promotion, including on a later matching
+   * observation if an earlier read lost its guard. Recheck before each write.
+   */
+  retarget?: {
+    authenticationScope: string | undefined;
+    apply(snapshot: PersistedPrSnapshotFileV1): Promise<void>;
+  };
+  /**
+   * The poller's guard (CAN-9912): checked inside the lock before the state
+   * directory is made, after each await, and before every tracking-file
+   * write. Once it falls the advance writes nothing more and rejects stale.
+   */
+  stands?: () => boolean;
 }): Promise<{
   triggers: HookTriggerName[];
   currentSnapshot: PersistedPrSnapshotFileV1 | null;
@@ -1290,13 +1314,28 @@ export async function advancePrTrackingState(args: {
     args.worktreeId,
     args.repoStorageKey,
   );
-  return withPrStateLock(stateDir, async () => {
-    await mkdir(stateDir, { recursive: true });
-    const committedHead = args.committedHead ?? args.commit?.committedHead;
-    if (committedHead)
-      await settleStagedPrAdvance(stateDir, args, committedHead);
-    return advanceUnlocked(args);
-  });
+  // The gateway rechecks `stands` after each path validation, right before
+  // the filesystem call.
+  return withPrStateWriteGuard(args.stands, () =>
+    withPrStateLock(stateDir, async () => {
+      assertAdvanceStands(args);
+      await mkdir(stateDir, { recursive: true });
+      await settleDirectPromotion(stateDir);
+      const committedHead = args.committedHead ?? args.commit?.committedHead;
+      // An earlier advance is settled as the ledger decided it; only the
+      // promotion of a committed stage passes a fallen guard.
+      if (committedHead)
+        await settleStagedPrAdvance(stateDir, args, committedHead);
+      assertAdvanceStands(args);
+      return advanceUnlocked(args);
+    }),
+  );
+}
+
+function assertAdvanceStands(
+  args: Pick<Parameters<typeof advancePrTrackingState>[0], 'stands'>,
+): void {
+  if (args.stands && !args.stands()) throw new PrPollerStaleReadError();
 }
 
 async function advanceUnlocked(
@@ -1322,6 +1361,7 @@ async function advanceUnlocked(
     args.worktreeId,
     args.repoStorageKey,
   );
+  assertAdvanceStands(args);
 
   const branchChanged =
     existing.state !== null && existing.state.branchName !== args.branchName;
@@ -1360,6 +1400,13 @@ async function advanceUnlocked(
       : normalizedSnapshot;
   const storedSnapshotCompleteness =
     getSnapshotCompleteness(nextCurrentSnapshot);
+  const state: TrackingState = {
+    version: 1,
+    branchName: args.branchName,
+    syncedAt: new Date().toISOString(),
+    currentPrId: nextCurrentSnapshot?.pr.id ?? null,
+    snapshotCompleteness: storedSnapshotCompleteness,
+  };
   const shouldCatchUpMergedUsage =
     storedCurrentSnapshot === null &&
     nextCurrentSnapshot !== null &&
@@ -1378,14 +1425,13 @@ async function advanceUnlocked(
         snapshot: nextCurrentSnapshot,
       });
     }
-    await writeTrackingFiles({
+    await writeCanonicalTrackingFiles(args, {
       statePath,
       currentPath,
       previousPath,
-      branchName: args.branchName,
+      state,
       previousSnapshot: null,
       currentSnapshot: nextCurrentSnapshot,
-      snapshotCompleteness: storedSnapshotCompleteness,
     });
     invalidatePreviewLookups(nextCurrentSnapshot);
     rememberPreviewSnapshot(args, nextCurrentSnapshot);
@@ -1510,14 +1556,45 @@ async function advanceUnlocked(
     }
   }
 
+  // The observer awaited: rechecked before the first tracking-file write.
+  assertAdvanceStands(args);
+  // Commit the obligation in the same file set as the merge, on both
+  // the direct and ledger paths. Only a fresh, verified observation of
+  // this exact merge reconciles it. Never trust saved write inputs.
+  // An observation that cannot match it (absent or other credential
+  // provenance, no retarget port, no PR read) carries it unreconciled.
+  // The key names this branch's merged PR, so it never matches another;
+  // a branch change, its definitive retirement, rewrites the state above.
+  let retargetDue = false;
+  const pendingRetarget = existing.state.pendingRetarget;
+  if (typeof pendingRetarget === 'string')
+    state.pendingRetarget = pendingRetarget;
+  if (args.retarget && nextCurrentSnapshot?.pr.state === 'merged') {
+    const key = createHash('sha256')
+      .update(
+        JSON.stringify([
+          args.worktreeCreatedAt,
+          args.branchName,
+          args.retarget.authenticationScope,
+          observedCredentialScope,
+          nextCurrentSnapshot.repository.fullName,
+          nextCurrentSnapshot.pr.id,
+          nextCurrentSnapshot.branch.baseRefName,
+        ]),
+      )
+      .digest('hex');
+    if (triggers.includes('pr:merged') || pendingRetarget === key) {
+      state.pendingRetarget = key;
+      retargetDue = true;
+    }
+  }
   const files = {
     statePath,
     currentPath,
     previousPath,
-    branchName: args.branchName,
+    state,
     previousSnapshot: credentialScopeChanged ? null : storedCurrentSnapshot,
     currentSnapshot: nextCurrentSnapshot,
-    snapshotCompleteness: storedSnapshotCompleteness,
   };
   if (args.commit && triggers.length > 0) {
     const stateDir = getGitHubPrStateDir(
@@ -1538,6 +1615,15 @@ async function advanceUnlocked(
       current: nextCurrentSnapshot !== null,
       previous: files.previousSnapshot !== null,
     };
+    // Rechecked after the staged files' writes: no marker for a read that
+    // no longer stands. Under the lock, the staging is this advance's own,
+    // and without a marker nothing would ever promote it.
+    if (args.stands && !args.stands()) {
+      // Unmarked, so never promoted: removed now when the gateway allows it,
+      // else by the next advance's settlement.
+      await discardStagedPrAdvance(stateDir).catch(() => undefined);
+      throw new PrPollerStaleReadError();
+    }
     await writeFile(
       join(stateDir, STAGED_ADVANCE_FILE),
       JSON.stringify(marker),
@@ -1561,15 +1647,23 @@ async function advanceUnlocked(
           (value): { head: string | null } => ({ head: value }),
           () => null,
         );
+      // A stage the ledger committed is promoted whatever the guard says;
+      // an uncommitted one is discarded only while the guard stands (else
+      // the next advance's settlement discards it).
       if (committed?.head === head)
-        await promoteStagedPrAdvance(stateDir, marker);
+        await withoutPrStateWriteGuard(() =>
+          promoteStagedPrAdvance(stateDir, marker),
+        );
       else if (committed) await discardStagedPrAdvance(stateDir);
       throw error;
     }
     // The ledger commit is the advance: its hooks are accepted and start
     // now. Files that cannot be moved yet are settled by the next advance.
     try {
-      await promoteStagedPrAdvance(stateDir, marker);
+      // Committed work settles by its own outcome, whatever the guard says.
+      await withoutPrStateWriteGuard(() =>
+        promoteStagedPrAdvance(stateDir, marker),
+      );
     } catch (error) {
       logMainProcessWarn(
         '[github-pr-hook-state] could not promote a committed PR advance',
@@ -1591,10 +1685,33 @@ async function advanceUnlocked(
       };
     }
   } else {
-    await writeTrackingFiles(files);
+    await writeCanonicalTrackingFiles(args, files);
   }
   invalidatePreviewLookups(nextCurrentSnapshot);
   rememberPreviewSnapshot(args, nextCurrentSnapshot);
+
+  if (retargetDue && args.retarget && nextCurrentSnapshot && args.stands?.()) {
+    // Keep the lock through acknowledgement. A newer observation may
+    // supersede this one, but cannot take the same pending work concurrently.
+    // An interrupted pass only revisits rows still based on the old branch.
+    try {
+      await args.retarget.apply(nextCurrentSnapshot);
+      if (args.stands()) {
+        delete state.pendingRetarget;
+        const aside = directStagedPath(statePath);
+        await writeFile(aside, JSON.stringify(state, null, 2), 'utf8');
+        await rename(aside, statePath);
+      }
+    } catch (error) {
+      // The advance already committed. Dispatch accepted hooks even if the
+      // retarget or its acknowledgement must wait for another observation.
+      if (args.stands())
+        logMainProcessWarn(
+          '[github-pr-hook-state] dependent retarget pending',
+          error,
+        );
+    }
+  }
 
   return {
     triggers,
@@ -1781,7 +1898,10 @@ async function settleStagedPrAdvance(
     return;
   }
   if ((await committedHead(prAdvanceSubject(location))) === marker.head)
-    await promoteStagedPrAdvance(stateDir, marker);
+    // The ledger committed it: promoted whatever a poller guard says.
+    await withoutPrStateWriteGuard(() =>
+      promoteStagedPrAdvance(stateDir, marker),
+    );
   else await discardStagedPrAdvance(stateDir);
 }
 
@@ -1798,9 +1918,10 @@ export async function settlePrTrackingState(
     args.worktreeId,
     args.repoStorageKey,
   );
-  await withPrStateLock(stateDir, () =>
-    settleStagedPrAdvance(stateDir, args, committedHead),
-  );
+  await withPrStateLock(stateDir, async () => {
+    await settleDirectPromotion(stateDir);
+    await settleStagedPrAdvance(stateDir, args, committedHead);
+  });
 }
 
 function queuePrState(
@@ -1856,27 +1977,167 @@ async function writeTrackingFiles(args: {
   statePath: string;
   currentPath: string;
   previousPath: string;
-  branchName: string;
+  state: TrackingState;
   previousSnapshot: PersistedPrSnapshotFileV1 | null;
   currentSnapshot: PersistedPrSnapshotFileV1 | null;
-  snapshotCompleteness: {
-    includesComments: boolean;
-    includesReviews: boolean;
-    includesReviewComments: boolean;
-  };
 }): Promise<void> {
-  const syncedAt = new Date().toISOString();
-  const state: PrTrackingStateFile = {
-    version: 1,
-    branchName: args.branchName,
-    syncedAt,
-    currentPrId: args.currentSnapshot?.pr.id ?? null,
-    snapshotCompleteness: args.snapshotCompleteness,
-  };
-
-  await Promise.all([
-    writeFile(args.statePath, JSON.stringify(state, null, 2), 'utf8'),
+  // Every started write settles before the lock is released; the first
+  // failure is then reported.
+  const settled = await Promise.allSettled([
+    writeFile(args.statePath, JSON.stringify(args.state, null, 2), 'utf8'),
     writeSnapshotFile(args.currentPath, args.currentSnapshot),
     writeSnapshotFile(args.previousPath, args.previousSnapshot),
   ]);
+  const failed = settled.find((result) => result.status === 'rejected');
+  if (failed) throw failed.reason;
+}
+
+/** Where a guarded direct write sets a canonical file aside before its decision. */
+function directStagedPath(filePath: string): string {
+  return filePath.replace(/\.json$/, '.direct.json');
+}
+
+/** Present while an admitted direct set is being moved into place. */
+const DIRECT_PROMOTION_FILE = 'direct.next.json';
+
+interface DirectPromotion {
+  version: 1;
+  digests: (string | null)[];
+  current: boolean;
+  previous: boolean;
+}
+
+function isDirectPromotion(value: unknown): value is DirectPromotion {
+  return (
+    isRecord(value) &&
+    value.version === 1 &&
+    typeof value.current === 'boolean' &&
+    typeof value.previous === 'boolean' &&
+    Array.isArray(value.digests) &&
+    value.digests.length === 3 &&
+    value.digests.every((item) => item === null || typeof item === 'string')
+  );
+}
+
+type DirectPromotionMove = { from: string; to: string; present: boolean };
+
+function directPromotionMoves(
+  stateDir: string,
+  present: { current: boolean; previous: boolean },
+): DirectPromotionMove[] {
+  const move = (name: string, isPresent: boolean): DirectPromotionMove => ({
+    from: directStagedPath(join(stateDir, name)),
+    to: join(stateDir, name),
+    present: isPresent,
+  });
+  return [
+    move('state.json', true),
+    move('previous.json', present.previous),
+    move('current.json', present.current),
+  ];
+}
+
+/**
+ * Finishes a direct set its guard let through when a crash or a failed move
+ * interrupted it, before anything reads the canonical files. A set the
+ * guard never let through has no marker and is never promoted.
+ */
+async function settleDirectPromotion(stateDir: string): Promise<void> {
+  const markerPath = join(stateDir, DIRECT_PROMOTION_FILE);
+  let raw: string;
+  try {
+    raw = await readFile(markerPath, 'utf8');
+  } catch (error) {
+    if (isMissingPreviewFile(error)) return;
+    throw error;
+  }
+  let marker: DirectPromotion | null = null;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!isDirectPromotion(parsed))
+      throw new Error('Invalid PR state promotion marker.');
+    marker = parsed;
+  } catch (error) {
+    // Only a torn write precedes all moves. Fail closed on an unknown format.
+    if (!(error instanceof SyntaxError)) throw error;
+  }
+  // A torn first write precedes all moves. Journal the inferred set before
+  // retrying so a second interruption cannot turn a moved file into a deletion.
+  const stagedExists = async (name: string): Promise<boolean> => {
+    try {
+      await stat(directStagedPath(join(stateDir, name)));
+      return true;
+    } catch (error) {
+      if (isMissingPreviewFile(error)) return false;
+      throw error;
+    }
+  };
+  const present = marker ?? {
+    current: await stagedExists('current.json'),
+    previous: await stagedExists('previous.json'),
+  };
+  // Already let through: finished whatever a poller guard says now.
+  await withoutPrStateWriteGuard(() =>
+    promote({
+      marker: marker
+        ? { path: markerPath, data: null, digests: marker.digests }
+        : { path: markerPath, data: { version: 1, ...present } },
+      moves: directPromotionMoves(stateDir, present),
+    }),
+  );
+}
+
+/**
+ * Writes the canonical tracking files as one unit. Unguarded, they are
+ * written in place. Guarded, the whole set is first written aside under the
+ * guard, so a switch while it is staged changes no canonical file. The
+ * gateway then validates every staged and canonical path, and the guard
+ * decides once, right before the first filesystem call; a set it let
+ * through is recorded and moved into place as a whole, and one a failure
+ * interrupts is finished before the next read of its baseline. A set left
+ * aside without a decision is never read and is overwritten by the next
+ * guarded write.
+ */
+async function writeCanonicalTrackingFiles(
+  args: Pick<Parameters<typeof advancePrTrackingState>[0], 'stands'>,
+  files: Parameters<typeof writeTrackingFiles>[0],
+): Promise<void> {
+  assertAdvanceStands(args);
+  if (!args.stands) {
+    await withoutPrStateWriteGuard(() => writeTrackingFiles(files));
+    return;
+  }
+  const stateDir = dirname(files.statePath);
+  const markerPath = join(stateDir, DIRECT_PROMOTION_FILE);
+  const aside = {
+    statePath: directStagedPath(files.statePath),
+    currentPath: directStagedPath(files.currentPath),
+    previousPath: directStagedPath(files.previousPath),
+  };
+  const present = {
+    current: files.currentSnapshot !== null,
+    previous: files.previousSnapshot !== null,
+  };
+  try {
+    await writeTrackingFiles({ ...files, ...aside });
+    assertAdvanceStands(args);
+    // Still guarded: the gateway decides after validating every path.
+    await promote({
+      marker: {
+        path: markerPath,
+        data: { version: 1, ...present },
+      },
+      moves: directPromotionMoves(stateDir, present),
+    });
+  } catch (error) {
+    // A set already let through stays for settlement; otherwise only this
+    // write's own aside files go, never a canonical one.
+    if (!(await pathExists(markerPath)))
+      await withoutPrStateWriteGuard(() =>
+        Promise.all(
+          Object.values(aside).map((path) => rm(path, { force: true })),
+        ),
+      ).catch(() => undefined);
+    throw error;
+  }
 }

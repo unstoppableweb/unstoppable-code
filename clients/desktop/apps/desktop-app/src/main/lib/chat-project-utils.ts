@@ -15,6 +15,7 @@ import {
 import { getCoworkManagedSubdir } from '@canopy/desktop-shared/node/lib/cowork-managed-dir';
 import { BRAND } from '@canopy/brand/current';
 import { resolveCoworkWorkspaceId } from './cowork-migration-map';
+import { isMissingFileError } from './fs-utils';
 import {
   ensureAgentsMdSymlink,
   ensureAgentsMdSymlinkOrCopy,
@@ -41,6 +42,15 @@ export const STANDALONE_CHAT_CLAUDE_MD_CONTENT = [
   'Archived chat history lives outside this folder and is not browsable here.',
 ].join(' ');
 
+function isFileExistsError(error: unknown): boolean {
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    'code' in error &&
+    error.code === 'EEXIST'
+  );
+}
+
 /**
  * Scaffolds a cowork workspace so it is ready for chat use.
  *
@@ -65,11 +75,17 @@ export const STANDALONE_CHAT_CLAUDE_MD_CONTENT = [
  */
 export async function ensureCoworkHomeScaffold(
   workspaceId: string,
+  signal?: AbortSignal,
 ): Promise<void> {
+  const assertOpen = (): void => {
+    if (signal?.aborted) throw new Error('App is closing');
+  };
+  assertOpen();
   await Promise.all([
     mkdir(getWorkspaceChatHistoryRootDir(workspaceId), { recursive: true }),
     mkdir(getWorkspaceDerivedDir(workspaceId), { recursive: true }),
   ]);
+  assertOpen();
 
   const externalPath = getWorkspaceExternalPath(workspaceId);
   if (externalPath !== null) {
@@ -78,6 +94,16 @@ export async function ensureCoworkHomeScaffold(
   }
 
   const home = getWorkspaceHomeDir(workspaceId);
+  try {
+    if ((await lstat(home)).isSymbolicLink()) {
+      throw new Error('Managed Cowork home must not be a symbolic link');
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+      throw error;
+    }
+  }
+  assertOpen();
 
   await Promise.all([
     mkdir(getCoworkManagedSubdir(home, 'notes'), { recursive: true }),
@@ -85,23 +111,42 @@ export async function ensureCoworkHomeScaffold(
     mkdir(home, { recursive: true }),
     mkdir(getCoworkManagedSubdir(home, 'prompts'), { recursive: true }),
   ]);
+  assertOpen();
 
   const claudeMdPath = join(home, 'CLAUDE.md');
   try {
     await readFile(claudeMdPath, 'utf8');
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
-      await writeFile(claudeMdPath, STANDALONE_CHAT_CLAUDE_MD_CONTENT, 'utf8');
+    if (isMissingFileError(error)) {
+      assertOpen();
+      try {
+        await writeFile(claudeMdPath, STANDALONE_CHAT_CLAUDE_MD_CONTENT, {
+          encoding: 'utf8',
+          flag: 'wx',
+        });
+      } catch (writeError) {
+        if (!isFileExistsError(writeError)) {
+          throw writeError;
+        }
+        assertOpen();
+        const existing = await lstat(claudeMdPath);
+        if (existing.isSymbolicLink() || !existing.isFile()) {
+          throw writeError;
+        }
+        await readFile(claudeMdPath, 'utf8');
+      }
     } else {
       throw error;
     }
   }
+  assertOpen();
 
   try {
     await lstat(join(home, 'AGENTS.md'));
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
-      await ensureAgentsMdSymlink(home);
+      assertOpen();
+      await ensureAgentsMdSymlink(home, undefined, signal);
     } else {
       throw error;
     }

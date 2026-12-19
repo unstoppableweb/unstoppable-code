@@ -9,7 +9,7 @@ import { agentProcessIdleTimeoutMinutes } from '@canopy/desktop-shared/lib/agent
 import { assertOpenCodeSelectionAvailable } from '../opencode/selection';
 import {
   recordPresentationTurn,
-  resolvePresentationSource,
+  resolveSendPresentationSource,
   clearPresentationTurn,
   capturePresentationTurn,
   presentationChatKey,
@@ -416,7 +416,7 @@ export async function dispatchAppAdvisorChatMessage(
     ? continuingTurn?.turnId === request.userMessageId
       ? continuingTurn.source
       : undefined
-    : resolvePresentationSource(request, 'user');
+    : resolveSendPresentationSource(request.projectId, request, 'user');
   // A Work Entry of this Bot, or a custom Bot's Primary scope naming its
   // current Primary chat (CAN-7400 F2); never another scope.
   await assertBotChatScope(request, 'send');
@@ -1648,6 +1648,19 @@ export async function dispatchAppAdvisorChatMessage(
       },
       async (reloadRequest) => {
         reloadRequest.signal.throwIfAborted();
+        // CAN-10533: the reload tears this turn's session down, which clears
+        // its record (session-manager teardown). Put back the source this
+        // same send recorded, for this same turn only, so the continuation
+        // (which reads the record) stays as much the person's as it was.
+        if (
+          capturePresentationTurn(presentationOrigin) === undefined &&
+          reloadRequest.userMessageId === request.userMessageId
+        )
+          recordPresentationTurn(
+            presentationChatKey(presentationOrigin),
+            request.userMessageId,
+            presentationSource,
+          );
         const continuationOrigin = capturePresentationTurn(presentationOrigin);
         // This turn consumed its capability. The continuation is admitted
         // through the hold the reload took at its interruption, once its

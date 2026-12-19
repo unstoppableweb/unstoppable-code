@@ -90,35 +90,33 @@ export function assertChatStorageWriteAllowed(
 }
 
 /**
- * CAN-9909 U1-min: Electron main's decision on a Claude worker's runtime
- * directory under `rows`, on `platform` (the host's own, for a row scoped by
+ * CAN-9909 W-a1' (folder custody): the decision on a Claude worker's runtime
+ * folder under `rows`, on `platform` (the host's own, for a row scoped by
  * `legacyPlatforms`).
  *
- * Electron main is the row's only writer: the daemon runs no Claude terminal
- * workers. So Electron main writes while the row is legacy and names it (or,
- * like the chat rows, while the row is absent from the compiled table), and a
- * row that hands the namespace to the daemon refuses it with `daemon_owned`.
- * Worker mode and the write guard read this one decision, so worker mode is
- * never on while the guard refuses.
+ * Electron main runs the unattended Claude terminal workers, but core-daemon
+ * is the folder's single writer: it resolves, creates, writes and removes it
+ * (`core.agent.claudeWorkerRuntime.*`). So the decision is the daemon's: a
+ * row that names it admits worker runs, and any other row (absent, legacy on
+ * this host, offline) refuses them, because Electron main no longer has a
+ * writer of its own. Worker mode and the run guard read this one decision, so
+ * worker mode is never on while the guard refuses.
  */
 export function evaluateClaudeWorkerRuntimeWrite(
   rows: readonly StorageOwnershipRow[] = STORAGE_OWNERSHIP,
   platform?: StorageHostPlatform,
 ): StorageWriteDecision {
-  const decision = evaluateStorageWrite(
+  return evaluateStorageWrite(
     'claude_worker_runtime',
-    'electron_main',
+    'daemon',
     rows,
     platform,
   );
-  return decision.allowed || decision.reason !== 'unknown_namespace'
-    ? decision
-    : { allowed: true };
 }
 
 /**
- * Throws `StorageWriteRefusedError` unless Electron main may create a Claude
- * worker's runtime directory (see `evaluateClaudeWorkerRuntimeWrite`).
+ * Throws `StorageWriteRefusedError` unless core-daemon keeps Claude worker
+ * runtime folders on this host (see `evaluateClaudeWorkerRuntimeWrite`).
  */
 export function assertClaudeWorkerRuntimeWriteAllowed(
   rows: readonly StorageOwnershipRow[] = STORAGE_OWNERSHIP,
@@ -128,7 +126,7 @@ export function assertClaudeWorkerRuntimeWriteAllowed(
   if (!decision.allowed)
     throw new StorageWriteRefusedError(
       'claude_worker_runtime',
-      'electron_main',
+      'daemon',
       decision.reason,
     );
 }

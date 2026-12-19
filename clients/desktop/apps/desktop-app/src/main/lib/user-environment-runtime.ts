@@ -1,5 +1,8 @@
 import { codexProfileDigest } from '@canopy/execution-engine/node/codex-runtime/profile-digest-key';
-import { userEnvironmentForInjection } from '@canopy/core-runtime/node/vault';
+import {
+  legacyPatCiphertextGeneration,
+  userEnvironmentForInjection,
+} from '@canopy/core-runtime/node/vault';
 import { readFileSync, statSync } from 'node:fs';
 import type {
   EnvironmentConfigData,
@@ -33,7 +36,10 @@ import {
   classifySpawnEnvironmentFailure,
   SpawnEnvironmentDataError,
 } from './spawn-environment-failure';
-import { readEnvironmentConfig } from './user-environment-store';
+import {
+  noteObservedEnvironmentConfigGeneration,
+  readEnvironmentConfig,
+} from './user-environment-store';
 import { initializeSpawnEnvironmentFailureReporting } from '../observability/spawn-environment-failure-reporter';
 
 let cachedConfig: EnvironmentConfigData | null = null;
@@ -177,24 +183,39 @@ function configFilePaths(): string[] {
 function readConfigSync(): ConfigRead {
   const context: ReadContext = { requiresDecryption: false };
   const now = new Date().toISOString();
-  let raw: string | null = null;
+  const canonicalPath = getEnvironmentConfigFilePath();
+  let rawBytes: Buffer | null = null;
+  let readCanonical = false;
   // Mirror async migration's source ordering, including a readable source
-  // whose optional re-encryption was deferred by the write policy.
-  for (const path of configFilePaths()) {
+  // whose optional re-encryption was deferred by the write policy. Re-probe
+  // `canonicalPath` after the legacy locations so if core-daemon atomically
+  // installs `<secure>/environments.json` and removes `<data>/environments.json`
+  // between the initial canonical probe and the legacy probe, we still observe
+  // the installed canonical file instead of falling through to v1 or defaults.
+  for (const path of [...configFilePaths(), canonicalPath]) {
     try {
-      raw = readFileSync(path, 'utf8');
+      rawBytes = readFileSync(path);
+      readCanonical = path === canonicalPath;
       break;
     } catch (error) {
       if (!isMissingFileError(error)) throw error;
     }
   }
-  if (raw === null) {
+  if (rawBytes === null) {
     const config = readLegacyConfigSync(now, context);
     return { config, requiresDecryption: context.requiresDecryption };
   }
-  const parsed: unknown = JSON.parse(raw);
+  const parsed: unknown = JSON.parse(rawBytes.toString('utf8'));
   if (!isPersistedEnvironmentConfigFile(parsed)) {
     throw new SpawnEnvironmentDataError('Invalid persisted environment config');
+  }
+  if (
+    readCanonical &&
+    typeof noteObservedEnvironmentConfigGeneration === 'function'
+  ) {
+    noteObservedEnvironmentConfigGeneration(
+      legacyPatCiphertextGeneration(rawBytes),
+    );
   }
   const config = normalizeEnvironmentConfig(
     {

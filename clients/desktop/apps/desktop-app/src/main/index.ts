@@ -71,6 +71,11 @@ import { isBotModesEnabled } from './bots/bot-modes-rollout';
 import { isBotTriggersEnabled } from './bots/bot-triggers-rollout';
 import { startBotTriggerDelivery } from './bots/bot-trigger-delivery';
 import {
+  checkGmailTriggersNow,
+  readGmailTriggerStatus,
+  startGmailTriggerPoller,
+} from './bots/gmail-trigger-poller';
+import {
   setRestartPendingTasks,
   startBotHeldStarts,
 } from './bots/bot-work-limit';
@@ -96,10 +101,16 @@ import {
 import { createBotTemplateRoutine } from './bots/bot-template-routines';
 import { registerLegacyTaskMigrationHandler } from './ipc/bot-legacy-task-migration';
 import { registerBotSettingsHandlers } from './ipc/bot-settings';
+import { registerBotGmailStatusHandlers } from './ipc/bot-gmail-status';
 import {
   readBotTriggersThrough,
   registerBotTriggersBrowserReadHandler,
 } from './ipc/bot-triggers-browser-read';
+import {
+  computerTimeZone,
+  listBotScheduleSources,
+  registerBotSchedulesBrowserReadHandler,
+} from './ipc/bot-schedules-browser-read';
 import { createMainBotModeChangeRecorder } from './bots/bot-mode-change-row';
 import { registerBotAvatarGenerationHandlers } from './ipc/bot-avatar-generation';
 import { registerBotShareFixHandler } from './ipc/bot-share-fix';
@@ -1133,6 +1144,7 @@ let disposeNativeAccountChangeTracking: (() => void) | null = null;
 let disposeProviderUsageLock: (() => void) | null = null;
 let disposeBotRunUsageResume: (() => void) | null = null;
 let disposeBotTriggerDelivery: (() => void) | null = null;
+let disposeGmailTriggerPoller: (() => void) | null = null;
 let disposeBotHeldStarts: (() => void) | null = null;
 let disposeBotTriggerReplies: (() => void) | null = null;
 let disposeProviderAccountConnectTelemetry: (() => void) | null = null;
@@ -2340,6 +2352,10 @@ function unlockStartupWork(): void {
   // Bot trigger events waiting on a usage limit or a restart are sent once
   // it clears and once the lock has started (CAN-10217).
   disposeBotTriggerDelivery ??= startBotTriggerDelivery();
+  // New Gmail mail for Bots with a Gmail trigger: every 10 minutes, at start
+  // and on resume, while the release and Bot modes switches are on
+  // (CAN-10505).
+  disposeGmailTriggerPoller ??= startGmailTriggerPoller(powerMonitor);
   // Bot tasks whose first message waits for a free slot (CAN-10290).
   disposeBotHeldStarts ??= startBotHeldStarts();
   // Linear answers still to post back after a restart (CAN-10221).
@@ -2558,6 +2574,8 @@ async function cleanupRuntimeResources(
     disposeNativeAccountChangeTracking = null;
     disposeBotRunUsageResume?.();
     disposeBotRunUsageResume = null;
+    disposeGmailTriggerPoller?.();
+    disposeGmailTriggerPoller = null;
     disposeBotTriggerDelivery?.();
     disposeBotTriggerDelivery = null;
     disposeBotHeldStarts?.();
@@ -2778,7 +2796,7 @@ async function cleanupRuntimeResources(
     const browserShutdown = stages.run('browser', () =>
       getBrowserService()?.shutdown(),
     );
-    const claudeWorkerShutdown = stages.run('claude-workers', () =>
+    const claudeWorkerShutdown = stages.run('claude-worker-sessions', () =>
       getClaudeWorkerSessionService().shutdown(),
     );
     terminalPersistenceStore.markAllLiveTerminalsExited(
@@ -6296,6 +6314,26 @@ void app.whenReady().then(async (): Promise<void> => {
     isBotsEnabled: isBotsExperimentEnabled,
     isTriggersEnabled: isBotTriggersEnabled,
     readSettings: readBotTriggersThrough(getDesktopCanopyRuntime),
+    // CAN-10506: the Gmail poller's status, read only.
+    readGmailStatus: readGmailTriggerStatus,
+  });
+  // CAN-10506: the Gmail poller's status and check now for this computer's
+  // own windows.
+  registerBotGmailStatusHandlers({
+    isTrustedSender: isOwnAppWindowSender,
+    isBotsEnabled: isBotsExperimentEnabled,
+    read: readGmailTriggerStatus,
+    check: checkGmailTriggersNow,
+  });
+  // CAN-10512: a custom Bot's schedules for web Remote Control's read-only
+  // Bot settings.
+  registerBotSchedulesBrowserReadHandler({
+    isBrowserBridge: (event) =>
+      remoteBridgeControllerKind(event.sender) === 'browser',
+    isBotsEnabled: isBotsExperimentEnabled,
+    listSchedules: listBotScheduleSources,
+    timeZone: computerTimeZone,
+    now: () => new Date(),
   });
   registerBotAvatarGenerationHandlers({
     isTrustedSender: isOwnAppWindowSender,

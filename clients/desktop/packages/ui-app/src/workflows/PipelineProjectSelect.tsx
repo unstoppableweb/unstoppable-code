@@ -6,10 +6,15 @@
  * Control's New Task and Plans forms) both mount it. The value stays the
  * project's local id, the id a workflow's `project_id` takes.
  */
-import { useCallback, useRef, useSyncExternalStore, type JSX } from 'react';
+import { useCallback, useSyncExternalStore, type JSX } from 'react';
 import { useOptionalCanopyClient } from '@canopy/app-state';
 import type { CanopyClient, SessionViewModel } from '@canopy/app-core';
-import { Select, type SelectOption } from '@canopy/ui-shared/components';
+import {
+  PipelineIdSelect,
+  pipelineIdEntries,
+  type PipelineIdEntry,
+  type PipelineIdSelectProps,
+} from './PipelineIdSelect';
 
 /** The project kind a creation step needs. */
 export type PipelineProjectKind = 'code' | 'cowork';
@@ -24,8 +29,6 @@ export interface PipelineProjectChoice {
 export const PIPELINE_PROJECT_INPUT_LABEL = 'Project';
 const PROJECT_PLACEHOLDER = 'Choose a project';
 const LOADING_PLACEHOLDER = 'Loading projects…';
-// Matches the shared field's empty option for an optional choice input.
-const USE_DEFAULT_LABEL = 'Use default';
 // Shown for a saved value the list doesn't hold, in place of the raw id,
 // which can carry a project name and would reach click capture as button
 // text. The value itself is kept and submitted unchanged.
@@ -61,21 +64,13 @@ export function pipelineProjectChoices(
 }
 
 /** One row of the picker. */
-export interface PipelineProjectEntry {
-  /** The value the input takes when this row is chosen; `''` is the default. */
-  readonly id: string;
-  readonly label: string;
-}
-
-const DEFAULT_KEY = 'project-default';
+export type PipelineProjectEntry = PipelineIdEntry;
 
 /**
  * The picker's rows, or `null` when the field should stay a text box
- * because no project fits. Projects that share a name get a number after
- * the first (`Site`, `Site (2)`), so they can be told apart without showing
- * an id, which click capture could record as button text. A current value that isn't listed (a deleted
- * project, say) stays selected as "Unlisted project", so it is never
- * cleared silently. An optional input can go back to its default.
+ * because no project fits. See {@link pipelineIdEntries}: projects that share
+ * a name are numbered, and a value that isn't listed stays selected as
+ * "Unlisted project".
  */
 export function pipelineProjectEntries(
   choices: readonly PipelineProjectChoice[],
@@ -89,35 +84,12 @@ export function pipelineProjectEntries(
     readonly projectKind?: PipelineProjectKind;
   },
 ): PipelineProjectEntry[] | null {
-  const fitting = choices.filter(
-    (choice) => projectKind === undefined || choice.kind === projectKind,
+  return pipelineIdEntries(
+    choices.filter(
+      (choice) => projectKind === undefined || choice.kind === projectKind,
+    ),
+    { value, required, unlistedLabel: UNLISTED_PROJECT_LABEL },
   );
-  if (fitting.length === 0) return null;
-  // Every real name and built-in row is taken first, so a numbered label
-  // never matches another row (`Site`, `Site`, `Site (2)` gives `Site (3)`).
-  const taken = new Set<string>([
-    ...fitting.map((choice) => choice.name),
-    UNLISTED_PROJECT_LABEL,
-    USE_DEFAULT_LABEL,
-  ]);
-  const seenNames = new Set<string>();
-  const entries: PipelineProjectEntry[] = fitting.map((choice) => {
-    if (!seenNames.has(choice.name)) {
-      seenNames.add(choice.name);
-      return { id: choice.id, label: choice.name };
-    }
-    let n = 2;
-    while (taken.has(`${choice.name} (${n})`)) n += 1;
-    const label = `${choice.name} (${n})`;
-    taken.add(label);
-    return { id: choice.id, label };
-  });
-  if (value !== '' && !fitting.some((choice) => choice.id === value)) {
-    entries.push({ id: value, label: UNLISTED_PROJECT_LABEL });
-  }
-  return required
-    ? entries
-    : [{ id: '', label: USE_DEFAULT_LABEL }, ...entries];
 }
 
 type ProjectChoicesState = readonly PipelineProjectChoice[] | null | undefined;
@@ -280,66 +252,18 @@ export function usePipelineProjectEntries(
   return pipelineProjectEntries(choices, settings);
 }
 
-export interface PipelineProjectSelectProps {
-  /** `undefined` while the list loads. */
-  readonly entries: readonly PipelineProjectEntry[] | undefined;
-  readonly value: string;
-  readonly onChange: (value: string) => void;
-  readonly id?: string;
-  readonly disabled?: boolean;
-  readonly required?: boolean;
-  readonly 'aria-label'?: string;
-  readonly 'aria-labelledby'?: string;
-  readonly 'aria-invalid'?: boolean;
-  readonly 'aria-describedby'?: string;
-  readonly 'data-testid'?: string;
-}
+export type PipelineProjectSelectProps = PipelineIdSelectProps;
 
 /** The project dropdown. */
-export function PipelineProjectSelect({
-  entries,
-  value,
-  onChange,
-  disabled = false,
-  ...field
-}: PipelineProjectSelectProps): JSX.Element {
-  // Replay records option values, and a project's local id is often derived
-  // from its name, so the DOM sees opaque keys. Each id keeps its key for
-  // as long as the picker is mounted, so a refresh that reorders the list
-  // never moves the focused row onto another project.
-  const keys = useRef(new Map<string, string>());
-  const keyFor = (id: string): string => {
-    if (id === '') return DEFAULT_KEY;
-    let key = keys.current.get(id);
-    if (key === undefined) {
-      key = `project-${keys.current.size}`;
-      keys.current.set(id, key);
-    }
-    return key;
-  };
-  const rows = (entries ?? []).map((entry) => ({
-    ...entry,
-    key: keyFor(entry.id),
-  }));
-  const options: SelectOption[] = rows.map((row) => ({
-    value: row.key,
-    label: row.label,
-    // Project names, and an unlisted id typed earlier, are user content. The
-    // default row is product copy.
-    maskInReplay: row.id !== '',
-  }));
-  const chosen = rows.find((row) => row.id === value);
+export function PipelineProjectSelect(
+  props: PipelineProjectSelectProps,
+): JSX.Element {
   return (
-    <Select
-      {...field}
-      options={options}
-      value={chosen?.key ?? null}
-      onValueChange={(key) => {
-        const row = rows.find((candidate) => candidate.key === key);
-        if (row) onChange(row.id);
-      }}
-      placeholder={entries ? PROJECT_PLACEHOLDER : LOADING_PLACEHOLDER}
-      disabled={disabled || entries === undefined}
+    <PipelineIdSelect
+      {...props}
+      keyPrefix="project"
+      placeholder={PROJECT_PLACEHOLDER}
+      loadingPlaceholder={LOADING_PLACEHOLDER}
     />
   );
 }

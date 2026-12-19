@@ -60,7 +60,7 @@ export type BotTriggerDeliveryResult =
   | { readonly kind: 'accepted' | 'duplicate' }
   | {
       readonly kind: 'dropped';
-      readonly reason: 'too_old' | 'superseded' | 'trigger_off';
+      readonly reason: 'too_old' | 'superseded' | 'trigger_off' | 'capped';
     }
   | {
       readonly kind: 'refused';
@@ -167,6 +167,27 @@ export async function readBotTriggerLedgerEntry(
   const ledger = await read(botId);
   if (ledger === null) return 'unreadable';
   return ledger.entries[key] ?? null;
+}
+
+/**
+ * The source event ids of `dedupeKeys` the Bot's ledger doesn't hold yet,
+ * or null when it can't be read (CAN-10505). A key stays for its event's
+ * whole window, so a source that is the only writer of its keys can cap
+ * what is new before it hands events over.
+ */
+export async function unrecordedBotTriggerKeys(
+  botId: BotId,
+  source: BotTriggerSource,
+  dedupeKeys: readonly string[],
+): Promise<Set<string> | null> {
+  const ledger = await read(botId);
+  if (ledger === null) return null;
+  return new Set(
+    dedupeKeys.filter(
+      (key) =>
+        ledger.entries[botTriggerLedgerKey(botId, source, key)] === undefined,
+    ),
+  );
 }
 
 /**
@@ -616,6 +637,67 @@ export async function deliverBotTriggerBatch(batch: {
   }
   for (const botId of accepted) void drainBotTriggerEvents(botId);
   return { live, caughtUp };
+}
+
+/**
+ * Events a source took but won't run, over its cap (CAN-10505): each is
+ * written to its Bot's ledger as dropped, so a later read of the same event
+ * is a duplicate and never runs. An existing key is never overwritten, and
+ * only an event that would be stored now is written. One result per event,
+ * at its index.
+ */
+export async function recordDroppedBotTriggerEvents(
+  values: readonly unknown[],
+): Promise<BotTriggerDeliveryResult[]> {
+  const results: BotTriggerDeliveryResult[] = [];
+  const byBot = new Map<BotId, (Admitted & { readonly index: number })[]>();
+  values.forEach((value, index) => {
+    const one = admit(value);
+    results[index] =
+      'kind' in one ? one : { kind: 'dropped', reason: 'capped' };
+    if (!('kind' in one))
+      byBot.set(one.botId, [
+        ...(byBot.get(one.botId) ?? []),
+        { ...one, index },
+      ]);
+  });
+  for (const [botId, admitted] of byBot)
+    await withBot(botId, async () => {
+      const refuse = (reason: 'off' | 'unavailable'): void => {
+        for (const { index } of admitted)
+          results[index] = { kind: 'refused', reason };
+      };
+      const ledger = await read(botId);
+      const triggers = ledger === null ? null : await readTriggers(botId);
+      if (ledger === null || triggers === null) return refuse('unavailable');
+      let next = ledger;
+      for (const { event, index } of admitted) {
+        const key = botTriggerLedgerKey(botId, event.source, event.dedupeKey);
+        if (next.entries[key] !== undefined)
+          results[index] = { kind: 'duplicate' };
+        else if (!isBotTriggerEventRunnable(triggers, event))
+          results[index] = { kind: 'dropped', reason: 'trigger_off' };
+        else
+          next = withEntry(next, key, {
+            source: event.source,
+            kind: event.kind,
+            itemKey: event.itemKey,
+            occurredAt: event.occurredAt,
+            recordedAt: new Date(Date.now()).toISOString(),
+            caughtUp: false,
+            state: 'dropped',
+          });
+      }
+      if (next === ledger) return;
+      if (!isBotTriggersEnabled()) return refuse('off');
+      try {
+        await write(botId, next);
+      } catch (error) {
+        logMainProcessWarn('Bot triggers: an event could not be stored', error);
+        refuse('unavailable');
+      }
+    });
+  return results;
 }
 
 /**

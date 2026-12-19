@@ -9,10 +9,14 @@
  * - The reply names each source's stored events and Linear label, only
  *   whether the webhook has a URL (its URL, token and id stay here), and the
  *   Bot's Answer Telegram messages switch (CAN-10499).
+ * - CAN-10506: Gmail's events and filter (never `since`), and the Gmail
+ *   poller's status while the Bot listens for new mail. Read only: the
+ *   browser has no route to check now.
  * - It never throws, so no error text leaves: `off` while Bots or Bot
  *   triggers are off, `unreadable` for anything else.
  */
 import type { BotTriggerSettings } from '@canopy/protocol/bots/bot-triggers';
+import type { GmailTriggerStatus } from '@canopy/protocol/bots/gmail-trigger-status';
 import { APP_ADVISOR_BOT_ID, type BotId } from '@canopy/protocol/chat-targets';
 import {
   RemoteBotTriggersReadRequestSchema,
@@ -39,6 +43,8 @@ export interface BotTriggersBrowserReadDependencies {
   readonly isBotsEnabled: () => boolean;
   readonly isTriggersEnabled: () => boolean;
   readonly readSettings: (botId: BotId) => Promise<BotTriggersBrowserSettings>;
+  /** CAN-10506: the Gmail poller's status (G5's main read). */
+  readonly readGmailStatus: () => Promise<GmailTriggerStatus>;
 }
 
 /** The stored settings the read projects. */
@@ -86,10 +92,15 @@ export function createBotTriggersBrowserRead(
       const { triggers, answersTelegram } = await dependencies.readSettings(
         parsed.data.botId,
       );
+      // As the poller counts a listening Bot: New email on.
+      const listens = triggers.gmail?.events.new_mail === true;
       return {
         status: 'ok',
         triggers: remoteBotTriggerSettings(triggers),
         answersTelegram,
+        ...(listens
+          ? { gmailStatus: await dependencies.readGmailStatus() }
+          : {}),
       };
     } catch {
       return UNREADABLE;

@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type * as LegacyStorage from '../lib/__tests__/fixtures/w5-legacy-storage';
 jest.mock('@canopy/core-runtime/storage', () =>
   jest
@@ -109,12 +109,39 @@ jest.mock('../pipelines/execution-runtime', () => ({}));
 jest.mock('../ledger/lifecycle', () => ({}));
 
 import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
-import { CanopyClientError } from '@canopy/core-client';
+import { CanopyClientError, createCanopyClient } from '@canopy/core-client';
 import {
   CanopyOperationError,
+  createRuntimeProfileGraph,
+  type PlatformByteStream,
   type PlatformOperatingSystem,
 } from '@canopy/core-runtime';
+import { serveCanopyControlStream } from '@canopy/core-runtime/node/daemon/control-plane';
+import { createW5HostedWorktreeSettingsModule } from '@canopy/core-runtime/node/w5/workspace-metadata/worktree-settings-module';
+import { createCanopyFramedConnection } from '@canopy/core-transport';
 import { DAEMON_LEASE_REQUIRED_MESSAGE } from '@canopy/core-runtime/runtime/errors';
+import {
+  withWorkEntryRegistryLock,
+  workEntryRegistryRetiredPath,
+} from '@canopy/core-runtime/node/work-entries';
+import * as coreStorage from '@canopy/core-runtime/storage';
+import { duplexPair } from 'node:stream';
+import { createElectronDaemonConnectionService } from '../canopy-runtime/electron-daemon-connection';
+import {
+  ELECTRON_DAEMON_BASE_DEFINITIONS,
+  ELECTRON_DAEMON_BASE_STREAMS,
+  ELECTRON_DAEMON_WORKSPACE_SETTINGS_INSTRUCTIONS,
+} from '../canopy-runtime/electron-daemon-definitions/electron-daemon-lanes';
+import type { ElectronDaemonClient } from '../canopy-runtime/electron-daemon-host';
+import * as electronDaemonAccess from '../canopy-runtime/electron-daemon-access';
+import { registerDesktopDaemonWorktreeSettingsRoute } from '../canopy-runtime/electron-daemon-worktree-settings-access';
+import * as electronDaemonOwner from '../canopy-runtime/electron-daemon-owner';
+import * as chatProjectUtilsModule from '../lib/chat-project-utils';
+import * as workEntryRepositoryModule from '../lib/work-entry-repository';
+import {
+  retireWorkEntryRegistryDurably,
+  workEntryRepository,
+} from '../lib/work-entry-repository';
 import type { BackgroundServiceUnreachableReason } from '@canopy/desktop-shared/lib/background-service-status';
 import type { CanopyCallerDescriptor } from '@canopy/protocol/canopy-core';
 import { remoteBridgeCaller } from '../canopy-runtime/desktop-ipc-caller';
@@ -129,6 +156,8 @@ import { saveDefaultPluginsAndVisibility } from '../lib/workspace-default-plugin
 import { createCoreWorkspaceGuardedAdapter } from '../canopy-runtime/core-workspace-guarded-adapter';
 import { projectedWorkspaceGuardedCommands } from '../canopy-runtime/workspace-guarded-dispatch';
 import {
+  closeDaemonCoworkCreates,
+  drainDaemonCoworkCreates,
   createDaemonWorktreeSettingsRoute,
   registerDaemonWorktreeSettingsRoute,
 } from '../lib/daemon-worktree-settings-route';
@@ -188,6 +217,7 @@ import {
 import { withW5RepositoryLock } from '../lib/w5-repository-locks';
 import {
   isWorkspaceWorktreeRecentlyRemoved,
+  markWorkspaceWorktreeRecentlyRemoved,
   readWorkspaceWorktreesUnlocked,
   removeWorkspaceWorktrees,
   setBeforeProjectPluginDefaultsChangeHandler,
@@ -197,6 +227,7 @@ import { readPersonalProjectPreviewRows } from '../services/personal-project-pre
 import { getPrimaryProjectConfigFilePath } from '../lib/canopy-json';
 import { withPersonalProjectPreviewDeadline } from '../services/personal-project-preview';
 import { flushPreferencesWrites } from '../lib/preferences-store';
+import * as sidebarItemsModule from '../lib/sidebar-items';
 import {
   __resetSidebarItemsStateForTests,
   readAllSidebarItems,
@@ -207,9 +238,11 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { settleDetachedWork } from '@canopy/desktop-shared/node/lib/detached-work';
@@ -232,6 +265,7 @@ import {
   createW5DegradedStore,
   W5DaemonHandoffError,
 } from '../lib/w5-handoff-store';
+import * as coworkWorkspaceRecordsModule from '../lib/cowork-workspace-records';
 import { provisionCoworkWorkspaceRecord } from '../lib/cowork-workspace-records';
 import { CoworkWorkspaceRecordRefusedError } from '../lib/worktree-record-decision-apply';
 import { readErrorClassification } from '@canopy/protocol/app-errors/classification';
@@ -3121,6 +3155,2103 @@ describe('workspace metadata decided only by the daemon (CAN-9912 C1)', () => {
       expect(sent).toEqual([]);
       expect(settingsSent).toEqual([]);
       expect(records()).toEqual(before);
+    });
+  });
+
+  // CAN-9912 L6 S2: a window's chat-project:create is decided by the daemon's
+  // core.workspace.create, which writes the index entry and manifest; main
+  // scaffolds the managed home after. Anything the route keeps in process is
+  // created as before, and an outage or lost reply writes nothing in main.
+  describe('chat-project:create (CAN-9912 L6 S2)', () => {
+    const windowSender = { id: 1, isDestroyed: (): boolean => false };
+    const bridgeSender = { id: 7, isDestroyed: (): boolean => false };
+    let unregisterSettings: (() => void) | undefined;
+    /** What the route's afterSave was handed, per send. */
+    const saves: unknown[] = [];
+
+    type Create = (
+      sender: typeof windowSender,
+      name: string,
+      submissionId?: string,
+    ) => Promise<{ project: { id: string; name: string } }>;
+
+    function chatProjectCreate(): Create {
+      const handlers = new Map<string, Parameters<typeof ipcMain.handle>[1]>();
+      const handle = jest
+        .spyOn(ipcMain, 'handle')
+        .mockImplementation((channel, listener) => {
+          handlers.set(channel, listener);
+        });
+      try {
+        registerChatProjectHandlers({
+          dispatcher: {
+            instruction: () => Promise.reject(new Error('Decided in process.')),
+            query: () => Promise.reject(new Error('unexpected query')),
+          },
+          resolveCaller: (event) =>
+            event.sender.id === bridgeSender.id ? bridge : window,
+        });
+      } finally {
+        handle.mockRestore();
+      }
+      const handler = handlers.get(IPC_CHANNELS.chatProjectCreate);
+      if (!handler) throw new Error('chat-project:create was not registered');
+      return async (sender, name, submissionId) =>
+        (await Reflect.apply(handler, undefined, [
+          { sender },
+          { name, ...(submissionId !== undefined && { submissionId }) },
+        ])) as {
+          project: { id: string; name: string };
+        };
+    }
+
+    /** A fake daemon whose create writes the records as the W5 host does. */
+    function createDaemon(
+      options: {
+        readonly offered?: boolean;
+        /** The create revision the daemon advertises (default 3). */
+        readonly revision?: number;
+        readonly unreachable?: boolean;
+        /** The connection refuses the session (no room, a recovery hold). */
+        readonly refusedSession?: boolean;
+        /** The daemon refuses the call before deciding. */
+        readonly refuse?: boolean;
+        /** The daemon answers with a lapsed-lease refusal before dispatch. */
+        readonly lapsedLease?: boolean;
+        /** The daemon control plane refuses with in-flight cap before dispatch. */
+        readonly controlPlaneBusy?: boolean;
+        /** The daemon answers that the receipt has expired. */
+        readonly outcomeExpired?: boolean;
+        /** Override the creationToken echoed in the daemon reply (`null` omits it). */
+        readonly replyToken?: string | null;
+        /** Each call waits for this before the daemon decides. */
+        readonly gate?: Promise<void>;
+        /** Each session waits for this before it opens. */
+        readonly sessionGate?: Promise<void>;
+        /** The session proxy refuses the call before forwarding it. */
+        readonly preForward?: boolean;
+        /** Opening the session is cancelled before anything is forwarded. */
+        readonly preForwardSession?: boolean;
+        /** The reply is lost after the records were committed. */
+        readonly lost?: boolean;
+        /** Only the first reply is lost; a resend replays the receipt. */
+        readonly lostOnce?: boolean;
+        /** The id the daemon allocates; `writes: false` commits nothing. */
+        readonly workspaceId?: string;
+        readonly writes?: boolean;
+      } = {},
+    ): { operation: string; params: unknown; key: unknown }[] & {
+      /** The projects the daemon committed, by id and name. */
+      readonly rows: { id: string; name: string }[];
+      /** One entry per session the route asked for. */
+      readonly opened: number[];
+    } {
+      const opened: number[] = [];
+      const sent: { operation: string; params: unknown; key: unknown }[] = [];
+      const rows: { id: string; name: string }[] = [];
+      /** Each key's receipt: a resent key replays it, writing nothing. */
+      const receipts = new Map<unknown, { id: string; token: unknown }>();
+      const base = options.workspaceId ?? 'notes';
+      saves.length = 0;
+      const refusal = new Error('session refused');
+      const unforwarded = new Error('refused before forwarding');
+      unregisterSettings?.();
+      unregisterSettings = registerDaemonWorktreeSettingsRoute(
+        createDaemonWorktreeSettingsRoute({
+          platform: 'linux',
+          session: async () => {
+            opened.push(opened.length);
+            await options.sessionGate;
+            if (options.preForwardSession) throw unforwarded;
+            return options.unreachable
+              ? Promise.reject(new Error('ECONNREFUSED'))
+              : options.refusedSession
+                ? Promise.reject(refusal)
+                : Promise.resolve({
+                    signal: new AbortController().signal,
+                    manifest: {
+                      has: (_kind: string, operation: string) =>
+                        operation === 'core.worktree.update' ||
+                        (operation === 'core.workspace.create' &&
+                          options.offered !== false),
+                      schemaRevisions: new Map([
+                        ['core.workspace.create', options.revision ?? 3],
+                      ]),
+                    },
+                    instruction: (async (
+                      operation: string,
+                      params: { name: string; creationToken?: string },
+                      call: { readonly metadata: Record<string, unknown> },
+                    ) => {
+                      if (options.preForward) throw unforwarded;
+                      if (options.lapsedLease)
+                        throw new CanopyClientError({
+                          kind: 'not_found',
+                          message: DAEMON_LEASE_REQUIRED_MESSAGE,
+                          retry: { kind: 'never' },
+                        });
+                      if (options.controlPlaneBusy)
+                        throw new CanopyClientError({
+                          kind: 'resource_exhausted',
+                          message:
+                            'Too many requests in flight on this connection.',
+                          retry: { kind: 'same_request', delayMs: 100 },
+                        });
+                      sent.push({
+                        operation,
+                        params,
+                        key: call.metadata.idempotencyKey,
+                      });
+                      await options.gate;
+                      if (options.outcomeExpired)
+                        throw new CanopyOperationError({
+                          kind: 'failed_precondition',
+                          code: 'core.workspace.outcomeExpired',
+                          message: 'This project creation receipt expired.',
+                          retry: {
+                            kind: 'after_refresh',
+                            resource: 'workspaces',
+                          },
+                        });
+                      if (options.refuse)
+                        throw new CanopyOperationError({
+                          kind: 'permission_denied',
+                          message: 'Refused before deciding.',
+                          retry: { kind: 'never' },
+                        });
+                      const key = call.metadata.idempotencyKey;
+                      let receipt = receipts.get(key);
+                      if (receipt === undefined) {
+                        // The lowest free id, as the W5 host allocates it.
+                        let id = base;
+                        for (let n = 2; rows.some((row) => row.id === id); n++)
+                          id = `${base}-${n}`;
+                        receipt = { id, token: params.creationToken };
+                        receipts.set(key, receipt);
+                        if (options.writes !== false) {
+                          rows.push({ id, name: params.name });
+                          await writeAllSidebarItems([
+                            ...['alpha', 'beta', 'gamma'].map((other, order) =>
+                              coworkItem(other, order),
+                            ),
+                            ...rows.map((row, order) => ({
+                              ...coworkItem(row.id, 3 + order),
+                              name: row.name,
+                            })),
+                          ]);
+                          mkdirSync(path.dirname(getWorkspaceConfigPath(id)), {
+                            recursive: true,
+                          });
+                          writeFileSync(
+                            getWorkspaceConfigPath(id),
+                            JSON.stringify({
+                              version: 1,
+                              type: 'cowork',
+                              creationToken: params.creationToken,
+                            }),
+                          );
+                        }
+                      }
+                      const { id, token } = receipt;
+                      if (
+                        options.lost ||
+                        (options.lostOnce && sent.length === 1)
+                      )
+                        throw new Error('socket closed');
+                      const echoed =
+                        options.replyToken === undefined
+                          ? token
+                          : options.replyToken === null
+                            ? undefined
+                            : options.replyToken;
+                      return {
+                        workspace: {
+                          workspaceId: id,
+                          name: params.name,
+                          kind: 'cowork',
+                          temporary: false,
+                          repositories: [],
+                          ...(echoed !== undefined && {
+                            creationToken: echoed,
+                          }),
+                        },
+                        operation: null,
+                      };
+                    }) as never,
+                  } as never);
+          },
+          unreachableReason: (error) =>
+            error instanceof Error && error.message === 'ECONNREFUSED'
+              ? 'connect_timeout'
+              : null,
+          refused: (error) => error === refusal,
+          preForwardRefused: (error) => error === unforwarded,
+          readWorktreeRevision: () => Promise.resolve(null),
+          afterSave: (save) => {
+            saves.push(save);
+          },
+        }),
+      );
+      return Object.assign(sent, { rows, opened });
+    }
+
+    /** The renderer's decoded rejection envelope for a create failure. */
+    function decodedCreate(
+      error: unknown,
+    ): ReturnType<typeof decodeIpcAppError> {
+      if (!(error instanceof Error)) throw new Error('Expected a rejection');
+      return decodeIpcAppError(
+        formatIpcLegacyError(
+          IPC_CHANNELS.chatProjectCreate,
+          `${error.name}: ${error.message}`,
+        ),
+      );
+    }
+
+    /** The renderer's decoded presentation of a create's rejection. */
+    function presented(error: unknown): unknown {
+      const appError = decodedCreate(error)?.appError;
+      return typeof appError === 'object' &&
+        appError !== null &&
+        'code' in appError
+        ? appError.code
+        : undefined;
+    }
+
+    /** Yields to pending work until `ready` holds. */
+    async function waitFor(ready: () => boolean): Promise<void> {
+      const deadline = Date.now() + 5_000;
+      while (!ready()) {
+        if (Date.now() > deadline) throw new Error('Timed out waiting');
+        await new Promise((resolve) => setTimeout(resolve, 2));
+      }
+    }
+
+    /** The token a create sent, from its recorded params. */
+    function tokenOf(send: { params: unknown } | undefined): unknown {
+      const params = send?.params;
+      return typeof params === 'object' &&
+        params !== null &&
+        'creationToken' in params
+        ? params.creationToken
+        : undefined;
+    }
+
+    afterEach(async () => {
+      unregisterSettings?.();
+      unregisterSettings = undefined;
+      await settleDetachedWork();
+    });
+
+    it("sends a window's create, scaffolds the home main owns and lifts the Work Entry fence, writing no record in process", async () => {
+      const sent = createDaemon();
+      // Pre-retire `notes` (as a prior deletion does): create must lift the fence.
+      mkdirSync(path.dirname(getWorkspaceWorkEntriesFilePath('notes')), {
+        recursive: true,
+      });
+      await workEntryRepository.retire('notes');
+      await retireWorkEntryRegistryDurably('notes');
+      expect(
+        existsSync(
+          workEntryRegistryRetiredPath(
+            getWorkspaceWorkEntriesFilePath('notes'),
+          ),
+        ),
+      ).toBe(true);
+      const { project } = await chatProjectCreate()(
+        windowSender,
+        '  Notes  ',
+        randomUUID(),
+      );
+      expect(sent).toHaveLength(1);
+      expect(typeof sent[0]?.key).toBe('string');
+      const token = tokenOf(sent[0]);
+      expect(token).toMatch(
+        /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+      );
+      expect(token).not.toBe(sent[0]?.key);
+      expect(sent[0]).toEqual({
+        operation: 'core.workspace.create',
+        params: {
+          name: 'Notes',
+          source: { kind: 'empty', workspaceKind: 'cowork' },
+          temporary: false,
+          creationToken: token,
+          revision: 3,
+          _meta: { idempotencyKey: sent[0]?.key },
+        },
+        key: sent[0]?.key,
+      });
+      expect(project).toMatchObject({ id: 'notes', name: 'Notes' });
+      // The route's afterSave (the index's cache invalidation) ran once.
+      expect(saves).toEqual([
+        { operation: 'core.workspace.create', workspaceId: '' },
+      ]);
+      // Only the daemon's entry: main allocated and wrote none of its own.
+      expect(await readIndexIds()).toEqual(['alpha', 'beta', 'gamma', 'notes']);
+      const home = getWorkspaceHomeDir('notes');
+      expect(await readFile(path.join(home, 'CLAUDE.md'), 'utf8')).not.toBe('');
+      expect(await readdir(home)).toEqual(
+        expect.arrayContaining(['AGENTS.md', 'CLAUDE.md']),
+      );
+      // Durable Work Entry retirement fence is lifted.
+      expect(
+        existsSync(
+          workEntryRegistryRetiredPath(
+            getWorkspaceWorkEntriesFilePath('notes'),
+          ),
+        ),
+      ).toBe(false);
+    });
+
+    it("reads the project back by the daemon's own id, never as a legacy alias", async () => {
+      createDaemon({ workspaceId: 'constructor' });
+      const { project } = await chatProjectCreate()(
+        windowSender,
+        'Constructor',
+      );
+      expect(project).toMatchObject({
+        id: 'constructor',
+        name: 'Constructor',
+      });
+    });
+
+    it('keeps a bridge, an older daemon and a blank name in process, with nothing sent', async () => {
+      let sent = createDaemon();
+      const create = chatProjectCreate();
+      const bridged = await create(bridgeSender, 'Bridged');
+      expect(sent).toHaveLength(0);
+      expect(await readIndexIds()).toContain(bridged.project.id);
+
+      sent = createDaemon({ offered: false });
+      const older = await create(windowSender, 'Older');
+      expect(sent).toHaveLength(0);
+      expect(await readIndexIds()).toContain(older.project.id);
+
+      // A daemon without revision 3 can't keep the creation token.
+      sent = createDaemon({ revision: 2 });
+      const tokenless = await create(windowSender, 'Tokenless');
+      expect(sent).toHaveLength(0);
+      expect(await readIndexIds()).toContain(tokenless.project.id);
+
+      sent = createDaemon();
+      await expect(create(windowSender, '   ')).rejects.toThrow(
+        'Project name is required',
+      );
+      expect(sent).toHaveLength(0);
+    });
+
+    it('refuses an unreachable daemon with nothing sent, and a lost reply or a failed readback as may have been saved', async () => {
+      const before = await readFile(getWorkspaceIndexFilePath());
+      let sent = createDaemon({ unreachable: true });
+      const create = chatProjectCreate();
+      const outage = await create(windowSender, 'Notes').catch(
+        (error: unknown) => error,
+      );
+      expect(String(outage)).not.toContain('may have been saved');
+      expect(presented(outage)).toBe('external.background_service_unavailable');
+      expect(sent).toHaveLength(0);
+      expect(await readFile(getWorkspaceIndexFilePath())).toEqual(before);
+
+      // Committed, then the reply was lost: main writes nothing of its own.
+      sent = createDaemon({ lost: true });
+      const lost = await create(windowSender, 'Notes').catch(
+        (error: unknown) => error,
+      );
+      expect(String(lost)).toContain(
+        'This project change may have been saved. Check the project before trying again.',
+      );
+      expect(presented(lost)).toBe('external.project_change_maybe_saved');
+      expect(sent).toHaveLength(1);
+      expect(await readIndexIds()).toEqual(['alpha', 'beta', 'gamma', 'notes']);
+
+      // A reply naming a project main can't read back: may have been saved.
+      sent = createDaemon({ workspaceId: 'ghost', writes: false });
+      const unread = await create(windowSender, 'Ghost').catch(
+        (error: unknown) => error,
+      );
+      expect(presented(unread)).toBe('external.project_change_maybe_saved');
+      expect(sent).toHaveLength(1);
+      // Nothing is written under an id main couldn't read back.
+      expect(
+        await readdir(getWorkspaceHomeDir('ghost')).catch(() => null),
+      ).toBeNull();
+    });
+
+    it('replays a failed submission under its submissionId, while a new submission or unkeyed call creates a fresh project', async () => {
+      const sent = createDaemon({ lostOnce: true });
+      const create = chatProjectCreate();
+      const firstSubmission = randomUUID();
+      await expect(
+        create(windowSender, 'Notes', firstSubmission),
+      ).rejects.toThrow('This project change may have been saved.');
+      // A deliberate second create with the same name carries a new submissionId:
+      // it mints a fresh key and token and creates a second project, never
+      // replaying the first submission's receipt.
+      const deliberateSecond = await create(
+        windowSender,
+        'Notes',
+        randomUUID(),
+      );
+      expect(deliberateSecond.project.id).toBe('notes-2');
+      expect(sent).toHaveLength(2);
+      expect(sent[1]?.key).not.toBe(sent[0]?.key);
+      expect(tokenOf(sent[1])).not.toBe(tokenOf(sent[0]));
+      // Retrying the original failed submission replays its receipt and
+      // completes main's effects on `notes`.
+      const { project } = await create(windowSender, 'Notes', firstSubmission);
+      expect(project).toMatchObject({ id: 'notes', name: 'Notes' });
+      expect(sent).toHaveLength(3);
+      expect(sent[2]?.key).toBe(sent[0]?.key);
+      expect(tokenOf(sent[2])).toBe(tokenOf(sent[0]));
+      expect(await readIndexIds()).toEqual([
+        'alpha',
+        'beta',
+        'gamma',
+        'notes',
+        'notes-2',
+      ]);
+      expect(await readdir(getWorkspaceHomeDir('notes'))).toEqual(
+        expect.arrayContaining(['CLAUDE.md']),
+      );
+      // Settled: even reusing the same submissionId now starts a new create.
+      const third = await create(windowSender, 'Notes', firstSubmission);
+      expect(sent).toHaveLength(4);
+      expect(sent[3]?.key).not.toBe(sent[0]?.key);
+      expect(tokenOf(sent[3])).not.toBe(tokenOf(sent[0]));
+      expect(third.project.id).toBe('notes-3');
+
+      // Omitting submissionId retains no key across calls: a lost reply is
+      // followed by a fresh create rather than replaying by (window, name).
+      const unkeyed = createDaemon({ lostOnce: true, workspaceId: 'plain' });
+      await expect(create(windowSender, 'Plain')).rejects.toThrow(
+        'This project change may have been saved.',
+      );
+      const plainSecond = await create(windowSender, 'Plain');
+      expect(unkeyed).toHaveLength(2);
+      expect(unkeyed[1]?.key).not.toBe(unkeyed[0]?.key);
+      expect(plainSecond.project.id).toBe('plain-2');
+    });
+
+    it('rejects an invalid submissionId, non-string name, or name over 512 characters as input.not_accepted without sending or falling back in process', async () => {
+      const sent = createDaemon();
+      const create = chatProjectCreate();
+      const before = await readFile(getWorkspaceIndexFilePath());
+      const badSub = await create(windowSender, 'Notes', 'not-a-uuid').catch(
+        (error: unknown) => error,
+      );
+      expect(String(badSub)).toContain('Invalid project creation request.');
+      expect(presented(badSub)).toBe('input.not_accepted');
+      const tooLong = await create(
+        windowSender,
+        'a'.repeat(513),
+        randomUUID(),
+      ).catch((error: unknown) => error);
+      expect(String(tooLong)).toContain(
+        'Project name must be 512 characters or fewer.',
+      );
+      expect(presented(tooLong)).toBe('input.not_accepted');
+      const nonString = await create(
+        windowSender,
+        123 as unknown as string,
+      ).catch((error: unknown) => error);
+      expect(String(nonString)).toContain('Project name is required.');
+      expect(presented(nonString)).toBe('input.not_accepted');
+      expect(sent).toHaveLength(0);
+      expect(await readFile(getWorkspaceIndexFilePath())).toEqual(before);
+    });
+
+    it('propagates a failed durable Work Entry activation as may have been saved and keeps the key for replay', async () => {
+      const sent = createDaemon();
+      const create = chatProjectCreate();
+      const submissionId = randomUUID();
+      mkdirSync(path.dirname(getWorkspaceWorkEntriesFilePath('notes')), {
+        recursive: true,
+      });
+      await workEntryRepository.retire('notes');
+      await retireWorkEntryRegistryDurably('notes');
+      const failOnce = jest
+        .spyOn(workEntryRepositoryModule, 'activateWorkEntryRegistryDurably')
+        .mockRejectedValueOnce(new Error('EACCES: busy'));
+      try {
+        const failed = await create(windowSender, 'Notes', submissionId).catch(
+          (error: unknown) => error,
+        );
+        expect(presented(failed)).toBe('external.project_change_maybe_saved');
+        expect(
+          existsSync(
+            workEntryRegistryRetiredPath(
+              getWorkspaceWorkEntriesFilePath('notes'),
+            ),
+          ),
+        ).toBe(true);
+      } finally {
+        failOnce.mockRestore();
+      }
+      // Retry with the same submissionId replays the daemon receipt and finishes activation.
+      const { project } = await create(windowSender, 'Notes', submissionId);
+      expect(sent).toHaveLength(2);
+      expect(sent[1]?.key).toBe(sent[0]?.key);
+      expect(project.id).toBe('notes');
+      expect(
+        existsSync(
+          workEntryRegistryRetiredPath(
+            getWorkspaceWorkEntriesFilePath('notes'),
+          ),
+        ),
+      ).toBe(false);
+    });
+
+    it('releases the key of a create whose project was deleted before the resend, and never falls back in process while one is held', async () => {
+      let sent = createDaemon({ lostOnce: true });
+      const create = chatProjectCreate();
+      const submissionId = randomUUID();
+      await expect(create(windowSender, 'Notes', submissionId)).rejects.toThrow(
+        'This project change may have been saved.',
+      );
+      // The person found the project and deleted it before resending.
+      sent.rows.length = 0;
+      await writeAllSidebarItems(
+        ['alpha', 'beta', 'gamma'].map((id, order) => coworkItem(id, order)),
+      );
+      const gone = await create(windowSender, 'Notes', submissionId).catch(
+        (error: unknown) => error,
+      );
+      expect(presented(gone)).toBe('external.project_change_maybe_saved');
+      expect(sent[1]?.key).toBe(sent[0]?.key);
+      const again = await create(windowSender, 'Notes', submissionId);
+      expect(sent[2]?.key).not.toBe(sent[0]?.key);
+      expect(again.project.id).toBe('notes');
+
+      // Lost again, then the daemon stops offering the create: the held key
+      // is refused, never created a second time in process.
+      const offer: { offered?: boolean; lostOnce: boolean } = {
+        lostOnce: true,
+      };
+      sent = createDaemon(offer);
+      const heldSubmission = randomUUID();
+      await expect(
+        create(windowSender, 'Held', heldSubmission),
+      ).rejects.toThrow('This project change may have been saved.');
+      const before = await readIndexIds();
+      offer.offered = false;
+      const unoffered = await create(
+        windowSender,
+        'Held',
+        heldSubmission,
+      ).catch((error: unknown) => error);
+      expect(presented(unoffered)).toBe('external.project_change_maybe_saved');
+      expect(sent).toHaveLength(1);
+      expect(await readIndexIds()).toEqual(before);
+    });
+
+    it("never adopts a project deleted and re-created under the held create's id", async () => {
+      const sent = createDaemon({ lostOnce: true });
+      const create = chatProjectCreate();
+      const firstSubmission = randomUUID();
+      await expect(
+        create(windowSender, 'Notes', firstSubmission),
+      ).rejects.toThrow('This project change may have been saved.');
+      // Deleted, then another create takes the same id (`Notes!` has the
+      // same slug).
+      sent.rows.length = 0;
+      await writeAllSidebarItems(
+        ['alpha', 'beta', 'gamma'].map((id, order) => coworkItem(id, order)),
+      );
+      const other = await create(windowSender, 'Notes!', randomUUID());
+      expect(other.project.id).toBe('notes');
+      const home = getWorkspaceHomeDir('notes');
+      await rm(home, { recursive: true, force: true });
+      mkdirSync(path.dirname(getWorkspaceWorkEntriesFilePath('notes')), {
+        recursive: true,
+      });
+      await workEntryRepository.retire('notes');
+      await retireWorkEntryRegistryDurably('notes');
+      // The first submission's resend replays its own receipt for `notes`,
+      // whose manifest now keeps the other creation's token: not this project.
+      const replay = await create(windowSender, 'Notes', firstSubmission).catch(
+        (error: unknown) => error,
+      );
+      expect(presented(replay)).toBe('external.project_change_maybe_saved');
+      expect(sent[2]?.key).toBe(sent[0]?.key);
+      expect(tokenOf(sent[2])).toBe(tokenOf(sent[0]));
+      expect(tokenOf(sent[1])).not.toBe(tokenOf(sent[0]));
+      // No post-commit effect ran on the other creation's project.
+      expect(await readdir(home).catch(() => null)).toBeNull();
+      expect(
+        existsSync(
+          workEntryRegistryRetiredPath(
+            getWorkspaceWorkEntriesFilePath('notes'),
+          ),
+        ),
+      ).toBe(true);
+      // Released: retrying that submission is a new request now.
+      const fresh = await create(windowSender, 'Notes', firstSubmission);
+      expect(sent[3]?.key).not.toBe(sent[0]?.key);
+      expect(fresh.project.id).toBe('notes-2');
+    });
+
+    it('rejects a reply whose creationToken is missing or mismatched without running post-commit effects or dropping the held key', async () => {
+      const options: { replyToken?: string | null } = {
+        replyToken: randomUUID(),
+      };
+      const sent = createDaemon(options);
+      const create = chatProjectCreate();
+      const submissionId = randomUUID();
+      mkdirSync(path.dirname(getWorkspaceWorkEntriesFilePath('notes')), {
+        recursive: true,
+      });
+      await workEntryRepository.retire('notes');
+      await retireWorkEntryRegistryDurably('notes');
+      const mismatched = await create(
+        windowSender,
+        'Notes',
+        submissionId,
+      ).catch((error: unknown) => error);
+      expect(presented(mismatched)).toBe('external.project_change_maybe_saved');
+      expect(
+        await readdir(getWorkspaceHomeDir('notes')).catch(() => null),
+      ).toBeNull();
+      expect(
+        existsSync(
+          workEntryRegistryRetiredPath(
+            getWorkspaceWorkEntriesFilePath('notes'),
+          ),
+        ),
+      ).toBe(true);
+      // Missing token on retry still keeps the key and runs no effects.
+      options.replyToken = null;
+      const missing = await create(windowSender, 'Notes', submissionId).catch(
+        (error: unknown) => error,
+      );
+      expect(presented(missing)).toBe('external.project_change_maybe_saved');
+      expect(sent[1]?.key).toBe(sent[0]?.key);
+      expect(
+        await readdir(getWorkspaceHomeDir('notes')).catch(() => null),
+      ).toBeNull();
+      // Once the reply echoes the attempt's token, replay succeeds cleanly.
+      options.replyToken = undefined;
+      const { project } = await create(windowSender, 'Notes', submissionId);
+      expect(sent[2]?.key).toBe(sent[0]?.key);
+      expect(project.id).toBe('notes');
+      expect(
+        existsSync(
+          workEntryRegistryRetiredPath(
+            getWorkspaceWorkEntriesFilePath('notes'),
+          ),
+        ),
+      ).toBe(false);
+    });
+
+    it("keeps the held key while an indexed project's manifest can't be read, and a held resend's outage presents as may have been saved", async () => {
+      const options: { lostOnce: boolean; unreachable?: boolean } = {
+        lostOnce: true,
+      };
+      const sent = createDaemon(options);
+      const create = chatProjectCreate();
+      const submissionId = randomUUID();
+      await expect(create(windowSender, 'Notes', submissionId)).rejects.toThrow(
+        'This project change may have been saved.',
+      );
+      const config = getWorkspaceConfigPath('notes');
+      const stored = await readFile(config, 'utf8');
+      writeFileSync(config, '{');
+      // Indexed, but its manifest is unreadable: not authoritatively gone.
+      const unread = await create(windowSender, 'Notes', submissionId).catch(
+        (error: unknown) => error,
+      );
+      expect(presented(unread)).toBe('external.project_change_maybe_saved');
+      expect(sent[1]?.key).toBe(sent[0]?.key);
+      writeFileSync(config, stored);
+
+      // A held resend that can't reach the daemon: refresh first, key kept.
+      options.unreachable = true;
+      const outage = await create(windowSender, 'Notes', submissionId).catch(
+        (error: unknown) => error,
+      );
+      expect(presented(outage)).toBe('external.project_change_maybe_saved');
+      expect(sent).toHaveLength(2);
+      options.unreachable = false;
+      const { project } = await create(windowSender, 'Notes', submissionId);
+      expect(sent[2]?.key).toBe(sent[0]?.key);
+      expect(project.id).toBe('notes');
+      expect(await readIndexIds()).toEqual(['alpha', 'beta', 'gamma', 'notes']);
+    });
+
+    it('releases a fresh key the connection refused before sending, and keeps a held one whose resend is refused', async () => {
+      const options: { refusedSession?: boolean; refuse?: boolean } = {
+        refusedSession: true,
+      };
+      const sent = createDaemon(options);
+      const create = chatProjectCreate();
+      const submissionId = randomUUID();
+      const refused = await create(windowSender, 'Notes', submissionId).catch(
+        (error: unknown) => error,
+      );
+      expect(presented(refused)).toBe(
+        'external.background_service_unavailable',
+      );
+      expect(sent).toHaveLength(0);
+      // Released: a daemon that no longer offers the create keeps the same
+      // name in process, which a held key would refuse as may have been saved.
+      Object.assign(options, { refusedSession: false, offered: false });
+      const inProcess = await create(windowSender, 'Notes', submissionId);
+      expect(inProcess.project.id).toBe('notes');
+      expect(sent).toHaveLength(0);
+      Object.assign(options, { offered: true });
+
+      // Nothing was held: the next attempt is a new request, lost here.
+      options.refusedSession = false;
+      sent.length = 0;
+      Object.assign(options, { lostOnce: true });
+      const lost = await create(windowSender, 'Notes', submissionId).catch(
+        (error: unknown) => error,
+      );
+      expect(presented(lost)).toBe('external.project_change_maybe_saved');
+      // A held resend's own refusals say nothing about the first attempt.
+      options.refusedSession = true;
+      const held = await create(windowSender, 'Notes', submissionId).catch(
+        (error: unknown) => error,
+      );
+      expect(presented(held)).toBe('external.project_change_maybe_saved');
+      options.refusedSession = false;
+      options.refuse = true;
+      const denied = await create(windowSender, 'Notes', submissionId).catch(
+        (error: unknown) => error,
+      );
+      expect(presented(denied)).toBe('external.project_change_maybe_saved');
+      expect(sent[1]?.key).toBe(sent[0]?.key);
+      options.refuse = false;
+      const { project } = await create(windowSender, 'Notes', submissionId);
+      expect(sent[2]?.key).toBe(sent[0]?.key);
+      expect(project.id).toBe('notes');
+    });
+
+    it('treats lapsed-lease and control-plane overload refusals as unsent on fresh attempts, keeps held keys on resend, and releases on outcomeExpired', async () => {
+      const options: {
+        lapsedLease?: boolean;
+        controlPlaneBusy?: boolean;
+        outcomeExpired?: boolean;
+        lostOnce?: boolean;
+        offered?: boolean;
+      } = { lapsedLease: true };
+      const sent = createDaemon(options);
+      const create = chatProjectCreate();
+      const submissionId = randomUUID();
+
+      // Fresh lapsed-lease refusal -> unsent outage, key released.
+      const leaseFresh = await create(
+        windowSender,
+        'Notes',
+        submissionId,
+      ).catch((error: unknown) => error);
+      expect(presented(leaseFresh)).toBe(
+        'external.background_service_unavailable',
+      );
+      // Fresh control-plane in-flight cap -> unsent outage, key released.
+      options.lapsedLease = false;
+      options.controlPlaneBusy = true;
+      const busyFresh = await create(windowSender, 'Notes', submissionId).catch(
+        (error: unknown) => error,
+      );
+      expect(presented(busyFresh)).toBe(
+        'external.background_service_unavailable',
+      );
+      // Prove key was released: an unoffered daemon can still handle it in
+      // process (a held key would refuse as may have been saved).
+      options.controlPlaneBusy = false;
+      options.offered = false;
+      const fallback = await create(windowSender, 'Notes', submissionId);
+      expect(fallback.project.id).toBe('notes');
+      options.offered = true;
+
+      // Hold a key via a lost reply.
+      const heldSub = randomUUID();
+      sent.length = 0;
+      options.lostOnce = true;
+      await expect(create(windowSender, 'Held', heldSub)).rejects.toThrow(
+        'This project change may have been saved.',
+      );
+      // Lapsed lease on a held resend keeps the key as may have been saved.
+      options.lapsedLease = true;
+      const leaseHeld = await create(windowSender, 'Held', heldSub).catch(
+        (error: unknown) => error,
+      );
+      expect(presented(leaseHeld)).toBe('external.project_change_maybe_saved');
+      // Control-plane overload on a held resend keeps the key as may have been saved.
+      options.lapsedLease = false;
+      options.controlPlaneBusy = true;
+      const busyHeld = await create(windowSender, 'Held', heldSub).catch(
+        (error: unknown) => error,
+      );
+      expect(presented(busyHeld)).toBe('external.project_change_maybe_saved');
+      // Receipt expiry releases the held key and presents may have been saved.
+      options.controlPlaneBusy = false;
+      options.outcomeExpired = true;
+      const expired = await create(windowSender, 'Held', heldSub).catch(
+        (error: unknown) => error,
+      );
+      expect(presented(expired)).toBe('external.project_change_maybe_saved');
+      expect(sent[1]?.key).toBe(sent[0]?.key);
+      // Key was released by outcomeExpired: next call mints a fresh key.
+      options.outcomeExpired = false;
+      options.lostOnce = false;
+      const freshAfterExpiry = await create(windowSender, 'Held', heldSub);
+      expect(sent[2]?.key).not.toBe(sent[0]?.key);
+      expect(freshAfterExpiry.project.id).toBe('notes-2');
+    });
+
+    it('treats a call the session refused before forwarding as never sent', async () => {
+      const options: {
+        preForward?: boolean;
+        lostOnce?: boolean;
+      } = { preForward: true };
+      const sent = createDaemon(options);
+      const create = chatProjectCreate();
+      const submissionId = randomUUID();
+      const refused = await create(windowSender, 'Notes', submissionId).catch(
+        (error: unknown) => error,
+      );
+      expect(presented(refused)).toBe(
+        'external.background_service_unavailable',
+      );
+      // Released: the next attempt is a fresh request, lost here.
+      Object.assign(options, { preForward: false, lostOnce: true });
+      await expect(create(windowSender, 'Notes', submissionId)).rejects.toThrow(
+        'This project change may have been saved.',
+      );
+      // Held now: the same refusal keeps the key, refresh-first.
+      options.preForward = true;
+      const held = await create(windowSender, 'Notes', submissionId).catch(
+        (error: unknown) => error,
+      );
+      expect(presented(held)).toBe('external.project_change_maybe_saved');
+      options.preForward = false;
+      const { project } = await create(windowSender, 'Notes', submissionId);
+      expect(sent).toHaveLength(2);
+      expect(sent[1]?.key).toBe(sent[0]?.key);
+      expect(project.id).toBe('notes');
+    });
+
+    it('treats a session open cancelled before forwarding as never sent', async () => {
+      const options: { preForwardSession?: boolean; offered?: boolean } = {
+        preForwardSession: true,
+      };
+      const sent = createDaemon(options);
+      const create = chatProjectCreate();
+      const submissionId = randomUUID();
+      const refused = await create(windowSender, 'Notes', submissionId).catch(
+        (error: unknown) => error,
+      );
+      expect(presented(refused)).toBe(
+        'external.background_service_unavailable',
+      );
+      // Released: the same name stays in process once the create isn't offered.
+      Object.assign(options, { preForwardSession: false, offered: false });
+      const { project } = await create(windowSender, 'Notes', submissionId);
+      expect(project.id).toBe('notes');
+      expect(sent).toHaveLength(0);
+    });
+
+    it("drains an admitted create at shutdown within the create's own bound", async () => {
+      let open = (): void => undefined;
+      const gate = new Promise<void>((resolve) => {
+        open = resolve;
+      });
+      const sent = createDaemon({ gate });
+      const create = chatProjectCreate();
+      const first = create(windowSender, 'Notes', randomUUID());
+      await waitFor(() => sent.length === 1);
+      const drained = drainDaemonCoworkCreates(60_000);
+      // Closed as the drain begins: a create queued behind it is refused.
+      const later = create(bridgeSender, 'Bridged').catch(
+        (error: unknown) => error,
+      );
+      open();
+      const { project } = await first;
+      expect(project.id).toBe('notes');
+      expect(String(await later)).toContain(
+        "Couldn't create the project while the app is closing.",
+      );
+      expect(await drained).toBe(0);
+    });
+
+    it('checks admission before entering the chat-project mutation queue', async () => {
+      createDaemon();
+      const create = chatProjectCreate();
+      let releaseQueue = (): void => undefined;
+      const queueHeld = new Promise<void>((resolve) => {
+        releaseQueue = resolve;
+      });
+      let entered = false;
+      const blocker = serializeChatProjectOperation(async () => {
+        entered = true;
+        await queueHeld;
+      });
+      await waitFor(() => entered);
+      closeDaemonCoworkCreates();
+      // Must reject immediately without waiting for `blocker` to release the queue.
+      const refused = await create(windowSender, 'Late', randomUUID()).catch(
+        (error: unknown) => error,
+      );
+      expect(presented(refused)).toBe(
+        'external.background_service_unavailable',
+      );
+      expect(String(refused)).toContain(
+        "Couldn't create the project while the app is closing.",
+      );
+      releaseQueue();
+      await blocker;
+    });
+
+    it('drains a create already admitted into the mutation queue before quit even after admission closes and the route withdraws', async () => {
+      const sent = createDaemon();
+      const create = chatProjectCreate();
+      let releaseQueue = (): void => undefined;
+      const queueHeld = new Promise<void>((resolve) => {
+        releaseQueue = resolve;
+      });
+      let entered = false;
+      const blocker = serializeChatProjectOperation(async () => {
+        entered = true;
+        await queueHeld;
+      });
+      await waitFor(() => entered);
+      // Admitted BEFORE quit begins, queued behind `blocker`.
+      const queued = create(windowSender, 'Notes', randomUUID());
+      // Quit begins and runtime withdraws the settings route while `queued` waits.
+      const drained = drainDaemonCoworkCreates(60_000);
+      unregisterSettings?.();
+      unregisterSettings = undefined;
+      // New creates arriving now are refused immediately without queuing.
+      const refusedAfter = create(windowSender, 'After', randomUUID()).catch(
+        (error: unknown) => error,
+      );
+      expect(presented(await refusedAfter)).toBe(
+        'external.background_service_unavailable',
+      );
+      // Release the queue: the pre-quit admitted create drains whole to success.
+      releaseQueue();
+      await blocker;
+      const { project } = await queued;
+      expect(project.id).toBe('notes');
+      expect(sent).toHaveLength(1);
+      expect(await drained).toBe(0);
+    });
+
+    it('settles an unsettled create at the shutdown bound immediately as may have been saved and fences late reply effects and afterSave', async () => {
+      let open = (): void => undefined;
+      const gate = new Promise<void>((resolve) => {
+        open = resolve;
+      });
+      // Daemon will answer SUCCESS after the shutdown drain bound expires!
+      const sent = createDaemon({ gate });
+      const create = chatProjectCreate();
+      const submissionId = randomUUID();
+      mkdirSync(path.dirname(getWorkspaceWorkEntriesFilePath('notes')), {
+        recursive: true,
+      });
+      await workEntryRepository.retire('notes');
+      await retireWorkEntryRegistryDurably('notes');
+      const first = create(windowSender, 'Notes', submissionId).catch(
+        (error: unknown) => error,
+      );
+      await waitFor(() => sent.length === 1);
+      // One create was still unsettled when the bound expired.
+      expect(await drainDaemonCoworkCreates(10)).toBe(1);
+      // Caller settles IMMEDIATELY at the bound (before `open()`), never returning success.
+      expect(presented(await first)).toBe(
+        'external.project_change_maybe_saved',
+      );
+      // Now the daemon's late success reply lands during teardown: fenced!
+      open();
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      // Late afterSave and post-commit effects MUST NOT have run during teardown.
+      expect(saves).toEqual([]);
+      expect(
+        await readdir(getWorkspaceHomeDir('notes')).catch(() => null),
+      ).toBeNull();
+      expect(
+        existsSync(
+          workEntryRegistryRetiredPath(
+            getWorkspaceWorkEntriesFilePath('notes'),
+          ),
+        ),
+      ).toBe(true);
+      // Shutdown withdraws the route; new creates stay refused and classified.
+      unregisterSettings?.();
+      unregisterSettings = undefined;
+      const refused = await create(windowSender, 'Notes', submissionId).catch(
+        (error: unknown) => error,
+      );
+      expect(presented(refused)).toBe(
+        'external.background_service_unavailable',
+      );
+      expect(sent).toHaveLength(1);
+    });
+
+    it('fences in-progress scaffold writes, lock-waiting Work Entry activation, and in-process fallback writes when the shutdown drain bound expires', async () => {
+      // 1. Expire while ensureCoworkHomeScaffold is paused at readFile(CLAUDE.md).
+      createDaemon();
+      const create = chatProjectCreate();
+      const claudeMd = path.join(getWorkspaceHomeDir('notes'), 'CLAUDE.md');
+      mkdirSync(path.dirname(getWorkspaceWorkEntriesFilePath('notes')), {
+        recursive: true,
+      });
+      await workEntryRepository.retire('notes');
+      await retireWorkEntryRegistryDurably('notes');
+      let releaseRead = (): void => undefined;
+      let readStarted = false;
+      let scaffoldExit: Promise<unknown> | undefined;
+      const realScaffold = chatProjectUtilsModule.ensureCoworkHomeScaffold;
+      const scaffoldSpy = jest
+        .spyOn(chatProjectUtilsModule, 'ensureCoworkHomeScaffold')
+        .mockImplementation((workspaceId, signal) => {
+          const run = realScaffold(workspaceId, signal);
+          scaffoldExit = run.catch((error: unknown) => error);
+          return run;
+        });
+      mockStalledDiscovery = {
+        path: claudeMd,
+        wait: new Promise<void>((resolve) => {
+          releaseRead = resolve;
+        }),
+        started: (): void => {
+          readStarted = true;
+        },
+      };
+      try {
+        const pending = create(windowSender, 'Notes', randomUUID()).catch(
+          (error: unknown) => error,
+        );
+        await waitFor(() => readStarted);
+        expect(await drainDaemonCoworkCreates(10)).toBe(1);
+        expect(presented(await pending)).toBe(
+          'external.project_change_maybe_saved',
+        );
+        releaseRead();
+        await waitFor(() => scaffoldExit !== undefined);
+        await scaffoldExit;
+        expect(existsSync(claudeMd)).toBe(false);
+        expect(
+          existsSync(path.join(getWorkspaceHomeDir('notes'), 'AGENTS.md')),
+        ).toBe(false);
+        expect(
+          existsSync(
+            workEntryRegistryRetiredPath(
+              getWorkspaceWorkEntriesFilePath('notes'),
+            ),
+          ),
+        ).toBe(true);
+        expect(workEntryRepository.isRetired('notes')).toBe(true);
+      } finally {
+        mockStalledDiscovery = undefined;
+        scaffoldSpy.mockRestore();
+      }
+
+      // 2. Expire while activateWorkEntryRegistryDurably is waiting inside the registry lock loop.
+      createDaemon({ workspaceId: 'locked-notes' });
+      const lockedRegistry = getWorkspaceWorkEntriesFilePath('locked-notes');
+      const lockedDir = path.dirname(lockedRegistry);
+      mkdirSync(lockedDir, { recursive: true });
+      await workEntryRepository.retire('locked-notes');
+      await retireWorkEntryRegistryDurably('locked-notes');
+      let releaseLock = (): void => undefined;
+      let lockHeld = false;
+      const lockHolder = withWorkEntryRegistryLock(lockedRegistry, async () => {
+        lockHeld = true;
+        await new Promise<void>((resolve) => {
+          releaseLock = resolve;
+        });
+      });
+      await waitFor(() => lockHeld);
+      let activationExit: Promise<unknown> | undefined;
+      const realActivate =
+        workEntryRepositoryModule.activateWorkEntryRegistryDurably;
+      const activateSpy = jest
+        .spyOn(workEntryRepositoryModule, 'activateWorkEntryRegistryDurably')
+        .mockImplementation((workspaceId, signal, strict) => {
+          const run = realActivate(workspaceId, signal, strict);
+          activationExit = run.catch((error: unknown) => error);
+          return run;
+        });
+      try {
+        const pendingLock = create(
+          windowSender,
+          'Locked Notes',
+          randomUUID(),
+        ).catch((error: unknown) => error);
+        // Wait until the waiter has actually entered `acquire` and staged its lock temp file.
+        await waitFor(
+          () =>
+            activationExit !== undefined &&
+            readdirSync(lockedDir).some(
+              (entry) =>
+                entry.startsWith('.work-entries.json.lock-') &&
+                entry.endsWith('.tmp'),
+            ),
+        );
+        expect(await drainDaemonCoworkCreates(10)).toBe(1);
+        expect(presented(await pendingLock)).toBe(
+          'external.project_change_maybe_saved',
+        );
+        // Signal aborts the lock-wait loop immediately without waiting for releaseLock.
+        await activationExit;
+        releaseLock();
+        await lockHolder;
+        expect(existsSync(workEntryRegistryRetiredPath(lockedRegistry))).toBe(
+          true,
+        );
+        expect(workEntryRepository.isRetired('locked-notes')).toBe(true);
+      } finally {
+        activateSpy.mockRestore();
+      }
+
+      // 3. Expire while an in-process Remote Control bridge create is paused mid-scaffold:
+      // neither CLAUDE.md/AGENTS.md nor the workspace index entry is written.
+      createDaemon();
+      const bridgeClaudeMd = path.join(
+        getWorkspaceHomeDir('bridge-notes'),
+        'CLAUDE.md',
+      );
+      let releaseBridgeRead = (): void => undefined;
+      let bridgeReadStarted = false;
+      let bridgeScaffoldExit: Promise<unknown> | undefined;
+      const bridgeScaffoldSpy = jest
+        .spyOn(chatProjectUtilsModule, 'ensureCoworkHomeScaffold')
+        .mockImplementation((workspaceId, signal) => {
+          const run = realScaffold(workspaceId, signal);
+          bridgeScaffoldExit = run.catch((error: unknown) => error);
+          return run;
+        });
+      mockStalledDiscovery = {
+        path: bridgeClaudeMd,
+        wait: new Promise<void>((resolve) => {
+          releaseBridgeRead = resolve;
+        }),
+        started: (): void => {
+          bridgeReadStarted = true;
+        },
+      };
+      try {
+        const pendingBridge = create(
+          bridgeSender,
+          'Bridge Notes',
+          randomUUID(),
+        ).catch((error: unknown) => error);
+        await waitFor(() => bridgeReadStarted);
+        expect(await drainDaemonCoworkCreates(10)).toBe(1);
+        expect(presented(await pendingBridge)).toBe(
+          'external.project_change_maybe_saved',
+        );
+        releaseBridgeRead();
+        await waitFor(() => bridgeScaffoldExit !== undefined);
+        await bridgeScaffoldExit;
+        expect(existsSync(bridgeClaudeMd)).toBe(false);
+        expect(
+          existsSync(
+            path.join(getWorkspaceHomeDir('bridge-notes'), 'AGENTS.md'),
+          ),
+        ).toBe(false);
+        expect(await readIndexIds()).not.toContain('bridge-notes');
+      } finally {
+        mockStalledDiscovery = undefined;
+        bridgeScaffoldSpy.mockRestore();
+      }
+    });
+
+    it('validates name length and submissionId at IPC ingress for Remote Control bridge and no-route callers', async () => {
+      const sent = createDaemon();
+      const create = chatProjectCreate();
+      const beforeIds = await readIndexIds();
+
+      // Paired Remote Control caller: oversized name & malformed submissionId refused as input.not_accepted.
+      const bridgeLong = await create(
+        bridgeSender,
+        'a'.repeat(513),
+        randomUUID(),
+      ).catch((error: unknown) => error);
+      expect(presented(bridgeLong)).toBe('input.not_accepted');
+      const bridgeBadSubmission = await create(
+        bridgeSender,
+        'Bridge Valid Name',
+        'not-a-uuid',
+      ).catch((error: unknown) => error);
+      expect(presented(bridgeBadSubmission)).toBe('input.not_accepted');
+      expect(sent).toHaveLength(0);
+      expect(await readIndexIds()).toEqual(beforeIds);
+
+      // Unregistered route (no-route / in-process): oversized name & malformed submissionId still refused at ingress.
+      unregisterSettings?.();
+      unregisterSettings = undefined;
+      const noRouteLong = await create(
+        windowSender,
+        'b'.repeat(513),
+        randomUUID(),
+      ).catch((error: unknown) => error);
+      expect(presented(noRouteLong)).toBe('input.not_accepted');
+      const noRouteBadSubmission = await create(
+        windowSender,
+        'No Route Valid Name',
+        'not-a-uuid',
+      ).catch((error: unknown) => error);
+      expect(presented(noRouteBadSubmission)).toBe('input.not_accepted');
+      expect(await readIndexIds()).toEqual(beforeIds);
+    });
+
+    it('expires an unresolved submission after the TTL without minting a fresh key or duplicating the committed project', async () => {
+      let now = 1_700_000_000_000;
+      const nowSpy = jest.spyOn(Date, 'now').mockImplementation(() => now);
+      try {
+        const sent = createDaemon({
+          workspaceId: 'sleep-notes',
+          lostOnce: true,
+        });
+        const create = chatProjectCreate();
+        const submissionId = randomUUID();
+
+        // First attempt commits on daemon, then loses its reply -> unresolved key held.
+        const first = await create(
+          windowSender,
+          'Sleep Notes',
+          submissionId,
+        ).catch((error: unknown) => error);
+        expect(presented(first)).toBe('external.project_change_maybe_saved');
+        expect(sent).toHaveLength(1);
+        expect(await readIndexIds()).toEqual([
+          'alpha',
+          'beta',
+          'gamma',
+          'sleep-notes',
+        ]);
+
+        // Advance past the 1h attempt TTL (e.g. laptop sleep while modal stayed open).
+        now += 60 * 60 * 1_000 + 1;
+
+        // Retrying the SAME submissionId refuses as maybe-saved without sending a fresh create,
+        // preserving `core.workspace.outcomeExpired` and `after_refresh` on the IPC carrier.
+        const afterSleep = await create(
+          windowSender,
+          'Sleep Notes',
+          submissionId,
+        ).catch((error: unknown) => error);
+        const afterSleepDecoded = decodedCreate(afterSleep);
+        expect(afterSleepDecoded?.appError).toMatchObject({
+          code: 'external.project_change_maybe_saved',
+        });
+        expect(afterSleepDecoded?.operationFailure).toEqual({
+          status: 'failed_precondition',
+          code: 'core.workspace.outcomeExpired',
+          retry: { kind: 'after_refresh', resource: 'workspaces' },
+        });
+        expect(sent).toHaveLength(1);
+        expect(await readIndexIds()).toEqual([
+          'alpha',
+          'beta',
+          'gamma',
+          'sleep-notes',
+        ]);
+
+        // A brand-new submissionId still succeeds cleanly on the same route
+        // (the expired entry aged out of the 128-slot cap).
+        const fresh = await create(windowSender, 'Fresh Notes', randomUUID());
+        expect(fresh.project.id).toBe('sleep-notes-2');
+        expect(sent).toHaveLength(2);
+      } finally {
+        nowSpy.mockRestore();
+      }
+    });
+
+    it('fails closed as may have been saved when a foreign or malformed durable Work Entry fence remains in place', async () => {
+      const sent = createDaemon({ workspaceId: 'foreign-fenced' });
+      const create = chatProjectCreate();
+      const submissionId = randomUUID();
+      const retiredMarker = workEntryRegistryRetiredPath(
+        getWorkspaceWorkEntriesFilePath('foreign-fenced'),
+      );
+      mkdirSync(path.dirname(retiredMarker), { recursive: true });
+      await workEntryRepository.retire('foreign-fenced');
+      // Malformed marker causes `isWorkEntryRegistryRetired` to fail closed (true).
+      writeFileSync(retiredMarker, 'corrupt-foreign-fence', 'utf8');
+
+      const failed = await create(
+        windowSender,
+        'Foreign Fenced',
+        submissionId,
+      ).catch((error: unknown) => error);
+      expect(presented(failed)).toBe('external.project_change_maybe_saved');
+      expect(workEntryRepository.isRetired('foreign-fenced')).toBe(true);
+      expect(existsSync(retiredMarker)).toBe(true);
+      expect(sent).toHaveLength(1);
+
+      // Once the foreign fence clears, retrying under the same submissionId replays and activates.
+      rmSync(retiredMarker, { force: true });
+      const recovered = await create(
+        windowSender,
+        'Foreign Fenced',
+        submissionId,
+      );
+      expect(recovered.project.id).toBe('foreign-fenced');
+      expect(workEntryRepository.isRetired('foreign-fenced')).toBe(false);
+      expect(sent).toHaveLength(2);
+      expect(sent[1]?.key).toBe(sent[0]?.key);
+    });
+
+    it('routes end-to-end through the production worktree-settings session and real W5 daemon module with in-process parity', async () => {
+      const w5Host = new W5CommitLogHost({
+        root: path.join(dataDir, 'workspaces'),
+        dbPath: path.join(dataDir, 'w5/commit-log.sqlite'),
+        workerEntry: path.join(
+          __dirname,
+          '../lib/__tests__/fixtures/w5-commit-log-source-worker.ts',
+        ),
+      });
+      let runtime: ReturnType<typeof createRuntimeProfileGraph> | undefined;
+      let connections:
+        | ReturnType<
+            typeof createElectronDaemonConnectionService<ElectronDaemonClient>
+          >
+        | undefined;
+      const activeStreams: { close(): Promise<void> }[] = [];
+      let filesContextSpy: jest.SpyInstance | undefined;
+      let connectionsSpy: jest.SpyInstance | undefined;
+      let quitSpy: jest.SpyInstance | undefined;
+      const setDaemonOwned = (
+        coreStorage as unknown as {
+          setDaemonOwnedForTest: (ids: readonly string[]) => void;
+        }
+      ).setDaemonOwnedForTest;
+      try {
+        __setDesktopW5FileStoreForTests(
+          createW5CommitLogFileStore(() => w5Host),
+        );
+        const daemonModule = createW5HostedWorktreeSettingsModule({
+          host: w5Host,
+          pathFlavor: process.platform === 'win32' ? 'win32' : 'posix',
+        });
+        runtime = createRuntimeProfileGraph({
+          profile: 'core+worker',
+          identity: {
+            runtimeId: 'e2e-cowork-create-runtime',
+            hostId: 'e2e-cowork-create-host',
+            authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+          },
+          modules: [daemonModule],
+          principalFor: () => 'interface',
+          phaseDeadlineMs: 2_000,
+          shutdownTimeoutMs: 2_000,
+        });
+        await runtime.start();
+        const activeRuntime = runtime;
+        const auth = {
+          secret: 'e2e-cowork-create-secret',
+          dataRootHash: createHash('sha256').update(dataDir).digest('hex'),
+        };
+        let lastGrants: readonly string[] = [];
+        let lastClientInstanceId = '';
+        const peerCaller: CanopyCallerDescriptor = {
+          principalId: 'local-desktop-user',
+          clientInstanceId: 'electron-main:worktree-settings',
+          authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+          interfaceKind: 'desktop',
+          grants: [
+            'core.client.manage',
+            'core.worktree.write',
+            'core.sidebar.write',
+            'core.workspace.write',
+            'core.workspace.retention.write',
+            'core.workspace.cowork.write',
+          ],
+        };
+        connections =
+          createElectronDaemonConnectionService<ElectronDaemonClient>({
+            enabled: true,
+            authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+            attach: async (signal, connected) => {
+              const [clientWire, serverWire] = duplexPair();
+              const serverAbort = new AbortController();
+              const iter = serverWire[Symbol.asyncIterator]();
+              const serverStream: PlatformByteStream = {
+                signal: serverAbort.signal,
+                read: async (): Promise<Uint8Array | null> => {
+                  try {
+                    const next = await iter.next();
+                    return next.done ? null : (next.value as Uint8Array);
+                  } catch {
+                    return null;
+                  }
+                },
+                write: (chunk: Uint8Array): Promise<void> =>
+                  new Promise((resolve, reject) => {
+                    serverWire.write(chunk, (error) =>
+                      error ? reject(error) : resolve(),
+                    );
+                  }),
+                close: (): Promise<void> => {
+                  serverAbort.abort();
+                  serverWire.end();
+                  serverWire.destroy();
+                  return Promise.resolve();
+                },
+              };
+              const served = serveCanopyControlStream({
+                stream: serverStream,
+                auth,
+                caller: peerCaller,
+                dispatcher: activeRuntime.dispatcher,
+                operations: activeRuntime.operations,
+                obligations: {
+                  hold: (): (() => void) => (): void => undefined,
+                },
+                maxActiveRequests: 1,
+                buildVersion: '0.0.0-test',
+              });
+              activeStreams.push(served);
+              const connection = await createCanopyFramedConnection(
+                clientWire,
+                {
+                  role: 'client',
+                  auth,
+                },
+              );
+              const client = await createCanopyClient({
+                connection,
+                clientName: 'desktop-test',
+                clientVersion: '0.0.0-test',
+                definitions: {
+                  queries: ELECTRON_DAEMON_BASE_DEFINITIONS.queries,
+                  instructions: {
+                    ...ELECTRON_DAEMON_BASE_DEFINITIONS.instructions,
+                    ...ELECTRON_DAEMON_WORKSPACE_SETTINGS_INSTRUCTIONS,
+                  },
+                  streams: ELECTRON_DAEMON_BASE_STREAMS,
+                },
+                signal,
+              });
+              const typed = client as unknown as ElectronDaemonClient;
+              connected(typed);
+              return typed;
+            },
+            cleanupTimeoutMs: 1_000,
+          });
+        const realGet = connections.get.bind(connections);
+        jest.spyOn(connections, 'get').mockImplementation((caller, signal) => {
+          lastGrants = [...caller.grants];
+          lastClientInstanceId = caller.clientInstanceId;
+          return realGet(caller, signal);
+        });
+        filesContextSpy = jest
+          .spyOn(electronDaemonAccess, 'getElectronDaemonFilesContext')
+          .mockResolvedValue({
+            authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+            canonicalDataRoot: dataDir,
+          });
+        connectionsSpy = jest
+          .spyOn(electronDaemonAccess, 'getElectronDaemonConnections')
+          .mockReturnValue(connections);
+        const quitHooks: (() => void)[] = [];
+        quitSpy = jest
+          .spyOn(electronDaemonOwner, 'onDaemonOwnerQuit')
+          .mockImplementation((hook) => {
+            quitHooks.push(hook);
+          });
+        const tracked: Promise<unknown>[] = [];
+        unregisterSettings?.();
+        unregisterSettings = registerDesktopDaemonWorktreeSettingsRoute(
+          (pending) => {
+            tracked.push(pending);
+          },
+        );
+        const create = chatProjectCreate();
+        // Pre-retire `parity-daemon` in memory without creating its directory
+        // on disk, so the real W5 allocator assigns exact `parity-daemon` and
+        // completeDaemonCoworkCreate lifts the in-memory fence on that id.
+        await workEntryRepository.retire('parity-daemon');
+        expect(workEntryRepository.isRetired('parity-daemon')).toBe(true);
+
+        setDaemonOwned([
+          'workspace_index',
+          'workspace_manifest',
+          'worktree_list',
+        ]);
+        const daemonCreated = await create(
+          windowSender,
+          'Parity Daemon',
+          randomUUID(),
+        );
+        expect(daemonCreated.project.id).toBe('parity-daemon');
+        setDaemonOwned([]);
+        const inProcessCreated = await create(bridgeSender, 'Parity Local');
+
+        // Production session opened with the real worktree-settings caller & grants.
+        expect(lastClientInstanceId).toBe('electron-main:worktree-settings');
+        expect(lastGrants).toContain('core.workspace.cowork.write');
+        expect(lastGrants).toContain('core.worktree.write');
+        expect(tracked.length).toBeGreaterThan(0);
+
+        // Real W5 daemon wrote the manifest with a UUID creationToken.
+        const manifestRaw = JSON.parse(
+          await readFile(
+            getWorkspaceConfigPath(daemonCreated.project.id),
+            'utf8',
+          ),
+        ) as { type?: string; creationToken?: string };
+        expect(manifestRaw.type).toBe('cowork');
+        expect(manifestRaw.creationToken).toMatch(
+          /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+        );
+
+        // Field-by-field semantic parity with in-process create (ignoring per-project id/name/createdAt/color).
+        const normalize = (project: object): Record<string, unknown> =>
+          Object.fromEntries(
+            Object.entries(project).filter(
+              ([key]) =>
+                key !== 'id' &&
+                key !== 'name' &&
+                key !== 'createdAt' &&
+                key !== 'color',
+            ),
+          );
+        expect(normalize(daemonCreated.project)).toEqual(
+          normalize(inProcessCreated.project),
+        );
+        expect(
+          await readdir(getWorkspaceHomeDir(daemonCreated.project.id)),
+        ).toEqual(expect.arrayContaining(['AGENTS.md', 'CLAUDE.md']));
+        expect(
+          await readFile(
+            path.join(
+              getWorkspaceHomeDir(daemonCreated.project.id),
+              'CLAUDE.md',
+            ),
+            'utf8',
+          ),
+        ).toBe(
+          await readFile(
+            path.join(
+              getWorkspaceHomeDir(inProcessCreated.project.id),
+              'CLAUDE.md',
+            ),
+            'utf8',
+          ),
+        );
+        // In-memory Work Entry fence on exact `parity-daemon` was lifted.
+        expect(workEntryRepository.isRetired('parity-daemon')).toBe(false);
+
+        // Real framed control-plane overload (`maxActiveRequests: 1`):
+        // hold one in-flight call on the shared client so the real control
+        // plane emits `resource_exhausted` + `same_request` over the wire,
+        // proving `createCanopyClient` preserves it and `routeCoworkCreate`
+        // classifies a fresh create as unavailable (not `may_have_been_saved`).
+        let releaseHold = (): void => undefined;
+        let holdEntered = false;
+        const holdSpy = jest
+          .spyOn(activeRuntime.dispatcher, 'instruction')
+          .mockImplementationOnce(async () => {
+            holdEntered = true;
+            await new Promise<void>((resolve) => {
+              releaseHold = resolve;
+            });
+            throw new Error('hold released');
+          });
+        try {
+          setDaemonOwned([
+            'workspace_index',
+            'workspace_manifest',
+            'worktree_list',
+          ]);
+          const session = await connections.get(
+            peerCaller,
+            new AbortController().signal,
+          );
+          const inFlight = session.client
+            .instruction('core.workspace.create', {
+              name: 'Hold Slot',
+              source: { kind: 'empty', workspaceKind: 'cowork' },
+              temporary: false,
+              _meta: { idempotencyKey: `hold-slot-${randomUUID()}` },
+            })
+            .catch(() => undefined);
+          await waitFor(() => holdEntered);
+          const overloadSubmission = randomUUID();
+          const overloaded = await create(
+            windowSender,
+            'Overloaded',
+            overloadSubmission,
+          ).catch((error: unknown) => error);
+          expect(presented(overloaded)).toBe(
+            'external.background_service_unavailable',
+          );
+          releaseHold();
+          await inFlight;
+          // Fresh key was released on overload: retrying succeeds cleanly.
+          const recovered = await create(
+            windowSender,
+            'Overloaded',
+            overloadSubmission,
+          );
+          expect(recovered.project.id).toBe('overloaded');
+        } finally {
+          holdSpy.mockRestore();
+          setDaemonOwned([]);
+        }
+
+        // Production quit hook wired by registerDesktopDaemonWorktreeSettingsRoute
+        // synchronously closes admission when app quit begins.
+        expect(quitHooks).toHaveLength(1);
+        quitHooks[0]?.();
+        await expect(
+          create(windowSender, 'After Quit', randomUUID()),
+        ).rejects.toThrow(
+          "Couldn't create the project while the app is closing.",
+        );
+      } finally {
+        setDaemonOwned([]);
+        unregisterSettings?.();
+        unregisterSettings = undefined;
+        quitSpy?.mockRestore();
+        connectionsSpy?.mockRestore();
+        filesContextSpy?.mockRestore();
+        await connections?.dispose().catch(() => undefined);
+        await Promise.all(
+          activeStreams.map((stream) => stream.close().catch(() => undefined)),
+        );
+        await runtime?.shutdown('test').catch(() => undefined);
+        __setDesktopW5FileStoreForTests(nodeW5FileStore);
+        await w5Host.shutdown().catch(() => undefined);
+      }
+    }, 30_000);
+
+    it('fences W5 host.commit after shutdown drain expires during preflight, while letting an already-dispatched commit finish atomically', async () => {
+      const w5Host = new W5CommitLogHost({
+        root: path.join(dataDir, 'workspaces'),
+        dbPath: path.join(dataDir, 'w5/commit-log.sqlite'),
+        workerEntry: path.join(
+          __dirname,
+          '../lib/__tests__/fixtures/w5-commit-log-source-worker.ts',
+        ),
+      });
+      const realRecordNewCowork =
+        coworkWorkspaceRecordsModule.recordNewCoworkWorkspace;
+      const recordExitState: { current?: Promise<unknown> } = {};
+      const recordSpy = jest
+        .spyOn(coworkWorkspaceRecordsModule, 'recordNewCoworkWorkspace')
+        .mockImplementation((request, signal) => {
+          const run = realRecordNewCowork(request, signal);
+          recordExitState.current = run.catch((error: unknown) => error);
+          return run;
+        });
+      const realNodeRead = nodeW5FileStore.read.bind(nodeW5FileStore);
+      const realCommit = w5Host.commit.bind(w5Host);
+      let readSpy: jest.SpyInstance | undefined;
+      let commitSpy: jest.SpyInstance | undefined;
+      try {
+        __setDesktopW5FileStoreForTests(
+          createW5CommitLogFileStore(() => w5Host),
+        );
+        createDaemon();
+        const create = chatProjectCreate();
+
+        // 1. Stall W5 preflight (after staging returned), expire the shutdown drain,
+        // and assert zero host.commit() calls and no index/manifest commit.
+        const stalledManifestPath = getWorkspaceConfigPath('preflight-stalled');
+        const indexPath = getWorkspaceIndexFilePath();
+        let manifestReadSeen = false;
+        let preflightStalled = false;
+        let releasePreflight = (): void => undefined;
+        const preflightGate = new Promise<void>((resolve) => {
+          releasePreflight = resolve;
+        });
+        readSpy = jest
+          .spyOn(nodeW5FileStore, 'read')
+          .mockImplementation(async (filePath) => {
+            if (filePath === stalledManifestPath) {
+              const result = await realNodeRead(filePath);
+              manifestReadSeen = true;
+              return result;
+            }
+            if (
+              manifestReadSeen &&
+              !preflightStalled &&
+              filePath === indexPath
+            ) {
+              preflightStalled = true;
+              await preflightGate;
+            }
+            return realNodeRead(filePath);
+          });
+        commitSpy = jest.spyOn(w5Host, 'commit');
+
+        const pendingStalled = create(
+          bridgeSender,
+          'Preflight Stalled',
+          randomUUID(),
+        ).catch((error: unknown) => error);
+        await waitFor(() => preflightStalled);
+        expect(commitSpy).toHaveBeenCalledTimes(0);
+        expect(await drainDaemonCoworkCreates(10)).toBe(1);
+        expect(presented(await pendingStalled)).toBe(
+          'external.project_change_maybe_saved',
+        );
+        releasePreflight();
+        await waitFor(() => recordExitState.current !== undefined);
+        await recordExitState.current;
+        expect(commitSpy).toHaveBeenCalledTimes(0);
+        expect(await readIndexIds()).not.toContain('preflight-stalled');
+        expect(existsSync(stalledManifestPath)).toBe(false);
+
+        // 2. Once host.commit() has already been dispatched, expiring the drain
+        // lets that commit finish atomically.
+        readSpy.mockRestore();
+        readSpy = undefined;
+        commitSpy.mockRestore();
+        recordExitState.current = undefined;
+        createDaemon();
+        let commitDispatched = false;
+        let releaseCommit = (): void => undefined;
+        const commitGate = new Promise<void>((resolve) => {
+          releaseCommit = resolve;
+        });
+        commitSpy = jest
+          .spyOn(w5Host, 'commit')
+          .mockImplementation(async (request) => {
+            commitDispatched = true;
+            await commitGate;
+            return realCommit(request);
+          });
+
+        const pendingInFlight = create(
+          bridgeSender,
+          'In Flight Commit',
+          randomUUID(),
+        ).catch((error: unknown) => error);
+        await waitFor(() => commitDispatched);
+        expect(await drainDaemonCoworkCreates(10)).toBe(1);
+        expect(presented(await pendingInFlight)).toBe(
+          'external.project_change_maybe_saved',
+        );
+        releaseCommit();
+        await waitFor(() => recordExitState.current !== undefined);
+        await Promise.resolve(recordExitState.current);
+        expect(commitSpy).toHaveBeenCalledTimes(1);
+        expect(await readIndexIds()).toContain('in-flight-commit');
+        expect(existsSync(getWorkspaceConfigPath('in-flight-commit'))).toBe(
+          true,
+        );
+      } finally {
+        readSpy?.mockRestore();
+        commitSpy?.mockRestore();
+        recordSpy.mockRestore();
+        __setDesktopW5FileStoreForTests(nodeW5FileStore);
+        await w5Host.shutdown().catch(() => undefined);
+      }
+    }, 30_000);
+
+    it('skips post-commit sidebar refresh and worktree-removal cleanup when an already-dispatched in-process create lands after shutdown expiry', async () => {
+      const repoWorkspaceId = 'repo-cleanup';
+      const repoPath = path.join(dataDir, 'repos', repoWorkspaceId);
+      const staleCreatedAt = '2026-01-01T00:00:00.000Z';
+      const staleUuid = deriveWorktreeUuid(
+        repoWorkspaceId,
+        'wt-stale',
+        staleCreatedAt,
+      );
+      mkdirSync(repoPath, { recursive: true });
+      const indexPath = getWorkspaceIndexFilePath();
+      const indexDoc = JSON.parse(readFileSync(indexPath, 'utf8')) as {
+        version: number;
+        workspaces: Record<string, unknown>[];
+      };
+      indexDoc.workspaces.push({
+        id: repoWorkspaceId,
+        name: 'Repo Cleanup',
+        type: 'single-repo',
+        color: '#123456',
+        collapsed: false,
+        order: indexDoc.workspaces.length,
+      });
+      writeFileSync(indexPath, JSON.stringify(indexDoc, null, 2), 'utf8');
+      mkdirSync(path.dirname(getWorkspaceConfigPath(repoWorkspaceId)), {
+        recursive: true,
+      });
+      writeFileSync(
+        getWorkspaceConfigPath(repoWorkspaceId),
+        JSON.stringify(
+          { version: 1, type: 'single-repo', repoPath, repos: [] },
+          null,
+          2,
+        ),
+        'utf8',
+      );
+      writeFileSync(
+        getWorkspaceWorktreesFilePath(repoWorkspaceId),
+        JSON.stringify(
+          {
+            version: 1,
+            worktrees: [
+              {
+                id: 'wt-stale',
+                uuid: staleUuid,
+                branchName: 'stale',
+                createdAt: staleCreatedAt,
+                worktreePath: path.join(repoPath, 'wt-stale'),
+              },
+            ],
+          },
+          null,
+          2,
+        ),
+        'utf8',
+      );
+      markWorkspaceWorktreeRecentlyRemoved(
+        repoWorkspaceId,
+        staleUuid,
+        staleCreatedAt,
+      );
+
+      const w5Host = new W5CommitLogHost({
+        root: path.join(dataDir, 'workspaces'),
+        dbPath: path.join(dataDir, 'w5/commit-log.sqlite'),
+        workerEntry: path.join(
+          __dirname,
+          '../lib/__tests__/fixtures/w5-commit-log-source-worker.ts',
+        ),
+      });
+      const realRecordNewCowork =
+        coworkWorkspaceRecordsModule.recordNewCoworkWorkspace;
+      const recordExitState: { current?: Promise<unknown> } = {};
+      const recordSpy = jest
+        .spyOn(coworkWorkspaceRecordsModule, 'recordNewCoworkWorkspace')
+        .mockImplementation((request, signal) => {
+          const run = realRecordNewCowork(request, signal);
+          recordExitState.current = run.catch((error: unknown) => error);
+          return run;
+        });
+      const realCommit = w5Host.commit.bind(w5Host);
+      let releaseCommit = (): void => undefined;
+      let commitSpy: jest.SpyInstance | undefined;
+      const readSidebarSpy = jest.spyOn(
+        sidebarItemsModule,
+        'readAllSidebarItems',
+      );
+      try {
+        __setDesktopW5FileStoreForTests(
+          createW5CommitLogFileStore(() => w5Host),
+        );
+        createDaemon();
+        const create = chatProjectCreate();
+
+        // 1. Stall the already-dispatched create commit, expire shutdown drain,
+        // then let that commit land: afterCommit() must skip the sidebar refresh
+        // and must NOT trigger a second W5 worktree-removal cleanup commit.
+        let commitDispatched = false;
+        const commitGate = new Promise<void>((resolve) => {
+          releaseCommit = resolve;
+        });
+        commitSpy = jest
+          .spyOn(w5Host, 'commit')
+          .mockImplementation(async (request) => {
+            if (!commitDispatched) {
+              commitDispatched = true;
+              await commitGate;
+            }
+            return realCommit(request);
+          });
+
+        const pending = create(
+          bridgeSender,
+          'Late Cleanup Guard',
+          randomUUID(),
+        ).catch((error: unknown) => error);
+        await waitFor(() => commitDispatched);
+        expect(await drainDaemonCoworkCreates(10)).toBe(1);
+        expect(presented(await pending)).toBe(
+          'external.project_change_maybe_saved',
+        );
+        releaseCommit();
+        await waitFor(() => recordExitState.current !== undefined);
+        await Promise.resolve(recordExitState.current);
+
+        expect(commitSpy).toHaveBeenCalledTimes(1);
+        expect(readSidebarSpy).toHaveBeenCalledTimes(0);
+        expect(await readIndexIds()).toContain('late-cleanup-guard');
+        const persistedWorktreesAfterExpired = JSON.parse(
+          readFileSync(getWorkspaceWorktreesFilePath(repoWorkspaceId), 'utf8'),
+        ) as { worktrees: unknown[] };
+        expect(persistedWorktreesAfterExpired.worktrees).toHaveLength(1);
+
+        // 2. Even when an in-process create completes before shutdown expiry,
+        // its post-commit sidebar refresh must disable persisted removal cleanup
+        // so it never triggers an extra W5 commit on another workspace's list.
+        commitSpy.mockClear();
+        readSidebarSpy.mockClear();
+        recordExitState.current = undefined;
+        createDaemon();
+        const normal = await create(
+          bridgeSender,
+          'Normal Cleanup Guard',
+          randomUUID(),
+        );
+        expect(normal.project.id).toBe('normal-cleanup-guard');
+        expect(commitSpy).toHaveBeenCalledTimes(1);
+        expect(readSidebarSpy).toHaveBeenCalledWith({
+          persistRemovalCleanup: false,
+        });
+        const persistedWorktreesAfterNormal = JSON.parse(
+          readFileSync(getWorkspaceWorktreesFilePath(repoWorkspaceId), 'utf8'),
+        ) as { worktrees: unknown[] };
+        expect(persistedWorktreesAfterNormal.worktrees).toHaveLength(1);
+      } finally {
+        releaseCommit();
+        await recordExitState.current?.catch(() => undefined);
+        readSidebarSpy.mockRestore();
+        commitSpy?.mockRestore();
+        recordSpy.mockRestore();
+        __setDesktopW5FileStoreForTests(nodeW5FileStore);
+        await w5Host.shutdown().catch(() => undefined);
+      }
+    }, 30_000);
+
+    it('treats a concurrent CLAUDE.md wx EEXIST race on a regular file as idempotent success while still rejecting symlinks', async () => {
+      const mockedReadFile = jest.mocked(readFile);
+      const defaultReadImpl = mockedReadFile.getMockImplementation();
+      const simulateInitialEnoentOnce = (targetPath: string): void => {
+        let injected = false;
+        mockedReadFile.mockImplementation(
+          async (...args: Parameters<typeof readFile>) => {
+            if (!injected && args[0] === targetPath) {
+              injected = true;
+              throw Object.assign(new Error('ENOENT: no such file'), {
+                code: 'ENOENT',
+              });
+            }
+            if (defaultReadImpl) return defaultReadImpl(...args);
+            return jest
+              .requireActual<typeof FsPromises>('node:fs/promises')
+              .readFile(...args);
+          },
+        );
+      };
+
+      try {
+        // 1. Regular file created concurrently between readFile(ENOENT) and writeFile('wx').
+        const regularHome = getWorkspaceHomeDir('claude-race-regular');
+        const regularClaudeMd = path.join(regularHome, 'CLAUDE.md');
+        mkdirSync(regularHome, { recursive: true });
+        writeFileSync(regularClaudeMd, 'concurrent writer content', 'utf8');
+        simulateInitialEnoentOnce(regularClaudeMd);
+        await expect(
+          chatProjectUtilsModule.ensureCoworkHomeScaffold(
+            'claude-race-regular',
+          ),
+        ).resolves.toBeUndefined();
+        expect(readFileSync(regularClaudeMd, 'utf8')).toBe(
+          'concurrent writer content',
+        );
+        expect(existsSync(path.join(regularHome, 'AGENTS.md'))).toBe(true);
+
+        // 2. Dangling symlink at CLAUDE.md is still rejected without creating its target.
+        const danglingHome = getWorkspaceHomeDir('claude-race-dangling');
+        const danglingClaudeMd = path.join(danglingHome, 'CLAUDE.md');
+        const danglingTarget = path.join(dataDir, 'outside-dangling-claude.md');
+        mkdirSync(danglingHome, { recursive: true });
+        symlinkSync(danglingTarget, danglingClaudeMd);
+        await expect(
+          chatProjectUtilsModule.ensureCoworkHomeScaffold(
+            'claude-race-dangling',
+          ),
+        ).rejects.toMatchObject({ code: 'EEXIST' });
+        expect(existsSync(danglingTarget)).toBe(false);
+
+        // 3. Live symlink swapped in during the wx race is still rejected without touching its target.
+        const liveLinkHome = getWorkspaceHomeDir('claude-race-live-link');
+        const liveLinkClaudeMd = path.join(liveLinkHome, 'CLAUDE.md');
+        const liveTarget = path.join(dataDir, 'outside-live-claude.md');
+        mkdirSync(liveLinkHome, { recursive: true });
+        writeFileSync(liveTarget, 'outside secret', 'utf8');
+        symlinkSync(liveTarget, liveLinkClaudeMd);
+        simulateInitialEnoentOnce(liveLinkClaudeMd);
+        await expect(
+          chatProjectUtilsModule.ensureCoworkHomeScaffold(
+            'claude-race-live-link',
+          ),
+        ).rejects.toMatchObject({ code: 'EEXIST' });
+        expect(readFileSync(liveTarget, 'utf8')).toBe('outside secret');
+
+        // 4. Directory at CLAUDE.md during the wx race is still rejected.
+        const dirHome = getWorkspaceHomeDir('claude-race-dir');
+        const dirClaudeMd = path.join(dirHome, 'CLAUDE.md');
+        mkdirSync(dirClaudeMd, { recursive: true });
+        simulateInitialEnoentOnce(dirClaudeMd);
+        await expect(
+          chatProjectUtilsModule.ensureCoworkHomeScaffold('claude-race-dir'),
+        ).rejects.toMatchObject({ code: 'EEXIST' });
+      } finally {
+        if (defaultReadImpl) mockedReadFile.mockImplementation(defaultReadImpl);
+      }
+    });
+
+    it('refuses new creates once quit begins while an admitted create drains', async () => {
+      let open = (): void => undefined;
+      const gate = new Promise<void>((resolve) => {
+        open = resolve;
+      });
+      const sent = createDaemon({ gate });
+      const create = chatProjectCreate();
+      const first = create(windowSender, 'Notes');
+      await waitFor(() => sent.length === 1);
+      closeDaemonCoworkCreates();
+      // Queued behind the first in main's chat project queue, then refused.
+      const second = create(windowSender, 'Later').catch(
+        (error: unknown) => error,
+      );
+      open();
+      const { project } = await first;
+      expect(project.id).toBe('notes');
+      expect(String(await second)).toContain(
+        "Couldn't create the project while the app is closing.",
+      );
+      expect(sent).toHaveLength(1);
+      expect(await readIndexIds()).toEqual(['alpha', 'beta', 'gamma', 'notes']);
+    });
+
+    it('refuses a create whose session answers without the create as quit begins, never creating it in process', async () => {
+      let open = (): void => undefined;
+      const sessionGate = new Promise<void>((resolve) => {
+        open = resolve;
+      });
+      const sent = createDaemon({ offered: false, sessionGate });
+      const create = chatProjectCreate();
+      const before = await readFile(getWorkspaceIndexFilePath());
+      const pending = create(windowSender, 'Late').catch(
+        (error: unknown) => error,
+      );
+      await waitFor(() => sent.opened.length === 1);
+      closeDaemonCoworkCreates();
+      open();
+      expect(String(await pending)).toContain(
+        "Couldn't create the project while the app is closing.",
+      );
+      expect(sent).toHaveLength(0);
+      expect(await readFile(getWorkspaceIndexFilePath())).toEqual(before);
+    });
+
+    it("refuses a window's create once the route is withdrawn at shutdown, never creating it in process", async () => {
+      const sent = createDaemon();
+      const create = chatProjectCreate();
+      const before = await readFile(getWorkspaceIndexFilePath());
+      unregisterSettings?.();
+      unregisterSettings = undefined;
+      await expect(create(windowSender, 'Late')).rejects.toThrow(
+        "Couldn't create the project while the app is closing.",
+      );
+      expect(sent).toHaveLength(0);
+      expect(await readFile(getWorkspaceIndexFilePath())).toEqual(before);
+      // A bridge's create, never routed, is refused as well.
+      await expect(create(bridgeSender, 'Bridged')).rejects.toThrow(
+        "Couldn't create the project while the app is closing.",
+      );
+      expect(await readFile(getWorkspaceIndexFilePath())).toEqual(before);
     });
   });
 });

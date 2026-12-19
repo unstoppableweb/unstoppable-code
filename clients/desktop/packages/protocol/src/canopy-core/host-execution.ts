@@ -83,6 +83,11 @@ export const CANOPY_HOST_EXECUTION_OPERATIONS: ReadonlySet<string> = new Set([
   // does. Keyed, but `_execution` is outside params, so a keyed repeat
   // replays the saved outcome and never runs the repair with another one.
   'core.worktree.repair',
+  // CAN-10304: a routed worktree create's branch and base reads and its
+  // checkout add run with main's repository-write environment, as repair's.
+  // Keyed, and `_execution` is outside params, so a keyed repeat replays the
+  // saved outcome and never runs the create with another one.
+  'core.worktree.create',
   // CAN-3166: keyed manual hook run carries the worktree child environment in `_execution`; a keyed repeat joins the running execution.
   'core.initiatedWork.hookRun.start',
   // CAN-5086: a pipeline start carries its launch in pipelineLaunch; keyed, but a keyed replay never runs a launch again.

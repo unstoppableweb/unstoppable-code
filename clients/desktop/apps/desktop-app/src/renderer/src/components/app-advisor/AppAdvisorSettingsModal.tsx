@@ -85,7 +85,7 @@ export function AppAdvisorSettingsModal({
   // With Bots on, the default Bot keeps its name (D3) and its instructions
   // offer the orchestration guidance new Bots start with (BOTS-26).
   const botsEnabled = useLabsExperimentEnabled(BOTS_EXPERIMENT_ID);
-  // With Labs › Bots on, the model row is the Default Bot model (BOTS-26):
+  // With Bots on, the model row is the Default Bot model (BOTS-26):
   // it replaced the Orchestrator's own model for every Bot chat. Off, the
   // row is the Orchestrator's model as before.
   const defaultBotModel = botsEnabled;

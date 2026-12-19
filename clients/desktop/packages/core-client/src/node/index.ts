@@ -22,6 +22,7 @@ export {
 export {
   createDaemonOwnerCredential,
   type DaemonOwnerCredential,
+  type DaemonOwnerOrigin,
 } from './daemon-owner';
 export {
   CANOPY_DAEMON_W5_HOST_CHECK,

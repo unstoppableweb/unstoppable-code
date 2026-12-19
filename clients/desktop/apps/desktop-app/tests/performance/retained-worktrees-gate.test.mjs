@@ -8,6 +8,8 @@ import {
   rmSync,
   writeFileSync,
 } from 'node:fs';
+import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -2766,16 +2768,92 @@ describe('retained-worktrees gate output is inert (CAN-9907)', () => {
 
   const MIB = 1024 * 1024;
   const NOTICE = '\nSummary truncated to fit the 1 MiB step limit.\n';
-  /** A summary file that earlier steps already filled to `bytes`. */
-  const prefilled = (root, name, bytes) => {
+  /**
+   * A summary file that earlier steps already filled to `bytes`, ending in
+   * a newline unless `trailingNewline` is false.
+   */
+  const prefilled = (root, name, bytes, { trailingNewline = true } = {}) => {
     const file = path.join(root, name);
     const line = `${'x'.repeat(1023)}\n`;
-    writeFileSync(
-      file,
-      line.repeat(Math.floor(bytes / 1024)) + 'y'.repeat(bytes % 1024),
-    );
+    const rest = bytes % 1024;
+    const tail = trailingNewline
+      ? rest > 0
+        ? `${'y'.repeat(rest - 1)}\n`
+        : ''
+      : 'y'.repeat(rest);
+    writeFileSync(file, line.repeat(Math.floor(bytes / 1024)) + tail);
     return file;
   };
+  /** Runs `body` while statSync of `file` fails with `code`. */
+  const withStatError = (file, code, body) => {
+    const statSync = fs.statSync;
+    fs.statSync = (target, ...rest) => {
+      if (path.resolve(String(target)) === path.resolve(file))
+        throw Object.assign(new Error(`${code}: stat ${file}`), { code });
+      return statSync(target, ...rest);
+    };
+    syncBuiltinESMExports();
+    try {
+      return body();
+    } finally {
+      fs.statSync = statSync;
+      syncBuiltinESMExports();
+    }
+  };
+  /** Runs `body` while closeSync of a descriptor opened for `file` fails with `code`. */
+  const withCloseError = (file, code, body) => {
+    const openSync = fs.openSync;
+    const closeSync = fs.closeSync;
+    const targetPath = path.resolve(file);
+    const tracked = new Set();
+    let failed = 0;
+    fs.openSync = (target, ...rest) => {
+      const fd = openSync(target, ...rest);
+      if (path.resolve(String(target)) === targetPath) tracked.add(fd);
+      return fd;
+    };
+    fs.closeSync = (fd) => {
+      if (tracked.delete(fd)) {
+        closeSync(fd);
+        failed += 1;
+        throw Object.assign(new Error(`${code}: close ${file}`), { code });
+      }
+      return closeSync(fd);
+    };
+    syncBuiltinESMExports();
+    try {
+      const result = body();
+      assert.ok(failed > 0, `expected closeSync to fail for ${file}`);
+      return result;
+    } finally {
+      fs.openSync = openSync;
+      fs.closeSync = closeSync;
+      syncBuiltinESMExports();
+    }
+  };
+  const SUMMARY_COMMANDS = [
+    {
+      name: 'judge',
+      verdict: '## Retained-worktrees gate: pass',
+      status: 0,
+      into: (root, file, extra = []) => judgeInto(root, file, extra),
+    },
+    {
+      name: 'matched',
+      verdict: '## Retained-worktrees matched gate: FAIL',
+      status: 1,
+      into: (root, file, extra = []) => crashedMatched(root, file, extra),
+    },
+  ];
+  const verdictLogged = (result, verdict) =>
+    result.lines.some(
+      ({ stream, line }) => stream === 'out' && line === verdict,
+    ) &&
+    result.lines.some(
+      ({ stream, line }) =>
+        stream === 'err' &&
+        line.startsWith('::warning title=Retained-worktrees step summary::'),
+    );
   const judgeInto = (root, summaryPath, extra = []) => {
     const flags = [1, 2, 3].map((index) => ({
       metric: `metric ${index}`,
@@ -2921,6 +2999,112 @@ describe('retained-worktrees gate output is inert (CAN-9907)', () => {
       const fresh = path.join(root, 'fresh.md');
       assert.equal(judgeInto(root, fresh).status, 0);
       assert.ok(!readFileSync(fresh, 'utf8').includes('truncated'));
+    }));
+
+  it('a step summary file whose size cannot be read gets nothing appended; the verdict goes to the log', () =>
+    withRoot((root) => {
+      for (const { name, verdict, status, into } of SUMMARY_COMMANDS) {
+        // 10 bytes left: summing from 0 would take the file past 1 MiB.
+        const before = MIB - 10;
+        const file = prefilled(root, `${name}-stat-error.md`, before);
+        const original = readFileSync(file);
+        const result = withStatError(file, 'EIO', () => into(root, file));
+        assert.equal(result.status, status, name);
+        const total = readFileSync(file);
+        assert.ok(total.length <= MIB, `${name}: ${total.length} bytes`);
+        assert.ok(total.equals(original), `${name}: unchanged`);
+        assert.ok(verdictLogged(result, verdict), name);
+        if (name === 'judge')
+          assert.equal(result.githubOutput, 'flagged=false\n');
+      }
+    }));
+
+  it('a closeSync failure on the step summary read descriptor falls back without dropping outputs or exit code', () =>
+    withRoot((root) => {
+      for (const { name, verdict, status, into } of SUMMARY_COMMANDS) {
+        for (const [tag, before] of [
+          ['room', 100],
+          ['near-limit', MIB - 10],
+        ]) {
+          const label = `${name} (${tag})`;
+          const file = prefilled(root, `${name}-close-${tag}.md`, before);
+          const original = readFileSync(file);
+          const outputPath = path.join(root, `${name}-close-${tag}.json`);
+          const result = withCloseError(file, 'EIO', () =>
+            into(root, file, ['--output', outputPath]),
+          );
+          assert.equal(result.status, status, label);
+          const total = readFileSync(file);
+          assert.ok(total.length <= MIB, `${label}: ${total.length} bytes`);
+          assert.ok(total.equals(original), `${label}: unchanged`);
+          assert.ok(verdictLogged(result, verdict), label);
+          assert.ok(
+            result.lines.some(
+              ({ stream, line }) =>
+                stream === 'err' &&
+                line.includes('Could not read the step summary'),
+            ),
+            label,
+          );
+          assert.equal(
+            JSON.parse(readFileSync(outputPath, 'utf8')).passed,
+            status === 0,
+            label,
+          );
+          if (name === 'judge')
+            assert.equal(result.githubOutput, 'flagged=false\n', label);
+        }
+      }
+      // Genuine output write errors still exit 2 after a closeSync fallback.
+      const blocker = path.join(root, 'output-blocker');
+      writeFileSync(blocker, '');
+      const file = prefilled(root, 'judge-close-bad-output.md', 100);
+      const failedWrite = withCloseError(file, 'EIO', () =>
+        judgeInto(root, file, ['--output', path.join(blocker, 'report.json')]),
+      );
+      assert.equal(failedWrite.status, 2);
+      assert.equal(failedWrite.githubOutput, 'flagged=false\n');
+    }));
+
+  it('starts the verdict on its own line when the summary file does not end in a newline, within 1 MiB', () =>
+    withRoot((root) => {
+      for (const { name, verdict, status, into } of SUMMARY_COMMANDS) {
+        const verdictBytes = Buffer.byteLength(`${verdict}\n`);
+        const cases = [
+          // Plenty of room: the newline goes in before the verdict.
+          { left: 200_000, starts: `\n${verdict}\n` },
+          // The added newline counts: the verdict alone no longer fits.
+          { left: verdictBytes, appended: '' },
+          { left: verdictBytes + 1, appended: `\n${verdict}\n` },
+        ];
+        for (const { left, appended, starts } of cases) {
+          const label = `${name}, ${left} bytes left`;
+          const before = MIB - left;
+          const file = prefilled(root, `${name}-nonl-${left}.md`, before, {
+            trailingNewline: false,
+          });
+          const original = readFileSync(file);
+          assert.notEqual(original.at(-1), 0x0a, label);
+          const result = into(root, file);
+          assert.equal(result.status, status, label);
+          const total = readFileSync(file);
+          assert.ok(total.length <= MIB, `${label}: ${total.length} bytes`);
+          assert.ok(total.subarray(0, before).equals(original), label);
+          const added = total.subarray(before).toString('utf8');
+          if (starts) assert.ok(added.startsWith(starts), label);
+          else assert.equal(added, appended, label);
+          if (appended === '') assert.ok(verdictLogged(result, verdict), label);
+        }
+      }
+
+      // An empty file gets no leading newline.
+      const empty = path.join(root, 'empty.md');
+      writeFileSync(empty, '');
+      assert.equal(judgeInto(root, empty).status, 0);
+      assert.match(
+        readFileSync(empty, 'utf8'),
+        /^## Retained-worktrees gate: pass\n/,
+      );
     }));
 
   it('a step summary that cannot be appended is a warning: the verdict, report, output and exit code stand', () =>

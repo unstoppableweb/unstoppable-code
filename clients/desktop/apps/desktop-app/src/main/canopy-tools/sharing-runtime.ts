@@ -18,6 +18,7 @@ import {
   interfaceToolAudience,
 } from '@canopy/desktop-shared/node/agent/interface-tool-binding';
 import { presentAppAdvisorAction } from '../app-advisor/presentation-tools';
+import { isPresentationDeferred } from '../app-advisor/presentation-held-back';
 import { resolveRemoteControlChatAssetFileTarget } from '../services/files-service';
 import { findSharedArtifactVisual } from '../shared-artifacts/chat-visuals';
 import { sharedArtifactsEnabled } from '../shared-artifacts/gate';
@@ -331,8 +332,11 @@ export async function openShareDialog(
           interfaceToolAudience(runtime.chatId),
         ) ?? [],
     });
-    if (!response.ok) dropAgentShare();
-    return response.ok
+    // CAN-10533: a dialog a turn the person didn't start asked for is held
+    // back; nothing is shared, so the pending agent share goes too.
+    const heldBack = isPresentationDeferred(response);
+    if (!response.ok || heldBack) dropAgentShare();
+    return response.ok && !heldBack
       ? {
           ...response,
           result: {

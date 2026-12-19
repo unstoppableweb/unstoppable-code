@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { mkdir, readFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { z } from 'zod';
@@ -27,6 +28,7 @@ import {
   publicKeyMatchesDeviceId,
   type DeviceKeyPair,
 } from './crypto/device-key';
+import { WINDOWS_DEVICE_KEY_SEED_SENDER } from './windows-device-key-seed-sender';
 
 const PairedDeviceSchema = z
   .object({
@@ -202,12 +204,27 @@ function migratingBuild(): boolean {
 }
 
 /**
- * CAN-8407: the public record of this device's key that the daemon's
- * device-key copy slot reads. Written only where that copy runs (CAN-9055
- * B3): macOS builds of a migrating flavor, so no other host gains a file.
+ * CAN-5865 q-11 route B: Windows builds of a migrating flavor seal the device
+ * key into the daemon's `remote-control-device-key.mirror` family, once the
+ * compiled sender switch is on. macOS keeps the B3 copy slot.
+ */
+export const WINDOWS_DEVICE_KEY_SEED = Object.freeze({
+  enabled:
+    hostOperatingSystem() === 'win32' &&
+    WINDOWS_DEVICE_KEY_SEED_SENDER &&
+    migratingBuild(),
+});
+
+/**
+ * CAN-8407: the public record of this device's key that the daemon checks a
+ * copy against. Written only where a copy runs (CAN-9055 B3): macOS builds of
+ * a migrating flavor, and Windows ones once the seed sender is on (CAN-5865),
+ * so no other host gains a file.
  */
 export const REMOTE_CONTROL_DEVICE_ID_RECORD = Object.freeze({
-  enabled: hostOperatingSystem() === 'darwin' && migratingBuild(),
+  enabled:
+    (hostOperatingSystem() === 'darwin' && migratingBuild()) ||
+    WINDOWS_DEVICE_KEY_SEED.enabled,
 });
 
 export interface RemoteAccessStoreOptions {
@@ -216,6 +233,12 @@ export interface RemoteAccessStoreOptions {
   secretStorage: SecretStoragePolicy;
   /** Where to keep `{deviceId, publicKey}` for the daemon, while enabled. */
   deviceIdRecord?: { readonly enabled: boolean; readonly path: string };
+  /**
+   * CAN-5865: called after a new key and its record are written, so a key
+   * created after the daemon attached is seeded without waiting for the
+   * next attach. Must not throw.
+   */
+  onIdentityWritten?: () => void;
 }
 
 /**
@@ -363,6 +386,11 @@ export class RemoteAccessStore {
       mode: 0o600,
     });
     await this.recordDeviceId(keyPair);
+    try {
+      this.options.onIdentityWritten?.();
+    } catch {
+      // A re-seed never fails the key's creation.
+    }
   }
 
   private recordDeviceId(keyPair: DeviceKeyPair): Promise<boolean> {
@@ -370,13 +398,18 @@ export class RemoteAccessStore {
   }
 }
 
-async function readIdentityFile(identityPath: string): Promise<string | null> {
+async function readIdentityBytes(identityPath: string): Promise<Buffer | null> {
   try {
-    return (await readFile(identityPath, 'utf8')).trim();
+    return await readFile(identityPath);
   } catch (error) {
     if (isMissingFileError(error)) return null;
     throw new RemoteIdentityUnavailableError();
   }
+}
+
+async function readIdentityFile(identityPath: string): Promise<string | null> {
+  const bytes = await readIdentityBytes(identityPath);
+  return bytes === null ? null : bytes.toString('utf8').trim();
 }
 
 function parseIdentity(
@@ -445,6 +478,44 @@ export function createMigrationDeviceKeySource(
       if (!(await recordDeviceId(options.deviceIdRecord, identity)))
         return null;
       return exportDeviceKeyPair(identity);
+    },
+  };
+}
+
+export type DeviceKeySeedRead =
+  | {
+      readonly kind: 'seed';
+      /** SHA-256 hex of the exact key-file bytes, as the daemon hashes them. */
+      readonly generation: string;
+      /** PKCS#8; the caller zeroes it. */
+      readonly key: Uint8Array;
+    }
+  | { readonly kind: 'none' };
+
+/**
+ * CAN-5865 q-11 route B: the Windows device-key seed's source. Reads the key
+ * file once as raw bytes, so the generation is the hash of exactly the bytes
+ * the key came from (the text reader trims). Never creates a key.
+ */
+export function createDeviceKeySeedSource(
+  options: Pick<
+    RemoteAccessStoreOptions,
+    'identityPath' | 'secretStorage' | 'deviceIdRecord'
+  >,
+): { read(): Promise<DeviceKeySeedRead> } {
+  return {
+    read: async () => {
+      const bytes = await readIdentityBytes(options.identityPath);
+      if (bytes === null) return { kind: 'none' };
+      const generation = createHash('sha256').update(bytes).digest('hex');
+      const identity = parseIdentity(
+        options.secretStorage,
+        bytes.toString('utf8').trim(),
+      );
+      // The daemon checks the key against the record: without it, stay home.
+      if (!(await recordDeviceId(options.deviceIdRecord, identity)))
+        return { kind: 'none' };
+      return { kind: 'seed', generation, key: exportDeviceKeyPair(identity) };
     },
   };
 }

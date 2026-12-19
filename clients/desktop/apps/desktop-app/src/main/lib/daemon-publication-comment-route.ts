@@ -1,7 +1,14 @@
-import { CanopyOperationError } from '@canopy/core-runtime';
+import { randomUUID } from 'node:crypto';
+import {
+  CanopyOperationError,
+  type CanopyDispatcherHandlerMap,
+  type CanopyDispatcherInstructionHandlerMap,
+  type CanopyHandlerContext,
+} from '@canopy/core-runtime';
 import {
   PUBLICATION_COMMENT_ERROR_CODES,
   PUBLICATION_SHARE_ERROR_CODES,
+  type CanopyRetryDirective,
   type CORE_PUBLICATION_COMMENT_THREAD_INSTRUCTION_DEFINITIONS,
   type PublicationCommentEvent,
   type PublicationCommentListResult,
@@ -11,6 +18,8 @@ import {
 import type { z } from 'zod';
 import { logMainProcessWarn } from './main-process-logging';
 import { daemonUnreachableReason } from '../canopy-runtime/electron-daemon-connection';
+import type { DesktopInstructionDefinitions } from '../canopy-runtime/desktop-instruction-definitions';
+import type { DesktopQueryDefinitions } from '../canopy-runtime/desktop-query-definitions';
 import type { ElectronDaemonClient } from '../canopy-runtime/electron-daemon-host';
 import {
   readCanopyCloudAccountWithStatus,
@@ -24,22 +33,23 @@ import {
 } from './daemon-integration-credential-seam-route';
 
 /*
- * CAN-10301 (A1): the shared-run comment writes (the runs:comments create,
- * reply and setStatus channels, and the shared_run.comment.* agent actions)
- * go to core-daemon, which sends them to the hosted runs routes with its own
- * Cloud account, bound to main's signed-in account. They ride the
+ * CAN-10301 / CAN-9907: all shared-run comment writes (the runs:comments
+ * create, reply and setStatus channels, and the shared_run.comment.* agent
+ * actions) go to core-daemon, which sends them to the hosted runs routes with
+ * its own Cloud account, bound to main's signed-in account. They ride the
  * integration-credential session, whose desktop peer the daemon grants
  * `core.publication.write` (socket delta 0).
  *
- * Signed in, the daemon is the only writer: a write it declines before
- * sending (`capability_unavailable`: a chat scope it does not serve, a chat
- * store only main migrates, an account it has not provisioned, a capability
- * list that does not name run comments) is a typed, retryable failure, never
- * an in-process write (the daemon-first policy). Signed out, the write runs
- * in process as before, which refuses it for want of an account. A daemon
- * that cannot be reached is a typed, retryable failure; a reply lost or
- * abandoned once the call reached the daemon is an uncertain send, never
- * retried.
+ * The daemon is the only writer on macOS, Linux and Windows (win32: true):
+ * a write it declines before sending (`capability_unavailable`: a chat scope
+ * it does not serve, a chat store only main migrates, an account it has not
+ * provisioned, a capability list that does not name run comments) is a typed,
+ * retryable failure, never an in-process write. Signed out, writes fail
+ * directly as `unauthenticated`; a legacy credential stored without an account
+ * id refreshes once through `relayAccountOf` and routes to core-daemon (or
+ * fails retryably under the same key). A daemon that cannot be reached is a
+ * typed, retryable failure; a reply lost or abandoned once the call reached
+ * the daemon is an uncertain send, never retried.
  */
 
 type CommentWriteDefinitions =
@@ -115,12 +125,11 @@ export interface PublicationCommentRouteDeps {
     run: (client: ElectronDaemonClient) => Promise<T>,
   ) => Promise<T>;
   /**
-   * Each key whose write may have landed, with the writer holding its
-   * receipt: the daemon connection that took it (a replacement daemon has
-   * none), or main's in-process adapter. Unbounded, like both writers' own
-   * sent keys.
+   * Each key whose write may have landed, with the daemon connection holding
+   * its receipt (a replacement daemon has none). Unbounded, like the daemon's
+   * own sent keys.
    */
-  readonly landed: Map<string, WeakRef<ElectronDaemonClient> | 'in-process'>;
+  readonly landed: Map<string, WeakRef<ElectronDaemonClient>>;
 }
 
 /**
@@ -143,9 +152,14 @@ export function signedInAccountIdOf(
   return read.entry?.account?.id;
 }
 
+const WRITE_ACCOUNT = relayAccountOf(
+  readCanopyCloudAccountWithStatus,
+  refreshCommentAccount,
+  { kind: 'same_idempotency_key' },
+);
+
 const MAIN_DEPS: PublicationCommentRouteDeps = {
-  signedInAccountId: async () =>
-    signedInAccountIdOf(await readCanopyCloudAccountWithStatus()),
+  signedInAccountId: WRITE_ACCOUNT,
   onDaemon: (run) => runOnDaemon(true, run),
   landed: new Map(),
 };
@@ -222,35 +236,35 @@ function heldRecord(
 export async function sendPublicationCommentWrite(
   write: PublicationCommentWrite,
   request: PublicationCommentWriteRequest,
-  inProcess: () => Promise<PublicationCommentMutationResult>,
   deps: PublicationCommentRouteDeps = MAIN_DEPS,
 ): Promise<PublicationCommentMutationResult> {
   const id = `${write.name}\u0000${request.idempotencyKey}`;
-  const expectedCloudAccountId = await deps.signedInAccountId();
+  let expectedCloudAccountId: string | undefined;
+  try {
+    expectedCloudAccountId = await deps.signedInAccountId();
+  } catch (error) {
+    // A key that already dispatched to a daemon may have landed: never answer
+    // with a retryable error (such as `same_idempotency_key` from a failed
+    // legacy credential refresh or unreadable account).
+    if (heldRecord(deps.landed.get(id)) !== undefined)
+      throw sendUncertain(error);
+    throw error;
+  }
   // Read after the account read: a same-key call may have dispatched to the
   // daemon meanwhile.
-  const prior = deps.landed.get(id);
+  const prior = heldRecord(deps.landed.get(id));
   if (!expectedCloudAccountId) {
-    // Only the daemon holds this key's receipt: never resend it in process.
-    if (prior !== undefined && prior !== 'in-process')
-      throw sendUncertain(undefined);
-    // No account id (signed out, or a credential stored without one): the
-    // in-process adapter writes and keeps the receipt.
-    deps.landed.set(id, 'in-process');
-    return inProcess().catch((error: unknown) => {
-      // Refused before anything was sent: the key may go anywhere later.
-      if (
-        prior === undefined &&
-        deps.landed.get(id) === 'in-process' &&
-        error instanceof CanopyOperationError &&
-        (error.payload.kind === 'unauthenticated' || provedUnsent(error))
-      )
-        deps.landed.delete(id);
-      throw error;
+    // Only the daemon holds this key's receipt: never report it as unsent.
+    if (prior !== undefined) throw sendUncertain(undefined);
+    throw new CanopyOperationError({
+      kind: 'unauthenticated',
+      message: 'The cloud account is not signed in.',
+      retry: {
+        kind: 'after_refresh',
+        resource: 'core.publication.comment.list',
+      },
     });
   }
-  // Only main's in-process adapter holds this key's receipt.
-  if (prior === 'in-process') throw sendUncertain(undefined);
   const metadata = {
     idempotencyKey: request.idempotencyKey,
     expectedCloudAccountId,
@@ -275,12 +289,9 @@ export async function sendPublicationCommentWrite(
       // Read now, not before the account read: a same-key call dispatched
       // meanwhile has reserved the key (CAN-10351).
       const current = deps.landed.get(id);
-      // Only the in-process adapter, or another daemon connection, holds a
-      // receipt for a key that may have landed.
-      if (
-        current === 'in-process' ||
-        (current !== undefined && current.deref() !== client)
-      )
+      // Only another daemon connection holds a receipt for a key that may
+      // have landed.
+      if (current !== undefined && current.deref() !== client)
         return Promise.reject(sendUncertain(undefined));
       // Stopped before dispatch: nothing reaches the daemon.
       if (request.signal?.aborted)
@@ -387,8 +398,8 @@ function withinDeadline<T>(
   });
 }
 
-// List and the relay read the account this way; A1's writes keep their own
-// read, which falls back in process for an id-less credential.
+// List and the relay read the account with `same_request` retry; writes use
+// `WRITE_ACCOUNT` above with `same_idempotency_key`.
 const COMMENT_ACCOUNT = relayAccountOf(
   readCanopyCloudAccountWithStatus,
   refreshCommentAccount,
@@ -592,6 +603,7 @@ export interface PublicationCommentRelayDeps {
 export function relayAccountOf(
   read: () => Promise<CanopyCloudAccountReadResult>,
   refresh: () => Promise<unknown>,
+  retry: CanopyRetryDirective = { kind: 'same_request' },
 ): () => Promise<string | undefined> {
   return async (): Promise<string | undefined> => {
     const first = await read();
@@ -605,7 +617,7 @@ export function relayAccountOf(
     throw new CanopyOperationError({
       kind: 'unavailable',
       message: 'Your cloud account is still being checked. Try again.',
-      retry: { kind: 'same_request' },
+      retry,
     });
   };
 }
@@ -767,5 +779,132 @@ export function startPublicationCommentRelay(
     unregister = null;
     stream?.abort();
     stream = null;
+  };
+}
+
+/**
+ * Dispatcher bindings for `core.publication.comment.*` on the desktop runtime
+ * (CAN-9907): every operation forwards directly to core-daemon through this
+ * route module, with no in-process comment writer or local registry.
+ */
+export interface DaemonPublicationCommentHandlers {
+  queries: Pick<
+    CanopyDispatcherHandlerMap<DesktopQueryDefinitions>,
+    'core.publication.comment.list'
+  >;
+  instructions: Pick<
+    CanopyDispatcherInstructionHandlerMap<DesktopInstructionDefinitions>,
+    | 'core.publication.comment.markSeen'
+    | 'core.publication.comment.create'
+    | 'core.publication.comment.reply'
+    | 'core.publication.comment.update'
+  >;
+  /** Cancels any write or mark not yet sent. */
+  close(): Promise<void>;
+}
+
+/** The daemon routes the desktop dispatcher bindings forward to; tests replace them. */
+export interface DaemonPublicationCommentHandlerRoutes {
+  readonly list: typeof listPublicationComments;
+  readonly markSeen: typeof markPublicationCommentsSeen;
+  readonly write: typeof sendPublicationCommentWrite;
+}
+
+export function createDaemonPublicationCommentHandlers(
+  routes: DaemonPublicationCommentHandlerRoutes = {
+    list: listPublicationComments,
+    markSeen: markPublicationCommentsSeen,
+    write: sendPublicationCommentWrite,
+  },
+): DaemonPublicationCommentHandlers {
+  const closing = new AbortController();
+  const inFlight = new Set<Promise<unknown>>();
+  const track = <T>(work: Promise<T>): Promise<T> => {
+    inFlight.add(work);
+    const release = (): void => {
+      inFlight.delete(work);
+    };
+    void work.then(release, release);
+    return work;
+  };
+  const isCancelled = (signal: AbortSignal): boolean =>
+    (signal.aborted && signal.reason !== 'deadline') || closing.signal.aborted;
+  const forwardWrite = (
+    write: PublicationCommentWrite,
+    context: CanopyHandlerContext,
+  ): Promise<PublicationCommentMutationResult> => {
+    if (isCancelled(context.signal))
+      return Promise.reject(
+        new CanopyOperationError({
+          kind: 'cancelled',
+          message: 'The comment was cancelled before it was sent.',
+          retry: { kind: 'never' },
+        }),
+      );
+    const signal =
+      context.signal.aborted && context.signal.reason === 'deadline'
+        ? closing.signal
+        : AbortSignal.any([context.signal, closing.signal]);
+    return track(
+      routes.write(write, {
+        idempotencyKey: context.metadata.idempotencyKey ?? randomUUID(),
+        signal,
+      }),
+    );
+  };
+
+  return {
+    close: async (): Promise<void> => {
+      closing.abort('shutdown');
+      await Promise.allSettled([...inFlight]);
+    },
+    queries: {
+      'core.publication.comment.list': (params, context) =>
+        routes.list(params, {
+          signal: context.signal,
+          ...(context.metadata.deadlineAt
+            ? { deadlineAt: context.metadata.deadlineAt }
+            : {}),
+        }),
+    },
+    instructions: {
+      'core.publication.comment.create': (params, context) =>
+        forwardWrite(
+          { name: 'core.publication.comment.create', params },
+          context,
+        ),
+      'core.publication.comment.reply': (params, context) =>
+        forwardWrite(
+          { name: 'core.publication.comment.reply', params },
+          context,
+        ),
+      'core.publication.comment.update': (params, context) =>
+        forwardWrite(
+          { name: 'core.publication.comment.update', params },
+          context,
+        ),
+      'core.publication.comment.markSeen': (params, context) => {
+        const cancelled = (): CanopyOperationError | null =>
+          isCancelled(context.signal)
+            ? new CanopyOperationError({
+                kind: 'cancelled',
+                message: 'The mark was cancelled.',
+                retry: { kind: 'never' },
+              })
+            : null;
+        const refused = cancelled();
+        if (refused) return Promise.reject(refused);
+        // Checked again once the session is held, just before it is sent.
+        return track(
+          routes.markSeen(params, {
+            idempotencyKey: context.metadata.idempotencyKey ?? randomUUID(),
+            beforeSend: () => {
+              const late = cancelled();
+              if (late) throw late;
+            },
+          }),
+        );
+      },
+    },
   };
 }

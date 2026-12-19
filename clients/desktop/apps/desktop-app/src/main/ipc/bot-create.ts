@@ -49,8 +49,9 @@ import {
 } from '@canopy/protocol/canopy-core';
 import { BOT_INSTRUCTIONS_MAX_LENGTH } from '@canopy/agent-actions/families/bots/actions';
 import {
-  botTemplateProvenance,
-  type BotTemplateRef,
+  botTemplateSnapshot,
+  resolveBotTemplate,
+  type BotTemplateProvenance,
 } from '@canopy/protocol/bots/bot-templates';
 import type { BotId } from '@canopy/protocol/chat-targets';
 import {
@@ -174,10 +175,11 @@ export async function createBotAsPerson(
   keyScope: 'bots.new' | 'bots.import' = 'bots.new',
 ): Promise<BotCreateResponse> {
   const { idempotencyKey, instructions, template, ...fields } = request;
-  // CAN-10491: refused before anything is written.
-  const provenance =
-    template === undefined ? undefined : botTemplateProvenance(template);
-  if (template !== undefined && provenance === undefined)
+  // CAN-10491: refused before anything is written. CAN-10567: main is the
+  // one resolver; core and the routines get what it resolved.
+  const resolved =
+    template === undefined ? undefined : resolveBotTemplate(template);
+  if (template !== undefined && resolved === undefined)
     return { ok: false, reason: 'invalid_input' };
   const metadata = { idempotencyKey: `${keyScope}:${idempotencyKey}` };
   let bot: BotRecord;
@@ -201,22 +203,23 @@ export async function createBotAsPerson(
     bot.botId,
     instructions,
   );
-  return provenance === undefined
+  return resolved === undefined
     ? { ok: true, bot, instructionsSaved }
     : {
         ok: true,
         bot,
         instructionsSaved,
         templateSetupSaved:
-          (await recordBotTemplateAsPerson(dependencies, bot.botId, {
-            id: provenance.id,
-            version: provenance.version,
-          })) &&
+          (await recordBotTemplateAsPerson(
+            dependencies,
+            bot.botId,
+            botTemplateSnapshot(resolved),
+          )) &&
           // Only on a Bot that records this template.
           (await installBotTemplateRoutines(
             dependencies.createTemplateRoutine ?? noTemplateRoutines,
             bot.botId,
-            provenance.id,
+            resolved.routines,
             idempotencyKey,
           )),
       };
@@ -234,7 +237,7 @@ const noTemplateRoutines: CreateBotTemplateRoutine = () =>
 async function recordBotTemplateAsPerson(
   dependencies: Pick<BotCreateDependencies, 'runtime'>,
   botId: BotId,
-  template: BotTemplateRef,
+  template: BotTemplateProvenance,
 ): Promise<boolean> {
   try {
     const saved = await dependencies

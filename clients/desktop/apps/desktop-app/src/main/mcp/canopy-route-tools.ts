@@ -43,6 +43,7 @@ import {
 } from '@canopy/execution-engine/lib/canopy-injected-tools';
 import {
   CANOPY_INJECTED_TOOL_SURFACE_ALLOWLISTS,
+  REPORT_STRUCTURED_RESULT_TOOL_NAME,
   type CanopyInjectedToolSurface,
 } from '@canopy/execution-engine/lib/canopy-injected-tool-surfaces';
 import {
@@ -229,7 +230,7 @@ export const RESPOND_TO_COMMENT_TOOL_NAME = 'RespondToComment';
  * the reply side.
  */
 export const GET_REVIEW_COMMENTS_TOOL_NAME = 'GetReviewComments';
-export const REPORT_STRUCTURED_RESULT_TOOL_NAME = 'ReportStructuredResult';
+export { REPORT_STRUCTURED_RESULT_TOOL_NAME };
 
 export interface CanopyRouteTool {
   name: string;

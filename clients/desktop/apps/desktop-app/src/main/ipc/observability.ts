@@ -40,7 +40,10 @@ import {
 import { getObservabilityService } from '../observability';
 import { getExecutionObservabilityIngest } from '../observability/ingest';
 import { getStablePostHogAnonymousKey } from '../lib/anonymous-id';
-import { getUsageDataPolicy } from '../lib/usage-data-policy';
+import {
+  readUsageDataPolicySnapshotOnDaemon,
+  subscribeDaemonUsageDataPolicyForRenderer,
+} from '../lib/daemon-usage-data-policy-route';
 import { isUsageInitiationSource } from '@canopy/desktop-shared/lib/turn-utils';
 import { validateId, validateOptionalRepoId } from '../lib/validation';
 import { sendToAllWindows, sendToWindow } from '../lib/window-send';
@@ -437,9 +440,9 @@ export function registerObservabilityHandlers(
     getDesktopPostHogSession(),
   );
   registerIpcHandler(IPC_CHANNELS.observabilityGetUsageDataPolicy, () =>
-    getUsageDataPolicy().getUsageDataPolicySnapshot(),
+    readUsageDataPolicySnapshotOnDaemon(),
   );
-  getUsageDataPolicy().subscribe((snapshot): void => {
+  subscribeDaemonUsageDataPolicyForRenderer((snapshot): void => {
     sendToAllWindows(
       IPC_CHANNELS.observabilityUsageDataPolicyChanged,
       snapshot,

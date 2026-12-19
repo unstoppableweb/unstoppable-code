@@ -120,6 +120,13 @@ export const DESKTOP_OPERATIONS = {
     posthogEvent: 'onboarding:bot_identity_submit',
     contextKeys: ['is_name_custom', 'glyph_kind', 'is_glyph_generated'],
   },
+  // New Bot created a Bot from a built-in template (CAN-10494): which
+  // template and its version, never the Bot's name, description or text.
+  'canopy.bots_template_bot_create': {
+    kind: 'product',
+    posthogEvent: 'bots:template_bot_create',
+    contextKeys: ['template_id', 'template_version'],
+  },
   // The first-run first-job step (CAN-10444): its view, the person's pick
   // or Skip, and whether the job reached the bot. Which job and set, never
   // the project, topic or words the person gave it.

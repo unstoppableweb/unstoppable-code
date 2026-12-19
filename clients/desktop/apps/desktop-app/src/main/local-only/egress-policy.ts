@@ -365,6 +365,11 @@ export function evaluateEgressUrl(value: string): EgressUrlDecision {
  * `allowedHosts` counts on the next attempt. For user-started downloads that
  * explain a refusal before sending anything (CAN-7341).
  */
+/** Whether desktop main enforces a guarded egress policy (local-only or self-host). */
+export function isDesktopEgressGuarded(): boolean {
+  return isEgressGuardedBuild();
+}
+
 export async function localOnlyBlockedHost(
   url: string,
 ): Promise<string | null> {

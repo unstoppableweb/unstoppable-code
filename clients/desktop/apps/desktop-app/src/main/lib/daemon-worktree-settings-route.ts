@@ -2,7 +2,10 @@ import { createHash, randomUUID } from 'node:crypto';
 import { CanopyClientError } from '@canopy/core-client';
 import { classifyError } from '@canopy/protocol/app-errors/classification';
 import { hostPlatformOperatingSystem } from '@canopy/core-platform';
-import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
+import {
+  CanopyOperationError,
+  DAEMON_LEASE_REQUIRED_MESSAGE,
+} from '@canopy/core-runtime/runtime/errors';
 import { type PlatformOperatingSystem } from '@canopy/core-runtime';
 import type { W5RevisionEligibility } from '@canopy/core-runtime/node/w5/commit-log/eligibility';
 import {
@@ -14,6 +17,9 @@ import { fingerprintW5Parameters } from '@canopy/core-runtime/node/w5/keyed-oper
 import {
   CoreWorkspaceCoworkUpdateParamsSchema,
   CoreWorkspaceCoworkUpdateResultSchema,
+  CoreWorkspaceCreateParamsSchema,
+  CoreWorkspaceCreateResultSchema,
+  CORE_WORKSPACE_CREATE_CREATION_TOKEN_REVISION,
   CoreWorkspaceRetentionUpdateParamsSchema,
   CoreWorkspaceRetentionUpdateResultSchema,
   CoreWorkspacePluginsUpdateParamsSchema,
@@ -41,7 +47,9 @@ import {
   daemonSaveUnserved,
   forwardedIdempotencyKey,
   isDaemonIpcSaveSender,
+  partlySaved,
   refuseSender,
+  WORKSPACE_OUTCOME_EXPIRED_CODE,
 } from './daemon-workspace-metadata-route';
 import { isWritableScope, READ_ONLY_SCOPE_ERROR } from './read-only-scope';
 import { validateId } from './validation';
@@ -96,6 +104,10 @@ const PEER_ONLY_OPERATION = 'core.worktree.update';
 const MARK_SEEN_OP = 'core.worktree.pipelineResults.markSeen';
 const WORK_ENTRY_REORDER = 'core.workEntry.reorder';
 const WORK_ENTRY_UPDATE = 'core.workEntry.update';
+const COWORK_CREATE = 'core.workspace.create';
+const CONTROL_PLANE_IN_FLIGHT_LIMIT_MESSAGE =
+  'Too many requests in flight on this connection.';
+const creationTokenSchema = CoreWorkspaceCreateParamsSchema.shape.creationToken;
 
 export const DAEMON_WORKTREE_SETTINGS_OPERATIONS = [
   'core.worktree.update',
@@ -151,7 +163,8 @@ export type DaemonWorktreeSettingsOperation =
   | (typeof DAEMON_COWORK_SETTINGS_OPERATIONS)[number]
   | DaemonSidebarGroupOperation
   | typeof WORK_ENTRY_REORDER
-  | typeof WORK_ENTRY_UPDATE;
+  | typeof WORK_ENTRY_UPDATE
+  | typeof COWORK_CREATE;
 
 export interface DaemonWorktreeSettingsClient {
   readonly instruction: ElectronDaemonClient['instruction'];
@@ -197,6 +210,8 @@ export interface DaemonWorktreeSettingsRouteOptions {
   readonly workEntriesMayHaveChanged?: (workspaceId: string) => void;
   /** Called with each routed save's settlement, so shutdown can wait for it. */
   readonly track?: (pending: Promise<unknown>) => void;
+  /** The session proxy refused a call before forwarding it (nothing sent). */
+  readonly preForwardRefused?: (error: unknown) => boolean;
 }
 
 /** The files a routed save may have written. */
@@ -235,6 +250,7 @@ export interface DaemonWorktreeSettingsRoute {
       client: DaemonWorktreeSettingsClient,
     ) => Promise<Call | null> | Call | null,
     idempotencyKey?: string,
+    fenced?: () => boolean,
   ): Promise<{ readonly result: unknown } | null>;
   /**
    * Strict daemon send of `core.workspace.cowork.update` (CAN-9912, CAN-9913):
@@ -469,6 +485,7 @@ export function createDaemonWorktreeSettingsRoute(
   options: DaemonWorktreeSettingsRouteOptions,
 ): DaemonWorktreeSettingsRoute & {
   readonly readWorktreeRevision: DaemonWorktreeSettingsRouteOptions['readWorktreeRevision'];
+  readonly track: DaemonWorktreeSettingsRouteOptions['track'];
 } {
   const platform =
     options.platform === undefined ? hostPlatform() : options.platform;
@@ -483,12 +500,18 @@ export function createDaemonWorktreeSettingsRoute(
     ) => CanopyOperationError,
     failAll = false,
     onRefused?: () => CanopyOperationError,
+    preForwardIsRefusal = false,
   ): Promise<DaemonWorktreeSettingsClient> {
     if (options.reachable?.() === false) throw onUnavailable('latched');
     try {
       return await acquire();
     } catch (error) {
-      if (onRefused && options.refused?.(error) === true) throw onRefused();
+      if (
+        onRefused &&
+        (options.refused?.(error) === true ||
+          (preForwardIsRefusal && options.preForwardRefused?.(error) === true))
+      )
+        throw onRefused();
       if (failAll) throw onUnavailable('host_unavailable');
       const reason = options.unreachableReason(error);
       if (reason === null) throw error;
@@ -496,12 +519,38 @@ export function createDaemonWorktreeSettingsRoute(
       throw onUnavailable(reason);
     }
   }
+  /**
+   * A create the session proxy refused before forwarding it, the daemon's
+   * lapsed-lease refusal, or the control plane's pre-dispatch in-flight cap:
+   * nothing reached the handler.
+   */
+  function createUnsent(error: unknown): CanopyOperationError | undefined {
+    const payload = payloadOf(error);
+    if (
+      payload?.kind === 'not_found' &&
+      payload.code === undefined &&
+      payload.message === DAEMON_LEASE_REQUIRED_MESSAGE
+    )
+      return daemonUnavailable('connection_lost');
+    if (
+      payload?.kind === 'resource_exhausted' &&
+      payload.code === undefined &&
+      payload.retry.kind === 'same_request' &&
+      payload.message === CONTROL_PLANE_IN_FLIGHT_LIMIT_MESSAGE
+    )
+      return daemonUnavailable('host_unavailable');
+    return options.preForwardRefused?.(error) === true
+      ? daemonUnavailable('host_unavailable')
+      : undefined;
+  }
   async function dispatch(
     save: DaemonWorktreeSettingsSave,
     client: DaemonWorktreeSettingsClient,
     call: Call,
     key: string,
     onUncertain: () => CanopyOperationError,
+    unsent?: (error: unknown) => CanopyOperationError | undefined,
+    fenced?: () => boolean,
   ): Promise<{ readonly result: unknown }> {
     const afterSave = save.operation.startsWith('core.workEntry.')
       ? undefined
@@ -514,14 +563,17 @@ export function createDaemonWorktreeSettingsRoute(
           metadata: { idempotencyKey: key },
         });
       } catch (error) {
+        // Refused before it reached the daemon: nothing was sent.
+        const refused = unsent?.(error);
+        if (refused) throw refused;
         const payload = payloadOf(error);
         // A typed refusal decided nothing; it keeps its payload.
         if (payload !== null && isDefiniteRefusal(payload))
           throw new CanopyOperationError(payload);
-        await afterSave?.(save);
+        if (!fenced?.()) await afterSave?.(save);
         throw onUncertain();
       }
-      await afterSave?.(save);
+      if (!fenced?.()) await afterSave?.(save);
       return { result };
     } finally {
       // Whatever the outcome: a revision-3 daemon stamps before it decides,
@@ -537,7 +589,8 @@ export function createDaemonWorktreeSettingsRoute(
   return {
     coworkSelected,
     readWorktreeRevision: options.readWorktreeRevision,
-    send(save, prepare, idempotencyKey) {
+    track: options.track,
+    send(save, prepare, idempotencyKey, fenced) {
       const plugins = save.operation === 'core.workspace.plugins.update';
       const key = idempotencyKey ?? randomUUID();
       const pluginsSelected =
@@ -556,7 +609,16 @@ export function createDaemonWorktreeSettingsRoute(
             : options.session,
           (reason) => (plugins ? unavailable() : daemonUnavailable(reason)),
           plugins || save.operation.startsWith('core.sidebar.group.'),
-          plugins ? (): CanopyOperationError => unavailable(true) : undefined,
+          plugins
+            ? (): CanopyOperationError => unavailable(true)
+            : // A create the connection refused (no room, a recovery hold)
+              // was never sent: the create route decides what that means.
+              save.operation === COWORK_CREATE
+              ? (): CanopyOperationError =>
+                  daemonUnavailable('host_unavailable')
+              : undefined,
+          // An open cancelled before anything was forwarded, likewise.
+          save.operation === COWORK_CREATE,
         );
         // A daemon without W5 events serves none of these.
         if (!client.manifest.has('operations', save.operation)) {
@@ -588,19 +650,27 @@ export function createDaemonWorktreeSettingsRoute(
         // A lost answer is reported, never resent here. Each presents
         // refresh-first; a code project's default plugins window retry
         // reuses its held key inside main, never shown to the window.
-        return dispatch(save, client, call, key, () => {
-          if (!plugins) return lostAnswer(mayHaveCompleted(key));
-          const error = lostAnswer(
-            new CanopyOperationError({
-              kind: 'unavailable',
-              message:
-                "This change may have been saved. Check the project's default plugins before trying again.",
-              retry: { kind: 'after_refresh', resource: 'workspaces' },
-            }),
-          );
-          heldPluginKeys.add(error);
-          return error;
-        });
+        return dispatch(
+          save,
+          client,
+          call,
+          key,
+          () => {
+            if (!plugins) return lostAnswer(mayHaveCompleted(key));
+            const error = lostAnswer(
+              new CanopyOperationError({
+                kind: 'unavailable',
+                message:
+                  "This change may have been saved. Check the project's default plugins before trying again.",
+                retry: { kind: 'after_refresh', resource: 'workspaces' },
+              }),
+            );
+            heldPluginKeys.add(error);
+            return error;
+          },
+          save.operation === COWORK_CREATE ? createUnsent : undefined,
+          fenced,
+        );
       })();
       options.track?.(pending);
       return pending;
@@ -933,18 +1003,75 @@ interface CoworkSettingsAttempt {
 /** The same, for Cowork settings saves, with their prepared settings. */
 const coworkSettingsAttempts = new Map<string, CoworkSettingsAttempt>();
 
+/**
+ * Uncertain Cowork creates keep their key and creation token until the same
+ * window resends: the same request, so the daemon replays its receipt.
+ */
+interface CoworkCreateAttempt {
+  readonly key: string;
+  readonly creationToken: string;
+  readonly createdAt: number;
+}
+const coworkCreateAttempts = new Map<string, CoworkCreateAttempt>();
+/**
+ * Identities whose unresolved attempt aged out of `coworkCreateAttempts`:
+ * freeing their slot prevents abandoned modals from exhausting the 128-entry
+ * cap while refusing retries of that same submission ID as `outcomeExpired`
+ * instead of minting a fresh key and duplicating a committed project.
+ */
+const expiredCoworkCreateIdentities = new Set<string>();
+const MAX_EXPIRED_COWORK_CREATE_IDENTITIES = 4_096;
+/** Abandoned modal submissions age out after 1 h so they never stall the cap. */
+const COWORK_CREATE_ATTEMPT_TTL_MS = 60 * 60 * 1_000;
+
+function pruneExpiredCoworkCreateAttempts(now: number): void {
+  for (const [identity, entry] of coworkCreateAttempts) {
+    if (now - entry.createdAt >= COWORK_CREATE_ATTEMPT_TTL_MS) {
+      coworkCreateAttempts.delete(identity);
+      expiredCoworkCreateIdentities.add(identity);
+      if (
+        expiredCoworkCreateIdentities.size >
+        MAX_EXPIRED_COWORK_CREATE_IDENTITIES
+      ) {
+        const oldest = expiredCoworkCreateIdentities.values().next().value;
+        if (oldest !== undefined) expiredCoworkCreateIdentities.delete(oldest);
+      }
+    }
+  }
+}
+/**
+ * Set once app quit begins ({@link closeDaemonCoworkCreates}) or the
+ * registered route is withdrawn: a window's create is refused from then on,
+ * never sent and never created in process, as an earlier attempt may still
+ * be in flight or held (CAN-9912 L6 S2). Admitted creates drain in `track`.
+ */
+let coworkCreatesClosed = false;
+
+/** App quit has begun: no window's Cowork create is admitted after this. */
+export function closeDaemonCoworkCreates(): void {
+  coworkCreatesClosed = true;
+}
+
 /** Composition owns the route; an older registration cannot clear a newer one. */
 export function registerDaemonWorktreeSettingsRoute(
   route: RegisteredRoute,
 ): () => void {
   pluginDefaultAttempts.clear();
   coworkSettingsAttempts.clear();
+  coworkCreateAttempts.clear();
+  expiredCoworkCreateIdentities.clear();
+  coworkCreatesClosed = false;
   active = route;
   return (): void => {
     if (active === route) {
       active = null;
+      // Closed: a queued retry is refused, never sent in process, while an
+      // admitted create drains in `drainDaemonCoworkCreates`.
+      coworkCreatesClosed = true;
       pluginDefaultAttempts.clear();
       coworkSettingsAttempts.clear();
+      // Held create keys stay: a create still in flight past shutdown's
+      // bound settles, may have been saved, under its own key.
     }
   };
 }
@@ -1146,6 +1273,457 @@ export function routeWorkEntryReorder(
   return (
     active?.send({ operation, workspaceId }, () => call, idempotencyKey) ??
     Promise.resolve(null)
+  );
+}
+
+/**
+ * Admission token handed by {@link admitCoworkCreate} to a create admitted
+ * before quit: carries the shutdown deadline signal and the settings route
+ * that was active at admission so a create waiting in the mutation queue
+ * drains whole within the shutdown bound even after admission closes and the
+ * route is withdrawn for new requests.
+ */
+export interface CoworkCreateAdmission {
+  readonly signal: AbortSignal;
+  readonly admittedRoute: RegisteredRoute | null;
+}
+
+export interface RouteCoworkCreateOptions {
+  /** Per-submission retry identity minted by the renderer's create flow. */
+  readonly submissionId?: string;
+  /** Admission captured before entering the mutation queue. */
+  readonly admission?: CoworkCreateAdmission;
+  /** Aborted if shutdown's drain bound expires while this create is in flight. */
+  readonly deadlineSignal?: AbortSignal;
+}
+
+/**
+ * A local window's empty Cowork project create, `core.workspace.create`
+ * revision 3 (CAN-9912 L6 S2): the daemon writes the index entry and the
+ * manifest, which keeps this attempt's creation token, then `complete` runs
+ * main's post-commit effects for the committed id and token. `complete`
+ * answers `null` when the project is authoritatively gone or the id now
+ * names another creation; it never runs an effect on that one. `null` keeps
+ * the create in process with nothing sent: no route, a non-window caller, an
+ * unselected host, a daemon that doesn't offer revision 3 of the create to
+ * this app's proven peer, or a blank name (which keeps its existing error).
+ * A name over 512 characters or an invalid `submissionId` is refused with
+ * nothing sent. A latched or unreachable daemon is refused with nothing sent.
+ * A lost answer, an expired receipt, or a `complete` that fails after the
+ * commit is "may have been saved".
+ *
+ * When a `submissionId` is supplied, main keeps that submission's key and
+ * token per window, `submissionId` and trimmed name until the outcome is
+ * known, so a retry of the same failed submission replays the daemon's
+ * receipt instead of creating a second project, while a new submission with
+ * the same name mints a fresh create. When `submissionId` is omitted, no key
+ * is retained across calls. Once a create is held, it never falls back in
+ * process: a held attempt that can't be sent is "may have been saved" too.
+ * The key is released when the create and `complete` succeed, when the
+ * daemon refuses a fresh attempt before any effect, when its receipt has
+ * expired, or when its project is authoritatively gone or replaced. Once app
+ * quit begins or the route is withdrawn, new creates are refused; already
+ * admitted creates drain whole under their captured route until the shutdown
+ * drain bound expires.
+ */
+export async function routeCoworkCreate<T>(
+  name: string,
+  caller: CanopyCallerDescriptor,
+  complete: (
+    workspaceId: string,
+    creationToken: string,
+    signal?: AbortSignal,
+  ) => Promise<T | null>,
+  options?: RouteCoworkCreateOptions,
+): Promise<{ readonly created: T } | null> {
+  if (!isDaemonRoutableWindowCaller(caller)) return null;
+  const deadlineSignal = options?.admission?.signal ?? options?.deadlineSignal;
+  if (deadlineSignal?.aborted === true)
+    throw partlySaved(createShutdownTimeoutError());
+  const admitted = options?.admission !== undefined;
+  if (!admitted && coworkCreatesClosed) throw coworkCreatesClosedError();
+  const route = options?.admission?.admittedRoute ?? active;
+  if (!route) return null;
+  return sendCoworkCreate(
+    route,
+    name,
+    caller,
+    complete,
+    options?.submissionId,
+    deadlineSignal,
+  );
+}
+
+interface AdmittedCoworkCreate {
+  readonly settled: Promise<void>;
+  /**
+   * Called if shutdown's drain bound expires while this create is unsettled:
+   * aborts its deadline signal to fence late effects, settles the caller's
+   * promise immediately as "may have been saved", and leaves any held key
+   * intact.
+   */
+  readonly expire: () => void;
+}
+
+/**
+ * Admits one whole chat project create, routed or in process, from any
+ * caller: refused before entering the mutation queue once app quit begins or
+ * the route is withdrawn, and otherwise handed to shutdown's drain, so W5
+ * never closes under a create already admitted (CAN-9912 L6 S2). Captures the
+ * active settings route at admission so a create waiting in the mutation
+ * queue drains whole even if shutdown starts before its queue turn arrives.
+ * If the shutdown drain bound expires first, the caller settles immediately
+ * as "may have been saved" and `admission.signal` aborts to fence late
+ * effects.
+ */
+export function admitCoworkCreate<T>(
+  work: (admission: CoworkCreateAdmission) => Promise<T>,
+): Promise<T> {
+  if (coworkCreatesClosed) return Promise.reject(coworkCreatesClosedError());
+  const deadline = new AbortController();
+  const admission: CoworkCreateAdmission = {
+    signal: deadline.signal,
+    admittedRoute: active,
+  };
+  let expired = false;
+  let resolveOuter!: (value: T) => void;
+  let rejectOuter!: (reason: unknown) => void;
+  const outer = new Promise<T>((resolve, reject) => {
+    resolveOuter = resolve;
+    rejectOuter = reject;
+  });
+  let pending: Promise<T>;
+  try {
+    pending = work(admission);
+  } catch (error) {
+    return Promise.reject(
+      error instanceof Error ? error : new Error(String(error)),
+    );
+  }
+  const settled = pending.then(
+    (value) => {
+      admittedCoworkCreates.delete(entry);
+      if (!expired) resolveOuter(value);
+    },
+    (error: unknown) => {
+      admittedCoworkCreates.delete(entry);
+      if (!expired) rejectOuter(error);
+    },
+  );
+  const entry: AdmittedCoworkCreate = {
+    settled,
+    expire: (): void => {
+      if (expired) return;
+      expired = true;
+      admittedCoworkCreates.delete(entry);
+      deadline.abort();
+      rejectOuter(partlySaved(createShutdownTimeoutError()));
+    },
+  };
+  admittedCoworkCreates.add(entry);
+  return outer;
+}
+
+/** Whole chat project creates admitted and not yet settled. */
+const admittedCoworkCreates = new Set<AdmittedCoworkCreate>();
+
+/**
+ * Shutdown's own bound for admitted chat project creates, longer than the
+ * other routed saves' drain: a create's post-commit effects follow the
+ * daemon's commit, so cutting it short leaves a committed project without
+ * them. Still bounded, so a hung daemon can't hold quit open.
+ */
+export const COWORK_CREATE_SHUTDOWN_DRAIN_MS = 10_000;
+
+/**
+ * Closes admission and waits, at most `boundMs`, for every admitted create
+ * to settle. Any create still unsettled at the bound is expired immediately:
+ * its deadline signal aborts to fence late post-commit effects, its held key
+ * stays intact, and its caller settles as "may have been saved". Answers how
+ * many creates were expired at the bound.
+ */
+export async function drainDaemonCoworkCreates(
+  boundMs: number = COWORK_CREATE_SHUTDOWN_DRAIN_MS,
+): Promise<number> {
+  closeDaemonCoworkCreates();
+  if (admittedCoworkCreates.size === 0) return 0;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const settled = await Promise.race([
+    Promise.allSettled(
+      [...admittedCoworkCreates].map((entry) => entry.settled),
+    ).then(() => true),
+    new Promise<false>((resolve) => {
+      timer = setTimeout(() => resolve(false), boundMs);
+      timer.unref?.();
+    }),
+  ]);
+  clearTimeout(timer);
+  if (settled) return 0;
+  const remaining = [...admittedCoworkCreates];
+  for (const entry of remaining) entry.expire();
+  return remaining.length;
+}
+
+/** Input validation refusal that survives stable IPC classification. */
+export function coworkCreateInputError(message: string): CanopyOperationError {
+  return classifyError(
+    new CanopyOperationError({
+      kind: 'invalid_argument',
+      message,
+      details: { reason: 'invalid-request' },
+      retry: { kind: 'never' },
+    }),
+    'input.not_accepted',
+  );
+}
+
+/**
+ * Validates a `chat-project:create` IPC payload at ingress before caller
+ * classification or route selection, so local windows, Remote Control bridges,
+ * and no-route callers enforce the same name-length and submissionId bounds.
+ */
+export function validateCoworkCreateRequest(req: unknown): void {
+  if (typeof req !== 'object' || req === null)
+    throw coworkCreateInputError('Project name is required.');
+  const name: unknown = Reflect.get(req, 'name');
+  if (typeof name !== 'string')
+    throw coworkCreateInputError('Project name is required.');
+  if (name.trim().length > 512)
+    throw coworkCreateInputError(
+      'Project name must be 512 characters or fewer.',
+    );
+  const submissionId: unknown = Reflect.get(req, 'submissionId');
+  if (
+    submissionId !== undefined &&
+    (typeof submissionId !== 'string' ||
+      !creationTokenSchema.safeParse(submissionId).success)
+  )
+    throw coworkCreateInputError('Invalid project creation request.');
+}
+
+async function sendCoworkCreate<T>(
+  route: RegisteredRoute,
+  name: string,
+  caller: CanopyCallerDescriptor,
+  complete: (
+    workspaceId: string,
+    creationToken: string,
+    signal?: AbortSignal,
+  ) => Promise<T | null>,
+  submissionId: string | undefined,
+  deadlineSignal: AbortSignal | undefined,
+): Promise<{ readonly created: T } | null> {
+  if (
+    submissionId !== undefined &&
+    !creationTokenSchema.safeParse(submissionId).success
+  )
+    throw coworkCreateInputError('Invalid project creation request.');
+  const trimmed = name.trim();
+  // Blank name keeps its existing in-process "Project name is required".
+  if (trimmed.length === 0) return null;
+  // A name over the wire's 512-char limit is refused rather than falling back
+  // to the in-process writer.
+  if (trimmed.length > 512)
+    throw coworkCreateInputError(
+      'Project name must be 512 characters or fewer.',
+    );
+  const now = Date.now();
+  pruneExpiredCoworkCreateAttempts(now);
+  const identity =
+    submissionId === undefined
+      ? null
+      : createHash('sha256')
+          .update(
+            JSON.stringify([
+              caller.principalId,
+              caller.clientInstanceId,
+              submissionId,
+              trimmed,
+            ]),
+          )
+          .digest('hex');
+  if (identity !== null && expiredCoworkCreateIdentities.has(identity))
+    throw partlySaved(
+      new CanopyOperationError({
+        kind: 'failed_precondition',
+        code: WORKSPACE_OUTCOME_EXPIRED_CODE,
+        message:
+          "Couldn't confirm whether the project was created. Refresh your projects before trying again.",
+        retry: { kind: 'after_refresh', resource: 'workspaces' },
+      }),
+    );
+  const held =
+    identity === null ? undefined : coworkCreateAttempts.get(identity);
+  const attempt: CoworkCreateAttempt = held ?? {
+    key: randomUUID(),
+    creationToken: randomUUID(),
+    createdAt: now,
+  };
+  const params = CoreWorkspaceCreateParamsSchema.safeParse({
+    name: trimmed,
+    source: { kind: 'empty', workspaceKind: 'cowork' },
+    temporary: false,
+    creationToken: attempt.creationToken,
+    revision: CORE_WORKSPACE_CREATE_CREATION_TOKEN_REVISION,
+    _meta: { idempotencyKey: attempt.key },
+  });
+  if (!params.success) return null;
+  if (
+    identity !== null &&
+    held === undefined &&
+    coworkCreateAttempts.size >= 128
+  )
+    throw new CanopyOperationError({
+      kind: 'resource_exhausted',
+      message:
+        "Couldn't create the project while earlier creates are unresolved. Check your projects and try again.",
+      retry: { kind: 'after_refresh', resource: 'workspaces' },
+    });
+  if (identity !== null) coworkCreateAttempts.set(identity, attempt);
+  const settle = (): void => {
+    if (identity !== null && coworkCreateAttempts.get(identity) === attempt)
+      coworkCreateAttempts.delete(identity);
+  };
+  let sent: { readonly result: unknown } | null;
+  try {
+    sent = await route.send(
+      // No workspace exists yet; `afterSave` dirties the index for a create.
+      { operation: COWORK_CREATE, workspaceId: '' },
+      (client) =>
+        // Revision 3 carries the token: an older daemon keeps it in process.
+        // Offered to a desktop that only attached too; its module refuses it.
+        client.manifest.has('operations', PEER_ONLY_OPERATION) &&
+        (client.manifest.schemaRevisions?.get(COWORK_CREATE) ?? 0) >=
+          CORE_WORKSPACE_CREATE_CREATION_TOKEN_REVISION
+          ? (session, callOptions): Promise<unknown> =>
+              session.instruction(
+                COWORK_CREATE,
+                params.data,
+                deadlineSignal === undefined
+                  ? callOptions
+                  : {
+                      ...callOptions,
+                      signal: AbortSignal.any([
+                        callOptions.signal,
+                        deadlineSignal,
+                      ]),
+                    },
+              )
+          : null,
+      attempt.key,
+      deadlineSignal === undefined
+        ? undefined
+        : (): boolean => deadlineSignal.aborted,
+    );
+  } catch (error) {
+    // Shutdown's drain bound expired while this create was in flight: keep any
+    // held key and never classify as unsent.
+    if (deadlineSignal?.aborted) throw partlySaved(error);
+    const payload = payloadOf(error);
+    // The receipt expired: the create completed, its project is listed.
+    if (payload?.code === 'core.workspace.outcomeExpired') {
+      settle();
+      throw partlySaved(error);
+    }
+    // A resend's own failure, refusals included, says nothing about the
+    // earlier attempt, which may have created the project: the window
+    // refreshes before a resubmit, and the key stays held.
+    if (held !== undefined) throw partlySaved(error);
+    // Refused before deciding, or never sent: no project came of this key.
+    if (
+      payload !== null &&
+      (isDefiniteRefusal(payload) ||
+        (payload.kind === 'unavailable' &&
+          payload.retry.kind === 'same_request'))
+    ) {
+      settle();
+      throw error;
+    }
+    // The send's own lost answer: the project may exist. Any other failure
+    // keeps its own answer and the key.
+    throw payload?.kind === 'unavailable' &&
+      payload.retry.kind === 'after_refresh' &&
+      isRecordWith(payload.details, attempt.key)
+      ? partlySaved(error)
+      : error;
+  }
+  // A late reply arriving after shutdown's drain bound expired is fenced:
+  // keep any held key and run no post-commit effects during teardown.
+  if (deadlineSignal?.aborted) throw partlySaved(createShutdownTimeoutError());
+  if (sent === null) {
+    // Nothing was sent. An earlier attempt that may have been never
+    // falls back in process: that could create a second project.
+    if (held !== undefined) throw partlySaved(createUnresolvedError());
+    settle();
+    // Quit began while the session opened: never created in process.
+    if (coworkCreatesClosed) throw coworkCreatesClosedError();
+    return null;
+  }
+  try {
+    const { workspace } = CoreWorkspaceCreateResultSchema.parse(sent.result);
+    if (workspace === null) throw new Error('The project was not created.');
+    // The receipt is for this attempt only: its token comes back unchanged.
+    if (workspace.creationToken !== attempt.creationToken)
+      throw new Error('The create answered with another creation token.');
+    // Main writes the home under this id: only a safe project id is taken.
+    validateId(workspace.workspaceId, 'workspaceId');
+    const created = await complete(
+      workspace.workspaceId,
+      attempt.creationToken,
+      deadlineSignal,
+    );
+    // Shutdown's drain bound expired while post-commit readback/effects ran:
+    // keep any held key and never return success during teardown.
+    if (deadlineSignal?.aborted) throw createShutdownTimeoutError();
+    // Authoritatively gone, or replaced by another creation: not this
+    // attempt's project any more, so a new create may follow.
+    settle();
+    if (created === null)
+      throw new Error('The created project is no longer listed.');
+    return { created };
+  } catch (error) {
+    throw partlySaved(error);
+  }
+}
+
+function createUnresolvedError(): CanopyOperationError {
+  return new CanopyOperationError({
+    kind: 'unavailable',
+    message:
+      "Couldn't finish creating this project with this background service. Check your projects and try again.",
+    details: { reason: 'create-unresolved' },
+    retry: { kind: 'after_refresh', resource: 'workspaces' },
+  });
+}
+
+function createShutdownTimeoutError(): CanopyOperationError {
+  return new CanopyOperationError({
+    kind: 'unavailable',
+    message:
+      "Couldn't finish creating this project before the app closed. Check your projects and try again.",
+    details: { reason: 'shutdown-drain-bound' },
+    retry: { kind: 'after_refresh', resource: 'workspaces' },
+  });
+}
+
+export function coworkCreatesClosedError(): CanopyOperationError {
+  return new CanopyOperationError({
+    kind: 'unavailable',
+    // Classified as the background service's outage for the renderer.
+    code: WORKTREE_SETTINGS_DAEMON_UNAVAILABLE_CODE,
+    message: "Couldn't create the project while the app is closing.",
+    details: { reason: 'shutting-down', effects: 'none' },
+    // Nothing was sent; the code classifies only with this retry.
+    retry: { kind: 'same_request' },
+  });
+}
+
+function isRecordWith(details: unknown, idempotencyKey: string): boolean {
+  return (
+    details !== null &&
+    typeof details === 'object' &&
+    'idempotencyKey' in details &&
+    details.idempotencyKey === idempotencyKey
   );
 }
 

@@ -182,12 +182,19 @@ export function retireWorkEntryRegistryDurably(
 /** Lifts the durable fence for a rolled-back or re-created workspace. */
 export function activateWorkEntryRegistryDurably(
   workspaceId: string,
+  signal?: AbortSignal,
+  strict?: boolean,
 ): Promise<void> {
+  if (signal?.aborted) return Promise.reject(new Error('App is closing'));
   return markerQueue.run(workspaceId, async () => {
+    if (signal?.aborted) throw new Error('App is closing');
     const path = getWorkspaceWorkEntriesFilePath(workspaceId);
     await guardBotStorageFile(path);
+    if (signal?.aborted) throw new Error('App is closing');
     await clearWorkEntryRegistryRetired(path, {
       platform: hostPlatformOperatingSystem(),
+      ...(signal !== undefined && { signal }),
+      ...(strict === true && { strict: true }),
     });
   });
 }

@@ -37,6 +37,8 @@ export const BOTS_COPY = {
   workflowCountInBot: (count: number, botName: string): string =>
     `${count} ${count === 1 ? 'workflow runs' : 'workflows run'} in ${botName}.`,
   firstRunTitle: 'Only the Orchestrator so far',
+  /** CAN-10494: opens New Bot's template gallery. */
+  firstRunChooseTemplate: 'Choose a template',
   firstRunBody:
     'A Bot is an Orchestrator you name and point at a job, like release coordination or project triage. It works across your projects by starting and watching tasks in them. Pin a Bot to a project to keep it close at hand.',
   noMatches: 'No Bots match',
@@ -97,8 +99,26 @@ export const BOTS_COPY = {
 export const NEW_BOT_COPY = {
   newBot: 'New Bot',
   title: 'New Bot',
-  startFrom: 'Start from',
-  blankTemplate: 'Blank',
+  // The gallery New Bot opens on (CAN-10494). Template names and lines come
+  // from the built-in catalog.
+  galleryIntro:
+    'Pick a job to start from. You can change everything before you create the Bot.',
+  galleryLabel: 'Templates',
+  fromScratch: 'Start from scratch',
+  fromScratchDescription: 'A Bot with only the orchestration instructions.',
+  fromTemplate: (templateName: string): string =>
+    `From the ${templateName} template`,
+  fromScratchLine: 'From scratch',
+  changeTemplate: 'Change template',
+  back: 'Back',
+  keptInstructions:
+    'Your edited instructions were kept, so they don’t include this template’s job.',
+  comesWith: 'Comes with',
+  comesWithOff: 'Each one stays off until you turn it on.',
+  comesWithTrigger: (source: string, events: readonly string[]): string =>
+    `${source}: ${events.join(', ')}`,
+  comesWithRoutine: (routineName: string, when: string): string =>
+    `${routineName}: ${when}`,
   name: 'Name',
   namePlaceholder: 'Release coordinator',
   description: 'Description',
@@ -111,7 +131,7 @@ export const NEW_BOT_COPY = {
     on === 0 ? 'None' : on === total ? 'All projects' : `${on} of ${total}`,
   instructions: 'Instructions',
   instructionsHelp:
-    'Prefilled from the orchestration template, which follows the name and description until you edit it.',
+    'Prefilled from the orchestration template and the template’s job, which follow the name and description until you edit them.',
   create: 'Create Bot',
   creating: 'Creating…',
   tryAgain: 'Try again',
@@ -121,6 +141,9 @@ export const NEW_BOT_COPY = {
   instructionsNotSavedTitle: 'Bot created',
   instructionsNotSaved:
     'Its instructions weren’t saved. Try again to save them, or close to keep the template instructions.',
+  templateNotSavedTitle: 'Bot created',
+  templateNotSaved:
+    'Its template’s setup wasn’t finished. Try again to finish it, or close to keep the Bot as it is.',
 } as const;
 
 /** Why a field can't be used, as one sentence. */
@@ -226,7 +249,7 @@ export const BOT_SETTINGS_FAILURE_COPY = {
   unknown_project: 'A pinned project is no longer available.',
   revision_conflict:
     'This Bot changed somewhere else. Its settings were reloaded; check them and save again.',
-  experiment_off: 'Bots are turned off in Labs.',
+  experiment_off: "Bots aren't available.",
   offline:
     'The change may not have been saved. Check the settings and try again.',
   // Retention saves last, after the Bot's identity and instructions, so
@@ -253,7 +276,7 @@ export const NEW_BOT_FIELD_ERRORS = {
 export const NEW_BOT_FAILURE_COPY = {
   name_conflict: 'Another Bot already uses this name.',
   unknown_project: 'A pinned project is no longer available.',
-  experiment_off: 'Bots are turned off in Labs.',
+  experiment_off: "Bots aren't available.",
   offline: 'The Bot may not have been created. Try again.',
   fallback: 'The Bot wasn’t created. Try again.',
 } as const;
@@ -410,7 +433,7 @@ export const BOTS_WRITE_FAILURE_COPY = {
   revision_conflict: 'It changed somewhere else. Try again.',
   unknown_project: 'That project is no longer available.',
   unknown_bot: 'This Bot is no longer available.',
-  experiment_off: 'Bots are turned off in Labs.',
+  experiment_off: "Bots aren't available.",
   offline: 'The change may not have been saved. Try again.',
   archive_in_progress:
     'This Bot is being archived. Try again when it finishes.',
@@ -649,11 +672,17 @@ export const SUGGESTED_BOT_COPY = {
 export const BOT_TRIGGERS_COPY = {
   tab: 'Triggers',
   tabsLabel: 'Trigger source',
-  sources: { linear: 'Linear', github: 'GitHub', webhook: 'Webhook' },
+  sources: {
+    linear: 'Linear',
+    github: 'GitHub',
+    webhook: 'Webhook',
+    gmail: 'Gmail',
+  },
   notSetUp: {
     linear: 'Linear isn’t set up',
     github: 'GitHub isn’t set up',
     webhook: 'Webhook isn’t set up',
+    gmail: 'Gmail isn’t set up',
   },
   setUpLine: {
     linear:
@@ -661,11 +690,13 @@ export const BOT_TRIGGERS_COPY = {
     github: 'Let this Bot react to your pull requests in its pinned projects.',
     githubNoPins: 'Pin a project to this Bot first.',
     webhook: 'Give this Bot a URL that any service can call.',
+    gmail: 'Start this Bot when new email arrives in Gmail.',
   },
   setUpAction: {
     linear: 'Install Linear app',
     github: 'Turn on',
     webhook: 'Create URL',
+    gmail: 'Turn on',
   },
   events: {
     assigned: 'Assigned',
@@ -675,6 +706,7 @@ export const BOT_TRIGGERS_COPY = {
     pr_merged: 'PR merged',
     review_requested: 'Review requested',
     call: 'Webhook call',
+    new_mail: 'New email',
   },
   /**
    * CAN-10493: a source not set up on a Bot made from a template. The
@@ -700,6 +732,7 @@ export const BOT_TRIGGERS_COPY = {
     linear: 'Remove the Linear trigger?',
     github: 'Remove the GitHub trigger?',
     webhook: 'Remove the webhook trigger?',
+    gmail: 'Remove the Gmail trigger?',
   },
   removeBody: 'Events from it stop reaching this Bot.',
   copied: 'Copied',
@@ -720,6 +753,9 @@ export const BOT_TRIGGERS_COPY = {
     off: 'Bot triggers are off on your computer.',
     unsupported:
       'Update the app on your computer to see this Bot’s triggers here.',
+    gmailUnknown: 'Gmail settings can’t be shown for this computer.',
+    /** A filter field with nothing set. */
+    notSet: 'Not set',
   },
   /** Setting this computer up from the Linear and Webhook tabs (CAN-10271). */
   thisComputer: {
@@ -819,6 +855,67 @@ export const BOT_TRIGGERS_COPY = {
     /** Web Remote Control, when the computer is too old to say. */
     answersUnknown: 'Update the app on your computer to see this here.',
   },
+  /**
+   * The Gmail tab (CAN-10507). The status line only ever names fixed kinds
+   * from the computer's poller (CAN-10506), never mail or filter text.
+   */
+  gmail: {
+    eventLine:
+      'New email that matches the filter below starts this Bot. Anyone can send email, so these runs are read only.',
+    filterTitle: 'Filter',
+    from: 'From',
+    fromLine: 'Addresses or @domain, separated by commas. Empty means anyone.',
+    fromPlaceholder: 'name@example.com, @example.com',
+    subject: 'Subject has',
+    subjectLine: 'Words the subject must contain.',
+    subjectPlaceholder: 'invoice',
+    label: 'Label',
+    labelLine:
+      'One Gmail label. Each computer checks up to 5 labels across its Bots.',
+    labelPlaceholder: 'Label name',
+    errors: {
+      fromInvalid: 'Use email addresses or @domain, separated by commas.',
+      fromTooMany: 'Use up to 20 addresses.',
+      subjectInvalid: 'Use words of up to 80 characters.',
+      subjectTooMany: 'Use up to 10 words.',
+      labelInvalid:
+        'Use one label of up to 80 characters, without quotation marks.',
+    },
+    connect: 'Connect Gmail in Claude',
+    checkAgain: 'Check again',
+    checking: 'Checking…',
+    needsBotModes:
+      'Gmail triggers need Bot modes, which aren’t available on this computer yet.',
+    usageLimit: 'Gmail checks are paused until your Claude usage limit resets.',
+    unchecked:
+      'Gmail hasn’t been checked yet. It’s checked every 10 minutes while the app is open.',
+    checked: (ago: string): string =>
+      `Gmail was checked ${ago}. It’s checked every 10 minutes while the app is open.`,
+    stale: (ago: string): string => `Gmail was last checked ${ago}.`,
+    /** The check's age in its first minute. */
+    justNow: 'just now',
+    notLinked:
+      'Gmail isn’t connected in Claude, or you aren’t logged in to Claude.',
+    noGmailTool:
+      'Gmail is connected in Claude, but its search isn’t available.',
+    ownSignIn:
+      'Gmail triggers need your own Claude login. They don’t work with AI Credits or a gateway.',
+    apiKey:
+      'Gmail triggers don’t work while a Claude API key is set. Use your Claude login instead.',
+    modelBlocked:
+      'Can’t check Gmail, because the model it uses isn’t allowed for your account.',
+    unreadable: 'Couldn’t read Gmail’s answer.',
+    failed: 'Couldn’t check Gmail.',
+    failing: 'Trying again every 30 minutes.',
+    caughtUp: 'Caught up on email from while the app was closed.',
+    skipped: 'Some emails were skipped: too many at once.',
+    labelsOverLimit:
+      'More than 5 labels are in use on this computer, so some aren’t checked.',
+    searchFailed: 'One Gmail search failed this time.',
+    checkedMomentsAgo:
+      'Gmail was checked moments ago. Try again in a couple of minutes.',
+    checkFailed: 'Couldn’t check Gmail. Try again.',
+  },
 } as const;
 
 /**
@@ -879,6 +976,9 @@ export const BOT_SCHEDULES_COPY = {
   readOnly: {
     title: 'Read-only here',
     body: 'Change this Bot’s schedules in the app on your computer.',
+    /** The computer is older and doesn't serve the read (CAN-10513). */
+    unsupported:
+      'Update the app on your computer to see this Bot’s schedules here.',
   },
   timeZone: (zone: string): string => `Times are in ${zone}.`,
   /** A one-time schedule's date and time, as `formatOneTimeTrigger` says it. */

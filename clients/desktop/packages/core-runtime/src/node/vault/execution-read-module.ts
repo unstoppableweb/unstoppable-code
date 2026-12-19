@@ -95,6 +95,7 @@ export const VAULT_EXECUTION_NEVER_READABLE = Object.freeze([
   'cloud-account',
   'copilot-account',
   'remote-control-device-key',
+  'remote-control-device-key.mirror',
 ] as const);
 
 export function vaultExecutionReadSourceKey(

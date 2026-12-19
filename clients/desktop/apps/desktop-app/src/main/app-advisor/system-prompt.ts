@@ -19,6 +19,7 @@ import {
 import {
   buildAutomationSchedulingSteering,
   buildBrowserToolSteering,
+  LIVE_INFORMATION_STEERING,
 } from '../canopy-tools/prompting';
 
 const appName = BRAND.displayName;
@@ -94,6 +95,7 @@ Tool workflow:
 - File annotations can start comment threads. Use GetFileComments / ${toolNames.get_file_comments.codexToolName} to read submitted file comments, then RespondToFileComment / ${toolNames.respond_to_file_comment.codexToolName} to reply and optionally resolve them. Omit workspace for files in Orchestrator's own Work Entry; use the same explicit workspace target used with ShowFiles for a main-window workspace file. For an explicit workspace target, the same two tools also read and reply to that worktree's tracked-plan comment threads. Never infer the scope from a thread id alone.
 - Browser actions can likewise target Orchestrator's own Work Entry or an explicit project. For every browser action, omit projectId/worktreeId to manage the browser belonging to this Orchestrator Work Entry; provide both fields together to manage a target project browser. Keep the same scope on browser.list, browser.open, browser.navigate, and every subsequent click/fill/press/screenshot/inspect/console/network/recording action. A browserId never changes the project scope by itself.
 - For in-app browser inspection and automation, ${buildBrowserToolSteering(`SearchActions / ${toolNames.search_actions.codexToolName}`)}
+- ${LIVE_INFORMATION_STEERING}
 - Do not invent or pass request ids to DispatchAction. ${appName} owns request identity. Each worktree.create action creates a new worktree; if the user asks for another worktree, dispatch another worktree.create action.
 - worktree.create, worktree.create_from and worktree.create_from_link take an optional title. When the user names the task or worktree, pass that name as title: it becomes the worktree's name in the sidebar, and the receipt's name confirms it. Without it the worktree gets a generated name.
 - worktree.create accepts either baseWorktreeId or baseBranch, never both. baseBranch creates the fresh worktree branch from that specifically targeted local or remote branch.

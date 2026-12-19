@@ -76,8 +76,20 @@ async function readOrNull(path: string): Promise<string | null | undefined> {
   }
 }
 
-const sleep = (ms: number): Promise<void> =>
-  new Promise((resolve) => setTimeout(resolve, ms));
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.reject(new Error('App is closing'));
+  return new Promise((resolve, reject) => {
+    const onAbort = (): void => {
+      clearTimeout(timer);
+      reject(new Error('App is closing'));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
 
 // Locks of this process whose release kept failing: provably not held, so
 // the next taker here removes them instead of waiting on a live owner.
@@ -135,7 +147,9 @@ async function acquire(
   lockPath: string,
   deadline: number,
   depth = 0,
+  signal?: AbortSignal,
 ): Promise<Release | undefined> {
+  if (signal?.aborted) throw new Error('App is closing');
   const token = randomUUID();
   const temp = `${lockPath}-${token}.tmp`;
   const payload = JSON.stringify({
@@ -151,10 +165,17 @@ async function acquire(
   }
   try {
     for (;;) {
+      if (signal?.aborted) throw new Error('App is closing');
       try {
         await link(temp, lockPath);
-        return releaser(lockPath, payload);
+        const release = releaser(lockPath, payload);
+        if (signal?.aborted) {
+          await release();
+          throw new Error('App is closing');
+        }
+        return release;
       } catch (error) {
+        if (signal?.aborted) throw new Error('App is closing');
         // The folder existed when we staged the owner. If it disappeared
         // while waiting, never treat this transaction as a first install.
         const code = errorCode(error) ?? '';
@@ -163,21 +184,29 @@ async function acquire(
           // that reads it half-written cannot parse it, so never reclaims it.
           try {
             await writeFile(lockPath, payload, { flag: 'wx', mode: 0o600 });
-            return releaser(lockPath, payload);
+            const release = releaser(lockPath, payload);
+            if (signal?.aborted) {
+              await release();
+              throw new Error('App is closing');
+            }
+            return release;
           } catch (created) {
+            if (signal?.aborted) throw new Error('App is closing');
             const again = errorCode(created) ?? '';
             if (again !== 'EEXIST' && !TRANSIENT.has(again)) throw created;
           }
         } else if (code !== 'EEXIST' && !TRANSIENT.has(code)) throw error;
       }
+      if (signal?.aborted) throw new Error('App is closing');
       if (performance.now() >= deadline)
         throw new Error('Timed out waiting for the Work Entry registry lock');
       const observed = await readOrNull(lockPath);
+      if (signal?.aborted) throw new Error('App is closing');
       if (observed === null) continue;
       if (observed !== undefined && unreleased.get(lockPath) === observed) {
         unreleased.delete(lockPath);
         await unlink(lockPath).catch(() => unreleased.set(lockPath, observed));
-        await sleep(RETRY_MS);
+        await sleep(RETRY_MS, signal);
         continue;
       }
       const owner = observed === undefined ? null : parseOwner(observed);
@@ -188,35 +217,48 @@ async function acquire(
           `${lockPath}.reclaim`,
           deadline,
           depth + 1,
+          signal,
         );
         if (!release) throw new Error('Work Entry lock directory disappeared');
         try {
-          if ((await readOrNull(lockPath)) === observed) await unlink(lockPath);
+          if (signal?.aborted) throw new Error('App is closing');
+          if ((await readOrNull(lockPath)) === observed) {
+            if (signal?.aborted) throw new Error('App is closing');
+            await unlink(lockPath);
+          }
         } finally {
           await release();
         }
         continue;
       }
-      await sleep(RETRY_MS + Math.floor(Math.random() * RETRY_MS));
+      await sleep(RETRY_MS + Math.floor(Math.random() * RETRY_MS), signal);
     }
   } finally {
     await rm(temp, { force: true }).catch(() => undefined);
   }
 }
 
-function acquireRegistryLock(path: string): Promise<Release | undefined> {
+function acquireRegistryLock(
+  path: string,
+  signal?: AbortSignal,
+): Promise<Release | undefined> {
   return acquire(
     workEntryRegistryLockPath(path),
     performance.now() + LOCK_TIMEOUT_MS,
+    0,
+    signal,
   );
 }
 
 export async function withWorkEntryRegistryLock<T>(
   registryPath: string,
   work: (held: boolean) => Promise<T>,
+  signal?: AbortSignal,
 ): Promise<T> {
-  const release = await acquireRegistryLock(registryPath);
+  if (signal?.aborted) throw new Error('App is closing');
+  const release = await acquireRegistryLock(registryPath, signal);
   try {
+    if (signal?.aborted) throw new Error('App is closing');
     return await work(!!release);
   } finally {
     await release?.();

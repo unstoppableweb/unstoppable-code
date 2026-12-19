@@ -1,9 +1,8 @@
 import { getCanopyRuntimeMode } from '@canopy/execution-engine/canopy-paths';
 import {
-  isUniqueAnimalNameShape,
-  pickUniqueAnimalName,
-} from '@canopy/protocol/worktree-branch-names';
-import { isAllowedWorktreeName } from '@canopy/core-runtime/node/w5/worktree-identity';
+  generateUniqueWorktreeName,
+  isClaimableWorktreeName,
+} from '@canopy/core-runtime/node/w5/worktree-identity';
 
 export { ANIMAL_NAMES } from '@canopy/protocol/worktree-branch-names';
 
@@ -18,14 +17,9 @@ export function getWorktreeIdClaimPrefix(): string {
   return getCanopyRuntimeMode() === 'dev' ? DEV_WORKTREE_NAME_PREFIX : '';
 }
 
+/** The name logic is core-runtime's, shared with the daemon (CAN-10304). */
 export function generateUniqueAnimalName(existingNames: Set<string>): string {
-  const name = pickUniqueAnimalName(existingNames, {
-    prefix: getWorktreeIdClaimPrefix(),
-  });
-  if (!isAllowedWorktreeName(name)) {
-    throw new Error('Worktree name must not be a UUID.');
-  }
-  return name;
+  return generateUniqueWorktreeName(existingNames, getWorktreeIdClaimPrefix());
 }
 
 /**
@@ -35,5 +29,5 @@ export function generateUniqueAnimalName(existingNames: Set<string>): string {
  * against production) or with any other shape is not claimable.
  */
 export function isClaimableWorktreeId(id: string): boolean {
-  return isUniqueAnimalNameShape(id, { prefix: getWorktreeIdClaimPrefix() });
+  return isClaimableWorktreeName(id, getWorktreeIdClaimPrefix());
 }

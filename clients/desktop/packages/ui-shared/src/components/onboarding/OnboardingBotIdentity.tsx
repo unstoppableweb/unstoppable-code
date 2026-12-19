@@ -17,7 +17,6 @@ import { botTileAvatarSvg } from '../bots/bot-tile-avatar';
 
 /** The labels of the step's own buttons, for copy checks and tests. */
 export const ONBOARDING_BOT_IDENTITY_LABELS = {
-  keep: `Keep ${ORCHESTRATOR_LABEL}`,
   shuffle: 'Shuffle',
   describe: 'Describe one',
 } as const;
@@ -27,7 +26,7 @@ export interface OnboardingBotIdentityProps {
   readonly rootRef: Ref<HTMLDivElement>;
   /** The resolved theme the tiles are drawn in; null until it is read. */
   readonly theme: BotColorTheme | null;
-  /** What the person typed; empty shows "Orchestrator" as the placeholder. */
+  /** The name in the field; empty shows "Orchestrator" as the placeholder. */
   readonly name: string;
   readonly onNameChange: (name: string) => void;
   readonly nameMaxLength: number;
@@ -35,8 +34,6 @@ export interface OnboardingBotIdentityProps {
   readonly error: string | null;
   /** Names the chips offer; a chip fills the field. */
   readonly suggestions: readonly string[];
-  /** Keep Orchestrator: clears the field. */
-  readonly onKeep: () => void;
   /** The seeds of the tile avatars on offer, first drawn from the name. */
   readonly tileSeeds: readonly string[];
   /** The tile picked, or null for none (the saved avatar stays). */
@@ -74,7 +71,6 @@ export function OnboardingBotIdentity({
   nameMaxLength,
   error,
   suggestions,
-  onKeep,
   tileSeeds,
   selectedTile,
   onSelectTile,
@@ -132,17 +128,6 @@ export function OnboardingBotIdentity({
               {suggestion}
             </Button>
           ))}
-          <Button
-            variant="secondary"
-            size="compact"
-            aria-pressed={trimmed === ''}
-            pressedHover
-            disabled={disabled}
-            onClick={onKeep}
-            data-testid="onboarding-bot-name-keep"
-          >
-            {ONBOARDING_BOT_IDENTITY_LABELS.keep}
-          </Button>
         </div>
       </div>
       <Fieldset

@@ -15,6 +15,7 @@ import { getGitExecutableCommand } from '@canopy/desktop-shared/lib/git-executab
 import { installDesktopCodeGraphResources } from '@canopy/desktop-shared/node/code-graph/resources';
 import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
 import { connectExecutionHostChannel } from '@canopy/desktop-shared/node/execution-host/channel';
+import { serveCodeGraphParseWorkerIfWorkerThread } from '@canopy/code-graph/parse/extraction-pool';
 
 export {
   executeCodeGraphSummaryRepair,
@@ -61,7 +62,11 @@ export function executeCodeGraphEagerSeed(
 // Only serve when launched as a host. When this module is imported in process
 // (Electron main smoke-load, Jest, the in-process parity test) there is no
 // channel, so the build functions can be called directly with no side effects.
-const channel = connectExecutionHostChannel();
+// The build host starts its parse workers from this same bundle; on such a
+// worker thread this module only serves extraction jobs.
+const channel = serveCodeGraphParseWorkerIfWorkerThread()
+  ? null
+  : connectExecutionHostChannel();
 if (channel) {
   installDesktopCodeGraphResources();
   serveCodeGraphBuildHost(channel, {
@@ -69,5 +74,6 @@ if (channel) {
     flushRequiresWriteHandle: FLUSH_REQUIRES_WRITE_HANDLE,
     cpuProfileDirectory: codeGraphWorkerCpuProfileDirectory(),
     gitExecutable: getGitExecutableCommand(process.env),
+    parseWorkerScript: __filename,
   });
 }

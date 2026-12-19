@@ -96,11 +96,22 @@ import {
 import { ReviewApprovalLaunchNotice } from '@canopy/ui-app/review-approval-link';
 import {
   PIPELINE_PROJECT_INPUT_LABEL,
+  PIPELINE_TASK_INPUT_LABEL,
   PipelineProjectSelect,
+  PipelineTaskSelect,
+  pipelineTaskEntries,
   usePipelineProjectEntries,
   type PipelineProjectKind,
 } from '@canopy/ui-app/workflows';
-import { inferPipelineInputPickers } from '@canopy/execution-engine/pipelines/input-pickers';
+import {
+  inferPipelineInputPickers,
+  type PipelineInputTaskPlace,
+} from '@canopy/execution-engine/pipelines/input-pickers';
+import {
+  useWorkflowTaskChoices,
+  workflowTaskProjectId,
+} from '@/lib/workflowTaskChoices';
+import { inputDefaultText } from '@/components/workflows/edit/scheduleInputs';
 import { CapabilityPackageReadiness } from '@/components/shared/capability-package/CapabilityPackageReadiness';
 import {
   isPipelinePackageRunBlocked,
@@ -548,6 +559,8 @@ function InputField({
   onChange,
   disabled,
   projectKind,
+  taskPlace,
+  placeValue,
   projectPickerAllowed,
 }: {
   name: string;
@@ -558,25 +571,51 @@ function InputField({
   disabled: boolean;
   /** The project kind the workflow's creation steps need, when they settle it. */
   projectKind: PipelineProjectKind | undefined;
+  /** Where a task input's steps post, when they all post to one place. */
+  taskPlace: PipelineInputTaskPlace | undefined;
+  /** Another input's value as a run takes it (its default while blank). */
+  placeValue: (input: string) => string;
   /**
-   * A run on this computer. A cloud run takes a cloud project id the local
-   * list doesn't hold, so its project inputs stay text boxes.
+   * A run on this computer. A cloud run takes a cloud project or task id the
+   * local lists don't hold, so its project and task inputs stay text boxes.
    */
   projectPickerAllowed: boolean;
 }): JSX.Element {
   const inputType = def.type ?? 'string';
   const projectInput =
     inputType === 'string' && def['hint-picker'] === 'project';
-  const fieldName =
-    projectInput && def.description === undefined
-      ? PIPELINE_PROJECT_INPUT_LABEL
-      : name;
-  const label = def.required ? `${fieldName} *` : fieldName;
+  const taskInput = inputType === 'string' && def['hint-picker'] === 'task';
   // `null` (no list, or no project fits) keeps the text box.
   const projectEntries = usePipelineProjectEntries(
     projectInput && projectPickerAllowed,
     { value, required: def.required === true, projectKind },
   );
+  // A task picker lists the tasks of the place the input's steps post to;
+  // `null` (no place, or no tasks there) keeps the text box.
+  const taskChoices = useWorkflowTaskChoices(
+    taskInput && projectPickerAllowed
+      ? workflowTaskProjectId(taskPlace, placeValue)
+      : null,
+  );
+  const taskEntries =
+    taskChoices === undefined || taskChoices === null
+      ? taskChoices
+      : pipelineTaskEntries(taskChoices, {
+          value,
+          required: def.required === true,
+        });
+  const showProjectPicker =
+    projectInput && projectPickerAllowed && projectEntries !== null;
+  const showTaskPicker = taskInput && taskEntries !== null;
+  const fieldName =
+    def.description !== undefined
+      ? name
+      : projectInput
+        ? PIPELINE_PROJECT_INPUT_LABEL
+        : showTaskPicker
+          ? PIPELINE_TASK_INPUT_LABEL
+          : name;
+  const label = def.required ? `${fieldName} *` : fieldName;
   // Structured inputs get an explicit helper line; the declared description
   // still wins when the pipeline author supplied one.
   const hint =
@@ -591,12 +630,22 @@ function InputField({
       hint={hint}
       error={error}
     >
-      {projectInput && projectPickerAllowed && projectEntries !== null ? (
+      {showProjectPicker ? (
         <PipelineProjectSelect
           id={`trigger-input-${name}`}
           data-testid={`trigger-input-project-${name}`}
           aria-invalid={error ? true : undefined}
           entries={projectEntries}
+          value={value}
+          onChange={(next) => onChange(name, next)}
+          disabled={disabled}
+        />
+      ) : showTaskPicker ? (
+        <PipelineTaskSelect
+          id={`trigger-input-${name}`}
+          data-testid={`trigger-input-task-${name}`}
+          aria-invalid={error ? true : undefined}
+          entries={taskEntries}
           value={value}
           onChange={(next) => onChange(name, next)}
           disabled={disabled}
@@ -1504,6 +1553,26 @@ export function PipelineTriggerModal({
   const selectedInputPickers = useMemo(
     () => inferPipelineInputPickers(selectedPipeline?.content ?? null),
     [selectedPipeline],
+  );
+  // Another input's value as a run takes it: what the form holds, else its
+  // declared default (a hidden input keeps its default). The name comes from
+  // the workflow, so only own entries are read, never inherited ones.
+  const placeValue = useCallback(
+    (input: string): string => {
+      const held = Object.prototype.hasOwnProperty.call(inputValues, input)
+        ? inputValues[input]
+        : undefined;
+      if (typeof held === 'string' && held !== '') return held;
+      const defs = selectedInputState.inputDefs;
+      return (
+        inputDefaultText(
+          Object.prototype.hasOwnProperty.call(defs, input)
+            ? defs[input]?.default
+            : undefined,
+        ) ?? ''
+      );
+    },
+    [inputValues, selectedInputState.inputDefs],
   );
   const selectedBotInputs = useMemo(
     (): ReadonlySet<string> =>
@@ -2533,6 +2602,8 @@ export function PipelineTriggerModal({
                             projectKind={
                               selectedInputPickers[name]?.projectKind
                             }
+                            taskPlace={selectedInputPickers[name]?.taskPlace}
+                            placeValue={placeValue}
                             projectPickerAllowed={runsOnThisComputer}
                           />
                         ),

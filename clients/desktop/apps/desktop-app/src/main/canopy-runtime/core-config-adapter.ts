@@ -13,6 +13,7 @@ import {
   readConfigNamespaceDocument,
 } from '@canopy/core-runtime/node/preferences';
 import {
+  CANOPY_OUTCOME_UNKNOWN_CODE,
   CONFIG_GIT_NAMESPACE,
   ConfigAppAdvisorValueSchema,
   ConfigGitValueSchema,
@@ -80,10 +81,12 @@ export interface CoreConfigHost {
     PreferencesData & { __managedDelegationRevocationIncomplete?: boolean }
   >;
   readAppAdvisorSettings(): Promise<ConfigAppAdvisorValue>;
-  /** Saves under the settings lock; `precondition` runs inside it. */
+  /** Saves under the settings lock; `precondition` or `expectedRevision` guards it. */
   saveAppAdvisorSettings(
     patch: Partial<ConfigAppAdvisorValue>,
     precondition: (current: ConfigAppAdvisorValue) => void,
+    expectedRevision?: number,
+    idempotencyKey?: string,
   ): Promise<ConfigAppAdvisorValue>;
 }
 
@@ -144,15 +147,37 @@ const desktopConfigHost: CoreConfigHost = {
         await import('../lib/app-advisor-workspace')
       ).readAppAdvisorWorkspaceSettings(),
     ),
-  saveAppAdvisorSettings: async (patch, precondition) => {
-    const [{ saveAppAdvisorWorkspaceSettings }, { sendToWindow }] =
-      await Promise.all([
-        import('../lib/app-advisor-workspace'),
-        import('../lib/window-send'),
-      ]);
-    const saved = await saveAppAdvisorWorkspaceSettings(patch, (current) =>
-      precondition(appAdvisorValue(current)),
-    );
+  saveAppAdvisorSettings: async (
+    patch,
+    _precondition,
+    expectedRevision,
+    idempotencyKey,
+  ) => {
+    const [
+      { saveAppAdvisorWorkspaceSettings },
+      { AppAdvisorSettingsRevisionConflictError },
+      { sendToWindow },
+    ] = await Promise.all([
+      import('../lib/app-advisor-workspace'),
+      import('../lib/daemon-app-advisor-route'),
+      import('../lib/window-send'),
+    ]);
+    const saved = await saveAppAdvisorWorkspaceSettings(
+      patch,
+      expectedRevision === undefined && idempotencyKey === undefined
+        ? undefined
+        : {
+            ...(expectedRevision !== undefined
+              ? { expectedConfigRevision: expectedRevision }
+              : {}),
+            ...(idempotencyKey !== undefined ? { idempotencyKey } : {}),
+          },
+    ).catch((error: unknown) => {
+      if (error instanceof AppAdvisorSettingsRevisionConflictError) {
+        throw new StaleNamespaceError();
+      }
+      throw error;
+    });
     // Both windows hear it, as after the settings modal's save.
     for (const window of BrowserWindow.getAllWindows())
       sendToWindow(window, IPC_CHANNELS.appAdvisorSettingsChanged, saved);
@@ -441,6 +466,7 @@ function isFailClosedConfigCaller(
 async function updateNamespace(
   host: CoreConfigHost,
   params: ConfigUpdateParams,
+  context?: CanopyHandlerContext,
 ): Promise<ConfigDocument> {
   const unchanged = (value: ConfigValue): void => {
     if (catalogContentRevision(value) !== params.expectedRevision)
@@ -452,7 +478,15 @@ async function updateNamespace(
       for (const [key, days] of Object.entries(patch))
         if (typeof days === 'number' && days > MAX_ARCHIVE_RETENTION_DAYS)
           throw invalid(`${key} is at most ${MAX_ARCHIVE_RETENTION_DAYS}.`);
-      const saved = await host.saveAppAdvisorSettings(patch, unchanged);
+      const outerKey = context?.metadata.idempotencyKey;
+      const saved = await host.saveAppAdvisorSettings(
+        patch,
+        unchanged,
+        params.expectedRevision,
+        typeof outerKey === 'string' && outerKey.length > 0
+          ? `core.config.update:${outerKey}`
+          : undefined,
+      );
       return configNamespaceDocument(
         params.namespace,
         ConfigAppAdvisorValueSchema.parse(saved),
@@ -606,7 +640,8 @@ export function createCoreConfigAdapter(
   const isFinalError = (error: unknown): boolean =>
     error instanceof CanopyOperationError &&
     (error.payload.kind === 'conflict' ||
-      error.payload.kind === 'invalid_argument');
+      error.payload.kind === 'invalid_argument' ||
+      error.payload.code === CANOPY_OUTCOME_UNKNOWN_CODE);
   const updates = new KeyedOutcomes<ConfigDocument>({
     reusedError: reused,
     forget: (error: unknown): boolean => !isFinalError(error),
@@ -662,7 +697,7 @@ export function createCoreConfigAdapter(
               expectedRevision: params.expectedRevision,
               patch: params.patch,
             },
-            () => updateNamespace(host, params),
+            () => updateNamespace(host, params, context),
           );
         if (daemonRoute === null || !isDaemonRoutableConfigUpdate(params))
           return inProcess();

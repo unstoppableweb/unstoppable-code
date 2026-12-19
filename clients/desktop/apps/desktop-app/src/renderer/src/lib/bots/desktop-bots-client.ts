@@ -18,6 +18,8 @@ import type {
 } from '@canopy/app-core';
 import { BotsWriteRefusedError } from '@canopy/app-core';
 import type { ChatTabPluginSelections } from '@canopy/desktop-shared/types';
+import type { BotsApi } from '@canopy/desktop-shared/lib/bot-proposals';
+import type { GmailTriggerStatusReply } from '@canopy/protocol/bots/gmail-trigger-status';
 import type { BotMode } from '@canopy/protocol/bots/bot-mode';
 import type {
   BotTriggerChange,
@@ -447,7 +449,23 @@ export function createDesktopBotsClient(): BotsClient {
     }
   };
 
+  /** CAN-10506: main's Gmail status read or check now; never rejects. */
+  const gmailStatus =
+    (run: (bots: BotsApi) => Promise<GmailTriggerStatusReply>) =>
+    async (): Promise<GmailTriggerStatusReply> => {
+      const bots = window.api?.bots;
+      if (!bots) return { state: 'unavailable' };
+      try {
+        return await run(bots);
+      } catch (error) {
+        reportClientAppError(error);
+        return { state: 'unavailable' };
+      }
+    };
+
   return {
+    gmailTriggerStatus: gmailStatus((bots) => bots.gmailTriggerStatus()),
+    checkGmailTriggers: gmailStatus((bots) => bots.checkGmailTriggers()),
     list: async (): Promise<BotsSnapshot> => {
       const relay = window.canopyCore;
       if (!relay || !botsExperimentEnabled()) return UNAVAILABLE;
@@ -487,6 +505,14 @@ export function createDesktopBotsClient(): BotsClient {
           ...(request.instructions === undefined
             ? {}
             : { instructions: request.instructions }),
+          ...(request.template === undefined
+            ? {}
+            : {
+                template: {
+                  id: request.template.id,
+                  version: request.template.version,
+                },
+              }),
         });
         if (!reply.ok) return { ok: false, reason: reply.reason };
         // Main tells every window after the commit (`bots:changed`); this
@@ -496,6 +522,9 @@ export function createDesktopBotsClient(): BotsClient {
           ok: true,
           bot: reply.bot,
           instructionsSaved: reply.instructionsSaved,
+          ...(reply.templateSetupSaved === undefined
+            ? {}
+            : { templateSetupSaved: reply.templateSetupSaved }),
         };
       } catch (error) {
         reportClientAppError(error);

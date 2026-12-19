@@ -153,23 +153,63 @@ export async function enumerateSourceFiles(
     options?.onDisposition?.(relativePath, disposition);
     if (disposition === 'eligible') candidates.push(relativePath);
   }
+  // Stat in bounded parallel lanes, then consume the outcomes in candidate
+  // order, so callbacks, the first reported error and the result match a
+  // serial pass exactly.
+  const outcomes = await mapWithConcurrency(
+    candidates,
+    SCAN_STAT_CONCURRENCY,
+    async (relativePath): Promise<StatOutcome> => {
+      try {
+        return { entry: await statScanned(rootPath, relativePath) };
+      } catch (error) {
+        return { error };
+      }
+    },
+  );
   const scanned: ScannedSourceFile[] = [];
-  for (const relativePath of candidates) {
-    let entry: ScannedSourceFile | null;
-    try {
-      entry = await statScanned(rootPath, relativePath);
-    } catch (error) {
-      if (isResourceExhaustionError(error) || !options?.onUnreadable)
-        throw error;
+  for (const [index, relativePath] of candidates.entries()) {
+    const outcome = outcomes[index];
+    if ('error' in outcome) {
+      if (isResourceExhaustionError(outcome.error) || !options?.onUnreadable)
+        throw outcome.error;
       options.onUnreadable(relativePath);
       continue;
     }
-    if (entry !== null) {
-      scanned.push(entry);
+    if (outcome.entry !== null) {
+      scanned.push(outcome.entry);
     }
   }
   scanned.sort((a, b) => a.relativePath.localeCompare(b.relativePath));
   return scanned;
+}
+
+/** In-flight `lstat` calls while scanning; well under typical fd limits. */
+const SCAN_STAT_CONCURRENCY = 64;
+
+type StatOutcome = { entry: ScannedSourceFile | null } | { error: unknown };
+
+/**
+ * Maps `items` through `work` with at most `limit` calls in flight and
+ * returns the results in input order.
+ */
+export async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  limit: number,
+  work: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let next = 0;
+  const lane = async (): Promise<void> => {
+    while (next < items.length) {
+      const index = next++;
+      results[index] = await work(items[index], index);
+    }
+  };
+  await Promise.all(
+    Array.from({ length: Math.min(Math.max(1, limit), items.length) }, lane),
+  );
+  return results;
 }
 
 export interface CodeGraphFileWorkPlan {

@@ -9,7 +9,7 @@ import type { AgentInterfacePort } from '../agents/agent-interface-port';
 import { recordWorktreeCrudTelemetry } from './desktop-telemetry';
 import { startProjectWorktreePostCreateSetup } from './project-worktree-runtime';
 import { createWorktreeFromSelection } from './worktree-creation';
-import { resolveWorktreeCreationSelection } from './worktree-creation-selection';
+import { resolveWorktreeCreationSelection } from '@canopy/core-runtime/node/worktree/worktree-creation-selection';
 import { getWorkspaceType } from './workspace-registry';
 import { startWorkspaceWorktreePostCreateSetup } from './workspace-worktree-runtime';
 

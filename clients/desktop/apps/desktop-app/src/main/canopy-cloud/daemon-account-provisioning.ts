@@ -59,6 +59,27 @@ export function isDaemonCloudAccountAuthorityActive(
   return daemonCloudAccountRoute.provisioned(client);
 }
 
+/**
+ * Whether cloud-account custody reconciliation positively confirmed a
+ * signed-out desktop against empty or cleared daemon custody (CAN-9905).
+ */
+export function isDaemonCloudAccountSignedOutConfirmed(
+  client?: DaemonCloudAccountClient,
+): boolean {
+  return daemonCloudAccountRoute.signedOutConfirmed(client);
+}
+
+/**
+ * Subscribe to daemon cloud-account custody reconciliation settlements so
+ * downstream policy routes refresh after sign-in, sign-out, or initial
+ * signed-out confirmation lands on the daemon (CAN-9905).
+ */
+export function subscribeDaemonCloudAccountReconciled(
+  listener: () => void,
+): () => void {
+  return daemonCloudAccountRoute.subscribeReconciled(listener);
+}
+
 /** Settles verification before launch, without gating the client's sign-in. */
 export function daemonCloudAccountAdmissionIdentity(
   client: DaemonCloudAccountClient,

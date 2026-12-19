@@ -2,6 +2,11 @@ import { channel } from 'node:diagnostics_channel';
 import { lstat, rm } from 'node:fs/promises';
 import { performance } from 'node:perf_hooks';
 import { isWorktreeUuid } from '@canopy/protocol/uuid';
+import { W5RevisionConflictError } from '../w5/commit-log-file-store';
+import {
+  W5CommitRefusedError,
+  W5FileWriteRefusedError,
+} from '../w5/commit-log/errors';
 import { newWorktreeId } from '../w5/worktree-identity';
 import type {
   CoreWorktreeCreationReservationDecision,
@@ -141,6 +146,24 @@ export interface WorktreeCreateReservationHost<
       onListLockHeld?: (elapsedMs: number) => void;
     },
   ): Promise<WorktreeCreationReservationOutcome>;
+}
+
+/**
+ * A W5 commit the store refused because the list moved or another change to
+ * it is still being applied, so none of its writes landed and the key may be
+ * freed. A refusal about the key itself (reused, in progress, recovery
+ * required, abandoned) keeps the store's answer for the key, so it never
+ * counts; nor do the refusals that point to a bug (an unknown reservation,
+ * an invalid state).
+ */
+export function isW5CommitRefusal(error: unknown): boolean {
+  return (
+    error instanceof W5RevisionConflictError ||
+    error instanceof W5FileWriteRefusedError ||
+    (error instanceof W5CommitRefusedError &&
+      (error.reason === 'revision-conflict' ||
+        error.reason === 'unapplied-change'))
+  );
 }
 
 function isNodeErrorCode(error: unknown, code: string): boolean {
@@ -386,23 +409,51 @@ export function createWorktreeCreateReservationPorts<
         preconditions,
       ) => {
         const current = attempt;
-        const reserved = await host.applyReservation(
-          reservedWorkspaceId,
-          decision,
-          preconditions,
-          () => {
-            writeStarted = true;
-          },
-          {
-            localSandboxEnabled: current?.sandboxEnabled,
-            persistCollisionCleanup: host.keyed ? false : undefined,
-            onListLockHeld: current?.timing
-              ? (elapsedMs): void => {
-                  if (current.timing) current.timing.listLockHeldMs = elapsedMs;
-                }
-              : undefined,
-          },
-        );
+        let reserved: WorktreeCreationReservationOutcome;
+        try {
+          reserved = await host.applyReservation(
+            reservedWorkspaceId,
+            decision,
+            preconditions,
+            () => {
+              writeStarted = true;
+            },
+            {
+              localSandboxEnabled: current?.sandboxEnabled,
+              persistCollisionCleanup: host.keyed ? false : undefined,
+              onListLockHeld: current?.timing
+                ? (elapsedMs): void => {
+                    if (current.timing)
+                      current.timing.listLockHeldMs = elapsedMs;
+                  }
+                : undefined,
+            },
+          );
+        } catch (error) {
+          // CAN-10304 (falcon's D4): the W5 commit checks the list after the
+          // write began and refuses before anything lands, so the claim is
+          // still the only effect and the create may clean it and free its key.
+          if (isW5CommitRefusal(error)) writeStarted = false;
+          // The key is free and the list will move on, so answer as a stale
+          // preimage (retry after refresh), never the shared table's
+          // recovery-required, which tells the caller not to retry.
+          if (
+            error instanceof W5CommitRefusedError &&
+            error.reason === 'unapplied-change'
+          ) {
+            const stale = new W5FileWriteRefusedError(
+              typeof error.details.path === 'string' ? error.details.path : '',
+            );
+            // For diagnosis only; the wire answer reads no cause.
+            Object.defineProperty(stale, 'cause', {
+              configurable: true,
+              value: error,
+              writable: true,
+            });
+            throw stale;
+          }
+          throw error;
+        }
         if (current && reserved.status === 'reserved')
           current.reserved = decision.worktree;
         return reserved;

@@ -1,37 +1,59 @@
 import type { PipelineInputDef, PipelineInputPicker } from './document';
 
 /**
- * The one picker a Run form draws today; `task`, `chat` and `bot` are
- * accepted and carried, but still show a text box.
+ * The pickers a Run form draws today. `chat` and `bot` are accepted and
+ * carried, but still show a text box (a Bot input has its own Bot picker
+ * where a form knows it).
  */
-export const RENDERED_INPUT_PICKER = 'project' satisfies PipelineInputPicker;
+export const RENDERED_INPUT_PICKERS = [
+  'project',
+  'task',
+] as const satisfies readonly PipelineInputPicker[];
+
+export type RenderedInputPicker = (typeof RENDERED_INPUT_PICKERS)[number];
+
+function isRenderedInputPicker(value: unknown): value is RenderedInputPicker {
+  return RENDERED_INPUT_PICKERS.some((picker) => picker === value);
+}
 
 /**
  * The picker a Run form draws for `def`, or `undefined`: a `string` input
- * with the rendered hint that the form shows at all. `hint-hide-ui-option`
+ * with a rendered hint that the form shows at all. `hint-hide-ui-option`
  * hides an input unless it is required with no default, the same rule the
- * desktop and shared forms apply.
+ * desktop and shared forms apply. A form still keeps a text box when it
+ * can't list the choices (for a task, when it can't tell whose tasks).
  */
 export function renderedInputPicker(
   def: PipelineInputDef,
-): typeof RENDERED_INPUT_PICKER | undefined {
+): RenderedInputPicker | undefined {
   const shown =
     def['hint-hide-ui-option'] !== true ||
     (def.required === true && def.default === undefined);
+  const picker = def['hint-picker'];
   return shown &&
     (def.type ?? 'string') === 'string' &&
-    def['hint-picker'] === RENDERED_INPUT_PICKER
-    ? RENDERED_INPUT_PICKER
+    isRenderedInputPicker(picker)
+    ? picker
     : undefined;
 }
 
 /** The project kind a creation step needs. */
 export type PipelineInputProjectKind = 'code' | 'cowork';
 
+/**
+ * Whose tasks a task input names: the project or Bot the same step posts to,
+ * either another input (`input`) or a fixed id (`id`).
+ */
+export type PipelineInputTaskPlace =
+  | { readonly kind: 'project' | 'bot'; readonly input: string }
+  | { readonly kind: 'project' | 'bot'; readonly id: string };
+
 export interface InferredInputPicker {
   picker: PipelineInputPicker;
   /** Set when every creation step consuming a project input agrees on it. */
   projectKind?: PipelineInputProjectKind;
+  /** Set when every step consuming a task input posts to the same place. */
+  taskPlace?: PipelineInputTaskPlace;
 }
 
 /** A builtin step parameter that names a Canopy id, and the picker for it. */
@@ -71,6 +93,42 @@ function referencedInput(value: unknown): string | null {
   }
   const match = INPUT_REFERENCE.exec(value.trim());
   return match?.[1] ?? match?.[3] ?? null;
+}
+
+/**
+ * Where `step` posts, as its `project_id` or `bot_id` names it: an input,
+ * a fixed id, or `null` when it names neither or both, or takes the place
+ * from an expression (an earlier step's output).
+ */
+function stepTaskPlace(
+  step: Readonly<Record<string, unknown>>,
+): PipelineInputTaskPlace | null {
+  const places = (['project', 'bot'] as const).flatMap(
+    (kind): (PipelineInputTaskPlace | null)[] => {
+      const value: unknown = step[`${kind}_id`];
+      if (typeof value !== 'string') return [];
+      // Longer than any id or input reference: unread, like `referencedInput`
+      // skips it, and the place stays unknown.
+      if (value.length > MAX_REFERENCE_LENGTH) return [null];
+      if (value.trim() === '') return [];
+      const input = referencedInput(value);
+      if (input !== null) return [{ kind, input }];
+      return value.includes('${{') ? [null] : [{ kind, id: value.trim() }];
+    },
+  );
+  const [place, ...others] = places;
+  return place === undefined || others.length > 0 ? null : place;
+}
+
+function samePlace(
+  a: PipelineInputTaskPlace,
+  b: PipelineInputTaskPlace,
+): boolean {
+  return (
+    a.kind === b.kind &&
+    ('input' in a ? a.input : `id:${a.id}`) ===
+      ('input' in b ? b.input : `id:${b.id}`)
+  );
 }
 
 /**
@@ -119,13 +177,16 @@ function builtinSteps(
  * an input passed whole as a step's `project_id`, `task_id`, `chat_id` or
  * `bot_id` (or `builtin/create-worktree`'s `workspace_id`). An input read
  * only in `run` scripts, inside a longer string, or as two different kinds
- * gets none.
+ * gets none. A task input also gets the place its steps post to, when they
+ * all post to the same one.
  */
 export function inferPipelineInputPickers(
   pipeline: unknown,
 ): Record<string, InferredInputPicker> {
   const pickers = new Map<string, Set<PipelineInputPicker>>();
   const projectKinds = new Map<string, Set<PipelineInputProjectKind>>();
+  // `null` once two steps disagree, or one posts somewhere unknown.
+  const taskPlaces = new Map<string, PipelineInputTaskPlace | null>();
   for (const step of builtinSteps(pipeline)) {
     for (const [param, picker] of stepPickerParams(step.uses)) {
       if (!Object.prototype.hasOwnProperty.call(step.with, param)) continue;
@@ -140,6 +201,18 @@ export function inferPipelineInputPickers(
         kinds.add(created);
         projectKinds.set(input, kinds);
       }
+      if (picker === 'task') {
+        const place = stepTaskPlace(step.with);
+        const seenPlace = taskPlaces.get(input);
+        taskPlaces.set(
+          input,
+          place === null ||
+            seenPlace === null ||
+            (seenPlace !== undefined && !samePlace(seenPlace, place))
+            ? null
+            : place,
+        );
+      }
     }
   }
   const result: Record<string, InferredInputPicker> = {};
@@ -147,12 +220,15 @@ export function inferPipelineInputPickers(
     const [picker, ...others] = [...seen];
     if (picker === undefined || others.length > 0) continue;
     const [projectKind, ...otherKinds] = [...(projectKinds.get(input) ?? [])];
+    const taskPlace = picker === 'task' ? taskPlaces.get(input) : undefined;
     result[input] =
       picker === 'project' &&
       projectKind !== undefined &&
       otherKinds.length === 0
         ? { picker, projectKind }
-        : { picker };
+        : taskPlace !== undefined && taskPlace !== null
+          ? { picker, taskPlace }
+          : { picker };
   }
   return result;
 }

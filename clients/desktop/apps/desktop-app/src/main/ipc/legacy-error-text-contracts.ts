@@ -124,8 +124,8 @@ const plainContracts: readonly { channel: RegExp; text: RegExp }[] = [
   {
     channel: /^settings:search-linear-issues$/,
     // Catalog offline copy contains "connection", which the recovery parser
-    // mistakes for a request to connect Linear. Keep this fixed refusal exact.
-    text: /connect|auth|credential|token|^Error: Couldn’t reach Linear\. Try again\.$/i,
+    // mistakes for a request to connect Linear; rate-limit text is also fixed.
+    text: /connect|auth|credential|token|^Error: (?:Couldn’t reach Linear\. Try again\.|Linear is rate limiting requests\. Try again shortly\.)$/i,
   },
   // cursor/sign-in-link.ts: a controlling app too old to show the sign-in
   // link is told what to do; an older controller shows this text as it is.

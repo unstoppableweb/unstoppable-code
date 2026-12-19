@@ -204,7 +204,7 @@ import {
   createWorktreeFromSelection,
   type SingleRepoWorktreeCreationOutcome,
 } from '../worktree-creation';
-import { WorktreeCreationRefusedError } from '../worktree-creation-selection';
+import { WorktreeCreationRefusedError } from '@canopy/core-runtime/node/worktree/worktree-creation-selection';
 import { readErrorClassification } from '@canopy/protocol/app-errors';
 import {
   archiveSingleRepoWorktree,

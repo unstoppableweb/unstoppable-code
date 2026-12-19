@@ -360,6 +360,10 @@ describe('Electron daemon agent owner settlement (CAN-9909 PR 7a)', () => {
   >();
   const mockUnregisterRoutesForSession = jest.fn<void, [string]>();
   const mockHelperRouteResolve = jest.fn<Promise<unknown>, unknown[]>();
+  // CAN-9909 B2: the shared approval service, as the owner's sessions see it.
+  const mockApprovalContexts: Record<string, unknown>[] = [];
+  const mockApprovalChecks: unknown[] = [];
+  const mockApprovalDisposed: string[] = [];
   const mockRespond = jest.fn<
     Promise<{
       requestId: string;
@@ -395,6 +399,7 @@ describe('Electron daemon agent owner settlement (CAN-9909 PR 7a)', () => {
     '../../agents/ai-credits-routing',
     '../../agents/codex-gateway-proxy-service',
     '../../helper-runs/structured-helper-ports',
+    '../../approvals/approval-service',
   ];
 
   const waitFor = async (
@@ -427,6 +432,9 @@ describe('Electron daemon agent owner settlement (CAN-9909 PR 7a)', () => {
     mockResolveAiCreditsRoutingOverride.mockReset();
     mockUnregisterRoutesForSession.mockReset();
     mockHelperRouteResolve.mockReset();
+    mockApprovalContexts.length = 0;
+    mockApprovalChecks.length = 0;
+    mockApprovalDisposed.length = 0;
     mockRespond.mockReset().mockImplementation((_op, params) =>
       Promise.resolve({
         requestId: params.requestId,
@@ -544,6 +552,29 @@ describe('Electron daemon agent owner settlement (CAN-9909 PR 7a)', () => {
         } => ({
           unregisterRoutesForSession: mockUnregisterRoutesForSession,
         }),
+      }));
+      jest.doMock('../../approvals/approval-service', () => ({
+        createApprovalSession: (ctx: Record<string, unknown>): unknown => {
+          mockApprovalContexts.push(ctx);
+          return {
+            // A saved deny rule answers commands; everything else is allowed.
+            check: (check: { kind: string }): Promise<unknown> => {
+              mockApprovalChecks.push(check);
+              return Promise.resolve(
+                check.kind === 'command'
+                  ? {
+                      decision: 'deny',
+                      message: 'Denied by a saved rule.',
+                      stopTurn: true,
+                    }
+                  : { decision: 'allow' },
+              );
+            },
+            dispose: (): void => {
+              mockApprovalDisposed.push(String(ctx.sessionKey));
+            },
+          };
+        },
       }));
       jest.doMock('../../helper-runs/structured-helper-ports', () => ({
         createDesktopStructuredHelperPorts: (): unknown => ({
@@ -681,6 +712,206 @@ describe('Electron daemon agent owner settlement (CAN-9909 PR 7a)', () => {
     });
     await waitForRespondId('req-route-native-release');
     expect(releases).toEqual(['proxy', 'gateway', 'credits', 'native']);
+  });
+
+  // CAN-9909 B2 (inert until B4): Claude worker tool approvals on the shared
+  // approval service, one unattended session per worker session, fail closed.
+  it('answers Claude worker tool approvals on an unattended shared approval session and denies unknown or dropped sessions', async () => {
+    hostRequestsRevision = 3;
+    await owner.ensureDaemonAgentOwnerSettlement(() => true);
+    // The worker advertises revision 3, so this owner opts in to both.
+    expect(openParams).toEqual({
+      proxyFreeHelperRoutes: true,
+      claudeWorkerToolApprovals: true,
+    });
+    const deadlineAt = new Date(Date.now() + 60_000).toISOString();
+    const send = async (
+      requestId: string,
+      request: Protocol.WorkerAgentHostRequest['request'],
+    ): Promise<Protocol.WorkerAgentHostResult | undefined> => {
+      onFrame?.({ kind: 'item', item: { requestId, deadlineAt, request } });
+      await waitForRespondId(requestId);
+      return mockRespond.mock.calls.find(
+        ([, params]) => params.requestId === requestId,
+      )?.[1].result;
+    };
+    const cwd = join(dataRoot, 'worker-cwd');
+    const check = (
+      workerSessionId: string,
+      toolName: string,
+      toolInput: Protocol.CanopyJsonValue,
+    ): Protocol.WorkerAgentHostRequest['request'] => ({
+      kind: 'claudeWorker.approval.check',
+      workerSessionId,
+      toolName,
+      toolInput,
+      toolUseId: `toolu-${toolName}`,
+    });
+
+    // A check before any open is denied; no session is created for it.
+    expect(
+      await send('req-early', check('w-1', 'Read', { file_path: 'a' })),
+    ).toEqual({
+      status: 'claudeWorker.approval.decision',
+      decision: 'deny',
+      message: 'Approval session is unavailable.',
+    });
+    expect(mockApprovalContexts).toEqual([]);
+
+    expect(
+      await send('req-open', {
+        kind: 'claudeWorker.approval.open',
+        workerSessionId: 'w-1',
+        workspaceId: 'project-1',
+        worktreeId: 'worktree-1',
+        cwd,
+        mode: 'ask',
+        planMode: false,
+        allowances: ['toolSearch', 'reportStructuredResult'],
+      }),
+    ).toEqual({ status: 'claudeWorker.approval.opened' });
+    expect(mockApprovalContexts).toHaveLength(1);
+    expect(mockApprovalContexts[0]).toMatchObject({
+      sessionKey: 'daemon-claude-worker:w-1',
+      projectId: 'project-1',
+      worktreeId: 'worktree-1',
+      // Its own chat key: never a chat's approval handle.
+      chatId: 'daemon-claude-worker:w-1',
+      chatTurn: false,
+      provider: 'claude',
+      workspaceRoot: cwd,
+      mode: 'ask',
+      // No chat transcript is written for a worker's checks.
+      trackChatTurn: false,
+    });
+    const ctx = mockApprovalContexts[0] as {
+      getWindow: () => unknown;
+      sessionRules: { behavior: string; target: unknown }[];
+    };
+    // Unattended: no window, so a check that would prompt is denied.
+    expect(ctx.getWindow()).toBeNull();
+    expect(
+      ctx.sessionRules.map(({ behavior, target }) => ({ behavior, target })),
+    ).toEqual([
+      { behavior: 'allow', target: { kind: 'tool', toolName: 'ToolSearch' } },
+      {
+        behavior: 'allow',
+        target: {
+          kind: 'mcp',
+          server: expect.any(String) as string,
+          tool: 'ReportStructuredResult',
+        },
+      },
+    ]);
+    // One worker session, one approval session.
+    expect(
+      await send('req-open-again', {
+        kind: 'claudeWorker.approval.open',
+        workerSessionId: 'w-1',
+        cwd,
+        mode: 'full-access',
+        planMode: false,
+        allowances: [],
+      }),
+    ).toEqual({
+      status: 'failure',
+      message: 'This Claude worker approval session is already open.',
+    });
+    expect(mockApprovalContexts).toHaveLength(1);
+
+    expect(
+      await send(
+        'req-read',
+        check('w-1', 'Read', { file_path: join(cwd, 'a') }),
+      ),
+    ).toEqual({ status: 'claudeWorker.approval.decision', decision: 'allow' });
+    expect(
+      await send('req-bash', check('w-1', 'Bash', { command: 'rm -rf /' })),
+    ).toEqual({
+      status: 'claudeWorker.approval.decision',
+      decision: 'deny',
+      message: 'Denied by a saved rule.',
+      stopTurn: true,
+    });
+    // An input the host guard cannot read is denied before any check.
+    const checksBefore = mockApprovalChecks.length;
+    expect(
+      await send('req-bad', check('w-1', 'Read', 'not-an-object')),
+    ).toEqual({
+      status: 'claudeWorker.approval.decision',
+      decision: 'deny',
+      message: 'Invalid tool name or input.',
+    });
+    expect(mockApprovalChecks).toHaveLength(checksBefore);
+
+    // Close disposes the session; a later check is denied.
+    expect(
+      await send('req-close', {
+        kind: 'claudeWorker.approval.close',
+        workerSessionId: 'w-1',
+      }),
+    ).toEqual({ status: 'claudeWorker.approval.closed' });
+    expect(mockApprovalDisposed).toEqual(['daemon-claude-worker:w-1']);
+    expect(
+      await send('req-after-close', check('w-1', 'Read', { file_path: 'a' })),
+    ).toMatchObject({ decision: 'deny' });
+
+    // An open whose answer the daemon never got is dropped here, and only
+    // that session: the worker id can open again.
+    mockRespond.mockImplementationOnce(() =>
+      Promise.reject(new Error('connection lost')),
+    );
+    const lostOpen: Protocol.WorkerAgentHostRequest['request'] = {
+      kind: 'claudeWorker.approval.open',
+      workerSessionId: 'w-lost',
+      cwd,
+      mode: 'ask',
+      planMode: false,
+      allowances: [],
+    };
+    onFrame?.({
+      kind: 'item',
+      item: { requestId: 'req-open-lost', deadlineAt, request: lostOpen },
+    });
+    await waitFor(
+      () => mockApprovalDisposed.includes('daemon-claude-worker:w-lost'),
+      'unacknowledged open released',
+    );
+    expect(await send('req-open-lost-again', lostOpen)).toEqual({
+      status: 'claudeWorker.approval.opened',
+    });
+    expect(
+      await send('req-close-lost', {
+        kind: 'claudeWorker.approval.close',
+        workerSessionId: 'w-lost',
+      }),
+    ).toEqual({ status: 'claudeWorker.approval.closed' });
+
+    // The daemon's subscription ends: every session it opened is dropped.
+    await send('req-open-2', {
+      kind: 'claudeWorker.approval.open',
+      workerSessionId: 'w-2',
+      cwd,
+      mode: 'auto',
+      planMode: true,
+      allowances: [],
+    });
+    expect(mockApprovalContexts.at(-1)).toMatchObject({
+      projectId: 'workers',
+      worktreeId: 'workers',
+      chatId: 'daemon-claude-worker:w-2',
+      mode: 'auto',
+    });
+    onFrame?.({ kind: 'end' });
+    expect(mockApprovalDisposed).toEqual([
+      'daemon-claude-worker:w-1',
+      'daemon-claude-worker:w-lost',
+      'daemon-claude-worker:w-lost',
+      'daemon-claude-worker:w-2',
+    ]);
+    expect(streamClosed).toBe(true);
+    // No tool input crossed into a log line or an answer.
+    expect(JSON.stringify(mockRespond.mock.calls)).not.toContain('rm -rf');
   });
 
   it('does not opt in to proxy-free helper routes with a worker that does not advertise revision 2', async () => {

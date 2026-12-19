@@ -6,8 +6,19 @@
  * executor over that route's runtime; anything else fails closed. Each route
  * has its own path and bearer token, and the server answers only requests
  * addressed to its loopback host with no browser origin.
+ *
+ * A route registered with Claude hook callbacks (CAN-9909 B1: an unattended
+ * Claude worker's) also serves `/hooks/claude` beside its MCP endpoint, under
+ * the same token: the worker's hook script posts each hook event there and
+ * the route's host answers with Claude's hook-output JSON. A route with a
+ * structured result schema also lists ReportStructuredResult.
  */
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import {
+  ClaudeHookCallbackBodySchema,
+  type ClaudeHookCallbackBody,
+  type ClaudeHookReply,
+} from '@canopy/protocol/canopy-core';
 import {
   createServer,
   type IncomingMessage,
@@ -18,6 +29,12 @@ import {
   CANOPY_INJECTED_TOOL_REGISTRY,
   type CanopyInjectedToolKey,
 } from '../../lib/canopy-injected-tools';
+import {
+  REPORT_STRUCTURED_RESULT_DESCRIPTION,
+  REPORT_STRUCTURED_RESULT_TOOL_NAME,
+  reportStructuredResultReply,
+  type ReportStructuredResultOutcome,
+} from '../../lib/canopy-injected-tool-surfaces';
 import { canopyToolUnavailable, executeCanopyToolCall } from './execute';
 import type {
   CanopyToolExecutorContext,
@@ -73,6 +90,25 @@ export type CanopyToolUiPort = Pick<
   'requestUserAnswers' | 'showFiles'
 >;
 
+/**
+ * Answers one Claude hook event: Claude's hook-output JSON, or `undefined`
+ * for no body. The signal fires when the hook script goes away, the route
+ * closes or the server stops. A throw answers 500, which the hook script
+ * treats as a denial for PreToolUse and ignores otherwise.
+ */
+export type CanopyToolClaudeHookHandler = (
+  body: ClaudeHookCallbackBody,
+  signal: AbortSignal,
+) => Promise<ClaudeHookReply | undefined>;
+
+/** A worker route's ReportStructuredResult tool. */
+export interface CanopyToolStructuredResult {
+  /** The JSON Schema the tool advertises as its input schema. */
+  inputSchema: Record<string, unknown>;
+  /** Records the reported arguments, or says why they do not match. */
+  report(payload: unknown): ReportStructuredResultOutcome;
+}
+
 export interface CanopyToolServerRouteOptions {
   /** The MCP server name the route reports at `initialize`. */
   serverName: string;
@@ -82,6 +118,10 @@ export interface CanopyToolServerRouteOptions {
   served: ReadonlySet<CanopyToolKey>;
   /** Aborts the route's in-flight calls when it fires, as a turn's end does. */
   signal?: AbortSignal;
+  /** Claude hook callbacks; without them the route's hook path is refused. */
+  claudeHooks?: CanopyToolClaudeHookHandler;
+  /** Lists and serves ReportStructuredResult; absent, the tool is unknown. */
+  structuredResult?: CanopyToolStructuredResult;
 }
 
 export interface CanopyToolServerRegistration {
@@ -90,6 +130,8 @@ export interface CanopyToolServerRegistration {
   readonly url: string;
   /** The `Authorization` header value the route's client must send. */
   readonly authorization: string;
+  /** The route's Claude hook endpoint, when it was registered with `claudeHooks`. */
+  readonly hookUrl?: string;
   /** Unregisters the route; later requests to it are refused. */
   close(): void;
 }
@@ -106,7 +148,10 @@ export interface CanopyToolServer {
 }
 
 interface RegisteredRoute extends CanopyToolServerRouteOptions {
+  routeId: string;
   token: Buffer;
+  /** Fires when the route closes or the server stops. */
+  revoked: AbortController;
 }
 
 type JsonRpcResponse = Record<string, unknown>;
@@ -239,22 +284,52 @@ export function createCanopyToolServer(
           jsonrpc: '2.0',
           id,
           result: {
-            tools: [...DEFINITIONS_BY_NAME.values()]
-              .filter(({ key }) => route.served.has(key))
-              .map(({ tool }) => tool),
+            tools: [
+              ...[...DEFINITIONS_BY_NAME.values()]
+                .filter(({ key }) => route.served.has(key))
+                .map(({ tool }) => tool),
+              ...(route.structuredResult
+                ? [
+                    {
+                      name: REPORT_STRUCTURED_RESULT_TOOL_NAME,
+                      description: REPORT_STRUCTURED_RESULT_DESCRIPTION,
+                      inputSchema: route.structuredResult.inputSchema,
+                    },
+                  ]
+                : []),
+            ],
           },
         };
       case 'tools/call': {
         const name = typeof params.name === 'string' ? params.name : '';
+        if (
+          name === REPORT_STRUCTURED_RESULT_TOOL_NAME &&
+          route.structuredResult
+        ) {
+          let outcome: ReportStructuredResultOutcome;
+          try {
+            outcome = route.structuredResult.report(params.arguments ?? {});
+          } catch {
+            // As Electron main's router answers a failed handler.
+            return jsonRpcError(
+              id,
+              -32603,
+              'The structured result could not be recorded.',
+            );
+          }
+          return {
+            jsonrpc: '2.0',
+            id,
+            result: toMcpToolResult(reportStructuredResultReply(outcome)),
+          };
+        }
         const definition = DEFINITIONS_BY_NAME.get(name);
         if (!definition)
           return jsonRpcError(id, -32602, `Unknown tool: ${name}`);
         // Claude's tool-use id pairs a question wait with its tool call.
         const toolUseId = toolUseIdFrom(params._meta);
         const context: CanopyToolExecutorContext = {
-          signal: route.signal
-            ? AbortSignal.any([route.signal, signal])
-            : signal,
+          signal,
           ...(toolUseId !== undefined && {
             toolUseId,
             invocationId: `claude:${toolUseId}`,
@@ -275,6 +350,47 @@ export function createCanopyToolServer(
     }
   }
 
+  function live(route: RegisteredRoute): boolean {
+    return routes.get(route.routeId) === route;
+  }
+
+  async function handleClaudeHook(
+    route: RegisteredRoute,
+    handler: CanopyToolClaudeHookHandler,
+    payload: unknown,
+    response: ServerResponse,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const parsed = ClaudeHookCallbackBodySchema.safeParse(payload);
+    if (!parsed.success) {
+      send(response, 400);
+      return;
+    }
+    let reply: ClaudeHookReply | undefined;
+    try {
+      reply = await handler(
+        {
+          hookEventName: parsed.data.hookEventName,
+          hookPayload: parsed.data.hookPayload,
+        },
+        signal,
+      );
+    } catch {
+      // No handler text reaches the hook script: it may name host paths. A
+      // handler that rejects on its route's revocation answers 410 too.
+      send(response, signal.aborted || !live(route) ? 410 : 500);
+      return;
+    }
+    // A route closed, or a launch settled, while its handler ran answers
+    // nothing it decided: the hook script denies PreToolUse on a non-2xx.
+    if (signal.aborted || !live(route)) {
+      send(response, 410);
+      return;
+    }
+    if (reply === undefined) send(response, 200);
+    else send(response, 200, reply);
+  }
+
   async function handle(
     request: IncomingMessage,
     response: ServerResponse,
@@ -288,9 +404,18 @@ export function createCanopyToolServer(
       send(response, 403);
       return;
     }
-    const match = request.url?.match(/^\/canopy-tools\/([0-9a-f-]{36})\/mcp$/);
+    const match = request.url?.match(
+      /^\/canopy-tools\/([0-9a-f-]{36})\/(mcp|hooks\/claude)$/,
+    );
     const route = match ? routes.get(match[1]) : undefined;
-    if (!route || !bearerMatches(request.headers.authorization, route.token)) {
+    const hook = match?.[2] === 'hooks/claude';
+    // An unknown route, a wrong token, or a hook post to a route with no hook
+    // handler all look the same to the caller.
+    if (
+      !route ||
+      !bearerMatches(request.headers.authorization, route.token) ||
+      (hook && !route.claudeHooks)
+    ) {
       send(response, 401);
       return;
     }
@@ -316,10 +441,41 @@ export function createCanopyToolServer(
     try {
       payload = JSON.parse(body);
     } catch {
-      send(response, 400, jsonRpcError(null, -32700, 'Parse error'));
+      send(
+        response,
+        400,
+        hook ? undefined : jsonRpcError(null, -32700, 'Parse error'),
+      );
       return;
     }
-    const reply = await handleRpc(route, payload, aborted.signal);
+    // The route was authorized before its body arrived: a route closed, or a
+    // launch settled, meanwhile dispatches nothing.
+    const signal = AbortSignal.any([
+      aborted.signal,
+      route.revoked.signal,
+      ...(route.signal ? [route.signal] : []),
+    ]);
+    if (signal.aborted || !live(route)) {
+      send(response, 410);
+      return;
+    }
+    if (hook && route.claudeHooks) {
+      await handleClaudeHook(
+        route,
+        route.claudeHooks,
+        payload,
+        response,
+        signal,
+      );
+      return;
+    }
+    const reply = await handleRpc(route, payload, signal);
+    // A route closed, or a launch settled, while its call ran sends nothing
+    // back over the old connection.
+    if (signal.aborted || !live(route)) {
+      send(response, 410);
+      return;
+    }
     if (reply === null) send(response, 202);
     else send(response, 200, reply);
   }
@@ -362,6 +518,7 @@ export function createCanopyToolServer(
     },
     stop: () =>
       new Promise<void>((resolve) => {
+        for (const route of routes.values()) route.revoked.abort();
         routes.clear();
         for (const controller of inFlight) controller.abort();
         inFlight.clear();
@@ -382,13 +539,22 @@ export function createCanopyToolServer(
         throw new Error('The Canopy tool server is not listening.');
       const routeId = randomUUID();
       const token = randomBytes(32).toString('base64url');
-      routes.set(routeId, { ...route, token: Buffer.from(token, 'utf8') });
+      const registered: RegisteredRoute = {
+        ...route,
+        routeId,
+        token: Buffer.from(token, 'utf8'),
+        revoked: new AbortController(),
+      };
+      routes.set(routeId, registered);
+      const base = `http://${LOOPBACK_HOST}:${port}/canopy-tools/${routeId}`;
       return {
         routeId,
-        url: `http://${LOOPBACK_HOST}:${port}/canopy-tools/${routeId}/mcp`,
+        url: `${base}/mcp`,
         authorization: `Bearer ${token}`,
+        ...(route.claudeHooks && { hookUrl: `${base}/hooks/claude` }),
         close: () => {
-          routes.delete(routeId);
+          if (routes.get(routeId) === registered) routes.delete(routeId);
+          registered.revoked.abort();
         },
       };
     },

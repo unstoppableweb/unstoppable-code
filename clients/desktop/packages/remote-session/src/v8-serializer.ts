@@ -242,10 +242,21 @@ const SMI_MAX = 2 ** 30 - 1;
 const MAX_ARRAY_INDEX = 2 ** 32 - 2;
 /** Trailing holes a sparse array may declare beyond its message's bytes. */
 const SPARSE_ARRAY_HOLE_ALLOWANCE = 65_536;
-const ARRAY_INDEX_PATTERN = /^(?:0|[1-9][0-9]*)$/;
+const DIGIT_ZERO = 0x30;
+const DIGIT_NINE = 0x39;
 
+/** A canonical array index (`0` or `[1-9][0-9]*`, at most 2^32 - 2). */
 function isArrayIndexKey(key: string): boolean {
-  return ARRAY_INDEX_PATTERN.test(key) && Number(key) <= MAX_ARRAY_INDEX;
+  const first = key.charCodeAt(0);
+  // Most keys are names; this also rejects '' (NaN).
+  if (!(first >= DIGIT_ZERO && first <= DIGIT_NINE)) return false;
+  if (first === DIGIT_ZERO) return key.length === 1;
+  if (key.length > 10) return false;
+  for (let index = 1; index < key.length; index += 1) {
+    const code = key.charCodeAt(index);
+    if (code < DIGIT_ZERO || code > DIGIT_NINE) return false;
+  }
+  return key.length < 10 || Number(key) <= MAX_ARRAY_INDEX;
 }
 
 function toStringTag(value: object): string {
@@ -283,6 +294,32 @@ function defineData(
   }
 }
 
+/**
+ * Adds an own enumerable data property to a decoded plain object, as V8's
+ * deserializer does. Assignment is far cheaper than `defineProperty` and
+ * creates the same property unless the prototype has the key: `__proto__`,
+ * or an inherited name that may be a setter or read-only. Those are defined.
+ * The object's own properties are all writable data, so assigning a repeated
+ * key matches redefining it.
+ */
+function createData(
+  target: Record<string, unknown>,
+  key: string,
+  value: unknown,
+): void {
+  if (key in Object.prototype) defineData(target, key, value);
+  else target[key] = value;
+}
+
+/**
+ * As `createData`, for a decoded array. `Array.prototype` is an array with
+ * its own `length`, so the array's `length` is defined (and refused) too.
+ */
+function createArrayData(target: unknown[], key: string, value: unknown): void {
+  if (key in Array.prototype) defineData(target, key, value);
+  else Reflect.set(target, key, value);
+}
+
 export interface V8SerializeOptions {
   /** Largest output; exceeding it throws `too_large` before allocating more. */
   maxBytes?: number;
@@ -291,6 +328,7 @@ export interface V8SerializeOptions {
 
 class Writer {
   private bytes = new Uint8Array(256);
+  private view = new DataView(this.bytes.buffer);
   private length = 0;
   private readonly ids = new Map<object, number>();
   private nextId = 0;
@@ -318,6 +356,7 @@ class Writer {
     const grown = new Uint8Array(Math.min(capacity, this.maxBytes));
     grown.set(this.bytes.subarray(0, this.length));
     this.bytes = grown;
+    this.view = new DataView(grown.buffer);
   }
 
   byte(value: number): void {
@@ -342,9 +381,9 @@ class Writer {
   }
 
   double(value: number): void {
-    const bytes = new Uint8Array(8);
-    new DataView(bytes.buffer).setFloat64(0, value, true);
-    this.raw(bytes);
+    this.reserve(8);
+    this.view.setFloat64(this.length, value, true);
+    this.length += 8;
   }
 
   header(): void {
@@ -381,23 +420,43 @@ class Writer {
   }
 
   string(value: string): void {
-    let oneByte = true;
-    for (let index = 0; index < value.length; index += 1) {
-      if (value.charCodeAt(index) > 0xff) {
-        oneByte = false;
-        break;
+    const start = this.length;
+    if (value.length < 0x80) {
+      // A short string is written as one-byte in a single pass and rewound on
+      // its first wider unit; the reservation is too small to matter, and a
+      // two-byte string never fits where its one-byte prefix does not.
+      this.reserve(2 + value.length);
+      this.bytes[start] = TAG.oneByteString;
+      this.bytes[start + 1] = value.length;
+      this.length = start + 2;
+    } else {
+      // A long one is scanned first, so a wide string over the limit is
+      // refused without first growing the buffer for its one-byte form.
+      for (let index = 0; index < value.length; index += 1) {
+        if (value.charCodeAt(index) > 0xff) {
+          this.twoByteString(value);
+          return;
+        }
       }
-    }
-    if (oneByte) {
       this.byte(TAG.oneByteString);
       this.varint(value.length);
       this.reserve(value.length);
-      for (let index = 0; index < value.length; index += 1) {
-        this.bytes[this.length + index] = value.charCodeAt(index);
-      }
-      this.length += value.length;
-      return;
     }
+    const bytes = this.bytes;
+    const offset = this.length;
+    for (let index = 0; index < value.length; index += 1) {
+      const unit = value.charCodeAt(index);
+      if (unit > 0xff) {
+        this.length = start;
+        this.twoByteString(value);
+        return;
+      }
+      bytes[offset + index] = unit;
+    }
+    this.length += value.length;
+  }
+
+  private twoByteString(value: string): void {
     const byteLength = value.length * 2;
     // V8 aligns two-byte string data to an even offset.
     if ((this.length + 1 + varintSize(byteLength)) % 2 === 1) {
@@ -461,95 +520,135 @@ class Writer {
         'Message is nested too deeply.',
       );
     }
-    const write = this.classify(value);
-    this.ids.set(value, this.nextId);
-    this.nextId += 1;
-    write(depth + 1);
+    this.write(value, depth + 1);
   }
 
-  /** Picks the writer for a receiver, or throws before assigning an ID. */
-  private classify(value: object): (depth: number) => void {
+  private assignId(value: object): void {
+    this.ids.set(value, this.nextId);
+    this.nextId += 1;
+  }
+
+  /**
+   * Writes a receiver by kind. Brand checks run before its ID is assigned;
+   * no per-receiver closure is allocated.
+   */
+  private write(value: object, depth: number): void {
     if (Array.isArray(value)) {
       const array: ReadonlyArray<unknown> = value;
-      return (depth) => this.array(array, depth);
+      this.assignId(array);
+      this.array(array, depth);
+      return;
     }
-    if (ArrayBuffer.isView(value)) return () => this.hostView(value);
+    if (ArrayBuffer.isView(value)) {
+      this.assignId(value);
+      this.hostView(value);
+      return;
+    }
     const tag = toStringTag(value);
     switch (tag) {
       case '[object Object]':
-        return (depth) => this.plainObject(value, depth);
+        this.assignId(value);
+        this.plainObject(value, depth);
+        return;
       case '[object ArrayBuffer]':
-        return () => this.arrayBuffer(value);
+        this.assignId(value);
+        this.arrayBuffer(value);
+        return;
       case '[object Date]': {
-        const time = brand(() => Date.prototype.getTime.call(value), 'A Date');
-        return () => {
-          this.byte(TAG.date);
-          this.double(time);
-        };
+        let time: number;
+        try {
+          time = Date.prototype.getTime.call(value);
+        } catch {
+          throw unsupported('A Date');
+        }
+        this.assignId(value);
+        this.byte(TAG.date);
+        this.double(time);
+        return;
       }
       case '[object RegExp]':
-        return () => this.regExp(value);
+        this.assignId(value);
+        this.regExp(value);
+        return;
       case '[object Map]': {
-        const entries = brand((): Array<[unknown, unknown]> => {
-          const items: Array<[unknown, unknown]> = [];
+        const entries: Array<[unknown, unknown]> = [];
+        try {
           for (const entry of Map.prototype.entries.call(value)) {
             const key: unknown = entry[0];
             const item: unknown = entry[1];
-            items.push([key, item]);
+            entries.push([key, item]);
           }
-          return items;
-        }, 'A Map');
-        return (depth) => this.map(entries, depth);
+        } catch {
+          throw unsupported('A Map');
+        }
+        this.assignId(value);
+        this.map(entries, depth);
+        return;
       }
       case '[object Set]': {
-        const values = brand((): unknown[] => {
-          const items: unknown[] = [];
+        const values: unknown[] = [];
+        try {
           for (const entry of Set.prototype.values.call(value)) {
             const item: unknown = entry;
-            items.push(item);
+            values.push(item);
           }
-          return items;
-        }, 'A Set');
-        return (depth) => this.set(values, depth);
+        } catch {
+          throw unsupported('A Set');
+        }
+        this.assignId(value);
+        this.set(values, depth);
+        return;
       }
       case '[object Error]':
-        return (depth) => this.error(value, depth);
+        this.assignId(value);
+        this.error(value, depth);
+        return;
       case '[object Boolean]': {
-        const flag = brand(
-          () => Boolean.prototype.valueOf.call(value),
-          'A Boolean',
-        );
-        return () => this.byte(flag ? TAG.trueObject : TAG.falseObject);
+        let flag: boolean;
+        try {
+          flag = Boolean.prototype.valueOf.call(value);
+        } catch {
+          throw unsupported('A Boolean');
+        }
+        this.assignId(value);
+        this.byte(flag ? TAG.trueObject : TAG.falseObject);
+        return;
       }
       case '[object Number]': {
-        const number = brand(
-          () => Number.prototype.valueOf.call(value),
-          'A Number',
-        );
-        return () => {
-          this.byte(TAG.numberObject);
-          this.double(number);
-        };
+        let number: number;
+        try {
+          number = Number.prototype.valueOf.call(value);
+        } catch {
+          throw unsupported('A Number');
+        }
+        this.assignId(value);
+        this.byte(TAG.numberObject);
+        this.double(number);
+        return;
       }
       case '[object String]': {
-        const text = brand(
-          () => String.prototype.valueOf.call(value),
-          'A String',
-        );
-        return () => {
-          this.byte(TAG.stringObject);
-          this.string(text);
-        };
+        let text: string;
+        try {
+          text = String.prototype.valueOf.call(value);
+        } catch {
+          throw unsupported('A String');
+        }
+        this.assignId(value);
+        this.byte(TAG.stringObject);
+        this.string(text);
+        return;
       }
       case '[object BigInt]': {
-        const big = brand(
-          () => BigInt.prototype.valueOf.call(value),
-          'A BigInt',
-        );
-        return () => {
-          this.byte(TAG.bigintObject);
-          this.bigintContents(big);
-        };
+        let big: bigint;
+        try {
+          big = BigInt.prototype.valueOf.call(value);
+        } catch {
+          throw unsupported('A BigInt');
+        }
+        this.assignId(value);
+        this.byte(TAG.bigintObject);
+        this.bigintContents(big);
+        return;
       }
       default:
         throw unsupported(tag);
@@ -570,13 +669,15 @@ class Writer {
 
   private array(value: ReadonlyArray<unknown>, depth: number): void {
     const keys = Object.keys(value);
+    const length = value.length;
     const named: string[] = [];
+    // Every key is classified, not inferred from key order: a proxied array
+    // may list its keys in any order.
     let indices = 0;
     for (const key of keys) {
       if (isArrayIndexKey(key)) indices += 1;
       else named.push(key);
     }
-    const length = value.length;
     if (indices === length) {
       this.byte(TAG.beginDenseJSArray);
       this.varint(length);
@@ -755,6 +856,14 @@ export interface V8DeserializeOptions {
 }
 
 const STRING_CHUNK = 8_192;
+/** V8 joins strings at least this long into ropes instead of copying. */
+const CONS_STRING_MIN_LENGTH = 13;
+/** Recently decoded short keys, by a hash of their bytes. */
+const KEY_CACHE_SIZE = 1_024; // A power of two.
+const KEY_CACHE_MAX_LENGTH = 32;
+const KEY_CACHE: Array<string | undefined> = new Array<string | undefined>(
+  KEY_CACHE_SIZE,
+);
 
 class Reader {
   private offset = 0;
@@ -1018,16 +1127,7 @@ class Reader {
         this.bytes.subarray(start, start + length),
       );
     }
-    if (tag === TAG.oneByteString) {
-      let output = '';
-      for (let index = 0; index < length; index += STRING_CHUNK) {
-        const end = Math.min(length, index + STRING_CHUNK);
-        output += String.fromCharCode(
-          ...this.bytes.subarray(start + index, start + end),
-        );
-      }
-      return output;
-    }
+    if (tag === TAG.oneByteString) return this.oneByteText(start, length);
     if (length % 2 !== 0) throw malformed('Serialized string is malformed.');
     // Code units, not TextDecoder: lone surrogates must survive unchanged.
     let output = '';
@@ -1038,9 +1138,65 @@ class Reader {
       for (let index = 0; index < count; index += 1) {
         units[index] = this.view.getUint16(start + (unit + index) * 2, true);
       }
-      output += String.fromCharCode(...units);
+      output += Reflect.apply(String.fromCharCode, null, units);
     }
     return output;
+  }
+
+  private oneByteText(start: number, length: number): string {
+    // Short strings stay flat when built a unit at a time, which beats
+    // `apply`; `apply` reads longer ones straight from the bytes, several
+    // times faster than spreading them.
+    let output = '';
+    if (length < CONS_STRING_MIN_LENGTH) {
+      for (let index = start; index < start + length; index += 1) {
+        output += String.fromCharCode(this.bytes[index] ?? 0);
+      }
+      return output;
+    }
+    for (let index = 0; index < length; index += STRING_CHUNK) {
+      const end = Math.min(length, index + STRING_CHUNK);
+      output += Reflect.apply(
+        String.fromCharCode,
+        null,
+        this.bytes.subarray(start + index, start + end),
+      );
+    }
+    return output;
+  }
+
+  /**
+   * A one-byte property key. Objects in one message, and messages on one
+   * session, repeat their keys, so a short key equal to the cached string in
+   * its slot reuses it: no string to build, and a key that is already
+   * internalized for the property store that follows.
+   */
+  private oneByteKey(): string {
+    const length = this.varint();
+    this.need(length);
+    const start = this.offset;
+    this.offset += length;
+    if (length > KEY_CACHE_MAX_LENGTH) return this.oneByteText(start, length);
+    const bytes = this.bytes;
+    let hash = length;
+    for (let index = start; index < start + length; index += 1) {
+      hash = Math.imul(hash ^ (bytes[index] ?? 0), 0x01000193);
+    }
+    const slot = hash & (KEY_CACHE_SIZE - 1);
+    const cached = KEY_CACHE[slot];
+    if (cached !== undefined && cached.length === length) {
+      let index = 0;
+      while (
+        index < length &&
+        cached.charCodeAt(index) === bytes[start + index]
+      ) {
+        index += 1;
+      }
+      if (index === length) return cached;
+    }
+    const key = this.oneByteText(start, length);
+    KEY_CACHE[slot] = key;
+    return key;
   }
 
   /** A nested value that must be a string (RegExp source, error fields). */
@@ -1052,6 +1208,11 @@ class Reader {
   }
 
   private propertyKey(depth: number): string {
+    // At the depth limit, `value` below throws `too_deep` for the key.
+    if (this.peekTag() === TAG.oneByteString && depth + 1 <= this.maxDepth) {
+      this.consumeTag();
+      return this.oneByteKey();
+    }
     const key = this.value(depth + 1);
     if (typeof key === 'string') return key;
     if (typeof key === 'number') return String(key);
@@ -1059,11 +1220,12 @@ class Reader {
   }
 
   private plainObject(depth: number): object {
-    const object = this.register({});
+    const object: Record<string, unknown> = {};
+    this.register(object);
     let count = 0;
     while (this.peekTag() !== TAG.endJSObject) {
       const key = this.propertyKey(depth);
-      defineData(object, key, this.value(depth + 1));
+      createData(object, key, this.value(depth + 1));
       count += 1;
     }
     this.consumeTag();
@@ -1080,7 +1242,7 @@ class Reader {
     let count = 0;
     while (this.peekTag() !== endTag) {
       const key = this.propertyKey(depth);
-      defineData(array, key, this.value(depth + 1));
+      createArrayData(array, key, this.value(depth + 1));
       count += 1;
     }
     this.consumeTag();

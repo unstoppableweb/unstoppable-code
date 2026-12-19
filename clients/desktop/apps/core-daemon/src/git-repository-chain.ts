@@ -2,6 +2,8 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash } from 'node:crypto';
 import { realpath } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
+import { gitCommonDirKey } from '@canopy/core-runtime/node/git/git-common-dir-key';
+import type { WorkerGitRecordFiles } from '@canopy/core-runtime/node/git/recorded-worker-git-hosts';
 import {
   CanopyOperationError,
   canopyCancelledError,
@@ -55,6 +57,23 @@ export interface GitRepositoryChain {
   acquire(keys: readonly string[], signal: AbortSignal): Promise<() => void>;
   /** Runs `run` with `keys` held in its async context. */
   within<T>(keys: readonly string[], run: () => T): T;
+}
+
+/**
+ * Holds one repository on `chain` by its path alone: the same key
+ * (`gitCommonDirKey`) every recorded write of that repository takes, so
+ * writes there still serialize, but no worktree row or fence is read.
+ * Only a worktree create's own cancel cleanup uses it (CAN-10304, eagle's
+ * ruling (a)): by then the row may be gone, and the checkout it removes is
+ * one this create made. Never reachable from the dispatch guard.
+ */
+export async function admitRepositoryPathChain(
+  chain: GitRepositoryChain,
+  files: Pick<WorkerGitRecordFiles, 'stat' | 'readText' | 'realpath'>,
+  repositoryPath: string,
+  signal: AbortSignal,
+): Promise<() => void> {
+  return chain.acquire([await gitCommonDirKey(repositoryPath, files)], signal);
 }
 
 /** A waiter's signal aborted before its repository was free; `reason` is the signal's. */

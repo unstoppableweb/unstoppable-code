@@ -110,9 +110,9 @@ export function botUnavailable(botId: string): string {
   return `Bot \`${botId}\` isn't available to this pipeline`;
 }
 
-export const BOTS_OFF_MESSAGE = 'Bots are turned off in Labs.';
+export const BOTS_OFF_MESSAGE = "Bots aren't available.";
 
-/** Custom Bots only work while the `bots` Labs experiment is on. */
+/** Custom Bots only work while Bots are available (the `bots` flag, CAN-10543). */
 export function botsOffRefusal(botId: string): string {
   return `${botUnavailable(botId)}. ${BOTS_OFF_MESSAGE}`;
 }

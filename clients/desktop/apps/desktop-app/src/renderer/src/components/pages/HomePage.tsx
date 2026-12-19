@@ -4,7 +4,10 @@ import {
   needsPageTitlebarDragRegion,
 } from '@/lib/local-platform';
 import { useFirstRunEligibility } from '@/hooks/useFirstRunEligibility';
-import { useSplitStepOnboardingEnabled } from '@/components/onboarding/split-steps/onboardingActive';
+import {
+  useOnboardingReport,
+  useSplitStepOnboardingEnabled,
+} from '@/components/onboarding/split-steps/onboardingActive';
 
 const HomeSurface = lazy(async () => {
   if (__CANOPY_E2E__)
@@ -34,9 +37,10 @@ export function HomePage({
   // change reads the saved marker again: the old first-run page comes back
   // only for someone who hasn't finished onboarding.
   const splitStepOnboarding = useSplitStepOnboardingEnabled();
-  const [firstRun, dismissFirstRun] =
+  const [firstRun, dismissFirstRun, eligibility] =
     useFirstRunEligibility(splitStepOnboarding);
   const showFirstRun = firstRun && !splitStepOnboarding;
+  useOnboardingReport('home', showFirstRun, eligibility);
   // Voice mode's view covers Home's main pane, never the sidebar (CAN-8468).
   const [voiceModeHost, setVoiceModeHost] = useState<HTMLElement | null>(null);
   return (

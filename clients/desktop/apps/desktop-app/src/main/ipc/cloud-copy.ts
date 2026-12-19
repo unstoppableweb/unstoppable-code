@@ -10,6 +10,7 @@ import type {
 } from '../canopy-runtime/renderer-relay/relay';
 import { analyzeForCloudCopy } from '../cloud-copy/analyze-for-cloud-copy';
 import { bindCloudCopyAnalysis } from '../pipelines/pipeline-package-service';
+import { PackageAnalysisMissingError } from '../sharing/share-operation-result';
 import { cloudChatsEnabled, signedInAccountId } from './cloud-chats';
 import { registerIpcHandler } from './register';
 
@@ -36,7 +37,7 @@ export function registerCloudCopyHandlers(
     analysisId: string,
     accountId: string,
     audience: CloudCopyAudience,
-  ) => void = bindCloudCopyAnalysis,
+  ) => void | boolean | Promise<void | boolean> = bindCloudCopyAnalysis,
 ): void {
   registerIpcHandler(
     IPC_CHANNELS.cloudCopyAnalyze,
@@ -57,8 +58,14 @@ export function registerCloudCopyHandlers(
       const result = await analyze(request.entryId, signedIn);
       // Its publish goes only to the account it was issued for, and only to
       // the audience the dialog showed.
-      if (result.ok)
-        bind(result.analysis.analysisId, signedIn, result.audience);
+      if (result.ok) {
+        const bound = await bind(
+          result.analysis.analysisId,
+          signedIn,
+          result.audience,
+        );
+        if (bound === false) throw new PackageAnalysisMissingError();
+      }
       return result;
     },
   );

@@ -1946,6 +1946,8 @@ export class RemoteHostSession {
         // A custom Bot's triggers, read only, for the web's Bot settings
         // (CAN-10466).
         hello.features.botTriggers = true;
+        // ...and its schedules (CAN-10512).
+        hello.features.botSchedules = true;
       }
     }
     // A desktop window may start MCP sign-ins here, which open in its own

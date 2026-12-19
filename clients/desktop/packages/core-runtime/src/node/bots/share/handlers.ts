@@ -391,7 +391,7 @@ const UNCONFIRMED_MESSAGE =
 const CONTENT_CHANGED_MESSAGE =
   'This Bot changed since you opened Share. Review it again.';
 const SIGNED_OUT_MESSAGE = 'Log in to share Bots.';
-const EXPERIMENT_OFF_MESSAGE = 'Bots are turned off in Labs.';
+const EXPERIMENT_OFF_MESSAGE = "Bots aren't available.";
 /** Rule N (a) for Forget: the record the dialog saw was malformed. */
 const MALFORMED_SHARE_RECORD = Symbol('malformed share record');
 /** CAN-9594: the host's own stop names the share its record holds. */
@@ -1215,8 +1215,7 @@ export function createBotShareHandlers<
     admit(event);
     const parsed = stateRequestSchema.safeParse(request);
     if (!parsed.success) throw new Error('Invalid Bot share request.');
-    if (!dependencies.isEnabled())
-      throw new Error('Bots are turned off in Labs.');
+    if (!dependencies.isEnabled()) throw new Error("Bots aren't available.");
     const botId: BotId = parsed.data.botId;
     // The lenient read refuses an archived or deleted Bot.
     await dependencies.readSettings(botId);
@@ -1352,8 +1351,7 @@ export function createBotShareHandlers<
     admit(event);
     const parsed = recordRequestSchema.safeParse(request);
     if (!parsed.success) throw new Error('Invalid Bot share request.');
-    if (!dependencies.isEnabled())
-      throw new Error('Bots are turned off in Labs.');
+    if (!dependencies.isEnabled()) throw new Error("Bots aren't available.");
     // CAN-9594: a confirm opened now is a new question; an acceptance left by
     // a Delete that never ran doesn't answer it.
     deleteAcceptances.delete(parsed.data.botId);

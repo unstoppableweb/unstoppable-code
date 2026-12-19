@@ -17,11 +17,14 @@ type EffectiveClaudeWorkerModePreferences<
 
 /**
  * CAN-9909 U1-min: a daemon-hosted build (compiled rows, never a runtime
- * opt-in) runs no Claude terminal workers. The daemon has no worker run
- * handler, so worker mode is off whenever chats route to the daemon or the
- * worker runtime row refuses Electron main on this host (a partial or
- * per-platform flip); helpers and pipeline steps then take the SDK path
- * instead of reaching a refused write, and the Workers list stays empty.
+ * opt-in) runs no Claude terminal workers: the daemon has no worker run
+ * handler, so worker mode is off whenever chats route to the daemon.
+ * CAN-9909 W-a1': core-daemon keeps every worker's runtime folder, so worker
+ * mode is also off on a host where the worker runtime row does not name the
+ * daemon (Electron main has no folder writer of its own). Either way helpers
+ * and pipeline steps take the SDK path instead of reaching a refused write,
+ * and the Workers list stays empty. With the compiled row on the daemon and
+ * chats in process, workers stay on.
  */
 export function isClaudeWorkerHostUnavailable(): boolean {
   return (

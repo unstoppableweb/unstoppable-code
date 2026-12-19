@@ -16,7 +16,7 @@ import {
 
 /**
  * The Bot a prompt or workflow schedule runs in (BOTS-15): the default Bot,
- * then every active custom Bot. Shown only while Bots are on in Labs, so
+ * then every active custom Bot. Shown only while Bots are on, so
  * with Bots off the form reads as it did before. A saved custom Bot that is
  * no longer active (Bots off, archived or deleted) gets a notice instead of
  * being swapped for another Bot. `customBotId` is undefined for the default
@@ -89,7 +89,7 @@ export function BotPickerField({
       {missing ? (
         <Notice intent="attention" data-testid={`${testId}-missing`}>
           {bots === null
-            ? 'This workflow runs in a Bot, and Bots are off in Labs, so its runs stop.'
+            ? "This workflow runs in a Bot, and Bots aren't available, so its runs stop."
             : 'The Bot this workflow runs in is archived or deleted, so its runs stop. Pick another Bot.'}
         </Notice>
       ) : null}

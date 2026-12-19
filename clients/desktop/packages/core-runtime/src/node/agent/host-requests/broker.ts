@@ -45,6 +45,20 @@ const LEGACY_OWNER_ROUTE_REFUSAL: WorkerAgentHostResult = {
     'This version of the desktop app cannot give background helpers a route. Update the app.',
 };
 
+const LEGACY_OWNER_APPROVAL_REFUSAL: WorkerAgentHostResult = {
+  status: 'failure',
+  message:
+    'This version of the desktop app cannot check tool calls for background Claude workers. Update the app.',
+};
+
+const CLAUDE_WORKER_APPROVAL_KINDS: ReadonlySet<
+  WorkerAgentHostActionRequest['kind']
+> = new Set([
+  'claudeWorker.approval.open',
+  'claudeWorker.approval.check',
+  'claudeWorker.approval.close',
+]);
+
 /** The answer each request kind takes, besides the owner's refusal. */
 const ANSWER_FOR: Readonly<
   Record<
@@ -60,6 +74,9 @@ const ANSWER_FOR: Readonly<
   'owner.wakeLock.release': 'wakeLock.released',
   'owner.model.routing': 'model.routing',
   'owner.model.invocation': 'model.invocation',
+  'claudeWorker.approval.open': 'claudeWorker.approval.opened',
+  'claudeWorker.approval.check': 'claudeWorker.approval.decision',
+  'claudeWorker.approval.close': 'claudeWorker.approval.closed',
 };
 
 export function agentHostRequestNotFoundError(): CanopyOperationError {
@@ -105,7 +122,11 @@ type Subscriber = (item: WorkerAgentHostRequestsItem) => void;
 
 interface Pending {
   readonly request: WorkerAgentHostRequest;
+  /** When the request expires on the monotonic clock (`performance.now()`). */
+  readonly expiresAt: number;
   readonly settle: (result: WorkerAgentHostResult) => void;
+  /** Withdraws the request as its deadline would. */
+  readonly expire: () => void;
 }
 
 export interface AgentHostRequestHandlers {
@@ -131,6 +152,7 @@ export class AgentHostRequestBroker {
   private endCurrent: (() => void) | null = null;
   private readonly ownerWaiters = new Set<() => void>();
   private readonly ownerSubscribedListeners = new Set<() => void>();
+  private readonly ownerLostListeners = new Set<() => void>();
   private closed = false;
   private readonly ownerWaitMs: number;
   private readonly deadlineMs: number;
@@ -157,6 +179,22 @@ export class AgentHostRequestBroker {
   }
 
   /**
+   * Notifies `listener` whenever the current owner subscription ends: it is
+   * released, replaced by a new one (before the new one gets any request),
+   * or the broker closes. Returns an unsubscribe handle.
+   */
+  onOwnerLost(listener: () => void): () => void {
+    this.ownerLostListeners.add(listener);
+    return () => {
+      this.ownerLostListeners.delete(listener);
+    };
+  }
+
+  private ownerLost(): void {
+    for (const listener of Array.from(this.ownerLostListeners)) listener();
+  }
+
+  /**
    * Raise a request and resolve with the owner's result. Waits briefly for
    * an owner to subscribe, then fails as unavailable. Aborting `signal`, or
    * the deadline passing, withdraws the request.
@@ -164,6 +202,11 @@ export class AgentHostRequestBroker {
   async raise(
     request: WorkerAgentHostActionRequest,
     signal: AbortSignal,
+    /**
+     * A shorter deadline than the broker's for this request, once an owner
+     * holds it; the request's `deadlineAt` says the same.
+     */
+    options: { deadlineMs?: number } = {},
   ): Promise<WorkerAgentHostResult> {
     signal.throwIfAborted();
     if (this.closed) throw agentHostOwnerUnavailableError();
@@ -173,11 +216,16 @@ export class AgentHostRequestBroker {
       throw canopyCapabilityUnavailableError(
         'Too many agent host requests are waiting for the desktop owner.',
       );
-    const deadline = AbortSignal.timeout(this.deadlineMs);
+    const deadlineMs = Math.min(
+      options.deadlineMs ?? this.deadlineMs,
+      this.deadlineMs,
+    );
+    const deadline = AbortSignal.timeout(deadlineMs);
     const withdrawOn = AbortSignal.any([signal, deadline]);
+    const expiresAt = performance.now() + deadlineMs;
     const raised: WorkerAgentHostRequest = {
       requestId: randomUUID(),
-      deadlineAt: new Date(Date.now() + this.deadlineMs).toISOString(),
+      deadlineAt: new Date(Date.now() + deadlineMs).toISOString(),
       request,
     };
     return new Promise<WorkerAgentHostResult>((resolve, reject) => {
@@ -189,10 +237,18 @@ export class AgentHostRequestBroker {
       };
       const withdraw = (): void => {
         if (this.pending.get(raised.requestId)?.request !== raised) return;
+        withdrawOn.removeEventListener('abort', withdraw);
         this.pending.delete(raised.requestId);
         this.remember(raised.requestId);
         this.subscriber?.({ withdrawn: true, requestId: raised.requestId });
-        reject(withdrawnError());
+        reject(
+          withdrawOn.aborted
+            ? withdrawnError()
+            : new DOMException(
+                'The agent host request passed its deadline.',
+                'TimeoutError',
+              ),
+        );
       };
       // Aborted before it was ever pending: nothing to withdraw or announce.
       if (withdrawOn.aborted) {
@@ -202,6 +258,8 @@ export class AgentHostRequestBroker {
       withdrawOn.addEventListener('abort', withdraw, { once: true });
       this.pending.set(raised.requestId, {
         request: raised,
+        expiresAt,
+        expire: withdraw,
         settle: (result) => {
           withdrawOn.removeEventListener('abort', withdraw);
           resolve(result);
@@ -216,7 +274,13 @@ export class AgentHostRequestBroker {
     requestId: string,
     result: WorkerAgentHostResult,
   ): WorkerAgentHostRequestRespondResult {
-    const pending = this.pending.get(requestId);
+    let pending = this.pending.get(requestId);
+    // An answer after the deadline applies to nothing, even when the
+    // deadline's timer has not run yet (a busy event loop).
+    if (pending && performance.now() >= pending.expiresAt) {
+      pending.expire();
+      pending = undefined;
+    }
     if (pending) {
       const kind = pending.request.request.kind;
       if (
@@ -252,6 +316,9 @@ export class AgentHostRequestBroker {
    * then receives every pending request and each new item.
    */
   subscribe(subscriber: Subscriber, end: () => void): () => void {
+    // Whatever was bound to the previous owner ends before the new one
+    // sees a request.
+    if (this.subscriber) this.ownerLost();
     const previousEnd = this.endCurrent;
     this.subscriber = subscriber;
     this.endCurrent = end;
@@ -265,6 +332,7 @@ export class AgentHostRequestBroker {
       if (this.subscriber !== subscriber) return;
       this.subscriber = null;
       this.endCurrent = null;
+      this.ownerLost();
     };
   }
 
@@ -274,6 +342,7 @@ export class AgentHostRequestBroker {
    */
   close(): void {
     this.closed = true;
+    if (this.subscriber) this.ownerLost();
     for (const [requestId, pending] of Array.from(this.pending)) {
       this.pending.delete(requestId);
       this.remember(requestId);
@@ -288,6 +357,7 @@ export class AgentHostRequestBroker {
     end?.();
     for (const wake of Array.from(this.ownerWaiters)) wake();
     this.ownerSubscribedListeners.clear();
+    this.ownerLostListeners.clear();
   }
 
   handlers(): AgentHostRequestHandlers {
@@ -315,6 +385,10 @@ export class AgentHostRequestBroker {
           // desktop) never sees a route lookup, so it never sends proxy env
           // (CAN-9909 QR-4). The lookup fails here instead.
           const proxyFree = params.proxyFreeHelperRoutes === true;
+          // Likewise, an owner that did not promise Claude worker tool
+          // approvals never sees one; the request fails here, and the
+          // worker denies the tool call (CAN-9909 B2).
+          const approvals = params.claudeWorkerToolApprovals === true;
           stop = this.subscribe(
             (item) => {
               if (
@@ -323,6 +397,14 @@ export class AgentHostRequestBroker {
                 item.request.kind === 'helper.route.resolve'
               ) {
                 this.respond(item.requestId, LEGACY_OWNER_ROUTE_REFUSAL);
+                return;
+              }
+              if (
+                !approvals &&
+                !isWorkerAgentHostWithdrawal(item) &&
+                CLAUDE_WORKER_APPROVAL_KINDS.has(item.request.kind)
+              ) {
+                this.respond(item.requestId, LEGACY_OWNER_APPROVAL_REFUSAL);
                 return;
               }
               if (sink.emit(item) === null) release();

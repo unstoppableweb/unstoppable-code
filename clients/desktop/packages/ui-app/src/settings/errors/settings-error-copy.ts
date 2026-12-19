@@ -1,4 +1,10 @@
 import { toAppError, type AppError } from '@canopy/protocol/app-errors';
+import {
+  IPC_RESTORED_APP_ERROR,
+  safeErrorProperty,
+} from '@canopy/protocol/app-errors/ipc-rejection';
+import { CANOPY_OUTCOME_UNKNOWN_CODE } from '@canopy/protocol/canopy-core';
+import { readRemoteOperationFailure } from '@canopy/protocol/remote-control';
 import { SettingsOperationError } from '@canopy/protocol/settings/errors';
 import {
   GitHubCloudApiError,
@@ -107,26 +113,30 @@ interface RawFacts {
 }
 
 function rawFacts(error: unknown): RawFacts {
-  if (
-    error instanceof SettingsOperationError ||
-    error instanceof MemoryRequestError
-  )
-    return {
-      status: error.status,
-      code: error.code,
-      serverCode: error.serverCode,
-    };
-  if (error instanceof TeamApiError)
-    return { status: error.status, code: undefined, serverCode: error.code };
-  if (
-    error instanceof GitHubCloudApiError ||
-    error instanceof GitHubCloudRepositoryApiError
-  )
-    return {
-      status: error.status ?? undefined,
-      code: error.kind,
-      serverCode: error.code ?? undefined,
-    };
+  try {
+    if (
+      error instanceof SettingsOperationError ||
+      error instanceof MemoryRequestError
+    )
+      return {
+        status: error.status,
+        code: error.code,
+        serverCode: error.serverCode,
+      };
+    if (error instanceof TeamApiError)
+      return { status: error.status, code: undefined, serverCode: error.code };
+    if (
+      error instanceof GitHubCloudApiError ||
+      error instanceof GitHubCloudRepositoryApiError
+    )
+      return {
+        status: error.status ?? undefined,
+        code: error.kind,
+        serverCode: error.code ?? undefined,
+      };
+  } catch {
+    // Untrusted thrown values may have throwing accessors.
+  }
   return { status: undefined, code: undefined, serverCode: undefined };
 }
 
@@ -135,15 +145,95 @@ function browserOffline(): boolean {
 }
 
 function errorName(error: unknown): string | undefined {
-  if (error instanceof Error) return error.name;
-  if (typeof DOMException !== 'undefined' && error instanceof DOMException)
-    return error.name;
+  try {
+    if (
+      error instanceof Error ||
+      (typeof DOMException !== 'undefined' && error instanceof DOMException)
+    ) {
+      const name = safeErrorProperty(error, 'name');
+      return typeof name === 'string' ? name : undefined;
+    }
+  } catch {
+    // Untrusted thrown values may have throwing accessors.
+  }
   return undefined;
 }
 
 function isFetchNetworkFailure(error: unknown): boolean {
+  try {
+    if (!(error instanceof TypeError)) return false;
+    const message = safeErrorProperty(error, 'message');
+    return typeof message === 'string' && FETCH_NETWORK_FAILURE.test(message);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Whether a Remote Control or local daemon/IPC failure represents a write
+ * whose outcome is unknown (it may already have committed on the host) and
+ * therefore must show refresh-first copy rather than telling the user to retry.
+ */
+function isUncertainOperationError(
+  error: unknown,
+  name: string | undefined,
+): boolean {
+  // Direct Remote Control transport dropped after sending (`outcome: 'unknown'`)
+  // or timed out waiting for the host's answer (`RpcRemoteError` `timeout`).
+  if (safeErrorProperty(error, 'outcome') === 'unknown') return true;
+  if (
+    name === 'RpcRemoteError' &&
+    safeErrorProperty(error, 'code') === 'timeout'
+  ) {
+    return true;
+  }
+  // Host-relayed curated failure advice (`RemoteOperationFailure` on
+  // `DirectControlError` / `RpcRemoteError`): an unavailable or
+  // deadline-exceeded write that forbids plain retry (`never` or
+  // `after_refresh`) may already have committed on the host.
+  const remoteFailure = readRemoteOperationFailure(error);
+  if (
+    remoteFailure !== undefined &&
+    (remoteFailure.status === 'unavailable' ||
+      remoteFailure.status === 'deadline_exceeded') &&
+    (remoteFailure.retry.kind === 'never' ||
+      remoteFailure.retry.kind === 'after_refresh')
+  ) {
+    return true;
+  }
+  // Local daemon / restored IPC error carrying `core.runtime.outcomeUnknown`
+  // or an unavailable / deadline-exceeded payload that forbids plain retry.
+  if (
+    safeErrorProperty(safeErrorProperty(error, 'operationFailure'), 'code') ===
+    CANOPY_OUTCOME_UNKNOWN_CODE
+  ) {
+    return true;
+  }
+  const payload = safeErrorProperty(error, 'payload');
+  const payloadKind = safeErrorProperty(payload, 'kind');
+  const payloadRetryKind = safeErrorProperty(
+    safeErrorProperty(payload, 'retry'),
+    'kind',
+  );
+  if (
+    safeErrorProperty(payload, 'code') === CANOPY_OUTCOME_UNKNOWN_CODE ||
+    ((payloadKind === 'unavailable' || payloadKind === 'deadline_exceeded') &&
+      (payloadRetryKind === 'never' || payloadRetryKind === 'after_refresh'))
+  ) {
+    return true;
+  }
+  const restored = safeErrorProperty(error, IPC_RESTORED_APP_ERROR);
+  if (
+    safeErrorProperty(
+      safeErrorProperty(restored, 'detail'),
+      'operationCode',
+    ) === CANOPY_OUTCOME_UNKNOWN_CODE
+  ) {
+    return true;
+  }
   return (
-    error instanceof TypeError && FETCH_NETWORK_FAILURE.test(error.message)
+    safeErrorProperty(safeErrorProperty(error, 'detail'), 'operationCode') ===
+    CANOPY_OUTCOME_UNKNOWN_CODE
   );
 }
 
@@ -151,19 +241,21 @@ function isFetchNetworkFailure(error: unknown): boolean {
 export function settingsErrorFacts(error: unknown): SettingsErrorFacts {
   const raw = rawFacts(error);
   const name = errorName(error);
+  const uncertainOperation = isUncertainOperationError(error, name);
   const offline =
     raw.status === undefined &&
     (raw.code === 'offline' ||
       raw.code === 'network' ||
       isFetchNetworkFailure(error) ||
       // A dropped write may have landed; that outranks the browser's guess.
-      (raw.code !== 'uncertain' && browserOffline()));
+      (raw.code !== 'uncertain' && !uncertainOperation && browserOffline()));
   const uncertain =
     !offline &&
     ((raw.status !== undefined && UNCERTAIN_STATUSES.has(raw.status)) ||
       (raw.status === undefined && raw.code === 'uncertain') ||
       name === 'AbortError' ||
-      name === 'TimeoutError');
+      name === 'TimeoutError' ||
+      uncertainOperation);
   return {
     ...(raw.status !== undefined ? { status: raw.status } : {}),
     ...(raw.code !== undefined ? { code: raw.code } : {}),

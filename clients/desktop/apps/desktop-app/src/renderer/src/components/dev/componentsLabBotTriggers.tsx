@@ -42,6 +42,7 @@ import {
   type LinearTriggerConnection,
 } from '@canopy/ui-app/bots';
 import { SpecimenCell, SpecimenPanel } from './componentsLabParts';
+import { GmailTriggerSpecimenCells } from './componentsLabBotGmailTrigger';
 
 const BOT_NAME = 'Design Review';
 
@@ -54,7 +55,6 @@ const ALL_SET_UP: BotTriggerSettings = {
     events: { ci_failed: false, pr_merged: false, review_requested: false },
   },
   webhook: { events: { call: true }, webhookId: null },
-  // No Gmail tab yet (CAN-10507).
   gmail: null,
 };
 
@@ -853,6 +853,7 @@ export function BotTriggersSpecimen(): JSX.Element {
           <TelegramTriggersSample id={id} {...sample} />
         </SpecimenCell>
       ))}
+      <GmailTriggerSpecimenCells />
       <SpecimenCell label="Linear: live connection over an in-memory cloud">
         <LiveLinearSample />
       </SpecimenCell>

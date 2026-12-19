@@ -5,7 +5,6 @@ import type {
   PreferencesSaveResult,
 } from '@canopy/desktop-shared/types';
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
-import { STEER_BY_DEFAULT_EXPERIMENT } from '@canopy/protocol/experiments';
 import {
   isSendWhileRunning,
   resolveSendWhileRunningPreference,
@@ -17,7 +16,6 @@ import {
   unconfirmedRowLoad,
   type UnconfirmedRowLoad,
 } from '@/components/settings/stored-preference-reads';
-import { useLabsExperimentEnabled } from '@/stores/labsExperimentsStore';
 
 export interface SendWhileRunningState {
   /** The saved choice, or `undefined` while none is saved (or loaded). */
@@ -254,16 +252,12 @@ export const useSendWhileRunningStore = create<SendWhileRunningState>(
 
 /**
  * What a send made while a turn runs does by default on this computer: the
- * saved choice, else Steer while Labs → "Steer by default" is on and Queue
- * while it is off.
+ * saved choice, else Steer.
  */
 export function useSendWhileRunningPreference(): SendWhileRunning {
   const saved = useSendWhileRunningStore((state) => state.saved);
-  const steerByDefault = useLabsExperimentEnabled(
-    STEER_BY_DEFAULT_EXPERIMENT.id,
-  );
   useEffect(() => {
     ensureSendWhileRunningSubscription();
   }, []);
-  return resolveSendWhileRunningPreference(saved, steerByDefault);
+  return resolveSendWhileRunningPreference(saved);
 }

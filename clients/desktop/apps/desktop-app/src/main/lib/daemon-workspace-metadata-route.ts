@@ -216,6 +216,8 @@ export function mayHaveBeenSaved(error: unknown): boolean {
 export const WORKSPACE_METADATA_OUTCOME_UNKNOWN_CODE =
   'core.workspace.metadata.outcomeUnknown';
 
+export const WORKSPACE_OUTCOME_EXPIRED_CODE = 'core.workspace.outcomeExpired';
+
 const MAYBE_SAVED_MESSAGE =
   'This project change may have been saved. Check the project before trying again.';
 
@@ -242,8 +244,16 @@ function mayHaveCompleted(
  * project may have changed, so the caller refreshes before deciding again.
  */
 export function partlySaved(cause: unknown): unknown {
-  if (payloadOf(cause)?.code === WORKSPACE_METADATA_OUTCOME_UNKNOWN_CODE)
+  const payload = payloadOf(cause);
+  if (payload?.code === WORKSPACE_METADATA_OUTCOME_UNKNOWN_CODE) return cause;
+  if (
+    payload?.code === WORKSPACE_OUTCOME_EXPIRED_CODE &&
+    payload.kind === 'failed_precondition' &&
+    payload.retry.kind === 'after_refresh'
+  ) {
+    if (typeof cause === 'object' && cause !== null) maybeSaved.add(cause);
     return cause;
+  }
   const error = new CanopyOperationError(
     {
       kind: 'unavailable',

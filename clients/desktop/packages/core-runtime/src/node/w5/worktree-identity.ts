@@ -1,3 +1,7 @@
+import {
+  isUniqueAnimalNameShape,
+  pickUniqueAnimalName,
+} from '@canopy/protocol/worktree-branch-names';
 import { createHash, randomUUID } from 'node:crypto';
 
 import { isWorktreeUuid } from '@canopy/protocol/uuid';
@@ -177,6 +181,32 @@ export function normalizeWorktreeRows(
 /** Allocators never hand out a name a reader could take for a UUID. */
 export function isAllowedWorktreeName(name: string): boolean {
   return !isWorktreeUuid(name);
+}
+
+/**
+ * A new worktree's generated name (its checkout folder's), unique among
+ * `existingNames`, with the host's `prefix` (`dev-` in dev runtime mode,
+ * empty in production). Moved from desktop main (CAN-10304) so the daemon's
+ * create names worktrees as the desktop does.
+ */
+export function generateUniqueWorktreeName(
+  existingNames: Set<string>,
+  prefix: string,
+): string {
+  const name = pickUniqueAnimalName(existingNames, { prefix });
+  if (!isAllowedWorktreeName(name)) {
+    throw new Error('Worktree name must not be a UUID.');
+  }
+  return name;
+}
+
+/**
+ * Whether a client-claimed worktree name has the shape this host's generator
+ * produces with `prefix`. A claim from another mode (a `dev-` claim against
+ * production) or with any other shape is not claimable.
+ */
+export function isClaimableWorktreeName(id: string, prefix: string): boolean {
+  return isUniqueAnimalNameShape(id, { prefix });
 }
 
 /** The ID a new worktree is created with: a fresh UUID. */

@@ -22,7 +22,12 @@
  * its codec in main, or skip it (phase 01d5). Every other scope keeps its
  * plaintext bytes, which the chat storage commit golden pins byte for byte.
  */
-import { createHash, randomUUID } from 'node:crypto';
+import {
+  createCipheriv,
+  createDecipheriv,
+  createHash,
+  randomUUID,
+} from 'node:crypto';
 import {
   chmod,
   copyFile,
@@ -138,8 +143,10 @@ import {
 import {
   createWorkflowSealedStorage,
   isWorkflowSealedEnvelope,
+  WorkflowSealedStorageError,
   type WorkflowVaultEncryptionPort,
 } from '../pipeline-editor/workflow-sealed-storage';
+import { createWorkflowRecordSealer } from '@canopy/core-runtime/node/workflow/sealed-records';
 import * as workflowRegistry from '../pipeline-editor/workflow-chat-registry';
 import {
   getWorkflowAttachmentStore,
@@ -3568,6 +3575,7 @@ describe('workflow assistant chat scope sealing golden', () => {
     const html = Buffer.from(visualHtml(), 'utf8');
     expect(visual.byteLength).toBe(html.byteLength);
     expect(utf8.byteLength).toBeGreaterThan(3 * CHUNK);
+    expect(utf16.byteLength).toBeGreaterThan(2 * CHUNK);
 
     const names = await expectSealedArtifacts(store, [
       SECRET_OUTPUT,
@@ -3600,16 +3608,20 @@ describe('workflow assistant chat scope sealing golden', () => {
         ref.byteLength + Math.ceil(ref.byteLength / CHUNK) * ENVELOPE,
       );
 
-    const check = async (reader: ChatStateV2Backend): Promise<void> => {
-      // Every range at and around a chunk boundary matches the plaintext
-      // oracle, its refusals included: character splits, and a UTF-16 range
-      // whose look-back reads the previous chunk.
+    // Each range of either output read through `reader` matches the
+    // plaintext oracle, its refusals included: character splits, and a
+    // UTF-16 range whose look-back reads the previous chunk.
+    const expectOracleRanges = async (
+      reader: ChatStateV2Backend,
+      offsets: (byteLength: number) => number[],
+      limits: readonly number[],
+    ): Promise<void> => {
       for (const [toolUseId, messageId, ref] of [
         ['tool-1', 't1', utf8],
         ['tool-2', 't2', utf16],
       ] as const)
-        for (const offset of boundaryOffsets(ref.byteLength))
-          for (const limit of [4, 5, 1000, 65_536])
+        for (const offset of offsets(ref.byteLength))
+          for (const limit of limits)
             expect([
               offset,
               limit,
@@ -3630,6 +3642,23 @@ describe('workflow assistant chat scope sealing golden', () => {
                 oracle.readRange('chat', ref, offset, limit),
               ),
             ]);
+    };
+    // Every offset at and around each chunk boundary. Limits 4 and 5 are
+    // short reads just before, across or just after it; 65_536 crosses it
+    // and ends mid-chunk, or crosses the next one too. The range code is the
+    // same after a restart, so the full matrix runs once.
+    await expectOracleRanges(backend, boundaryOffsets, [4, 5, 65_536]);
+
+    const check = async (reader: ChatStateV2Backend): Promise<void> => {
+      // A row of that matrix around the first boundary, there for the
+      // restored backend: a UTF-8 read across it, a UTF-8 continuation-byte
+      // refusal, and the UTF-16 odd-offset and split-pair refusals. Both
+      // outputs are longer than two chunks (asserted above).
+      await expectOracleRanges(
+        reader,
+        () => [CHUNK - 1, CHUNK, CHUNK + 1],
+        [4, 65_536],
+      );
       expect(
         await rangeOrError(() =>
           reader.toolOutput('chat', 't2', 'tool-2', utf16, CHUNK, 64),
@@ -3669,13 +3698,24 @@ describe('workflow assistant chat scope sealing golden', () => {
         [2 * CHUNK - 1, 3],
         [0, 1_048_576],
         [html.byteLength - 1, 10],
-      ])
-        expect(
-          Buffer.from(
-            (await reader.visual('chat', 't2', 'tool-2', visual, offset, limit))
-              .bytes,
-          ),
-        ).toEqual(html.subarray(offset, offset + limit));
+      ]) {
+        const { bytes } = await reader.visual(
+          'chat',
+          't2',
+          'tool-2',
+          visual,
+          offset,
+          limit,
+        );
+        // Buffer.equals: toEqual walks a Buffer one byte at a time.
+        const expected = html.subarray(offset, offset + limit);
+        expect([
+          offset,
+          limit,
+          bytes.byteLength,
+          expected.equals(bytes),
+        ]).toEqual([offset, limit, expected.byteLength, true]);
+      }
     };
     await check(backend);
 
@@ -6087,5 +6127,251 @@ describe('workflow chat scope resolution (phase 01g1)', () => {
     expect(isWorkflowScopeVisibleNow(PIPELINE_EDITOR_PROJECT_ID, scopeId)).toBe(
       false,
     );
+  });
+});
+
+describe('workflow record envelope across the core-runtime move', () => {
+  const PURPOSES = ['transcript', 'attachment', 'metadata'] as const;
+  type Purpose = (typeof PURPOSES)[number];
+  const KEYS: Record<Purpose, Buffer> = {
+    transcript: Buffer.alloc(32, 0x11),
+    attachment: Buffer.alloc(32, 0x22),
+    metadata: Buffer.alloc(32, 0x33),
+  };
+  // Insertion order differs from sorted order, so the AAD's key sort matters.
+  const aadFor = (
+    purpose: Purpose,
+  ): { purpose: string; scopeId: string; offset: number } => ({
+    purpose,
+    scopeId: 'wf-1',
+    offset: 7,
+  });
+  const plaintextFor = (purpose: Purpose): string =>
+    `develop ${purpose} record`;
+  // Sealed with these keys, AADs and plaintexts by develop's
+  // workflow-sealed-storage before the envelope moved to core-runtime.
+  const DEVELOP_ENVELOPES: Record<Purpose, string> = {
+    transcript:
+      '435746310003c193c34db49dbb90cf98331f0bef9e28bb6c6ff08e798c74ca587d5aa093bc1bd79429c58d81c9829c55606cba358e1068d4fa62',
+    attachment:
+      '43574631005aa821aa5f24928b100fc041d396cf236022180c2daa6aeab4337c4224a183c24aa491f304a646685a827fd0e25e97c431122a2b77',
+    metadata:
+      '4357463100b6ecfbcb2a27afb7a1864f9d64beed510b89c89116a95ed6655e04e302b3ccd2c5c5e101395d4af2c05873f7c3154828fcf262',
+  };
+
+  // Develop's format, frozen: `CWF1\0`, a 12-byte IV, AES-256-GCM ciphertext
+  // and a 16-byte tag, authenticating the sorted AAD entries plus `version: 1`.
+  const developAad = (aad: Record<string, string | number>): Buffer => {
+    const fields: Record<string, string | number> = { ...aad, version: 1 };
+    return Buffer.from(
+      JSON.stringify(
+        Object.keys(fields)
+          .sort()
+          .map((key) => [key, fields[key]]),
+      ),
+      'utf8',
+    );
+  };
+  const developSeal = (
+    key: Buffer,
+    aad: Record<string, string | number>,
+    plaintext: string,
+    iv: Buffer,
+  ): Buffer => {
+    const cipher = createCipheriv('aes-256-gcm', key, iv, {
+      authTagLength: 16,
+    });
+    cipher.setAAD(developAad(aad));
+    const ciphertext = Buffer.concat([
+      cipher.update(Buffer.from(plaintext, 'utf8')),
+      cipher.final(),
+    ]);
+    return Buffer.concat([
+      Buffer.from('CWF1\0', 'latin1'),
+      iv,
+      ciphertext,
+      cipher.getAuthTag(),
+    ]);
+  };
+  const developOpen = (
+    key: Buffer,
+    aad: Record<string, string | number>,
+    envelope: Buffer,
+  ): string => {
+    const decipher = createDecipheriv(
+      'aes-256-gcm',
+      key,
+      envelope.subarray(5, 17),
+      { authTagLength: 16 },
+    );
+    decipher.setAAD(developAad(aad));
+    decipher.setAuthTag(envelope.subarray(envelope.byteLength - 16));
+    return Buffer.concat([
+      decipher.update(envelope.subarray(17, envelope.byteLength - 16)),
+      decipher.final(),
+    ]).toString('utf8');
+  };
+
+  type Open = () => Buffer | Promise<Buffer>;
+  const failureOf = async (open: Open): Promise<unknown> => {
+    try {
+      await open();
+    } catch (failure: unknown) {
+      return failure;
+    }
+    return null;
+  };
+
+  const sealer = createWorkflowRecordSealer(KEYS);
+  let keysDir: string;
+  let storage: ReturnType<typeof createWorkflowSealedStorage>;
+
+  beforeAll(async () => {
+    keysDir = await mkdtemp(join(tmpdir(), 'workflow-envelope-move-'));
+    const keysFilePath = join(keysDir, 'workflow-vault-keys');
+    const port: WorkflowVaultEncryptionPort = {
+      assertCanRead: () => undefined,
+      assertCanWrite: () => undefined,
+      encrypt: (text) => Buffer.from(text, 'utf8'),
+      decrypt: (wrapped) => wrapped.toString('utf8'),
+    };
+    await writeFile(
+      keysFilePath,
+      port.encrypt(
+        JSON.stringify({
+          version: 1,
+          transcriptDekBase64: KEYS.transcript.toString('base64'),
+          attachmentDekBase64: KEYS.attachment.toString('base64'),
+          metadataDekBase64: KEYS.metadata.toString('base64'),
+        }),
+      ),
+    );
+    storage = createWorkflowSealedStorage({ keysFilePath, encryption: port });
+  });
+
+  afterAll(async () => {
+    await rm(keysDir, { recursive: true, force: true });
+  });
+
+  it.each(PURPOSES)(
+    'opens a %s envelope that develop sealed',
+    async (purpose) => {
+      const envelope = Buffer.from(DEVELOP_ENVELOPES[purpose], 'hex');
+      // The frozen reference reproduces develop's bytes exactly.
+      expect(
+        developSeal(
+          KEYS[purpose],
+          aadFor(purpose),
+          plaintextFor(purpose),
+          envelope.subarray(5, 17),
+        ).equals(envelope),
+      ).toBe(true);
+      expect(isWorkflowSealedEnvelope(envelope)).toBe(true);
+      expect(
+        sealer.open(purpose, aadFor(purpose), envelope).toString('utf8'),
+      ).toBe(plaintextFor(purpose));
+      expect(
+        (await storage.open(purpose, aadFor(purpose), envelope)).toString(
+          'utf8',
+        ),
+      ).toBe(plaintextFor(purpose));
+    },
+  );
+
+  it.each(PURPOSES)(
+    'develop opens a %s envelope the moved code sealed, byte for byte',
+    async (purpose) => {
+      for (const envelope of [
+        sealer.seal(purpose, aadFor(purpose), plaintextFor(purpose)),
+        sealer.seal(
+          purpose,
+          aadFor(purpose),
+          Buffer.from(plaintextFor(purpose), 'utf8'),
+        ),
+        await storage.seal(purpose, aadFor(purpose), plaintextFor(purpose)),
+      ]) {
+        expect(developOpen(KEYS[purpose], aadFor(purpose), envelope)).toBe(
+          plaintextFor(purpose),
+        );
+        expect(
+          developSeal(
+            KEYS[purpose],
+            aadFor(purpose),
+            plaintextFor(purpose),
+            envelope.subarray(5, 17),
+          ).equals(envelope),
+        ).toBe(true);
+      }
+    },
+  );
+
+  it('opens no envelope under another purpose key or another context', async () => {
+    for (const sealedAs of PURPOSES) {
+      const envelope = sealer.seal(sealedAs, aadFor(sealedAs), 'record');
+      for (const openAs of PURPOSES) {
+        if (openAs === sealedAs) continue;
+        // The same context, so only the key differs.
+        const opens: Open[] = [
+          () => sealer.open(openAs, aadFor(sealedAs), envelope),
+          () => storage.open(openAs, aadFor(sealedAs), envelope),
+        ];
+        for (const open of opens) {
+          expect(await failureOf(open)).toMatchObject({
+            name: 'WorkflowSealedStorageError',
+            code: 'authentication_failed',
+          });
+        }
+      }
+      expect(
+        await failureOf(() =>
+          sealer.open(sealedAs, { ...aadFor(sealedAs), offset: 8 }, envelope),
+        ),
+      ).toMatchObject({ code: 'authentication_failed' });
+    }
+  });
+
+  it('names its errors for readers that match them by name', async () => {
+    const envelope = Buffer.from(DEVELOP_ENVELOPES.metadata, 'hex');
+    const tampered = Buffer.from(envelope);
+    tampered[20] = (tampered[20] ?? 0) ^ 0x01;
+    const notEnvelopes = [
+      Buffer.from('{"version":1}', 'utf8'),
+      Buffer.alloc(0),
+      envelope.subarray(0, 5 + 12 + 16 - 1),
+    ];
+    const failures: Array<[Open, string]> = [
+      [
+        () => storage.open('metadata', aadFor('metadata'), tampered),
+        'authentication_failed',
+      ],
+      [
+        () => sealer.open('metadata', aadFor('metadata'), tampered),
+        'authentication_failed',
+      ],
+      ...notEnvelopes.flatMap(
+        (bytes): Array<[Open, string]> => [
+          [
+            () => storage.open('metadata', aadFor('metadata'), bytes),
+            'envelope_invalid',
+          ],
+          [
+            () => sealer.open('metadata', aadFor('metadata'), bytes),
+            'envelope_invalid',
+          ],
+        ],
+      ),
+    ];
+    for (const [open, code] of failures) {
+      const error = await failureOf(open);
+      expect(error).toBeInstanceOf(WorkflowSealedStorageError);
+      expect(error).toMatchObject({
+        name: 'WorkflowSealedStorageError',
+        code,
+        secureStorageFailure: null,
+      });
+    }
+    for (const bytes of notEnvelopes) {
+      expect(isWorkflowSealedEnvelope(bytes)).toBe(false);
+    }
   });
 });

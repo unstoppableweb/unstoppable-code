@@ -23,6 +23,7 @@ import {
 import { windowAgentInterfacePort } from '../../agent-host-adapters/window-agent-interface-port';
 import type { CanopyInjectedToolRuntime } from '../../canopy-tools/core';
 import { getDataDir } from '../../lib/paths';
+import { DelegationNativePolicy } from '../../agents/delegation/native-policy';
 import {
   inheritedDenyRules,
   isApprovalPolicyWithin,
@@ -32,6 +33,7 @@ import {
   effectiveApprovalPolicy,
   type EffectiveApprovalPolicy,
 } from '../effective-approval-policy';
+import type { ApprovalSessionHandle } from '../approval-service';
 
 interface ChatApprovalPolicy {
   mode: ApprovalMode;
@@ -737,4 +739,135 @@ describe('standalone native workflow policy withdrawal', () => {
       }
     },
   );
+});
+
+describe("a delegate's web research stays within its parent's policy", () => {
+  const networkDeny: ApprovalRule = {
+    id: 'deny-internal',
+    behavior: 'deny',
+    target: { kind: 'network', host: 'internal.example.com' },
+    createdAt: '2026-12-18T00:00:00.000Z',
+    origin: 'prompt',
+  };
+  const workspaces: string[] = [];
+
+  afterAll(async () => {
+    await Promise.all(
+      workspaces.map((dir) => rm(dir, { recursive: true, force: true })),
+    );
+  });
+
+  /** A delegate whose parent decides every check under its own rules. */
+  async function delegate(
+    rules: ApprovalRule[],
+    answer: (check: ApprovalCheck) => 'allow' | 'deny' = () => 'allow',
+    allowed: () => Promise<boolean> = () => Promise.resolve(true),
+    botModeRefusal: string | null = null,
+  ): Promise<{ tools: DelegationNativePolicy; asked: ApprovalCheck[] }> {
+    const asked: ApprovalCheck[] = [];
+    const decide = (check: ApprovalCheck): string =>
+      evaluateApproval(check, {
+        mode: 'ask',
+        rules: { session: rules, project: [], global: [] },
+      }).outcome;
+    const approval: ApprovalSessionHandle = {
+      check: (check) => {
+        const outcome = decide(check);
+        if (outcome !== 'prompt')
+          return Promise.resolve({
+            decision: outcome === 'allow' ? 'allow' : 'deny',
+          });
+        asked.push(check);
+        return Promise.resolve({ decision: answer(check) });
+      },
+      evaluate: (check) =>
+        Promise.resolve(
+          decide(check) === 'deny'
+            ? 'deny'
+            : decide(check) === 'allow'
+              ? 'allow'
+              : 'prompt',
+        ),
+      setMode: () => undefined,
+      policyContextKey: () => 'policy',
+      reevaluatePendingApprovals: () => Promise.resolve(),
+      botModeToolRefusal: () => Promise.resolve(botModeRefusal),
+      dispose: () => undefined,
+    };
+    const cwd = await mkdtemp(join(tmpdir(), 'delegate-web-'));
+    workspaces.push(cwd);
+    const tools = new DelegationNativePolicy({
+      cwd,
+      writePaths: [],
+      approval,
+      mode: (): ApprovalMode => 'ask',
+      allowed,
+      signal: new AbortController().signal,
+      delegationId: 'delegate-web',
+      emit: (): Promise<void> => Promise.resolve(),
+    });
+    return { tools, asked };
+  }
+
+  it('asks the parent for every host before a search, and any network deny refuses it', async () => {
+    const open = await delegate([]);
+    await expect(
+      open.tools.authorize('WebSearch', { query: 'forecast' }, 'search-1'),
+    ).resolves.toBe(true);
+    expect(open.asked).toEqual([{ kind: 'network', host: '*', isGrant: true }]);
+
+    const denied = await delegate([networkDeny]);
+    await expect(
+      denied.tools.authorize('WebSearch', { query: 'forecast' }, 'search-2'),
+    ).resolves.toBe(false);
+    expect(denied.asked).toEqual([]);
+  });
+
+  it('needs every named domain allowed, and asks nothing more once authority is lost', async () => {
+    const partial = await delegate([], (check) =>
+      check.kind === 'network' && check.host === 'noaa.gov' ? 'deny' : 'allow',
+    );
+    const bounded = {
+      query: 'q',
+      allowed_domains: ['weather.gov', 'noaa.gov'],
+    };
+    await expect(
+      partial.tools.authorize('WebSearch', bounded, 'search-3'),
+    ).resolves.toBe(false);
+    expect(partial.asked).toHaveLength(2);
+
+    let entries = 0;
+    const lost = await delegate([], undefined, () =>
+      Promise.resolve(++entries <= 1),
+    );
+    await expect(
+      lost.tools.authorize('WebSearch', bounded, 'search-4'),
+    ).resolves.toBe(false);
+    expect(lost.asked).toHaveLength(1);
+  });
+
+  it("turns a Codex child's hosted search off only under a network deny", async () => {
+    await expect(
+      (await delegate([networkDeny])).tools.codexWebSearchDenied(),
+    ).resolves.toBe(true);
+    await expect(
+      (await delegate([])).tools.codexWebSearchDenied(),
+    ).resolves.toBe(false);
+  });
+
+  it('refuses web research the root turn holds under Bot mode, Codex hosted search included', async () => {
+    const held = await delegate([], undefined, undefined, 'held');
+    await expect(
+      held.tools.authorize('WebSearch', { query: 'forecast' }, 'search-5'),
+    ).resolves.toBe(false);
+    await expect(
+      held.tools.authorize(
+        'WebFetch',
+        { url: 'https://example.com/', prompt: 'p' },
+        'fetch-1',
+      ),
+    ).resolves.toBe(false);
+    expect(held.asked).toEqual([]);
+    await expect(held.tools.codexWebSearchDenied()).resolves.toBe(true);
+  });
 });

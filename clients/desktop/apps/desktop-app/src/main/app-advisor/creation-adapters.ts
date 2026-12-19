@@ -14,6 +14,10 @@ import { DiscoveryError } from '../project-discovery/errors';
 import { isSplitLocked } from '../services/split-lock-service';
 import { advisorChatActionError } from './advisor-chat-actions';
 import { presentAppAdvisorAction } from './presentation-tools';
+import {
+  isPresentationDeferred,
+  presentationHeldBackNote,
+} from './presentation-held-back';
 import type { AppAdvisorToolRuntimeSurfaces } from './runtime';
 
 /** Compatibility projection: create in main, reveal in the UI, then send. */
@@ -110,7 +114,21 @@ export async function dispatchLegacyChatCreation(
       ...(signal ? { signal } : {}),
     });
     if (!response.ok) return { ...response, requestId };
+    // CAN-10533: a turn the person didn't start creates the chat but never
+    // opens it; the window's projection was never asked for.
+    const heldBack = isPresentationDeferred(response);
     if (action.type === 'standalone-chat.create_chat') {
+      if (heldBack)
+        return {
+          requestId,
+          ok: true,
+          result: {
+            projectId: address.projectId,
+            workEntryId: address.taskId,
+            chatId: address.chatId,
+            ...presentationHeldBackNote(),
+          },
+        };
       const projection = response.result;
       if (
         !isRecord(projection) ||
@@ -155,10 +173,21 @@ export async function dispatchLegacyChatCreation(
         return {
           requestId,
           ok: true,
-          result: { chatId: address.chatId, held: { ...receipt.held } },
+          result: {
+            chatId: address.chatId,
+            held: { ...receipt.held },
+            ...(heldBack ? presentationHeldBackNote() : {}),
+          },
         };
     }
-    return { requestId, ok: true, result: { chatId: address.chatId } };
+    return {
+      requestId,
+      ok: true,
+      result: {
+        chatId: address.chatId,
+        ...(heldBack ? presentationHeldBackNote() : {}),
+      },
+    };
   } catch (error) {
     if (isAgentChatSendError(error))
       return { requestId, ok: false, error: advisorChatActionError(error) };

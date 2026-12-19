@@ -1,7 +1,6 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import { BRAND } from '@canopy/brand/current';
-import { mkdir, rm } from 'node:fs/promises';
 import { hostPlatformOperatingSystem } from '@canopy/core-platform';
 import { assertClaudeWorkerRuntimeWriteAllowed } from '@canopy/core-runtime/node/agent/hosting';
 import {
@@ -52,7 +51,7 @@ import {
   normalizeClaudeTerminalTranscriptToSdkJsonl,
 } from '@canopy/execution-engine/builtin-actions/agent-prompt/logic';
 import { validateAgainstSchema } from '@canopy/desktop-shared/lib/ajv-schema-validator';
-import { getClaudeWorkerRuntimeDir } from './claude-worker-host';
+import { claudeWorkerRuntime } from './claude-worker-host';
 import { readPreferencesFile } from './claude-worker-host';
 import {
   getEffectiveClaudeWorkerConcurrencyLimit,
@@ -75,7 +74,11 @@ import {
   replaceClaudeModAdmissionSessionRecords,
 } from '@canopy/desktop-shared/node/lib/claude-mod-admission-session';
 
-/** Electron main's one writer check for the worker runtime row (CAN-9909 U1-min). */
+/**
+ * The worker runtime row's check (CAN-9909 W-a1', folder custody): core-daemon
+ * keeps every worker's runtime folder, so a run is admitted only while the
+ * row names the daemon on this host. Worker mode reads the same decision.
+ */
 function admitClaudeWorkerRuntimeWrite(): void {
   assertClaudeWorkerRuntimeWriteAllowed(
     undefined,
@@ -235,7 +238,28 @@ interface RuntimeRecord {
   workerId: string;
   request: ClaudeWorkerRunRequest<unknown>;
   card: WorkerCardData;
-  runtimeDir: string;
+  /** The folder core-daemon created for the current launch, once it has. */
+  runtimeDir?: string;
+  /** The current launch's folder id at core-daemon, one per launch attempt. */
+  runtimeId?: string;
+  /**
+   * Every folder id a launch asked core-daemon for and no remove has taken
+   * yet. Each attempt gets its own folder, so a superseded launch's late
+   * write lands in its own (removed) folder, never the retry's.
+   */
+  runtimeIds: Set<string>;
+  /** Each folder id's create, settled; a remove waits for it (see removeRuntime). */
+  runtimeCreates: Map<string, Promise<unknown>>;
+  /**
+   * The current attempt's transcript cursor. Its reads never wait on
+   * core-daemon, which keeps a best-effort copy in the folder, so a refused or
+   * lost cursor write can't skip, replay or stall transcript events.
+   */
+  cursorText?: string;
+  /** The ordered, detached mirror of `cursorText` to core-daemon. */
+  cursorMirror?: Promise<void>;
+  /** A mirror write is queued and will take the newest cursor. */
+  cursorMirrorQueued?: boolean;
   sessionKey: string;
   authToken: string;
   sdkSessionId: string;
@@ -274,6 +298,8 @@ const DEFAULT_WORKTREE_ID = 'workers';
 const WORKER_COLS = 120;
 const WORKER_ROWS = 36;
 const SETTLED_CARD_TTL_MS = 1500;
+/** How long shutdown waits for best-effort worker folder cleanup. */
+export const SHUTDOWN_CLEANUP_BUDGET_MS = 2_000;
 /**
  * Backstop timeout for a worker that neither emits a terminal hook (Stop /
  * StopFailure) nor exits its PTY. Without this a hung `claude` CLI would hold a
@@ -405,6 +431,12 @@ export class DefaultClaudeWorkerSessionService {
   private queue: RuntimeRecord[] = [];
   private runningCount = 0;
   private eventSender: EventSender = () => {};
+  /** Folder ids whose remove core-daemon refused, retried later. */
+  private pendingRemovals = new Set<string>();
+  /** Removes in flight by folder id, so a retry never sends a second one. */
+  private removals = new Map<string, Promise<void>>();
+  /** Detached folder cleanup, joined by shutdown. */
+  private cleanups = new Set<Promise<void>>();
 
   public constructor() {
     if (typeof workerTerminal.addEventListener === 'function') {
@@ -503,9 +535,9 @@ export class DefaultClaudeWorkerSessionService {
     clearClaudeModAdmissionSessionRecords(record.sessionKey);
     record.approvalSession?.dispose();
     record.approvalSession = undefined;
-    await rm(record.runtimeDir, { recursive: true, force: true }).catch(
-      () => undefined,
-    );
+    // Detached: each attempt has its own folder, so the relaunch never waits
+    // on core-daemon for the old one; shutdown joins it.
+    this.track(this.removeRuntime(record));
     if (record.settled || record.cancelled) {
       record.retrying = false;
       await record.settlementPromise;
@@ -517,6 +549,7 @@ export class DefaultClaudeWorkerSessionService {
     record.outputValidationRejected = false;
     record.turnUsage = emptyClaudeTerminalTurnUsage();
     record.transcriptPath = undefined;
+    record.cursorText = undefined;
     record.transcript = [];
     record.transcriptEvents = [];
     record.sessionKey = buildWorkerSessionKey(workerId);
@@ -544,6 +577,28 @@ export class DefaultClaudeWorkerSessionService {
     await Promise.all(
       Array.from(this.records.keys()).map((workerId) => this.cancel(workerId)),
     );
+    // Best-effort folder cleanup a settlement or retry already started, then
+    // one more try for removes core-daemon refused, within one short budget:
+    // a stalled daemon never holds app quit or the chat-state drain after it.
+    const cleanup = Promise.all([...this.cleanups]).then(() =>
+      Promise.all([...this.pendingRemovals].map((id) => this.removeFolder(id))),
+    );
+    let timer: NodeJS.Timeout | undefined;
+    await Promise.race([
+      cleanup,
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, SHUTDOWN_CLEANUP_BUDGET_MS);
+        timer.unref?.();
+      }),
+    ]);
+    if (timer) clearTimeout(timer);
+  }
+
+  /** Keeps a detached cleanup until it settles, for shutdown to join. */
+  private track(cleanup: Promise<void>): void {
+    const tracked = cleanup.catch(() => undefined);
+    this.cleanups.add(tracked);
+    void tracked.then(() => this.cleanups.delete(tracked));
   }
 
   public async runWorker<T>(
@@ -567,11 +622,6 @@ export class DefaultClaudeWorkerSessionService {
     const projectId = request.projectId ?? DEFAULT_PROJECT_ID;
     const worktreeId = request.worktreeId ?? DEFAULT_WORKTREE_ID;
     const chatId = request.chatId ?? workerId;
-    const runtimeDir = getClaudeWorkerRuntimeDir(
-      projectId,
-      worktreeId,
-      workerId,
-    );
     const card: WorkerCardData = {
       workerId,
       kind: request.kind,
@@ -597,7 +647,8 @@ export class DefaultClaudeWorkerSessionService {
           workerId,
           request,
           card,
-          runtimeDir,
+          runtimeIds: new Set(),
+          runtimeCreates: new Map(),
           sessionKey: buildWorkerSessionKey(workerId),
           authToken: randomBytes(32).toString('hex'),
           // For resume, the session id IS the prior session to continue, so all
@@ -696,7 +747,20 @@ export class DefaultClaudeWorkerSessionService {
     let routeRegistered = false;
     try {
       admitClaudeWorkerRuntimeWrite();
-      await mkdir(record.runtimeDir, { recursive: true });
+      // `retrying` stays set until the folder exists, so a second Try again
+      // can't replace this launch mid-create; a refused create still settles
+      // the worker (see the catch below).
+      // Core-daemon resolves and creates a folder for this attempt alone and
+      // answers its path. A remove waits for this create to settle, and
+      // core-daemon runs one folder id's calls in order.
+      const runtimeId = randomUUID();
+      record.runtimeIds.add(runtimeId);
+      const creating = claudeWorkerRuntime().create(runtimeId);
+      record.runtimeCreates.set(
+        runtimeId,
+        creating.catch(() => undefined),
+      );
+      const runtimeDir = await creating;
       if (
         record.settled ||
         record.cancelled ||
@@ -705,6 +769,9 @@ export class DefaultClaudeWorkerSessionService {
         return;
       }
       record.retrying = false;
+      this.flushPendingRemovals();
+      record.runtimeDir = runtimeDir;
+      record.runtimeId = runtimeId;
       await ensureClaudeWorkspaceTrust(record.request.cwd);
       if (!this.isCurrentLaunch(record, launchGeneration)) return;
       this.updateCard(record, { status: 'starting' });
@@ -826,7 +893,16 @@ export class DefaultClaudeWorkerSessionService {
         worktreeId: record.card.worktreeId ?? DEFAULT_WORKTREE_ID,
         chatId: record.card.chatId ?? record.workerId,
         cwd: record.request.cwd,
-        runtimeDir: record.runtimeDir,
+        runtimeDir,
+        // Core-daemon writes the folder's files (CAN-9909 W-a1').
+        writeRuntimeFiles: (files) => {
+          // A superseded launch publishes nothing (its folder is retired).
+          if (!this.isCurrentLaunch(record, launchGeneration))
+            return Promise.reject(
+              new Error('The Claude worker launch was replaced.'),
+            );
+          return claudeWorkerRuntime().write(runtimeId, files);
+        },
         sessionKey,
         authToken,
         sdkSessionId,
@@ -934,7 +1010,13 @@ export class DefaultClaudeWorkerSessionService {
         }, timeoutMs);
       }
     } catch (error) {
-      if (!this.isCurrentLaunch(record, launchGeneration)) {
+      // This generation's own setup failure settles the worker, also while
+      // a Try again it started is still marked retrying.
+      if (
+        record.settled ||
+        record.cancelled ||
+        record.launchGeneration !== launchGeneration
+      ) {
         if (routeRegistered) {
           getDesktopIntegrationServer().unregisterCanopyWorktreeSessionRoute(
             sessionKey,
@@ -974,6 +1056,10 @@ export class DefaultClaudeWorkerSessionService {
             record.startupTimeout = undefined;
           }
         }
+        // A hook only reaches a launch whose folder exists.
+        const runtimeDir = record.runtimeDir;
+        const runtimeId = record.runtimeId;
+        if (runtimeDir === undefined || runtimeId === undefined) return;
         if (typeof payload === 'object' && payload !== null) {
           const transcriptPath =
             'transcript_path' in payload &&
@@ -982,10 +1068,7 @@ export class DefaultClaudeWorkerSessionService {
               : undefined;
           if (
             transcriptPath &&
-            isAllowedClaudeTerminalTranscriptPath(
-              transcriptPath,
-              record.runtimeDir,
-            )
+            isAllowedClaudeTerminalTranscriptPath(transcriptPath, runtimeDir)
           ) {
             record.transcriptPath = transcriptPath;
           }
@@ -1000,7 +1083,16 @@ export class DefaultClaudeWorkerSessionService {
           hookEventName: eventName,
           hookPayload: payload,
           persistChatState: false,
-          runtimeDir: record.runtimeDir,
+          runtimeDir,
+          cursorStore: {
+            read: () => record.cursorText,
+            write: (content) => {
+              if (record.runtimeId !== runtimeId) return Promise.resolve();
+              record.cursorText = content;
+              this.mirrorCursor(record, runtimeId);
+              return Promise.resolve();
+            },
+          },
         });
         // Retry replaces this worker's record. A completed old sync may have
         // written its old cursor, but must never populate the new attempt.
@@ -1355,9 +1447,8 @@ export class DefaultClaudeWorkerSessionService {
         usage,
       );
     }
-    await rm(record.runtimeDir, { recursive: true, force: true }).catch(
-      () => undefined,
-    );
+    // Detached: the result never waits on core-daemon; shutdown joins it.
+    this.track(this.removeRuntime(record));
     this.updateCard(record, { status });
     this.emitExited(record, status);
     const removalTimer = setTimeout(() => {
@@ -1385,6 +1476,81 @@ export class DefaultClaudeWorkerSessionService {
         ? { invalidOutput: true }
         : {}),
     });
+  }
+
+  /**
+   * Mirrors the in-memory cursor to core-daemon's copy in the folder, best
+   * effort and detached: the next sync reads memory, so neither Stop nor the
+   * result ever waits on core-daemon. Writes for one record run in order and
+   * coalesce to the newest cursor; one for a retired attempt is dropped.
+   */
+  private mirrorCursor(record: RuntimeRecord, runtimeId: string): void {
+    if (record.cursorMirrorQueued) return;
+    record.cursorMirrorQueued = true;
+    const previous = record.cursorMirror ?? Promise.resolve();
+    record.cursorMirror = previous.then(async () => {
+      // A retired attempt's write leaves the replacement's queue alone.
+      if (record.runtimeId !== runtimeId) return;
+      record.cursorMirrorQueued = false;
+      const content = record.cursorText;
+      if (content === undefined) return;
+      await claudeWorkerRuntime()
+        .write(runtimeId, [
+          { path: 'transcript-cursor.json', content, mode: 'private' },
+        ])
+        .catch(() => undefined);
+    });
+  }
+
+  /**
+   * Asks core-daemon to remove every folder a launch of this worker asked
+   * for, each once its create and any cursor mirror have settled, so neither
+   * can recreate or land in a removed folder (core-daemon runs one folder
+   * id's calls in order). A superseded attempt's late write finds its folder
+   * gone. A refused remove is retried after the next successful create.
+   */
+  private async removeRuntime(record: RuntimeRecord): Promise<void> {
+    record.runtimeDir = undefined;
+    record.runtimeId = undefined;
+    record.cursorText = undefined;
+    const mirror = record.cursorMirror;
+    record.cursorMirror = undefined;
+    record.cursorMirrorQueued = false;
+    const ids = [...record.runtimeIds];
+    const creates = ids.map((id) => record.runtimeCreates.get(id));
+    record.runtimeIds.clear();
+    record.runtimeCreates.clear();
+    await mirror;
+    await Promise.all(
+      ids.map(async (id, index) => {
+        await creates[index];
+        await this.removeFolder(id);
+      }),
+    );
+  }
+
+  private removeFolder(id: string): Promise<void> {
+    const inFlight = this.removals.get(id);
+    if (inFlight) return inFlight;
+    const removal = claudeWorkerRuntime()
+      .remove(id)
+      .then(
+        () => {
+          this.pendingRemovals.delete(id);
+        },
+        () => {
+          this.pendingRemovals.add(id);
+        },
+      )
+      .finally(() => this.removals.delete(id));
+    this.removals.set(id, removal);
+    return removal;
+  }
+
+  /** Retries removes core-daemon refused, once it answers a create again. */
+  private flushPendingRemovals(): void {
+    for (const id of [...this.pendingRemovals])
+      this.track(this.removeFolder(id));
   }
 
   private updateCard(

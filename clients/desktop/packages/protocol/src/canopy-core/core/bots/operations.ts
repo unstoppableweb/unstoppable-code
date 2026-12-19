@@ -428,7 +428,7 @@ export const BOT_QUERY_DEFINITIONS = defineCanopyQueryRegistry('core', {
   'core.bots.settings.get': defineCanopyQuery({
     plane: 'core',
     domain: 'bots',
-    version: 9,
+    version: 10,
     placement: 'core-only',
     params: BotSettingsGetParamsSchema,
     result: BotSettingsGetResultSchema,
@@ -608,7 +608,7 @@ export const BOT_INSTRUCTION_DEFINITIONS = defineCanopyInstructionRegistry(
     'core.bots.settings.save': defineCanopyInstruction({
       plane: 'core',
       domain: 'bots',
-      version: 10,
+      version: 11,
       placement: 'core-only',
       params: BotSettingsSaveParamsSchema,
       result: BotSettingsSaveResultSchema,

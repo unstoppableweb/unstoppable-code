@@ -126,6 +126,21 @@ export function capturedLegacyChatMessageCommand():
 }
 
 /**
+ * CAN-9909 SO-1: `agentSend` named by a `core.chat.message.send` caller.
+ * Electron main forwards a routed send on its own proven peer, which holds
+ * `core.chat.agentSend`, so a caller's facts are refused here, never relayed.
+ */
+export function agentSendFromCaller(): CanopyOperationError {
+  return new CanopyOperationError({
+    kind: 'capability_unavailable',
+    message:
+      'An agent-sent message is accepted only from the desktop app that checks its sender.',
+    details: { reason: 'agent_sender_unverifiable' },
+    retry: { kind: 'never' },
+  });
+}
+
+/**
  * The legacy command and host-only execution options captured for the
  * current chat message instruction, if a legacy entry point dispatched it.
  * A route that sends the instruction elsewhere reads them to keep the
@@ -555,6 +570,9 @@ export function createCoreChatMessageAdapter(
   };
   const instructions: MessageHandlers = {
     'core.chat.message.send': (params, context) => {
+      // CAN-9909 SO-1: a caller never asserts an agent sender; Electron main's
+      // own send orchestration is the only source of those facts.
+      if (params.agentSend !== undefined) throw agentSendFromCaller();
       // A cloud send's accepted-turn revision (CAN-6092); desktop advertises none.
       if (params.revision !== undefined)
         throw new CanopyOperationError({

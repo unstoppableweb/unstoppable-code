@@ -23,6 +23,7 @@ import {
   getWorktreeDir,
 } from '../lib/paths';
 import { readWorkspaceConfig } from '../lib/workspace-persistence';
+import { readBoundedCanopyJson } from '../lib/source-layer-resolution';
 
 /** Host-typed values captured for one in-process compatibility projection. */
 export interface HookSourceProjection {
@@ -70,26 +71,35 @@ export async function readHookSourceTargetLayers(
         hooks: config.hooks,
       },
       checkout,
+      readBoundedCanopyJson,
     );
   }
   if (target.kind === 'workspace-root') {
+    // Load the manifest before resolving worktree paths so the recorded
+    // checkout root (e.g. `worktrees.noindex`) is cached on a cold process.
+    const localConfig = await readWorkspaceConfig(target.workspaceId);
     return readWorkspaceRootHookLayers(
       target.workspaceId,
       target.worktreeId
         ? {
+            localConfig,
+            readManifest: readBoundedCanopyJson,
             workspaceRootPath: getWorkspaceWorktreeRootRepoDir(
               target.workspaceId,
               target.worktreeId,
             ),
           }
-        : undefined,
+        : { localConfig, readManifest: readBoundedCanopyJson },
     );
   }
+  const localConfig = await readWorkspaceConfig(target.workspaceId);
   return readWorkspaceRepoHookLayers(
     target.workspaceId,
     target.repoId,
     target.worktreeId
       ? {
+          localConfig,
+          readManifest: readBoundedCanopyJson,
           workspaceRootPath: getWorkspaceWorktreeRootRepoDir(
             target.workspaceId,
             target.worktreeId,
@@ -100,7 +110,7 @@ export async function readHookSourceTargetLayers(
             target.repoId,
           ),
         }
-      : undefined,
+      : { localConfig, readManifest: readBoundedCanopyJson },
   );
 }
 
@@ -121,7 +131,8 @@ export const desktopHookSourceHost: CoreHookSourceHost<HookAction> = {
 export function createCoreInitiatedWorkSourceAdapter(
   host: CoreHookSourceHost<HookAction> = desktopHookSourceHost,
 ): CoreInitiatedWorkSourceHandlers {
-  // CAN-9076: the desktop host's get is routed to the daemon where selected.
+  // CAN-9076 / CAN-9910: the desktop host's get and list are routed to the
+  // daemon where selected.
   if (host === desktopHookSourceHost)
     return withDaemonHookSourceRead(
       createCoreInitiatedWorkSourceHandlers(host),

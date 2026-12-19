@@ -1618,6 +1618,10 @@ describe('shared run comments desktop boundaries', () => {
     } = {},
   ): {
     dispatcher: { query: jest.Mock; instruction: jest.Mock };
+    sendWrite: jest.Mock<
+      Promise<ReturnType<typeof commentState>>,
+      [unknown, { idempotencyKey: string; signal?: AbortSignal }]
+    >;
     terminal: { interruptTurn: jest.Mock };
     controller: AbortController;
     session: ApprovalSessionHandle | undefined;
@@ -1646,10 +1650,12 @@ describe('shared run comments desktop boundaries', () => {
       query: jest.fn(() =>
         Promise.resolve({ comments: null, lastSeenCommentRevision: 0 }),
       ),
-      instruction: jest.fn(() =>
-        Promise.resolve(commentState(['/retry this step'])),
-      ),
+      instruction: jest.fn(() => Promise.resolve(undefined)),
     };
+    const sendWrite = jest.fn<
+      Promise<ReturnType<typeof commentState>>,
+      [unknown, { idempotencyKey: string; signal?: AbortSignal }]
+    >(() => Promise.resolve(commentState(['/retry this step'])));
     const terminal = {
       runningTurnUserMessageId: jest.fn(() => options.terminalTurn),
       interruptTurn: jest.fn(() => Promise.resolve()),
@@ -1682,10 +1688,12 @@ describe('shared run comments desktop boundaries', () => {
       port: createDesktopSharedRunCommentsPort({
         runtime: () => dispatcher as unknown as DesktopCanopyDispatcher,
         terminal: () => terminal,
+        sendWrite,
       }),
     });
     return {
       dispatcher,
+      sendWrite,
       terminal,
       controller,
       session,
@@ -1798,37 +1806,34 @@ describe('shared run comments desktop boundaries', () => {
     expect(cards()).toEqual([]);
   });
 
-  it('asks in the chat window, then sends the write keyed, with write grants and the signal, and answers a body that starts with /', async () => {
-    const { dispatcher, controller, dispatch } = setup();
+  it('asks in the chat window, then sends the write keyed, with the signal, and answers a body that starts with /', async () => {
+    const { sendWrite, controller, dispatch } = setup();
     const written = dispatch(create);
     const asked = await card();
     expect(asked.details).toMatchObject({
       kind: 'tool',
       toolName: 'shared_run.comment.create',
     });
-    expect(dispatcher.instruction).not.toHaveBeenCalled();
+    expect(sendWrite).not.toHaveBeenCalled();
     await answer(asked, 'allow');
     const outcome = await written;
     expect(outcome.ok).toBe(true);
     expect(outcome.result?.comments?.commentThreads).toHaveLength(1);
-    expect(dispatcher.instruction).toHaveBeenCalledTimes(1);
-    expect(dispatcher.instruction).toHaveBeenCalledWith(
-      'core.publication.comment.create',
-      { ...chat, body: '/retry this step' },
+    expect(sendWrite).toHaveBeenCalledTimes(1);
+    expect(sendWrite).toHaveBeenCalledWith(
+      {
+        name: 'core.publication.comment.create',
+        params: { ...chat, body: '/retry this step' },
+      },
       expect.objectContaining({
-        caller: expect.objectContaining({
-          grants: ['core.publication.write', 'core.workspace.write'],
-        }) as unknown,
-        metadata: {
-          idempotencyKey: expect.stringContaining('toolu_comment') as unknown,
-        },
+        idempotencyKey: expect.stringContaining('toolu_comment') as unknown,
         signal: controller.signal,
       }),
     );
   });
 
   it('sends nothing when the person declines, and stops no turn', async () => {
-    const { dispatcher, dispatch } = setup();
+    const { dispatcher, sendWrite, dispatch } = setup();
     const written = dispatch(create);
     await answer(await card(), 'deny');
     const declined = await written;
@@ -1839,6 +1844,7 @@ describe('shared run comments desktop boundaries', () => {
     expect(declined.error?.message).toContain(
       'an earlier attempt of this call may already have posted',
     );
+    expect(sendWrite).not.toHaveBeenCalled();
     expect(dispatcher.instruction).not.toHaveBeenCalled();
   });
 
@@ -1913,7 +1919,7 @@ describe('shared run comments desktop boundaries', () => {
     await card();
     asking.controller.abort();
     await expect(stopped).resolves.toMatchObject({ ok: false });
-    expect(asking.dispatcher.instruction).not.toHaveBeenCalled();
+    expect(asking.sendWrite).not.toHaveBeenCalled();
 
     sender.send.mockClear();
     resetApprovals();
@@ -1925,7 +1931,7 @@ describe('shared run comments desktop boundaries', () => {
       ok: false,
       error: { code: 'authorization_conflict' },
     });
-    expect(approved.dispatcher.instruction).not.toHaveBeenCalled();
+    expect(approved.sendWrite).not.toHaveBeenCalled();
   });
 
   it('keys a write by its tool call, not its turn, so a retry after the turn ends replays the same key', async () => {
@@ -1937,13 +1943,13 @@ describe('shared run comments desktop boundaries', () => {
     });
     await expect(first.dispatch(create)).resolves.toMatchObject({ ok: true });
     await expect(retry.dispatch(create)).resolves.toMatchObject({ ok: true });
-    const keyOf = (dispatcher: {
-      instruction: jest.Mock<
-        unknown,
-        [unknown, unknown, { metadata?: unknown }]
-      >;
-    }): unknown => dispatcher.instruction.mock.calls[0]?.[2].metadata;
-    expect(keyOf(retry.dispatcher)).toEqual(keyOf(first.dispatcher));
+    const keyOf = (
+      sendWrite: jest.Mock<
+        Promise<ReturnType<typeof commentState>>,
+        [unknown, { idempotencyKey: string; signal?: AbortSignal }]
+      >,
+    ): string | undefined => sendWrite.mock.calls[0]?.[1].idempotencyKey;
+    expect(keyOf(retry.sendWrite)).toEqual(keyOf(first.sendWrite));
   });
 
   it('keys a transport stand-in id by its turn too, so the same request id in a later turn posts again', async () => {
@@ -1960,17 +1966,17 @@ describe('shared run comments desktop boundaries', () => {
     });
     await expect(first.dispatch(create)).resolves.toMatchObject({ ok: true });
     await expect(later.dispatch(create)).resolves.toMatchObject({ ok: true });
-    const keyOf = (dispatcher: {
-      instruction: jest.Mock<
-        unknown,
-        [unknown, unknown, { metadata?: unknown }]
-      >;
-    }): unknown => dispatcher.instruction.mock.calls[0]?.[2].metadata;
-    expect(keyOf(later.dispatcher)).not.toEqual(keyOf(first.dispatcher));
+    const keyOf = (
+      sendWrite: jest.Mock<
+        Promise<ReturnType<typeof commentState>>,
+        [unknown, { idempotencyKey: string; signal?: AbortSignal }]
+      >,
+    ): string | undefined => sendWrite.mock.calls[0]?.[1].idempotencyKey;
+    expect(keyOf(later.sendWrite)).not.toEqual(keyOf(first.sendWrite));
   });
 
   it('opens no card for a Stop that lands while the approval is loading', async () => {
-    const { dispatcher, controller, dispatch } = setup();
+    const { sendWrite, controller, dispatch } = setup();
     const written = dispatch(create);
     controller.abort();
     const outcome = await Promise.race([
@@ -1984,18 +1990,18 @@ describe('shared run comments desktop boundaries', () => {
       error: { code: 'authorization_conflict' },
     });
     expect(cards()).toEqual([]);
-    expect(dispatcher.instruction).not.toHaveBeenCalled();
+    expect(sendWrite).not.toHaveBeenCalled();
   });
 
   it('lets a saved allow rule send with no chat window open', async () => {
     const saved = setup({ projectId: SAVED_ALLOW_PROJECT, windowOpen: false });
     await expect(saved.dispatch(create)).resolves.toMatchObject({ ok: true });
-    expect(saved.dispatcher.instruction).toHaveBeenCalledTimes(1);
+    expect(saved.sendWrite).toHaveBeenCalledTimes(1);
     expect(cards()).toEqual([]);
   });
 
   it("withdraws the card when the chat's turn stops, and sends nothing", async () => {
-    const { dispatcher, session, dispatch } = setup();
+    const { sendWrite, session, dispatch } = setup();
     const written = dispatch(create);
     await card();
     session?.invalidatePending?.();
@@ -2003,7 +2009,7 @@ describe('shared run comments desktop boundaries', () => {
       ok: false,
       error: { code: 'authorization_conflict' },
     });
-    expect(dispatcher.instruction).not.toHaveBeenCalled();
+    expect(sendWrite).not.toHaveBeenCalled();
   });
 
   it("leaves the chat's other approvals to the chat's own session while a card stands", async () => {
@@ -2034,7 +2040,7 @@ describe('shared run comments desktop boundaries', () => {
   });
 
   it("keeps one attempt's card when another attempt of the same tool call settles", async () => {
-    const { dispatcher, dispatch } = setup();
+    const { sendWrite, dispatch } = setup();
     const first = dispatch(create);
     const firstCard = await card();
     const second = dispatch(create);
@@ -2048,11 +2054,11 @@ describe('shared run comments desktop boundaries', () => {
     if (!secondCard) throw new Error('the second attempt was not asked');
     await answer(secondCard, 'allow');
     expect(await within(second)).toMatchObject({ ok: true });
-    expect(dispatcher.instruction).toHaveBeenCalledTimes(2);
+    expect(sendWrite).toHaveBeenCalledTimes(2);
   });
 
   it("applies the chat's session deny rule over a saved allow rule", async () => {
-    const { dispatcher, dispatch } = setup({
+    const { sendWrite, dispatch } = setup({
       projectId: SAVED_ALLOW_PROJECT,
       windowOpen: false,
       sessionRules: [
@@ -2069,12 +2075,12 @@ describe('shared run comments desktop boundaries', () => {
       ok: false,
       error: { code: 'authorization_conflict' },
     });
-    expect(dispatcher.instruction).not.toHaveBeenCalled();
+    expect(sendWrite).not.toHaveBeenCalled();
     expect(cards()).toEqual([]);
   });
 
   it('refuses a write from a route its Stop cannot reach, before asking, and still lists', async () => {
-    const { dispatcher, dispatch } = setup({
+    const { sendWrite, dispatch } = setup({
       mode: 'full-access',
       noSignal: true,
     });
@@ -2084,7 +2090,7 @@ describe('shared run comments desktop boundaries', () => {
       error: { code: 'surface_unavailable' },
     });
     expect(cards()).toEqual([]);
-    expect(dispatcher.instruction).not.toHaveBeenCalled();
+    expect(sendWrite).not.toHaveBeenCalled();
     await expect(
       dispatch({ type: 'shared_run.comment.list' }),
     ).resolves.toMatchObject({ ok: true });
@@ -2101,7 +2107,7 @@ describe('shared run comments desktop boundaries', () => {
       ok: false,
       error: { code: 'authorization_conflict' },
     });
-    expect(none.dispatcher.instruction).not.toHaveBeenCalled();
+    expect(none.sendWrite).not.toHaveBeenCalled();
   });
 
   // Twenty threads of the same size, each about a sixth of the budget.
@@ -2139,11 +2145,11 @@ describe('shared run comments desktop boundaries', () => {
   });
 
   it("answers a write's own thread even when older and newer threads fill the budget", async () => {
-    const { dispatcher, dispatch } = setup({
+    const { sendWrite, dispatch } = setup({
       projectId: SAVED_ALLOW_PROJECT,
       windowOpen: false,
     });
-    dispatcher.instruction.mockResolvedValue(twentyBigThreads);
+    sendWrite.mockResolvedValue(twentyBigThreads);
     const created = await dispatch(create);
     expect(ids(created)).toContain('web:t19');
     const replied = await dispatch({
@@ -2155,12 +2161,12 @@ describe('shared run comments desktop boundaries', () => {
   });
 
   it('answers a comment anchored to a message whose id starts with /, on its create and on a list', async () => {
-    const { dispatcher, dispatch } = setup({
+    const { dispatcher, sendWrite, dispatch } = setup({
       projectId: SAVED_ALLOW_PROJECT,
       windowOpen: false,
     });
     const anchored = commentState(['/look at this step'], '/message-1');
-    dispatcher.instruction.mockResolvedValue(anchored);
+    sendWrite.mockResolvedValue(anchored);
     dispatcher.query.mockResolvedValue({
       ...anchored,
       lastSeenCommentRevision: 1,
@@ -2190,7 +2196,7 @@ describe('shared run comments desktop boundaries', () => {
   });
 
   it("keeps a reply's own thread, trimmed to its newest comments, when it alone passes the budget", async () => {
-    const { dispatcher, dispatch } = setup({
+    const { sendWrite, dispatch } = setup({
       projectId: SAVED_ALLOW_PROJECT,
       windowOpen: false,
     });
@@ -2203,7 +2209,7 @@ describe('shared run comments desktop boundaries', () => {
       id: `big${index}`,
       body: `${index}`.repeat(16_000),
     }));
-    dispatcher.instruction.mockResolvedValue(state);
+    sendWrite.mockResolvedValue(state);
     const replied = await dispatch({
       type: 'shared_run.comment.reply',
       threadId: 'web:t1',
@@ -2224,12 +2230,12 @@ describe('shared run comments desktop boundaries', () => {
   });
 
   it("keeps a create's own thread when a replay finds newer threads filling the budget", async () => {
-    const { dispatcher, dispatch } = setup({
+    const { sendWrite, dispatch } = setup({
       projectId: SAVED_ALLOW_PROJECT,
       windowOpen: false,
     });
     const body = `/retry ${'r'.repeat(8_000)}`;
-    dispatcher.instruction.mockResolvedValue(
+    sendWrite.mockResolvedValue(
       commentState([
         body,
         ...Array.from({ length: 19 }, (_, index) =>
@@ -2242,14 +2248,14 @@ describe('shared run comments desktop boundaries', () => {
   });
 
   it("keeps a create's new comment when the left-out threads' summaries alone would fill the budget", async () => {
-    const { dispatcher, dispatch } = setup({
+    const { sendWrite, dispatch } = setup({
       projectId: SAVED_ALLOW_PROJECT,
       windowOpen: false,
     });
     // 999 resolved threads with long hosted ids, then the one just created.
     const state = commentState([...Array<string>(999).fill('x'), create.body]);
     const longId = 'h'.repeat(120);
-    dispatcher.instruction.mockResolvedValue({
+    sendWrite.mockResolvedValue({
       comments: SharedRunCommentStateSchema.parse({
         ...state.comments,
         commentThreads: state.comments.commentThreads.map((thread, index) =>

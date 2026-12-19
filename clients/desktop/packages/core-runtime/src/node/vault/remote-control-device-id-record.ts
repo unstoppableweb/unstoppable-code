@@ -142,6 +142,20 @@ async function observeSource(
 }
 
 /**
+ * One reading of the device key's source, as {@link createRemoteControlDeviceKeySnapshot}
+ * observes it: the device ID in Electron's public record while the key file
+ * exists. The Windows mirror family (CAN-5865) checks a seed against it.
+ */
+export function observeRemoteControlDeviceKeySource(options: {
+  readonly dataRoot: string;
+}): Promise<MigrationObservation> {
+  return observeSource(
+    join(options.dataRoot, REMOTE_CONTROL_DEVICE_KEY_FILE),
+    join(options.dataRoot, REMOTE_CONTROL_DEVICE_ID_FILE),
+  );
+}
+
+/**
  * The device key's source as the daemon sees it: its generation is the device
  * ID in Electron's public record. A forged or stale record fails closed: the
  * importer refuses a key that doesn't derive it. The daemon can't hold
@@ -151,11 +165,10 @@ async function observeSource(
 export function createRemoteControlDeviceKeySnapshot(options: {
   readonly dataRoot: string;
 }): MigrationSnapshotPort {
-  const keyPath = join(options.dataRoot, REMOTE_CONTROL_DEVICE_KEY_FILE);
-  const recordPath = join(options.dataRoot, REMOTE_CONTROL_DEVICE_ID_FILE);
+  const dataRoot = options.dataRoot;
   return {
-    observe: () => observeSource(keyPath, recordPath),
+    observe: () => observeRemoteControlDeviceKeySource({ dataRoot }),
     withGeneration: async (_source, run) =>
-      run(await observeSource(keyPath, recordPath)),
+      run(await observeRemoteControlDeviceKeySource({ dataRoot })),
   };
 }

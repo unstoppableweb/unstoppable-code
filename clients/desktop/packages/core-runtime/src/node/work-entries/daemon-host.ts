@@ -146,7 +146,11 @@ export interface W5WorkEntryHost {
    * `touchedAt`, under the registry lock, for a Cowork save that turns Auto
    * Delete on (CAN-10387). A retired, missing or unindexed workspace refuses.
    */
-  touchAll(workspaceId: string, touchedAt: string): Promise<void>;
+  touchAll(
+    workspaceId: string,
+    touchedAt: string,
+    options?: { readonly assertCanCommit?: () => void },
+  ): Promise<void>;
 }
 
 export function createW5WorkEntryHost(
@@ -370,20 +374,27 @@ export function createW5WorkEntryHost(
         };
       },
     },
-    async touchAll(workspaceId, touchedAt) {
+    async touchAll(workspaceId, touchedAt, options) {
       const timestamp = Date.parse(touchedAt);
       if (!Number.isFinite(timestamp))
         throw new Error('Invalid work entry lastTouchedAt');
       const normalized = new Date(timestamp).toISOString();
       await repository.transact(workspaceId, async (tx) => {
+        options?.assertCanCommit?.();
         const file = await tx.read();
-        await tx.write({
-          ...file,
-          entries: file.entries.map((entry) => ({
-            ...entry,
-            lastTouchedAt: normalized,
-          })),
-        });
+        options?.assertCanCommit?.();
+        await tx.write(
+          {
+            ...file,
+            entries: file.entries.map((entry) => ({
+              ...entry,
+              lastTouchedAt: normalized,
+            })),
+          },
+          options?.assertCanCommit
+            ? { assertCanCommit: options.assertCanCommit }
+            : undefined,
+        );
       });
     },
   };

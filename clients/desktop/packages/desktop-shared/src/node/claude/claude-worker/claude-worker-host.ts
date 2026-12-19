@@ -25,6 +25,7 @@ import type {
 import type {
   ClaudeTerminalLaunchConfig,
   ClaudeTerminalLaunchConfigInput,
+  ClaudeTerminalRuntimeFile,
 } from './claude-terminal-launch-config';
 import type { ClaudeWorkerMemoryToolExposure } from './claude-worker-tool-exposure';
 
@@ -107,12 +108,39 @@ export interface ClaudeWorkerTranscriptSyncRequest {
   hookPayload: unknown;
   persistChatState?: boolean;
   runtimeDir?: string;
+  /**
+   * Keeps the transcript cursor where the host does not own the folder
+   * (CAN-9909 W-a1'): reads come from `read`, never the folder.
+   */
+  cursorStore?: ClaudeWorkerTranscriptCursorStore;
+}
+
+export interface ClaudeWorkerTranscriptCursorStore {
+  /** The cursor text the last sync wrote; undefined starts from the beginning. */
+  read(): string | undefined;
+  write(content: string): Promise<void>;
 }
 
 export interface ClaudeWorkerTranscriptSyncResult {
   importedMessages: PersistedChatMessage[];
   importedEvents: unknown[];
   replayedFromStart?: boolean;
+}
+
+/**
+ * A worker's runtime folder, kept by core-daemon (CAN-9909 W-a1', folder
+ * custody): the host never resolves or writes it.
+ */
+export interface ClaudeWorkerRuntimeCustody {
+  /** Creates the worker's folder and answers its path. */
+  create(runtimeId: string): Promise<string>;
+  /** Replaces the named files in the worker's folder. */
+  write(
+    runtimeId: string,
+    files: readonly ClaudeTerminalRuntimeFile[],
+  ): Promise<void>;
+  /** Removes the worker's folder. */
+  remove(runtimeId: string): Promise<void>;
 }
 
 export interface ClaudeWorkerHost {
@@ -129,11 +157,7 @@ export interface ClaudeWorkerHost {
   syncClaudeTerminalTranscript: (
     input: ClaudeWorkerTranscriptSyncRequest,
   ) => Promise<ClaudeWorkerTranscriptSyncResult>;
-  getClaudeWorkerRuntimeDir: (
-    projectId: string,
-    worktreeId: string,
-    workerId: string,
-  ) => string;
+  claudeWorkerRuntime: () => ClaudeWorkerRuntimeCustody;
   readPreferencesFile: () => Promise<PreferencesData>;
   getEffectiveClaudeWorkerConcurrencyLimit: (
     preferences: Pick<PreferencesData, 'workerConcurrencyLimit'> | null,
@@ -169,8 +193,8 @@ export let isAllowedClaudeTerminalTranscriptPath: ClaudeWorkerHost['isAllowedCla
   unbound('isAllowedClaudeTerminalTranscriptPath');
 export let syncClaudeTerminalTranscript: ClaudeWorkerHost['syncClaudeTerminalTranscript'] =
   unbound('syncClaudeTerminalTranscript');
-export let getClaudeWorkerRuntimeDir: ClaudeWorkerHost['getClaudeWorkerRuntimeDir'] =
-  unbound('getClaudeWorkerRuntimeDir');
+export let claudeWorkerRuntime: ClaudeWorkerHost['claudeWorkerRuntime'] =
+  unbound('claudeWorkerRuntime');
 export let readPreferencesFile: ClaudeWorkerHost['readPreferencesFile'] =
   unbound('readPreferencesFile');
 export let getEffectiveClaudeWorkerConcurrencyLimit: ClaudeWorkerHost['getEffectiveClaudeWorkerConcurrencyLimit'] =
@@ -201,7 +225,7 @@ export function bindClaudeWorkerHost(host: ClaudeWorkerHost): void {
     getDesktopIntegrationServer,
     isAllowedClaudeTerminalTranscriptPath,
     syncClaudeTerminalTranscript,
-    getClaudeWorkerRuntimeDir,
+    claudeWorkerRuntime,
     readPreferencesFile,
     getEffectiveClaudeWorkerConcurrencyLimit,
     isClaudeTuiWorkersEnabled,

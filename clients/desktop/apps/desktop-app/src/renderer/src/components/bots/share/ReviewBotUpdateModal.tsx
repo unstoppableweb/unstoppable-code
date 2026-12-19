@@ -77,7 +77,7 @@ type RefusalReason = Extract<
 const REFUSALS: Readonly<
   Record<RefusalReason, { readonly message: string; readonly retry: boolean }>
 > = {
-  experiment_off: { message: 'Bots is a Labs feature.', retry: false },
+  experiment_off: { message: "Bots aren't available.", retry: false },
   login_required: { message: 'Log in to review this update.', retry: true },
   not_found: {
     message: 'This Bot isn’t shared anymore, or you can’t see it.',

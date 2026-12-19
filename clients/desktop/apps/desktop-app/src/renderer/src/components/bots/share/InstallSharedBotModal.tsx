@@ -98,9 +98,7 @@ const COPY = {
     'Adds none of them. The Bot works without them. You can install them later from Plugins or Skills.',
   pluginsChanged:
     'The plugins missing on this computer changed. Review them, then add the Bot again.',
-  labsOff:
-    'Bots is a Labs feature. Turn it on in Settings, then open this link again.',
-  openLabs: 'Open Labs settings',
+  labsOff: "Bots aren't available on this computer.",
   changed: 'This Bot changed since you opened it. Review the new version.',
   accountChanged:
     'Your account changed. Review this Bot again before adding it.',
@@ -399,8 +397,7 @@ export function InstallSharedBotModal({
           load(COPY.accountChanged);
           return;
         }
-        // Bots was turned off: the review shows Open Labs settings instead
-        // of Add.
+        // Bots became unavailable: the review shows Close instead of Add.
         if (result.reason === 'experiment_off') {
           load();
           return;
@@ -473,11 +470,6 @@ export function InstallSharedBotModal({
     useAppAdvisorStore.getState().openBot(botId, { docked: true });
   };
 
-  const openLabs = (): void => {
-    onClose();
-    useNavigationStore.getState().openSettings('experiments');
-  };
-
   const loginGate = (
     <>
       <p
@@ -510,7 +502,8 @@ export function InstallSharedBotModal({
         variant="install"
       />
     );
-    // Labs first: turning Bots on is the person's next step either way.
+    // Bots unavailable first: logging in would not help (CAN-10543: no
+    // Labs row turns them on, only the flag).
     if (inspection.botsEnabled && !inspection.signedIn)
       return (
         <>
@@ -521,11 +514,11 @@ export function InstallSharedBotModal({
     const actions = !inspection.botsEnabled ? (
       <Button
         type="button"
-        variant="primary"
-        data-testid="install-shared-bot-open-labs"
-        onClick={openLabs}
+        variant="secondary"
+        data-testid="install-shared-bot-close"
+        onClick={onClose}
       >
-        {COPY.openLabs}
+        {COPY.close}
       </Button>
     ) : choice.kind === 'finish' ? (
       <Button

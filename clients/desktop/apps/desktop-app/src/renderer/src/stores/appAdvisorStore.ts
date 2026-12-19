@@ -286,6 +286,8 @@ export interface AppAdvisorStore {
     originProjectId?: string,
     /** Work Entry of the asking chat (CAN-9517). */
     originWorktreeId?: string,
+    /** Main's mark for a turn the person didn't start (CAN-10533). */
+    presentation?: 'background',
   ) => Promise<AppAdvisorAskUserAnswer | null>;
   answerQuestion: (requestId: string, answer: AppAdvisorAskUserAnswer) => void;
   dismissQuestion: (requestId: string) => void;
@@ -562,6 +564,7 @@ export const useAppAdvisorStore = create<AppAdvisorStore>((set, get) => ({
     chatId,
     originProjectId,
     originWorktreeId,
+    presentation,
   ): Promise<AppAdvisorAskUserAnswer | null> => {
     // Re-asks for an already-answered requestId resolve immediately with
     // the cached answer so tool handlers stay idempotent across retries
@@ -572,7 +575,12 @@ export const useAppAdvisorStore = create<AppAdvisorStore>((set, get) => ({
     // The card shows in the asking chat. Bring it into view where that
     // doesn't take the person away from what they are doing (BOTS-09,
     // CAN-9517).
-    openQuestionCard(askingBotIdFor(originProjectId), chatId, get);
+    openQuestionCard(
+      askingBotIdFor(originProjectId),
+      chatId,
+      presentation === 'background',
+      get,
+    );
     return new Promise((resolve) => {
       const existingResolvers = pendingQuestionResolvers.get(requestId);
       if (existingResolvers) {
@@ -770,12 +778,14 @@ function questionScope(
 function openQuestionCard(
   askingBotId: string,
   askingChatId: string | undefined,
+  background: boolean,
   get: () => AppAdvisorStore,
 ): void {
   const { open, layout } = get();
   const presentation = questionWindowOpen({
     askingBotId,
     askingChatId,
+    background,
     onScreen: open && layout !== 'floating',
     shownBotId: botIdForProjectId(activeBotProjectId()) ?? APP_ADVISOR_BOT_ID,
   });

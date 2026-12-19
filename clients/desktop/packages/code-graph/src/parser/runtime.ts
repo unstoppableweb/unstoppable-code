@@ -151,6 +151,14 @@ export class CodeGraphParserRuntime {
     block: LoadedMarkdownGrammar;
     inline: LoadedMarkdownGrammar;
   } | null = null;
+  private readonly pendingGrammars = new Map<
+    string,
+    Promise<LoadedCodeGraphGrammar>
+  >();
+  private pendingMarkdownGrammars: Promise<{
+    block: LoadedMarkdownGrammar;
+    inline: LoadedMarkdownGrammar;
+  }> | null = null;
 
   private constructor(private readonly resourcesDir: string) {}
 
@@ -270,6 +278,35 @@ export class CodeGraphParserRuntime {
     if (cached !== undefined) {
       return cached;
     }
+    // Concurrent first uses share one load, so no duplicate grammar or
+    // query is compiled and left outside the cache `dispose` frees.
+    const pending = this.pendingGrammars.get(cacheKey);
+    if (pending !== undefined) return pending;
+    const loading = this.compileTagsGrammar({
+      ...input,
+      cacheKey,
+      wasmBytes,
+      tagsSources,
+    });
+    this.pendingGrammars.set(cacheKey, loading);
+    try {
+      return await loading;
+    } finally {
+      this.pendingGrammars.delete(cacheKey);
+    }
+  }
+
+  private async compileTagsGrammar(input: {
+    definition: CodeGraphGrammarDefinition;
+    wasmPath: string;
+    tagsPaths: string[];
+    probeTagsFilesIndividually: boolean;
+    cacheKey: string;
+    wasmBytes: Buffer | undefined;
+    tagsSources: string[] | undefined;
+  }): Promise<LoadedCodeGraphGrammar> {
+    const { definition, wasmPath, tagsPaths, cacheKey } = input;
+    let { wasmBytes, tagsSources } = input;
     const { Language, Query } = getWebTreeSitter();
     let language: Language;
     try {
@@ -338,6 +375,21 @@ export class CodeGraphParserRuntime {
     if (this.markdownGrammars !== null) {
       return this.markdownGrammars;
     }
+    if (this.pendingMarkdownGrammars !== null)
+      return this.pendingMarkdownGrammars;
+    const loading = this.loadMarkdownGrammars();
+    this.pendingMarkdownGrammars = loading;
+    try {
+      return await loading;
+    } finally {
+      this.pendingMarkdownGrammars = null;
+    }
+  }
+
+  private async loadMarkdownGrammars(): Promise<{
+    block: LoadedMarkdownGrammar;
+    inline: LoadedMarkdownGrammar;
+  }> {
     const { Language } = getWebTreeSitter();
     const loadOne = async (
       id: 'block' | 'inline',

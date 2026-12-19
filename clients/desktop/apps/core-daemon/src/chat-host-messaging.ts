@@ -28,6 +28,8 @@ import {
   type StorageOwnershipRow,
 } from '@canopy/core-runtime/storage';
 import {
+  CoreChatAgentSendAcceptanceSchema,
+  CoreChatTurnLaunchReceiptSchema,
   CORE_CHAT_MESSAGE_ADMITTED_SINCE_CHANGED,
   CORE_INSTRUCTION_DEFINITIONS,
   type CanopyInstructionParams,
@@ -40,10 +42,16 @@ import {
 } from '@canopy/protocol/chat-targets';
 import { stableStringify } from '@canopy/protocol/plans';
 import { readAutoResumeMetadata } from '@canopy/protocol/remote-control/shell';
-import { CHAT_SEND_STEERED_REASON } from '@canopy/protocol/remote-control/shell/input-delivery';
+import {
+  CHAT_SEND_STEERED_REASON,
+  parseChatAgentSentInfo,
+  type ChatAgentSentInfo,
+} from '@canopy/protocol/remote-control/shell/input-delivery';
 import { steerRow } from './chat-host-steer';
 import { chatAgentSent } from '@canopy/protocol/remote-control/shell/external-agent-sender';
 import {
+  DAEMON_CHAT_AGENT_SEND_GRANT,
+  isChatTurnAgentSend,
   isChatScopeWriterLockError,
   retiredChatScopeReason,
 } from './chat-host-ports';
@@ -121,6 +129,17 @@ export const DAEMON_CHAT_MESSAGING_OPERATIONS = [
 ] as const;
 
 export const DAEMON_CHAT_MESSAGING_MODULE = 'core.daemon.chat-messaging';
+
+/**
+ * CAN-9909 SO-1: the marker only the launching desktop's proven peer holds
+ * (composed through `DAEMON_CHAT_EVENTS_PEER_GRANTS` in `chat-host-events.ts`,
+ * which `daemon.ts` grants strictly under `peer && window === null` when the
+ * chat host is composed; windows, the CLI, the bridge, Portal and other peers
+ * never get it). Only its holder may send an agent send's facts (`agentSend`);
+ * Electron main resolved that sender against its own live sessions and keeps
+ * revalidating it.
+ */
+export { DAEMON_CHAT_AGENT_SEND_GRANT };
 
 /** The `reason` of a standard send whose turn no worker could launch. */
 export const DAEMON_CHAT_TURN_LAUNCH_UNAVAILABLE_REASON =
@@ -237,6 +256,49 @@ function unavailable(
 
 function invalid(message: string): CanopyOperationError {
   return canopyInvalidArgumentError(message);
+}
+
+/** An agent send to a chat whose turn runs, which this core never queues. */
+function agentSendQueueUnserved(): CanopyOperationError {
+  return unavailable(
+    'agent_send_queue_unserved',
+    'An agent send to a chat whose turn is running is not queued by this core yet.',
+  );
+}
+
+/** An agent send from a caller that cannot prove it is the launching desktop. */
+function agentSenderUnverifiable(): CanopyOperationError {
+  return unavailable(
+    'agent_sender_unverifiable',
+    'An agent-sent message is accepted only from the desktop app that checks its sender.',
+  );
+}
+
+type AgentSend = NonNullable<SendParams['agentSend']>;
+
+function pendingSenderFacts({
+  hiddenContext,
+  provenance,
+}: AgentSend): NonNullable<StoredReceipt['agentSend']> {
+  return { hiddenContext, provenance };
+}
+
+/** The display attribution must match the exact local sender main accepted. */
+function readAgentSent(
+  agentSend: AgentSend,
+  messageId: string,
+): ChatAgentSentInfo {
+  const agentSent = parseChatAgentSentInfo(agentSend.agentSent);
+  if (
+    !agentSent ||
+    !isChatTurnAgentSend(pendingSenderFacts(agentSend), messageId) ||
+    stableStringify(agentSent.sender) !==
+      stableStringify(agentSend.provenance.sender)
+  )
+    throw invalid(
+      'An agent send must name the sender its provenance accepted.',
+    );
+  return agentSent;
 }
 
 function readId(value: string, label: string): string {
@@ -777,7 +839,12 @@ export function createDaemonChatMessagingModule(
     details: Partial<
       Pick<
         SendResult,
-        'reason' | 'entityId' | 'messageId' | 'turnDispatch' | 'launchReceipt'
+        | 'reason'
+        | 'entityId'
+        | 'messageId'
+        | 'turnDispatch'
+        | 'launchReceipt'
+        | 'agentSendAcceptance'
       >
     > = {},
   ): SendResult => ({
@@ -837,6 +904,19 @@ export function createDaemonChatMessagingModule(
         'unserved',
         'These send fields are not available on this core.',
         { unsupported: mainOnly },
+      );
+    // SO-1: an agent send's settings, dispatch and setup hold are applied by
+    // no daemon path yet, so they are refused rather than dropped.
+    const agentUnserved = (
+      ['turnOverride', 'automationDispatch', 'setup'] as const
+    )
+      .filter((field) => params.agentSend?.[field] !== undefined)
+      .map((field) => `agentSend.${field}`);
+    if (agentUnserved.length > 0)
+      throw unavailable(
+        'unserved',
+        'These send fields are not available on this core.',
+        { unsupported: agentUnserved },
       );
   };
 
@@ -908,7 +988,11 @@ export function createDaemonChatMessagingModule(
       projectId: params.scope.workspaceId,
       worktreeId: params.scope.worktreeId,
     };
+    // CAN-9909 SO-1: an agent send is never steered and its validated replay
+    // (cached or durable) must return its original launch receipt directly,
+    // without consulting live chat metadata.
     if (
+      params.agentSend ||
       sent.outcome !== 'already_applied' ||
       retiredChatScopeReason(scope.projectId, scope.worktreeId) !== null
     )
@@ -966,21 +1050,50 @@ export function createDaemonChatMessagingModule(
             ? REASON_NOT_SAVED
             : undefined;
     const applied = stored.outcome === 'applied';
-    const launchReceipt =
-      applied && reason === undefined && options.turnAttempts
-        ? await readChatTurnLaunchReceipt(
-            repository,
-            scope,
-            params.chatId,
-            params.messageId,
-          )
-        : undefined;
+    let launchReceipt: DaemonChatTurnLaunchReceipt | undefined;
+    if (params.agentSend) {
+      // The command outlives its launch attempt. A newer generation cannot
+      // substitute for the original, nor can incomplete evidence prove a send.
+      const launch = CoreChatTurnLaunchReceiptSchema.safeParse(
+        stored.launchReceipt,
+      );
+      const acceptance = CoreChatAgentSendAcceptanceSchema.safeParse(
+        stored.agentSendAcceptance,
+      );
+      if (
+        !applied ||
+        !launch.success ||
+        !acceptance.success ||
+        acceptance.data.disposition !== 'started' ||
+        acceptance.data.acceptedInputId !== params.messageId ||
+        acceptance.data.queuedMessageId !== undefined ||
+        stored.reason !== undefined ||
+        !isChatTurnAgentSend(stored.agentSend, params.messageId) ||
+        stableStringify(stored.agentSend) !==
+          stableStringify(pendingSenderFacts(params.agentSend))
+      )
+        return receipt(params, stored.revision, 'conflict', {
+          reason: REASON_KEY_REUSED,
+        });
+      launchReceipt = launch.data;
+    } else if (applied && reason === undefined && options.turnAttempts) {
+      launchReceipt = await readChatTurnLaunchReceipt(
+        repository,
+        scope,
+        params.chatId,
+        params.messageId,
+      );
+    }
     return receipt(
       params,
       stored.revision,
       applied ? 'already_applied' : stored.outcome,
       {
         ...(launchReceipt && { launchReceipt }),
+        ...(params.agentSend &&
+          stored.agentSendAcceptance && {
+            agentSendAcceptance: stored.agentSendAcceptance,
+          }),
         ...(stored.entityId !== undefined && { entityId: stored.entityId }),
         ...(stored.messageId !== undefined && { messageId: stored.messageId }),
         ...(reason !== undefined && { reason }),
@@ -1129,6 +1242,9 @@ export function createDaemonChatMessagingModule(
     const ids = { entityId: params.chatId, messageId: params.messageId };
     const state = await repository.getState(scope, {
       chatIds: [params.chatId],
+      // Anchor the incoming message id against the full transcript log so a
+      // committed message older than the loaded page is still detected.
+      messageAnchor: { messageId: params.messageId },
     });
     const tab = state.tabsFile.tabs.find(
       (candidate) => candidate.id === params.chatId,
@@ -1145,11 +1261,19 @@ export function createDaemonChatMessagingModule(
         ...ids,
         reason: REASON_READ_ONLY,
       });
-    if (tab.messages.some(({ id }) => id === params.messageId))
+    const runtime = state.runtimeByChatId[params.chatId];
+    const hasQueuedMessage = (runtime?.queuedMessages ?? []).some(
+      ({ request }) => request.userMessageId === params.messageId,
+    );
+    if (
+      tab.messages.some(({ id }) => id === params.messageId) ||
+      steerRow(tab.inputDelivery, params.messageId) ||
+      hasQueuedMessage
+    )
       return receipt(
         params,
         await repository.getRevision(scope),
-        'already_applied',
+        params.agentSend ? 'conflict' : 'already_applied',
         ids,
       );
     // CAN-10172: an attached live share message must be this chat's own,
@@ -1159,8 +1283,34 @@ export function createDaemonChatMessagingModule(
       chatId: params.chatId,
       text: params.text,
     });
-    const runtime = state.runtimeByChatId[params.chatId];
     const attempts = options.turnAttempts;
+    // SO-1: an agent send's turn starts only from core.chat.turn.launch, which
+    // the desktop that checks its sender calls; never from a hand-off here.
+    const agentSent = params.agentSend
+      ? readAgentSent(params.agentSend, params.messageId)
+      : undefined;
+    if (agentSent && !attempts)
+      throw unavailable(
+        'execution_uncomposed',
+        'An agent send needs turn launches, which are not composed on this daemon.',
+      );
+    const attemptKey = {
+      scope,
+      chatId: params.chatId,
+      messageId: params.messageId,
+      eventNamespace: 'initial',
+      admissionGeneration: 1,
+    };
+    // SO-1: a turn holding the chat's live foreground in the canonical
+    // ownership makes it busy even while the runtime projection still reads
+    // idle; unknown ownership never certifies it free.
+    if (
+      agentSent &&
+      attempts &&
+      (!(await attempts.foregroundKnown(attemptKey)) ||
+        !attempts.foregroundFree(attemptKey))
+    )
+      throw agentSendQueueUnserved();
     if (!attempts && runtime && UNFINISHED_RUNTIME_STATUSES.has(runtime.status))
       throw unavailable(
         'execution_uncomposed',
@@ -1193,12 +1343,28 @@ export function createDaemonChatMessagingModule(
       });
     const timestamp = now();
     const title = initialChatTitle(params.text);
+    const agentSendAcceptance = agentSent
+      ? {
+          acceptedInputId: params.messageId,
+          disposition: 'started' as const,
+          acceptedAt: new Date(timestamp).toISOString(),
+        }
+      : undefined;
+    const commandResult: Omit<StoredReceipt, 'revision'> = {
+      commandId: params.commandId,
+      outcome: 'applied',
+      ...ids,
+      ...(reason !== undefined && { reason }),
+      ...(agentSendAcceptance && { agentSendAcceptance }),
+      sendRequestFingerprint: fingerprint,
+    };
     let precommit:
       | 'not_found'
       | 'already_applied'
       | 'rejected'
       | 'conflict'
       | 'admitted_since'
+      | 'agent_queued'
       | undefined;
     const commit = await repository.transactWith(
       scope,
@@ -1218,19 +1384,30 @@ export function createDaemonChatMessagingModule(
           precommit = 'rejected';
           return [];
         }
+        const latestRuntime = current.runtimeByChatId[params.chatId];
+        const latestHasQueuedMessage = (
+          latestRuntime?.queuedMessages ?? []
+        ).some(({ request }) => request.userMessageId === params.messageId);
         if (
           latest.messages.some(({ id }) => id === params.messageId) ||
           // CAN-9908: a message a steer claimed mints no launch of its own.
-          steerRow(latest.inputDelivery, params.messageId)
+          steerRow(latest.inputDelivery, params.messageId) ||
+          // CAN-9909 SO-1: a durable queued row (including on an idle chat
+          // before the queue drains) owns its userMessageId.
+          latestHasQueuedMessage
         ) {
-          precommit = 'already_applied';
+          precommit = agentSent ? 'conflict' : 'already_applied';
           return [];
         }
         if (transaction.hasRemovedMessage(params.messageId)) {
           precommit = 'not_found';
           return [];
         }
-        const latestRuntime = current.runtimeByChatId[params.chatId];
+        // SO-1: rechecked with the commit, against the live foreground too.
+        if (agentSent && !attempts?.foregroundFree(attemptKey)) {
+          precommit = 'agent_queued';
+          return [];
+        }
         // A turn started meanwhile: this send would now queue behind it.
         if (
           latestRuntime &&
@@ -1240,16 +1417,13 @@ export function createDaemonChatMessagingModule(
             precommit = 'conflict';
             return [];
           }
-          // AQ-6: queue behind it, with its attempt bound to the row.
-          const rows = latestRuntime.queuedMessages ?? [];
-          if (
-            rows.some(
-              ({ request }) => request.userMessageId === params.messageId,
-            )
-          ) {
-            precommit = 'already_applied';
+          // SO-1: a queue drain would launch it with no sender check.
+          if (agentSent) {
+            precommit = 'agent_queued';
             return [];
           }
+          // AQ-6: queue behind it, with its attempt bound to the row.
+          const rows = latestRuntime.queuedMessages ?? [];
           queuedRow = {
             id: randomUUID(),
             request: {
@@ -1309,7 +1483,11 @@ export function createDaemonChatMessagingModule(
             type: 'message.upserted',
             chatId: latest.id,
             message: buildUserMessage(
-              { userMessageId: params.messageId, text: params.text },
+              {
+                userMessageId: params.messageId,
+                text: params.text,
+                ...(agentSent && { agentSent }),
+              },
               timestamp,
             ),
           },
@@ -1323,32 +1501,33 @@ export function createDaemonChatMessagingModule(
                 timestamp,
               )),
         );
+        const agentSend =
+          params.agentSend && pendingSenderFacts(params.agentSend);
         launchReceipt = attempts?.mint(transaction, {
-          key: {
-            scope,
-            chatId: params.chatId,
-            messageId: params.messageId,
-            eventNamespace: 'initial',
-            admissionGeneration: 1,
-          },
+          key: attemptKey,
           ...(params.launchIntent && { intent: params.launchIntent }),
+          ...(agentSend && { agentSend }),
         });
+        // The repository snapshots commandResult after this callback, in the
+        // same commit as the message and attempt. Never expose the facts on the wire.
+        if (agentSend && launchReceipt) {
+          commandResult.agentSend = agentSend;
+          commandResult.launchReceipt = launchReceipt;
+        }
         return mutations;
       },
       {
         source: 'renderer-command',
         mutationId: params.commandId,
-        commandResult: {
-          commandId: params.commandId,
-          outcome: 'applied',
-          ...ids,
-          ...(reason !== undefined && { reason }),
-          sendRequestFingerprint: fingerprint,
-        },
+        commandResult,
         chatIds: [params.chatId],
+        // Re-anchor inside the serialized admission transaction so an older
+        // committed row outside the bounded page cannot be overwritten.
+        messageAnchor: { messageId: params.messageId },
       },
     );
     if (precommit === 'admitted_since') throw admittedSinceChanged();
+    if (precommit === 'agent_queued') throw agentSendQueueUnserved();
     if (precommit === 'rejected')
       return receipt(params, commit.revision, 'rejected', {
         ...ids,
@@ -1369,6 +1548,8 @@ export function createDaemonChatMessagingModule(
         fingerprint,
       );
       if (replayed) return replayed;
+      // The mutation id can outlive its command receipt.
+      if (agentSent) return receipt(params, commit.revision, 'conflict', ids);
     }
     return receipt(
       params,
@@ -1378,6 +1559,7 @@ export function createDaemonChatMessagingModule(
         ...ids,
         ...(reason !== undefined && { turnDispatch: 'failed', reason }),
         ...(launchReceipt && { launchReceipt }),
+        ...(agentSendAcceptance && { agentSendAcceptance }),
       },
     );
   };
@@ -1460,7 +1642,17 @@ export function createDaemonChatMessagingModule(
           ) {
             throw invalid('Chat command id must match the idempotency key.');
           }
+          // SO-1: agent-sender facts only from the launching desktop's proven
+          // peer, before anything else is read; then they must name the sender
+          // main's provenance accepted.
+          if (
+            params.agentSend &&
+            !context.caller.grants.includes(DAEMON_CHAT_AGENT_SEND_GRANT)
+          )
+            throw agentSenderUnverifiable();
           refuseUnserved(params);
+          if (params.agentSend)
+            readAgentSent(params.agentSend, params.messageId);
           // L2-1': a stored launch intent launches later with no press, so
           // only the proven desktop peer (core.chat.write) may store one.
           if (
@@ -1476,12 +1668,10 @@ export function createDaemonChatMessagingModule(
           if (params.origin)
             readId(params.origin.turnTimerMessageId, 'turnTimerMessageId');
           const fingerprint = sendRequestFingerprint(params);
-          return withoutSteeredLaunch(
-            params,
-            await once(params, fingerprint, () =>
-              execute(params, fingerprint, context),
-            ),
+          const sent = await once(params, fingerprint, () =>
+            execute(params, fingerprint, context),
           );
+          return params.agentSend ? sent : withoutSteeredLaunch(params, sent);
         },
       },
       streams: {},
@@ -1493,5 +1683,42 @@ export function createDaemonChatMessagingModule(
         options.commandFingerprints,
       )
     : module;
-  return options.admit ? options.admit(keyed) : keyed;
+  return refuseUnprovenAgentSends(options.admit ? options.admit(keyed) : keyed);
+}
+
+/**
+ * CAN-9909 SO-1: the agent-sender gate, outermost. The runtime first checks
+ * the operation's own grant (`core.chat.write`, held by Electron main's proven
+ * peer and renderer relay callers; direct daemon window sessions lack it and
+ * fail at that operation gate with `permission_denied`); then a send naming
+ * `agentSend` without `core.chat.agentSend` is refused here, before scope
+ * admission and its fences or the shared command-key lookup read or claim
+ * anything. The handler checks it again.
+ */
+function refuseUnprovenAgentSends(module: RuntimeModule): RuntimeModule {
+  const send = module.handlers.instructions['core.chat.message.send'];
+  if (!send) return module;
+  return {
+    ...module,
+    handlers: {
+      ...module.handlers,
+      instructions: {
+        ...module.handlers.instructions,
+        'core.chat.message.send': async (
+          params: unknown,
+          context: CanopyHandlerContext,
+        ): Promise<unknown> => {
+          if (
+            typeof params === 'object' &&
+            params !== null &&
+            'agentSend' in params &&
+            params.agentSend !== undefined &&
+            !context.caller.grants.includes(DAEMON_CHAT_AGENT_SEND_GRANT)
+          )
+            throw agentSenderUnverifiable();
+          return await send(params, context);
+        },
+      },
+    },
+  };
 }

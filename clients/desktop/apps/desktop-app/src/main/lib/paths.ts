@@ -1242,18 +1242,6 @@ export function getClaudeTerminalRuntimeDir(
   );
 }
 
-export function getClaudeWorkerRuntimeDir(
-  projectId: string,
-  worktreeId: string,
-  workerId: string,
-): string {
-  return join(
-    getWorktreeDataDir(projectId, worktreeId),
-    'claude-workers',
-    workerId,
-  );
-}
-
 export function getHookInvocationDir(
   workspaceId: string,
   worktreeId: string,

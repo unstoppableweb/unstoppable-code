@@ -48,6 +48,8 @@ const {
   // CAN-9912: only the daemon's core.integration.sourceRepository module
   // serves this query, on the launching desktop's proven peer session.
   'core.integration.githubCli.status.read': githubCliStatusRead,
+  // CAN-9905: only core-daemon serves the effective usage-data policy read.
+  'core.config.usageDataPolicy.get': usageDataPolicyGet,
   ...DESKTOP_CANOPY_QUERY_DEFINITIONS
 } = CANOPY_QUERY_DEFINITIONS;
 void codeGraphSnapshotExport;
@@ -57,6 +59,7 @@ void searchCatalog;
 void attachmentPreviewBytes;
 void pipelineDefinitionMetadataRead;
 void githubCliStatusRead;
+void usageDataPolicyGet;
 
 const {
   'core.pipeline.execution.queued.list': pipelineExecutionQueuedList,

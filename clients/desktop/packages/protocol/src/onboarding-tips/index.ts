@@ -21,7 +21,8 @@ export const ONBOARDING_TIP_IDS = [
   // the desktop and a Portal tab agree on it.
   'org-project-connectors',
   // Not a slot tip yet: the one-time tip that a send while a turn runs steers
-  // it (CAN-7349). Shown only behind the Steer by default Labs experiment.
+  // it (CAN-7349). Its Labs gate is retired (CAN-10532); the ID stays,
+  // since records are saved under it.
   'steer-by-default',
   // Not a slot tip: the three-step tip on the first artifact Share button a
   // person sees (CAN-8230). It keeps its "shown once" record here.

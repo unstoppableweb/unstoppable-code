@@ -18,6 +18,7 @@ import type { CloudCopySubject } from '../pipelines/pipeline-package-service';
 import {
   PackageAnalysisBlockedError,
   ShareOperationError,
+  ShareStageError,
 } from '../sharing/share-operation-result';
 
 /** What a local plugin publish calls; tests inject fakes. Defaults load lazily. */
@@ -34,7 +35,7 @@ export interface PublishPluginPackageDeps {
     accountId: string | undefined,
   ) => Promise<{
     manifest: PipelinePackageManifestV1;
-    readBlob: (sha256: string) => Uint8Array;
+    readBlob: (sha256: string) => Uint8Array | Promise<Uint8Array>;
   }>;
   /**
    * The signed-in account's credentials, resolved once per publish so every
@@ -64,6 +65,7 @@ const defaultDeps: PublishPluginPackageDeps = {
       ...pkg,
       cloudCopyOf: subject,
       ...(accountId === undefined ? {} : { cloudCopyAccountId: accountId }),
+      cloudCopyAudience: 'private',
     }),
   credentials: async () => {
     const { resolveCanopyCloudCredentialContext } =
@@ -215,8 +217,11 @@ const isSecretDetected = (error: unknown): boolean =>
   error.status === 422 &&
   error.serverCode === SHARED_SKILL_SECRET_DETECTED_CODE;
 
-function cloudRefusal(error: unknown): CatalogHostRefusedError {
-  if (error instanceof CatalogHostRefusedError) return error;
+function cloudRefusal(thrown: unknown): CatalogHostRefusedError {
+  if (thrown instanceof CatalogHostRefusedError) return thrown;
+  // A share stage tag never hides the failure's own kind.
+  const error =
+    thrown instanceof ShareStageError ? thrown.failureCause : thrown;
   return new CatalogHostRefusedError(
     // A SKILL.md or plugin.json that looks like it holds a secret is named
     // (CAN-7226); any other blocked analysis keeps its own reason.
@@ -278,26 +283,61 @@ export async function publishPluginPackageToCloud(
     throw new CatalogHostRefusedError('publish-package-stale');
   const extra = new Map<string, Uint8Array>();
   const analysedManifest = files.get(MANIFEST_PATH);
-  const declared =
-    analysedManifest === undefined
-      ? null
-      : uploadedManifest(read.readBlob(analysedManifest), [...files.keys()]);
+  let declared: Uint8Array | null;
+  try {
+    declared =
+      analysedManifest === undefined
+        ? null
+        : uploadedManifest(await read.readBlob(analysedManifest), [
+            ...files.keys(),
+          ]);
+  } catch (error) {
+    throw cloudRefusal(error);
+  }
   if (declared !== null) {
     const sha256 = createHash('sha256').update(declared).digest('hex');
     extra.set(sha256, declared);
     files.set(MANIFEST_PATH, sha256);
   }
-  const contentOf = (sha256: string): string =>
-    Buffer.from(extra.get(sha256) ?? read.readBlob(sha256)).toString('base64');
-  const request = (missing: ReadonlySet<string>): DesktopPluginUpload => ({
-    pluginKey: target.pluginName,
-    source,
-    files: [...files].map(([path, sha256]) =>
-      missing.has(sha256)
-        ? { path, sha256, content: contentOf(sha256) }
-        : { path, sha256 },
-    ),
-  });
+  const BLOB_READ_CONCURRENCY = 8;
+  const contentOf = async (sha256: string): Promise<string> =>
+    Buffer.from(extra.get(sha256) ?? (await read.readBlob(sha256))).toString(
+      'base64',
+    );
+  const request = async (
+    missing: ReadonlySet<string>,
+  ): Promise<DesktopPluginUpload> => {
+    const uniqueMissing = [
+      ...new Set([...files.values()].filter((sha256) => missing.has(sha256))),
+    ];
+    const encodedByHash = new Map<string, string>();
+    let next = 0;
+    await Promise.all(
+      Array.from(
+        { length: Math.min(BLOB_READ_CONCURRENCY, uniqueMissing.length) },
+        async () => {
+          while (next < uniqueMissing.length) {
+            const index = next;
+            next += 1;
+            const sha256 = uniqueMissing[index];
+            if (sha256 !== undefined) {
+              encodedByHash.set(sha256, await contentOf(sha256));
+            }
+          }
+        },
+      ),
+    );
+    return {
+      pluginKey: target.pluginName,
+      source,
+      files: [...files].map(([filePath, sha256]) => {
+        const content = encodedByHash.get(sha256);
+        return content !== undefined
+          ? { path: filePath, sha256, content }
+          : { path: filePath, sha256 };
+      }),
+    };
+  };
   const hashes = [...new Set(files.values())];
   try {
     // Every request below uses this one context, so an account switch
@@ -311,7 +351,7 @@ export async function publishPluginPackageToCloud(
     let uploaded: Awaited<ReturnType<PublishPluginPackageDeps['upload']>>;
     try {
       uploaded = await deps.upload(
-        request(new Set(await deps.missingBlobs(hashes, context))),
+        await request(new Set(await deps.missingBlobs(hashes, context))),
         context,
       );
     } catch (error) {
@@ -324,7 +364,7 @@ export async function publishPluginPackageToCloud(
       // A 409 with nothing missing is another change that landed first.
       const missing = await deps.missingBlobs(hashes, context);
       if (missing.length === 0) throw error;
-      uploaded = await deps.upload(request(new Set(missing)), context);
+      uploaded = await deps.upload(await request(new Set(missing)), context);
     }
     return {
       publicationId: uploaded.marketplaceId,

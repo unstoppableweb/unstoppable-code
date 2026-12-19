@@ -203,7 +203,7 @@ export async function hideOrganizationSuggestedBot(
   if (!isBotsExperimentEnabled())
     throw new CanopyOperationError({
       kind: 'capability_unavailable',
-      message: 'Bots are off in Labs.',
+      message: "Bots aren't available.",
       retry: { kind: 'never' },
     });
   const { expectedAccountId, ...request } = params;

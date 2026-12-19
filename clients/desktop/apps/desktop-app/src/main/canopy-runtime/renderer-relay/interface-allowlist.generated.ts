@@ -29,6 +29,8 @@ const RELAY_RUN_0: readonly string[] = [
   'core.annotation.document.get',
   'core.annotation.thread.get',
   'core.annotation.thread.list',
+];
+const RELAY_RUN_1: readonly string[] = [
   'core.approval.defaultMode.resolve',
   'core.approval.pending.list',
   'core.approval.policy.get',
@@ -146,6 +148,7 @@ const RELAY_RUN_0: readonly string[] = [
   'core.config.get',
   'core.config.legacyClientLocal.get',
   'core.config.providerCarryover.get',
+  'core.config.usageDataPolicy.get',
   'core.cost.chat.get',
   'core.cost.cloudRun.get',
   'core.cost.pipelineRun.get',
@@ -168,6 +171,7 @@ const RELAY_RUN_0: readonly string[] = [
   'core.initiatedWork.source.list',
   'core.integration.cloudAccount.custody.get',
   'core.integration.get',
+  'core.integration.linear.issues.search',
   'core.integration.list',
   'core.integration.providerKey.list',
   'core.integration.resource.get',
@@ -191,7 +195,7 @@ const RELAY_RUN_0: readonly string[] = [
   'core.ledger.workSummary.get',
   'core.ledger.workspace.capture',
 ];
-const RELAY_RUN_1: readonly string[] = [
+const RELAY_RUN_2: readonly string[] = [
   'core.managedDelegation.activity.list',
   'core.managedDelegation.changes.get',
   'core.managedDelegation.get',
@@ -214,6 +218,7 @@ const RELAY_RUN_1: readonly string[] = [
   'core.memory.entry.get',
   'core.memory.entry.list',
   'core.memory.import.sources.list',
+  'core.memory.orgFeedback.get',
   'core.memory.scopes.list',
   'core.memory.search',
   'core.memory.snapshot.list',
@@ -224,7 +229,7 @@ const RELAY_RUN_1: readonly string[] = [
   'core.notification.campaignConfig.get',
   'core.observability.audit.list',
 ];
-const RELAY_RUN_2: readonly string[] = [
+const RELAY_RUN_3: readonly string[] = [
   'core.observability.summary.get',
   'core.observability.usage.query',
   'core.ollama.connection.test',
@@ -233,7 +238,7 @@ const RELAY_RUN_2: readonly string[] = [
   'core.operation.get',
   'core.operation.list',
 ];
-const RELAY_RUN_3: readonly string[] = [
+const RELAY_RUN_4: readonly string[] = [
   'core.panelLayout.default.get',
   'core.panelLayout.mode.get',
   'core.pipeline.curated.list',
@@ -283,7 +288,7 @@ const RELAY_RUN_3: readonly string[] = [
   'core.search.catalog',
   'core.search.query',
 ];
-const RELAY_RUN_4: readonly string[] = [
+const RELAY_RUN_5: readonly string[] = [
   'core.summary.get',
   'core.target.get',
   'core.target.list',
@@ -317,7 +322,7 @@ const RELAY_RUN_4: readonly string[] = [
   'core.workspace.localRepository.selection.resolve',
   'core.workspace.readiness.get',
 ];
-const RELAY_RUN_5: readonly string[] = [
+const RELAY_RUN_6: readonly string[] = [
   'core.workspace.sandboxRoutes.get',
   'core.workspace.settings.get',
   'core.workspace.sharedMultiRepo.getCreation',
@@ -326,7 +331,7 @@ const RELAY_RUN_5: readonly string[] = [
   'core.workspace.startPage.resolve',
   'core.workspace.templateShare.get',
 ];
-const RELAY_RUN_6: readonly string[] = [
+const RELAY_RUN_7: readonly string[] = [
   'core.worktree.activityEntities.list',
   'core.worktree.activityFileDiff.get',
   'core.worktree.activityFullOutput.read',
@@ -344,11 +349,11 @@ const RELAY_RUN_6: readonly string[] = [
   'core.worktree.summary.batchGet',
   'core.worktree.summary.get',
 ];
-const RELAY_RUN_7: readonly string[] = [
+const RELAY_RUN_8: readonly string[] = [
   'worker.agent.provider.list',
   'worker.agent.provider.platform.get',
 ];
-const RELAY_RUN_8: readonly string[] = [
+const RELAY_RUN_9: readonly string[] = [
   'worker.agent.session.list',
   'worker.artifact.download.open',
   'worker.artifact.download.read',
@@ -389,7 +394,7 @@ const RELAY_RUN_8: readonly string[] = [
   'worker.terminal.list',
   'worker.terminal.profile.list',
 ];
-const RELAY_RUN_9: readonly string[] = [
+const RELAY_RUN_10: readonly string[] = [
   'core.approval.pending.events',
   'core.approval.request.events',
   'core.catalog.plugin.operationProgress.events',
@@ -408,7 +413,7 @@ const RELAY_RUN_9: readonly string[] = [
   'core.ledger.changes',
   'core.ledger.hostRequests',
 ];
-const RELAY_RUN_10: readonly string[] = [
+const RELAY_RUN_11: readonly string[] = [
   'core.managedDelegation.activity.events',
   'core.managedDelegation.lifetime.events',
   'core.memory.scope.events',
@@ -420,7 +425,7 @@ const RELAY_RUN_10: readonly string[] = [
   'core.ollama.events',
   'core.operation.events',
 ];
-const RELAY_RUN_11: readonly string[] = [
+const RELAY_RUN_12: readonly string[] = [
   'core.plan.events',
   'core.providerAuth.events',
   'core.pullRequest.poller.events',
@@ -432,7 +437,7 @@ const RELAY_RUN_11: readonly string[] = [
   'core.workspace.context.events',
   'core.workspace.referenceRepo.status.events',
 ];
-const RELAY_RUN_12: readonly string[] = [
+const RELAY_RUN_13: readonly string[] = [
   'worker.codeGraph.buildQueue.events',
   'worker.codeGraph.events',
   'worker.filesystem.watch',
@@ -445,6 +450,8 @@ export const INTERFACE_RELAY_ALLOWLIST: InterfaceRelayAllowlist = {
   authority: {
     query: [
       ...RELAY_RUN_0,
+      'core.appAdvisor.settings.read',
+      ...RELAY_RUN_1,
       'core.liveShareComment.owner.list',
       'core.liveShareComment.owner.quote',
       'core.liveShareComment.viewer.list',
@@ -455,32 +462,32 @@ export const INTERFACE_RELAY_ALLOWLIST: InterfaceRelayAllowlist = {
       'core.liveShareHost.share.get',
       'core.liveShareHost.shares.list',
       'core.liveShareHost.viewer.admit',
-      ...RELAY_RUN_1,
-      'core.observability.audit.transcript.get',
       ...RELAY_RUN_2,
+      'core.observability.audit.transcript.get',
+      ...RELAY_RUN_3,
       'core.orgProject.catalog.list',
       'core.orgProject.folder.inspect',
       'core.orgProject.links.list',
-      ...RELAY_RUN_3,
+      ...RELAY_RUN_4,
       'core.share.resolve',
       'core.slack.interestBlockList.read',
-      ...RELAY_RUN_4,
+      ...RELAY_RUN_5,
       'core.workspace.repoRules.check',
       'core.workspace.repoRules.compose',
       'core.workspace.repoRules.presence',
       'core.workspace.repoRules.preview',
       'core.workspace.repoRules.scan',
       'core.workspace.repoRules.status',
-      ...RELAY_RUN_5,
+      ...RELAY_RUN_6,
       'core.workspaceRecords.capture',
       'core.workspaceRecords.receipt.lookup',
       'core.workspaceRecords.recovery.get',
       'core.workspaceRecords.reservation.list',
-      ...RELAY_RUN_6,
-      'worker.agent.provider.antigravityRuntime.status',
       ...RELAY_RUN_7,
-      'worker.agent.providerUsage.load',
+      'worker.agent.provider.antigravityRuntime.status',
       ...RELAY_RUN_8,
+      'worker.agent.providerUsage.load',
+      ...RELAY_RUN_9,
     ],
     instruction: [
       'core.agentDefinitions.delete',
@@ -506,6 +513,10 @@ export const INTERFACE_RELAY_ALLOWLIST: InterfaceRelayAllowlist = {
       'core.annotation.document.dismiss',
       'core.annotation.document.save',
       'core.annotation.thread.reply',
+      'core.appAdvisor.instructions.load',
+      'core.appAdvisor.instructions.save',
+      'core.appAdvisor.instructions.scaffold',
+      'core.appAdvisor.settings.save',
       'core.approval.mode.set',
       'core.approval.pending.cancel',
       'core.approval.pending.dismiss',
@@ -593,6 +604,7 @@ export const INTERFACE_RELAY_ALLOWLIST: InterfaceRelayAllowlist = {
       'core.catalog.skill.custom.save',
       'core.catalog.skill.install',
       'core.catalog.skill.remove',
+      'core.catalog.skill.shared.delete',
       'core.catalog.skill.shared.publishToPublic',
       'core.catalog.skill.shared.revokePublic',
       'core.catalog.skill.update',
@@ -801,6 +813,7 @@ export const INTERFACE_RELAY_ALLOWLIST: InterfaceRelayAllowlist = {
       'core.pipeline.execution.setHidden',
       'core.pipeline.package.dismissal.set',
       'core.pipeline.preferences.modelAliases.set',
+      'core.pipeline.preferences.pluginCollections.set',
       'core.pipeline.project.discover',
       'core.pipeline.project.shareLink.clearByRemoteId',
       'core.pipeline.project.shareLink.set',
@@ -1001,14 +1014,14 @@ export const INTERFACE_RELAY_ALLOWLIST: InterfaceRelayAllowlist = {
     stream: [
       'core.agentDefinitions.events',
       'core.agentSharing.hostRequests',
-      ...RELAY_RUN_9,
+      ...RELAY_RUN_10,
       'core.liveShareComment.viewer.events',
       'core.liveShareHost.files.watch',
-      ...RELAY_RUN_10,
-      'core.orgProject.catalog.events',
       ...RELAY_RUN_11,
-      'worker.agent.provider.antigravityRuntime.progress',
+      'core.orgProject.catalog.events',
       ...RELAY_RUN_12,
+      'worker.agent.provider.antigravityRuntime.progress',
+      ...RELAY_RUN_13,
     ],
   },
   replica: { query: [], instruction: [], stream: [] },
@@ -1017,22 +1030,23 @@ export const INTERFACE_RELAY_ALLOWLIST: InterfaceRelayAllowlist = {
     query: [
       ...RELAY_RUN_0,
       ...RELAY_RUN_1,
-      'core.observability.audit.transcript.get',
       ...RELAY_RUN_2,
+      'core.observability.audit.transcript.get',
       ...RELAY_RUN_3,
       ...RELAY_RUN_4,
       ...RELAY_RUN_5,
       ...RELAY_RUN_6,
       ...RELAY_RUN_7,
       ...RELAY_RUN_8,
+      ...RELAY_RUN_9,
     ],
     instruction: ['worker.events.ack'],
     stream: [
       'core.agentDefinitions.events',
-      ...RELAY_RUN_9,
       ...RELAY_RUN_10,
       ...RELAY_RUN_11,
       ...RELAY_RUN_12,
+      ...RELAY_RUN_13,
     ],
   },
   owner: { query: [], instruction: [], stream: [] },

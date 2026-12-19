@@ -62,6 +62,8 @@ import type * as ProviderAuthStateModule from '../auth/provider-auth-state';
 import type * as DaemonProviderAuthRouteModule from '../auth/daemon-provider-auth-route';
 import type * as ClaudeTerminalAuthModule from '../integration/claude-terminal-auth';
 import type * as ObservabilityServiceModule from '../observability/service';
+import type * as ClaudeTerminalSettingsModule from '../integration/claude-terminal-settings';
+import type * as ClaudeWorkerSessionModule from '../integration/claude-worker-session-service';
 import type {
   CoreProviderAuthEventsItem,
   CoreProviderAuthObserveParams,
@@ -4364,11 +4366,11 @@ describe('CAN-9909 A3 an inconclusive Claude auth answer is never a sign-out', (
 });
 
 // Runs `run` in an isolated registry where Claude worker mode is decided by
-// the flag and by the worker runtime row (legacy, or naming the daemon), with
-// chats in process: the decision is pinned here, not read from the compiled
-// table, so these cases hold before and after the compiled row lands.
+// the flag and by the worker runtime row (admitting worker runs, or not: since
+// CAN-9909 W-a1' a row that names core-daemon admits them), with chats in
+// process: the decision is pinned here, not read from the compiled table.
 async function withWorkerDecision(
-  decision: { flag: boolean; rowLegacy: boolean },
+  decision: { flag: boolean; rowAdmits: boolean },
   run: () => Promise<void>,
 ): Promise<void> {
   const mocked = [
@@ -4405,11 +4407,11 @@ async function withWorkerDecision(
         ),
         evaluateClaudeWorkerRuntimeWrite: (): {
           allowed: boolean;
-          reason?: 'daemon_owned';
+          reason?: 'unlisted_writer';
         } =>
-          decision.rowLegacy
+          decision.rowAdmits
             ? { allowed: true }
-            : { allowed: false, reason: 'daemon_owned' },
+            : { allowed: false, reason: 'unlisted_writer' },
       }));
       await run();
     });
@@ -4430,7 +4432,7 @@ describe('CAN-9909 #259 worktree summary follows the effective worker mode', () 
 
   async function summarize(
     flag: boolean,
-    rowLegacy = true,
+    rowAdmits = true,
   ): Promise<{
     runStructuredHelper: jest.Mock;
     summary: unknown;
@@ -4468,7 +4470,7 @@ describe('CAN-9909 #259 worktree summary follows the effective worker mode', () 
       });
     let summary: unknown;
     try {
-      await withWorkerDecision({ flag, rowLegacy }, async () => {
+      await withWorkerDecision({ flag, rowAdmits }, async () => {
         jest.doMock('../helper-runs/helper-runs', () => ({
           runHelperThroughWorker: (request: {
             launch: () => Promise<unknown>;
@@ -4583,7 +4585,7 @@ describe('CAN-9909 U1-min forced-off worker fallbacks keep strict MCP', () => {
   type QueryOptions = ClaudeStructuredHelperQueryOptions<unknown>;
   async function helperOptions(
     mode: 'terminal' | 'canopy',
-    rowLegacy: boolean,
+    rowAdmits: boolean,
     claudePlugins: { type: 'local'; path: string }[] = [],
   ): Promise<QueryOptions | undefined> {
     const prefs = jest
@@ -4596,7 +4598,7 @@ describe('CAN-9909 U1-min forced-off worker fallbacks keep strict MCP', () => {
       >()
       .mockResolvedValue({ value: null, usage: {} });
     try {
-      await withWorkerDecision({ flag: true, rowLegacy }, async () => {
+      await withWorkerDecision({ flag: true, rowAdmits }, async () => {
         jest.doMock('../terminal/worker-terminal', () => ({
           desktopTerminalEnvironmentFor: (): Record<string, string> => ({
             HOME: '/ws/home',
@@ -4675,11 +4677,11 @@ describe('CAN-9909 U1-min forced-off worker fallbacks keep strict MCP', () => {
   it('decides the pipeline strict MCP option from the saved and effective mode, never env', async () => {
     const turnedOff = async (
       mode: 'terminal' | 'canopy',
-      rowLegacy: boolean,
+      rowAdmits: boolean,
       flag = true,
     ): Promise<boolean> => {
       let value = false;
-      await withWorkerDecision({ flag, rowLegacy }, async () => {
+      await withWorkerDecision({ flag, rowAdmits }, async () => {
         const { isClaudePipelineWorkerTurnedOff } =
           await import('../lib/claude-tui-workers');
         value = isClaudePipelineWorkerTurnedOff(await saved(mode));
@@ -4839,7 +4841,7 @@ describe('CAN-9909 displaced Claude launch gate', () => {
     };
     try {
       // The worker row names the daemon: the saved terminal mode is displaced.
-      await withWorkerDecision({ flag: true, rowLegacy: false }, async () => {
+      await withWorkerDecision({ flag: true, rowAdmits: false }, async () => {
         jest.doMock('../terminal/worker-terminal', () => ({
           desktopTerminalEnvironmentFor: terminalEnvFor,
         }));
@@ -5250,7 +5252,7 @@ describe('CAN-9909 displaced Claude launch gate', () => {
         workspaceId: 'p1',
         trustedEnvOverride: { ANTHROPIC_AUTH_TOKEN: 'host-route-token' },
       };
-      await withWorkerDecision({ flag: true, rowLegacy: false }, async () => {
+      await withWorkerDecision({ flag: true, rowAdmits: false }, async () => {
         const { createDesktopSessionHelperExecutionPort } =
           await import('../helper-runs/session-helper-host');
         const port = createDesktopSessionHelperExecutionPort();
@@ -5410,9 +5412,11 @@ describe('CAN-9909 displaced Claude launch gate', () => {
 
 /*
  * CAN-9909 U1-min: a daemon-hosted build (compiled rows) runs no Claude
- * terminal workers, and Electron main writes the worker runtime row only while
- * the row leaves it there. Inert on today's rows. Every case builds its own
- * table, so it holds before and after the compiled row lands.
+ * terminal workers. CAN-9909 W-a1' (folder custody): core-daemon keeps every
+ * worker's runtime folder, so worker mode and the run guard admit a run only
+ * while the worker runtime row names the daemon on this host, and Electron
+ * main never resolves or writes the folder. Cases that pin a table build their
+ * own; the launch case runs on the compiled (flipped) row.
  */
 describe('CAN-9909 U1-min Claude workers on a daemon-hosted build', () => {
   const otherRows = (): StorageOwnershipRow[] =>
@@ -5471,7 +5475,7 @@ describe('CAN-9909 U1-min Claude workers on a daemon-hosted build', () => {
   const workerModeOn = async (): Promise<void> => {
     const { getFeatureFlagService } = await import('../feature-flags');
     jest.spyOn(getFeatureFlagService(), 'isEnabled').mockReturnValue(true);
-    await decideOn(otherRows);
+    await decideOn(daemonOwned);
   };
 
   afterEach(() => {
@@ -5514,26 +5518,53 @@ describe('CAN-9909 U1-min Claude workers on a daemon-hosted build', () => {
     ).toBe(0);
   });
 
-  it('turns worker mode off in process when the worker runtime row alone refuses Electron main', async () => {
-    await workerModeOn();
+  it('keeps worker mode on for the compiled custody row, and off where the row does not name the daemon', async () => {
+    const { getFeatureFlagService } = await import('../feature-flags');
+    jest.spyOn(getFeatureFlagService(), 'isEnabled').mockReturnValue(true);
     jest
       .spyOn(agentHostRoute, 'selectAgentHostRoute')
       .mockReturnValue('in_process');
     const workers = await import('../lib/claude-tui-workers');
 
-    // A partial flip: the runtime row is the daemon's, the route is not.
-    await decideOn(daemonOwned);
-    expect(workers.isClaudeTuiWorkersEnabled()).toBe(false);
+    // The compiled row hands the folder to core-daemon: the U1-min
+    // "row leaves Electron main" path must not fire for custody (W-a1').
+    expect(
+      STORAGE_OWNERSHIP.find((row) => row.id === 'claude_worker_runtime'),
+    ).toMatchObject({ transitionOwner: 'daemon', currentWriters: ['daemon'] });
+    expect(workers.isClaudeTuiWorkersEnabled()).toBe(true);
     expect(
       workers.getEffectiveClaudeWorkerModePreferences({
         canopyBackgroundProcessesMode: 'terminal',
         pipelinesMode: 'terminal',
       }),
     ).toEqual({
-      canopyBackgroundProcessesMode: 'canopy',
-      pipelinesMode: 'canopy',
+      canopyBackgroundProcessesMode: 'terminal',
+      pipelinesMode: 'terminal',
     });
-    // The host's platform decides a per-platform row: legacy here, so on.
+
+    // No row, or a legacy one: Electron main has no folder writer of its own.
+    for (const rows of [
+      otherRows,
+      (): StorageOwnershipRow[] =>
+        runtimeRow({
+          transitionOwner: 'legacy',
+          currentWriters: ['electron_main'],
+        }),
+    ]) {
+      await decideOn(rows);
+      expect(workers.isClaudeTuiWorkersEnabled()).toBe(false);
+      expect(
+        workers.getEffectiveClaudeWorkerModePreferences({
+          canopyBackgroundProcessesMode: 'terminal',
+          pipelinesMode: 'terminal',
+        }),
+      ).toEqual({
+        canopyBackgroundProcessesMode: 'canopy',
+        pipelinesMode: 'canopy',
+      });
+    }
+    // The host's platform decides a per-platform row: legacy here, so off;
+    // legacy elsewhere only, so on.
     await decideOn((platform) =>
       runtimeRow({
         transitionOwner: 'daemon',
@@ -5541,26 +5572,34 @@ describe('CAN-9909 U1-min Claude workers on a daemon-hosted build', () => {
         legacyPlatforms: platform ? [platform] : [],
       }),
     );
+    expect(workers.isClaudeTuiWorkersEnabled()).toBe(false);
+    await decideOn((platform) =>
+      runtimeRow({
+        transitionOwner: 'daemon',
+        currentWriters: ['daemon'],
+        legacyPlatforms: [platform === 'win32' ? 'darwin' : 'win32'],
+      }),
+    );
     expect(workers.isClaudeTuiWorkersEnabled()).toBe(true);
   });
 
-  it('refuses a worker run on a daemon-hosted build before checking auth or writing', async () => {
+  it('refuses a worker run on a daemon-hosted build before checking auth or any folder call', async () => {
     await workerModeOn();
-    // The service's write guard calls its own module-local evaluator, so pin
-    // it to the same legacy table: only the route refuses here, also once
-    // the compiled row is the daemon's (#12932).
+    // The service's run guard calls its own module-local evaluator, so pin it
+    // to the custody row: only the route refuses here.
     const module = await import('@canopy/core-runtime/node/agent/hosting');
     const assertAllowed = module.assertClaudeWorkerRuntimeWriteAllowed;
     jest
       .spyOn(module, 'assertClaudeWorkerRuntimeWriteAllowed')
       .mockImplementation((_rows, platform) =>
-        assertAllowed(otherRows(), platform),
+        assertAllowed(daemonOwned(), platform),
       );
     jest
       .spyOn(agentHostRoute, 'selectAgentHostRoute')
       .mockReturnValue('daemon');
     const auth = jest.fn();
     providerAuthMock().getCachedClaudeAuthStatusObserved = auth;
+    const custody = await custodySpy();
     const mkdir = jest.spyOn(
       jest.requireActual<typeof FsPromises>('node:fs/promises'),
       'mkdir',
@@ -5580,17 +5619,18 @@ describe('CAN-9909 U1-min Claude workers on a daemon-hosted build', () => {
     ).rejects.toThrow('Claude terminal worker mode is disabled.');
     expect(auth).not.toHaveBeenCalled();
     expect(service.listWorkers()).toEqual([]);
+    expect(custody.calls).toEqual([]);
     expect(mkdir.mock.calls.map(([path]) => String(path))).not.toContainEqual(
-      expect.stringMatching(/[\\/]claude-workers[\\/]/),
+      expect.stringMatching(/[\\/]claude-workers/),
     );
   });
 
-  it('refuses a worker run at the row guard before auth, a record or the runtime directory', async () => {
-    // One daemon-owned decision for worker mode and the guard alike: the
-    // guard's typed refusal comes first.
+  it('refuses a worker run at the row guard before auth, a record or any folder call', async () => {
+    // One decision for worker mode and the guard alike: with no row the
+    // daemon keeps no folder, and the guard's typed refusal comes first.
     const { getFeatureFlagService } = await import('../feature-flags');
     jest.spyOn(getFeatureFlagService(), 'isEnabled').mockReturnValue(true);
-    await decideOn(() => daemonOwned());
+    await decideOn(otherRows);
     jest
       .spyOn(agentHostRoute, 'selectAgentHostRoute')
       .mockReturnValue('in_process');
@@ -5598,14 +5638,11 @@ describe('CAN-9909 U1-min Claude workers on a daemon-hosted build', () => {
     const assertAllowed = module.assertClaudeWorkerRuntimeWriteAllowed;
     const guard = jest.spyOn(module, 'assertClaudeWorkerRuntimeWriteAllowed');
     guard.mockImplementation((_rows, platform) =>
-      assertAllowed(daemonOwned(), platform),
+      assertAllowed(otherRows(), platform),
     );
     const auth = jest.fn();
     providerAuthMock().getCachedClaudeAuthStatusObserved = auth;
-    const mkdir = jest.spyOn(
-      jest.requireActual<typeof FsPromises>('node:fs/promises'),
-      'mkdir',
-    );
+    const custody = await custodySpy();
     const { getClaudeWorkerSessionService } =
       await import('../integration/claude-worker-session-service');
     const service = getClaudeWorkerSessionService();
@@ -5620,48 +5657,40 @@ describe('CAN-9909 U1-min Claude workers on a daemon-hosted build', () => {
     await expect(run).rejects.toMatchObject({
       name: 'StorageWriteRefusedError',
       namespaceId: 'claude_worker_runtime',
-      writer: 'electron_main',
-      reason: 'daemon_owned',
+      writer: 'daemon',
+      reason: 'unknown_namespace',
     });
     expect(guard).toHaveBeenCalledTimes(1);
     expect(auth).not.toHaveBeenCalled();
     expect(service.listWorkers()).toEqual([]);
-    expect(mkdir.mock.calls.map(([path]) => String(path))).not.toContainEqual(
-      expect.stringMatching(/[\\/]claude-workers[\\/]/),
-    );
+    expect(custody.calls).toEqual([]);
   });
 
-  it('admits Electron main on a missing or legacy row and refuses it once the row names the daemon', () => {
+  it('admits a run only while the row names the daemon on this host', () => {
     const { assertClaudeWorkerRuntimeWriteAllowed } = hosting();
     expect(() =>
-      assertClaudeWorkerRuntimeWriteAllowed(otherRows()),
+      assertClaudeWorkerRuntimeWriteAllowed(daemonOwned()),
     ).not.toThrow();
-    expect(() =>
-      assertClaudeWorkerRuntimeWriteAllowed(
-        runtimeRow({
-          transitionOwner: 'legacy',
-          currentWriters: ['electron_main'],
-        }),
-      ),
-    ).not.toThrow();
+    // The compiled row is the custody row.
+    expect(() => assertClaudeWorkerRuntimeWriteAllowed()).not.toThrow();
+    expect(
+      refusal(() => assertClaudeWorkerRuntimeWriteAllowed(otherRows())),
+    ).toMatchObject({
+      name: 'StorageWriteRefusedError',
+      namespaceId: 'claude_worker_runtime',
+      writer: 'daemon',
+      reason: 'unknown_namespace',
+    });
     expect(
       refusal(() =>
         assertClaudeWorkerRuntimeWriteAllowed(
           runtimeRow({
             transitionOwner: 'legacy',
-            currentWriters: ['desktop_cli'],
+            currentWriters: ['electron_main'],
           }),
         ),
       ),
-    ).toMatchObject({ reason: 'unlisted_writer' });
-    expect(
-      refusal(() => assertClaudeWorkerRuntimeWriteAllowed(daemonOwned())),
-    ).toMatchObject({
-      name: 'StorageWriteRefusedError',
-      namespaceId: 'claude_worker_runtime',
-      writer: 'electron_main',
-      reason: 'daemon_owned',
-    });
+    ).toMatchObject({ writer: 'daemon' });
     expect(
       refusal(() =>
         assertClaudeWorkerRuntimeWriteAllowed(
@@ -5670,19 +5699,447 @@ describe('CAN-9909 U1-min Claude workers on a daemon-hosted build', () => {
       ),
     ).toMatchObject({ reason: 'offline' });
 
-    // A row still legacy on Windows keeps Electron main writing there only.
+    // A row still legacy on Windows keeps the daemon from writing there only.
     const windowsLegacy = runtimeRow({
       transitionOwner: 'daemon',
       currentWriters: ['daemon', 'electron_main'],
       legacyPlatforms: ['win32'],
     });
     expect(() =>
-      assertClaudeWorkerRuntimeWriteAllowed(windowsLegacy, 'win32'),
+      assertClaudeWorkerRuntimeWriteAllowed(windowsLegacy, 'darwin'),
     ).not.toThrow();
     expect(
       refusal(() =>
-        assertClaudeWorkerRuntimeWriteAllowed(windowsLegacy, 'darwin'),
+        assertClaudeWorkerRuntimeWriteAllowed(windowsLegacy, 'win32'),
       ),
-    ).toMatchObject({ reason: 'daemon_owned' });
+    ).toMatchObject({ writer: 'daemon' });
+  });
+
+  /**
+   * A terminal Claude worker on the compiled (flipped) row, with the folder
+   * custody, integration server, builder, transcript sync and terminal
+   * stubbed at their ports. `creates` answers each create in call order.
+   */
+  interface CustodyLaunch {
+    readonly custody: { calls: unknown[][] };
+    readonly routes: CanopyWorktreeSessionRoute[];
+    readonly launchInputs: Parameters<
+      typeof ClaudeTerminalSettingsModule.buildClaudeTerminalLaunchConfig
+    >[0][];
+    readonly spawn: jest.SpyInstance;
+    readonly kill: jest.SpyInstance;
+    readonly mkdir: jest.SpyInstance;
+    readonly service: ClaudeWorkerSessionModule.DefaultClaudeWorkerSessionService;
+  }
+
+  async function custodyLaunch(
+    creates: (index: number) => Promise<void> = () => Promise.resolve(),
+    cursor?: () => Promise<void>,
+  ): Promise<CustodyLaunch> {
+    // The compiled rows: no pinned table, chats in process, the flag on.
+    const { getFeatureFlagService } = await import('../feature-flags');
+    jest.spyOn(getFeatureFlagService(), 'isEnabled').mockReturnValue(true);
+    jest
+      .spyOn(agentHostRoute, 'selectAgentHostRoute')
+      .mockReturnValue('in_process');
+    providerAuthMock().getCachedClaudeAuthStatusObserved = jest
+      .fn()
+      .mockResolvedValue({ authenticated: true });
+    const custody = await custodySpy(creates, cursor);
+    const routes: CanopyWorktreeSessionRoute[] = [];
+    const integration =
+      await import('../integration/desktop-integration-server');
+    const server = integration.getDesktopIntegrationServer;
+    jest
+      .spyOn(integration, 'getDesktopIntegrationServer')
+      .mockImplementation(() =>
+        // The file's proxy stand-in, with the three calls a worker makes.
+        Object.assign(server(), {
+          registerCanopyWorktreeSessionRoute: (
+            route: CanopyWorktreeSessionRoute,
+          ): Promise<string> => {
+            routes.push(route);
+            return Promise.resolve('worker-route');
+          },
+          unregisterCanopyWorktreeSessionRoute: jest.fn(),
+          unregisterMcpProxyRoutesForSession: jest.fn(),
+        }),
+      );
+    const trust = await import('../integration/claude-workspace-trust');
+    jest
+      .spyOn(trust, 'ensureClaudeWorkspaceTrust')
+      .mockResolvedValue({ trustedPath: '/repo', updated: false });
+    const settings = await import('../integration/claude-terminal-settings');
+    const launchInputs: Parameters<
+      typeof settings.buildClaudeTerminalLaunchConfig
+    >[0][] = [];
+    jest
+      .spyOn(settings, 'buildClaudeTerminalLaunchConfig')
+      .mockImplementation(async (input) => {
+        launchInputs.push(input);
+        // The builder stages every file and hands them to the host's writer.
+        if (!input.writeRuntimeFiles) throw new Error('no custody writer');
+        await input.writeRuntimeFiles([
+          { path: 'canopy-settings.json', content: '{}', mode: 'private' },
+          {
+            path: 'canopy-hook-callback.sh',
+            content: '#!',
+            mode: 'executable',
+          },
+          { path: 'bin/caffeinate', content: '#!', mode: 'executable' },
+        ]);
+        return {
+          executable: 'claude',
+          args: ['--settings', `${input.runtimeDir}/canopy-settings.json`],
+          env: {},
+          cwd: input.cwd,
+          runtimeDir: input.runtimeDir,
+          settingsPath: `${input.runtimeDir}/canopy-settings.json`,
+          mcpConfigPath: `${input.runtimeDir}/canopy-mcp.json`,
+          sessionKey: input.sessionKey,
+          authToken: input.authToken,
+          sdkSessionId: input.sdkSessionId,
+        };
+      });
+    const sync = await import('../integration/claude-terminal-transcript-sync');
+    jest
+      .spyOn(sync, 'syncClaudeTerminalTranscript')
+      .mockImplementation(async (input) => {
+        // The worker's cursor lives in memory; core-daemon's copy is a
+        // mirror, so a refused write below must not fail the Stop hook.
+        if (!input.cursorStore) throw new Error('no worker cursor store');
+        expect(input.cursorStore.read()).toBeUndefined();
+        await input.cursorStore.write('{"version":1}');
+        expect(input.cursorStore.read()).toBe('{"version":1}');
+        return {
+          projectId: input.projectId,
+          worktreeId: input.worktreeId,
+          chatId: input.chatId,
+          importedEventCount: 0,
+          importedMessages: [],
+          lifecycleMessages: [],
+          transcriptReadComplete: true,
+          importedEvents: [],
+        };
+      });
+    const terminals = await import('../services/terminal-service');
+    const session = {
+      id: 'custody-terminal',
+      projectId: 'workers',
+      worktreeId: 'workers',
+      shell: '/bin/sh',
+      shellBasename: 'sh',
+      cwd: '/repo',
+      createdAt: 0,
+    };
+    const spawn = jest
+      .spyOn(terminals, 'spawnPlacedManagedTerminal')
+      .mockResolvedValue(session);
+    const { workerTerminal } = await import('../terminal/worker-terminal');
+    jest.spyOn(workerTerminal, 'get').mockReturnValue(session);
+    const kill = jest.spyOn(workerTerminal, 'kill').mockReturnValue(undefined);
+    const ingest = await import('../observability/ingest');
+    const observe = ingest.getExecutionObservabilityIngest;
+    jest
+      .spyOn(ingest, 'getExecutionObservabilityIngest')
+      .mockImplementation(() =>
+        Object.assign(observe(), {
+          startObservedTask: jest.fn(),
+          finalizeObservedTask: jest.fn(),
+        }),
+      );
+    const mkdir = jest.spyOn(
+      jest.requireActual<typeof FsPromises>('node:fs/promises'),
+      'mkdir',
+    );
+    const workers = await import('../lib/claude-tui-workers');
+    expect(workers.isClaudeTuiWorkersEnabled()).toBe(true);
+    const { getClaudeWorkerSessionService } =
+      await import('../integration/claude-worker-session-service');
+    const service = getClaudeWorkerSessionService();
+    return { custody, routes, launchInputs, spawn, kill, mkdir, service };
+  }
+
+  it('launches a terminal Claude worker on the flipped row through core-daemon custody, end to end', async () => {
+    const { custody, routes, launchInputs, spawn, kill, mkdir, service } =
+      await custodyLaunch();
+
+    let workerId = '';
+    const run = service.runWorker({
+      kind: 'w_a1_custody',
+      label: 'Custody',
+      cwd: '/repo',
+      systemPrompt: 'Read only',
+      prompt: 'answer',
+      onCreated: (id) => {
+        workerId = id;
+      },
+    });
+    await waitFor(() => routes.length === 1 && spawn.mock.calls.length === 1);
+    const first = String(custody.calls[0]?.[1]);
+    // One folder per launch attempt, never named by the worker id.
+    expect(first).toMatch(/^[0-9a-f-]{36}$/);
+    expect(first).not.toBe(workerId);
+    expect(launchInputs[0]?.runtimeDir).toBe(
+      `/daemon-data/claude-workers/${first}`,
+    );
+    expect(
+      service.listWorkers().find((card) => card.workerId === workerId),
+    ).toMatchObject({ status: 'running', terminalId: 'custody-terminal' });
+
+    // Try again: the relaunch gets a new folder, the superseded attempt's
+    // folder is removed in the background (after its own create), and a late
+    // write from the old launch is refused before any folder call, never
+    // reaching the retry's.
+    await service.retry(workerId);
+    await waitFor(() => routes.length === 2 && spawn.mock.calls.length === 2);
+    const second = String(
+      custody.calls.filter(([verb]) => verb === 'create')[1]?.[1],
+    );
+    expect(second).toMatch(/^[0-9a-f-]{36}$/);
+    expect(second).not.toBe(first);
+    const lateWrite = launchInputs[0]?.writeRuntimeFiles;
+    if (!lateWrite) throw new Error('no first launch writer');
+    await expect(
+      lateWrite([
+        {
+          path: 'canopy-settings.json',
+          content: '{"stale":1}',
+          mode: 'private',
+        },
+      ]),
+    ).rejects.toThrow('The Claude worker launch was replaced.');
+    const runtimeDir = `/daemon-data/claude-workers/${second}`;
+    expect(launchInputs[1]?.runtimeDir).toBe(runtimeDir);
+
+    await routes[1]?.hookHandler?.({
+      hookEventName: 'Stop',
+      hookPayload: { transcript_path: `${runtimeDir}/transcript.jsonl` },
+    });
+    await expect(run).resolves.toMatchObject({
+      workerId,
+      status: 'success',
+    });
+    // Core-daemon created, wrote and removed each attempt's folder, in that
+    // order (removal is detached from the result); Electron main never
+    // created anything under a worker folder.
+    await waitFor(() =>
+      custody.calls.some(([verb, id]) => verb === 'remove' && id === second),
+    );
+    const launchFiles = [
+      'canopy-settings.json',
+      'canopy-hook-callback.sh',
+      'bin/caffeinate',
+    ];
+    expect(folderCalls(custody, first)).toEqual([
+      ['create'],
+      ['created'],
+      ['write', launchFiles],
+      ['remove'],
+    ]);
+    expect(folderCalls(custody, second)).toEqual([
+      ['create'],
+      ['created'],
+      ['write', launchFiles],
+      ['write', ['transcript-cursor.json']],
+      ['remove'],
+    ]);
+    expect(kill).toHaveBeenCalledWith('custody-terminal', expect.anything());
+    expect(mkdir.mock.calls.map(([path]) => String(path))).not.toContainEqual(
+      expect.stringMatching(/[\\/]claude-workers/),
+    );
+  });
+  it('settles on Stop while core-daemon holds the cursor mirror, removing the folder after it', async () => {
+    let release = (): void => undefined;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const { custody, routes, spawn, service } = await custodyLaunch(
+      undefined,
+      () => held,
+    );
+    let workerId = '';
+    const run = service.runWorker({
+      kind: 'w_a1_custody',
+      label: 'Custody',
+      cwd: '/repo',
+      systemPrompt: 'Read only',
+      prompt: 'answer',
+      onCreated: (id) => {
+        workerId = id;
+      },
+    });
+    await waitFor(() => routes.length === 1 && spawn.mock.calls.length === 1);
+    const id = String(custody.calls[0]?.[1]);
+    await routes[0]?.hookHandler?.({
+      hookEventName: 'Stop',
+      hookPayload: {
+        transcript_path: `/daemon-data/claude-workers/${id}/transcript.jsonl`,
+      },
+    });
+    // The result never waits on the daemon's copy of the cursor.
+    await expect(run).resolves.toMatchObject({ workerId, status: 'success' });
+    expect(folderCalls(custody, id).map(([verb]) => verb)).toEqual([
+      'create',
+      'created',
+      'write',
+      'write',
+    ]);
+    release();
+    await waitFor(() => custody.calls.some(([verb]) => verb === 'remove'));
+    expect(folderCalls(custody, id).at(-1)).toEqual(['remove']);
+  });
+
+  it('quits within the cleanup budget while core-daemon holds a finished worker cursor mirror', async () => {
+    const { custody, routes, spawn, service } = await custodyLaunch(
+      undefined,
+      () => new Promise<void>(() => undefined),
+    );
+    const run = service.runWorker({
+      kind: 'w_a1_custody',
+      label: 'Custody',
+      cwd: '/repo',
+      systemPrompt: 'Read only',
+      prompt: 'answer',
+    });
+    await waitFor(() => routes.length === 1 && spawn.mock.calls.length === 1);
+    const id = String(custody.calls[0]?.[1]);
+    await routes[0]?.hookHandler?.({
+      hookEventName: 'Stop',
+      hookPayload: {
+        transcript_path: `/daemon-data/claude-workers/${id}/transcript.jsonl`,
+      },
+    });
+    await expect(run).resolves.toMatchObject({ status: 'success' });
+    const { SHUTDOWN_CLEANUP_BUDGET_MS } =
+      await import('@canopy/desktop-shared/node/claude/claude-worker/claude-worker-session-service');
+    const started = Date.now();
+    await service.shutdown();
+    // The held mirror never settles; quit still moves on after the budget.
+    expect(Date.now() - started).toBeLessThan(
+      SHUTDOWN_CLEANUP_BUDGET_MS + 1_000,
+    );
+  });
+
+  it('removes a cancelled launch folder only after its create settles', async () => {
+    let release = (): void => undefined;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const { custody, service } = await custodyLaunch(() => held);
+    let workerId = '';
+    const run = service.runWorker({
+      kind: 'w_a1_custody',
+      label: 'Custody',
+      cwd: '/repo',
+      systemPrompt: 'Read only',
+      prompt: 'answer',
+      onCreated: (id) => {
+        workerId = id;
+      },
+    });
+    await waitFor(() => custody.calls.length === 1);
+    const cancelled = service.cancel(workerId);
+    // The create is still on its way: no remove may overtake it.
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(custody.calls).toEqual([['create', custody.calls[0]?.[1]]]);
+    release();
+    await cancelled;
+    await expect(run).resolves.toMatchObject({ status: 'cancelled' });
+    const id = String(custody.calls[0]?.[1]);
+    await waitFor(() => custody.calls.some(([verb]) => verb === 'remove'));
+    expect(folderCalls(custody, id)).toEqual([
+      ['create'],
+      ['created'],
+      ['remove'],
+    ]);
+  });
+
+  it('settles a worker whose retry create core-daemon refuses, releasing its slot', async () => {
+    const { custody, routes, spawn, service } = await custodyLaunch((index) =>
+      index === 1
+        ? Promise.reject(new Error('background service unavailable'))
+        : Promise.resolve(),
+    );
+    let workerId = '';
+    const run = service.runWorker({
+      kind: 'w_a1_custody',
+      label: 'Custody',
+      cwd: '/repo',
+      systemPrompt: 'Read only',
+      prompt: 'answer',
+      onCreated: (id) => {
+        workerId = id;
+      },
+    });
+    await waitFor(() => routes.length === 1 && spawn.mock.calls.length === 1);
+    await service.retry(workerId);
+    // Before this slice a refused retry launch left the worker starting.
+    await expect(run).resolves.toMatchObject({
+      workerId,
+      status: 'failure',
+      error: 'background service unavailable',
+    });
+    expect(
+      service.listWorkers().find((card) => card.workerId === workerId),
+    ).toMatchObject({ status: 'failure' });
+    const [first, second] = custody.calls
+      .filter(([verb]) => verb === 'create')
+      .map(([, id]) => id);
+    await waitFor(
+      () => custody.calls.filter(([verb]) => verb === 'remove').length === 2,
+    );
+    expect(
+      custody.calls
+        .filter(([verb]) => verb === 'remove')
+        .map(([, id]) => id)
+        .sort(),
+    ).toEqual([first, second].sort());
   });
 });
+
+/** Records every core-daemon folder call the worker makes (W-a1'). */
+async function custodySpy(
+  creates: (index: number) => Promise<void> = () => Promise.resolve(),
+  cursor: () => Promise<void> = () =>
+    Promise.reject(new Error('background service unavailable')),
+): Promise<{ calls: unknown[][] }> {
+  const calls: unknown[][] = [];
+  let created = 0;
+  const route =
+    await import('../canopy-runtime/daemon-claude-worker-runtime-route');
+  jest.spyOn(route, 'getDaemonClaudeWorkerRuntime').mockReturnValue({
+    create: async (runtimeId) => {
+      calls.push(['create', runtimeId]);
+      await creates(created++);
+      calls.push(['created', runtimeId]);
+      return `/daemon-data/claude-workers/${runtimeId}`;
+    },
+    write: (runtimeId, files) => {
+      calls.push(['write', runtimeId, files.map((file) => file.path)]);
+      // By default core-daemon refuses the cursor mirror; the worker still
+      // settles.
+      return files.some((file) => file.path === 'transcript-cursor.json')
+        ? cursor()
+        : Promise.resolve();
+    },
+    remove: (runtimeId) => {
+      calls.push(['remove', runtimeId]);
+      return Promise.resolve();
+    },
+  });
+  return { calls };
+}
+
+/** One folder's calls, in order, without its id. */
+function folderCalls(custody: { calls: unknown[][] }, id: string): unknown[][] {
+  return custody.calls
+    .filter((call) => call[1] === id)
+    .map(([verb, , ...rest]) => [verb, ...rest]);
+}
+
+async function waitFor(done: () => boolean): Promise<void> {
+  for (let attempt = 0; attempt < 200 && !done(); attempt += 1)
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  if (!done()) throw new Error('timed out waiting for the worker launch');
+}

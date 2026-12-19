@@ -1,10 +1,11 @@
 /**
- * CAN-10492: the routines a built-in template brings, added to the Bot New
- * Bot's Create made from it, each off and held for the person's review.
+ * CAN-10492: the routines a template brings, added to the Bot New Bot's
+ * Create made from it, each off and held for the person's review.
  *
- * - What is written comes only from the closed list (`botTemplate`), never
- *   from the window: a chat prompt to the new Bot on the template's local
- *   cron schedule, with no model, plugins or references.
+ * - What is written comes only from the template main resolved
+ *   (`resolveBotTemplate`, CAN-10567), never from the window: a chat prompt
+ *   to the new Bot on the template's local cron schedule, with no model,
+ *   plugins or references.
  * - Each routine is one keyed create (`AutomationsService.create` with
  *   `sharedBotImport`, CAN-9833 Rule K) under `bots.template:<create key>` and
  *   the routine's id, written off with the `bot-template` hold in one write.
@@ -14,7 +15,7 @@
  *   is written. Nothing is ever deleted.
  */
 import type { AutomationCreateRequest } from '@canopy/desktop-shared/types';
-import { botTemplate } from '@canopy/protocol/bots/bot-templates';
+import type { BotTemplateRoutine } from '@canopy/protocol/bots/bot-templates';
 import type { BotId } from '@canopy/protocol/chat-targets';
 
 /** The identity of one template routine on the Bot's schedules. */
@@ -34,16 +35,16 @@ export type CreateBotTemplateRoutine = (
   key: BotTemplateRoutineKey,
 ) => Promise<boolean>;
 
-/** The create request and key of each of `templateId`'s routines, in order. */
+/** The create request and key of each of `routines`, in order. */
 function botTemplateRoutineRequests(
   botId: BotId,
-  templateId: string,
+  routines: readonly BotTemplateRoutine[],
   createKey: string,
 ): readonly {
   readonly request: AutomationCreateRequest;
   readonly key: BotTemplateRoutineKey;
 }[] {
-  return (botTemplate(templateId)?.routines ?? []).map((routine) => ({
+  return routines.map((routine) => ({
     request: {
       name: routine.name,
       schedule: {
@@ -63,19 +64,19 @@ function botTemplateRoutineRequests(
 }
 
 /**
- * Adds every routine of `templateId` to `botId`. True only when each one has
- * its record afterwards; a failed one doesn't stop the rest.
+ * Adds each of the resolved template's `routines` to `botId`. True only when
+ * each one has its record afterwards; a failed one doesn't stop the rest.
  */
 export async function installBotTemplateRoutines(
   createRoutine: CreateBotTemplateRoutine,
   botId: BotId,
-  templateId: string,
+  routines: readonly BotTemplateRoutine[],
   createKey: string,
 ): Promise<boolean> {
   let complete = true;
   for (const { request, key } of botTemplateRoutineRequests(
     botId,
-    templateId,
+    routines,
     createKey,
   )) {
     try {

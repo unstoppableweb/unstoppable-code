@@ -89,6 +89,12 @@ async function openRegular(path: string, flags: number): Promise<FileHandle> {
   return handle;
 }
 
+/** Options for reading a regular file through {@link readRegularFile}. */
+export interface ReadRegularFileOptions {
+  /** Refuse symbolic links (`ELOOP`), matching `writeRegularFile`'s `noFollow`. */
+  readonly noFollow?: boolean;
+}
+
 /**
  * A regular file's bytes and permission bits; rejects as `readFile` does
  * when it is absent. At most {@link REGULAR_FILE_MAX_BYTES} are read from the
@@ -97,9 +103,29 @@ async function openRegular(path: string, flags: number): Promise<FileHandle> {
  */
 async function readRegularContent(
   path: string,
+  options: ReadRegularFileOptions = {},
 ): Promise<{ readonly bytes: Buffer; readonly mode: number }> {
-  const handle = await openRegular(path, constants.O_RDONLY);
+  const checkLink =
+    options.noFollow === true && constants.O_NOFOLLOW === undefined;
+  if (checkLink && (await entryOf(path))?.isSymbolicLink() === true)
+    throw linkRefused(path);
+  const handle = await openRegular(
+    path,
+    constants.O_RDONLY |
+      (options.noFollow === true ? (constants.O_NOFOLLOW ?? 0) : 0),
+  );
   try {
+    if (checkLink) {
+      const opened = await handle.stat({ bigint: true });
+      const entry = await entryOf(path);
+      if (
+        entry === null ||
+        entry.isSymbolicLink() ||
+        entry.dev !== opened.dev ||
+        entry.ino !== opened.ino
+      )
+        throw linkRefused(path);
+    }
     const mode = (await handle.stat()).mode & 0o7777;
     const chunks: Buffer[] = [];
     let length = 0;
@@ -119,16 +145,20 @@ async function readRegularContent(
 }
 
 /** A regular file's UTF-8 text, read as {@link readRegularContent} reads it. */
-export async function readRegularFile(path: string): Promise<string> {
-  return (await readRegularContent(path)).bytes.toString('utf8');
+export async function readRegularFile(
+  path: string,
+  options?: ReadRegularFileOptions,
+): Promise<string> {
+  return (await readRegularContent(path, options)).bytes.toString('utf8');
 }
 
 /** A regular file's text, or `null` when it is absent. */
 export async function readRegularFileIfPresent(
   path: string,
+  options?: ReadRegularFileOptions,
 ): Promise<string | null> {
   try {
-    return await readRegularFile(path);
+    return await readRegularFile(path, options);
   } catch (error) {
     const code = errorCode(error);
     if (code === 'ENOENT' || code === 'ENOTDIR') return null;

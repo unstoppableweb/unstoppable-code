@@ -11,7 +11,13 @@ import {
   interpretPrMergeQueueHookSample,
   readPrMergeQueueSnapshot,
 } from '@canopy/desktop-shared/lib/pr-merge-queue';
-import { mkdir, rename, rm, writeFile } from './github-pr-state-writer';
+import {
+  mkdir,
+  promote,
+  rename,
+  rm,
+  writeFile,
+} from './github-pr-state-writer';
 import { getGitHubPrStateDir, getWorktreeDataDir } from './paths';
 import { getExecutionObservabilityIngest } from '../observability/ingest';
 import { logMainProcessWarn } from './main-process-logging';
@@ -41,6 +47,7 @@ bindPrStateHost({
   writeFile,
   rename,
   rm,
+  promote,
   getGitHubPrStateDir,
   getWorktreeDataDir,
   getExecutionObservabilityIngest,

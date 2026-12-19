@@ -7,7 +7,7 @@ import { sendToWindow } from '../lib/window-send';
 import { readWorkspaceWorktrees } from '../lib/workspace-persistence';
 import { startWorkspaceWorktreePostCreateSetup } from '../lib/workspace-worktree-runtime';
 import { createWorktreeFromSelection } from '../lib/worktree-creation';
-import { WorktreeCreationRefusedError } from '../lib/worktree-creation-selection';
+import { WorktreeCreationRefusedError } from '@canopy/core-runtime/node/worktree/worktree-creation-selection';
 
 /**
  * Create a code task's worktree through the main-owned creation boundary, as

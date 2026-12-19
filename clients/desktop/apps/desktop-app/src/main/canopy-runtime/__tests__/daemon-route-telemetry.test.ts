@@ -122,6 +122,7 @@ import type * as HookSourceDesktopIpcCaller from '../desktop-ipc-caller';
 import type * as HookSourceDesktopRuntimeIdentity from '../desktop-runtime-identity';
 import type * as HookSourceElectronDaemonConnection from '../electron-daemon-connection';
 import type * as HookSourceElectronDaemonHealth from '../electron-daemon-health';
+import type * as HookSourceHostedFeatures from '../../local-only/hosted-features';
 import type * as HookSourceMainProcessLogging from '../../lib/main-process-logging';
 import type * as HookSourceHookSourceDispatch from '../hook-source-dispatch';
 import type * as HookSourceCoreClient from '@canopy/core-client';
@@ -187,13 +188,16 @@ describe('daemon hook source get route (CAN-9076)', () => {
   let markUnreachable: typeof HookSourceElectronDaemonConnection.markUnreachable;
   let DAEMON_HOOK_SOURCE_READ_PLATFORMS: RouteModule['DAEMON_HOOK_SOURCE_READ_PLATFORMS'];
   let getHookSourceInDaemon: RouteModule['getHookSourceInDaemon'];
+  let listHookSourcesInDaemon: RouteModule['listHookSourcesInDaemon'];
   let withDaemonHookSourceRead: RouteModule['withDaemonHookSourceRead'];
   // A cast-free double of the full daemon connection service isn't written,
   // so daemon access is doubled with jest.doMock for this registry only.
   const MOCKED = ['../electron-daemon-access'] as const;
   let health: typeof HookSourceElectronDaemonHealth;
+  let hostedFeatures: typeof HookSourceHostedFeatures;
   let logging: typeof HookSourceMainProcessLogging;
   let platform: typeof HookSourceCorePlatform;
+  let mockOrgProjectsAvailable = true;
   const spies: jest.SpyInstance[] = [];
 
   beforeAll(async () => {
@@ -205,6 +209,7 @@ describe('daemon hook source get route (CAN-9076)', () => {
     }));
     await jest.isolateModulesAsync(async () => {
       health = await import('../electron-daemon-health');
+      hostedFeatures = await import('../../local-only/hosted-features');
       logging = await import('../../lib/main-process-logging');
       platform = await import('@canopy/core-platform');
       ({ CanopyClientError } = await import('@canopy/core-client'));
@@ -212,6 +217,7 @@ describe('daemon hook source get route (CAN-9076)', () => {
       ({
         DAEMON_HOOK_SOURCE_READ_PLATFORMS,
         getHookSourceInDaemon,
+        listHookSourcesInDaemon,
         withDaemonHookSourceRead,
       } = await import('../../lib/daemon-hook-source-route'));
     });
@@ -226,6 +232,9 @@ describe('daemon hook source get route (CAN-9076)', () => {
           mockNoteFallback(...args);
         },
       } as unknown as ReturnType<typeof health.getElectronDaemonHealth>),
+      jest
+        .spyOn(hostedFeatures, 'organizationProjectsAvailable')
+        .mockImplementation(() => mockOrgProjectsAvailable),
       jest
         .spyOn(platform, 'hostPlatformOperatingSystem')
         .mockImplementation(
@@ -337,6 +346,7 @@ describe('daemon hook source get route (CAN-9076)', () => {
     mockLogWarn.mockReset();
     mockReadInProcess.mockReset().mockResolvedValue(IN_PROCESS);
     mockLatched = false;
+    mockOrgProjectsAvailable = true;
     mockPlatform = 'darwin';
   });
 
@@ -605,12 +615,346 @@ describe('daemon hook source get route (CAN-9076)', () => {
     expect(get).not.toHaveBeenCalled();
   });
 
-  it("routes only a window's get: the list runs in process unchanged", () => {
-    const get = jest.fn();
-    const list = jest.fn();
+  it('routes both get and list for local windows and keeps non-window list in process', async () => {
+    const LIST_PARAMS = {
+      sourceKind: 'hook' as const,
+      target: { kind: 'workspace-root' as const, workspaceId: 'golden-ws' },
+    };
+    const LIST_IN_PROCESS = {
+      sources: [
+        {
+          sourceKind: 'hook' as const,
+          triggerName: 'onWorktreeCreated',
+          origin: 'workspace-hook' as const,
+          actions: [{ type: 'command' as const, command: 'echo in-process' }],
+        },
+      ],
+    };
+    const LIST_ON_DAEMON = {
+      sources: [
+        {
+          sourceKind: 'hook' as const,
+          triggerName: 'onWorktreeCreated',
+          origin: 'workspace-hook' as const,
+          actions: [{ type: 'command' as const, command: 'echo daemon' }],
+        },
+      ],
+    };
+    const get = jest.fn(() => Promise.resolve(IN_PROCESS));
+    const list = jest.fn(() => Promise.resolve(LIST_IN_PROCESS));
     const routed = routedHandlers(get, list);
-    expect(routed.queries['core.initiatedWork.source.list']).toBe(list);
-    expect(routed.queries['core.initiatedWork.source.get']).not.toBe(get);
+    const daemon = session(() => Promise.resolve(LIST_ON_DAEMON));
+    mockGet.mockResolvedValue({ client: daemon.client });
+
+    await expect(
+      routed.queries['core.initiatedWork.source.list'](LIST_PARAMS, {
+        caller: RELAY_MAIN,
+      } as unknown as CanopyHandlerContext),
+    ).resolves.toEqual(LIST_ON_DAEMON);
+    expect(daemon.query).toHaveBeenCalledWith(
+      'core.initiatedWork.source.list',
+      { ...LIST_PARAMS, bindOrganizationHooks: true },
+    );
+    expect(list).not.toHaveBeenCalled();
+
+    // Non-window callers stay in process.
+    mockGet.mockClear();
+    const nonWindowContext = {
+      caller: HOOK_SOURCE_HOST_CALLER,
+    } as unknown as CanopyHandlerContext;
+    await expect(
+      routed.queries['core.initiatedWork.source.list'](
+        LIST_PARAMS,
+        nonWindowContext,
+      ),
+    ).resolves.toEqual(LIST_IN_PROCESS);
+    expect(list).toHaveBeenCalledWith(LIST_PARAMS, nonWindowContext);
+    expect(mockGet).not.toHaveBeenCalled();
+  });
+
+  it('list ignores caller-supplied bindOrganizationHooks=false and enforces host policy', async () => {
+    mockOrgProjectsAvailable = true;
+    const LIST_ON_DAEMON = { sources: [] };
+    const daemon = session(() => Promise.resolve(LIST_ON_DAEMON));
+    mockGet.mockResolvedValue({ client: daemon.client });
+
+    await expect(
+      listHookSourcesInDaemon(
+        {
+          sourceKind: 'hook',
+          target: { kind: 'workspace-root', workspaceId: 'golden-ws' },
+          bindOrganizationHooks: false,
+        },
+        () => Promise.resolve({ sources: [] }),
+      ),
+    ).resolves.toEqual(LIST_ON_DAEMON);
+    expect(daemon.query).toHaveBeenCalledWith(
+      'core.initiatedWork.source.list',
+      {
+        sourceKind: 'hook',
+        target: { kind: 'workspace-root', workspaceId: 'golden-ws' },
+        bindOrganizationHooks: true,
+      },
+    );
+  });
+
+  it.each(['darwin', 'linux', 'win32'])(
+    'list reads on the daemon session on %s with only the hook source read grant',
+    async (platform) => {
+      mockPlatform = platform;
+      const LIST_PARAMS = {
+        sourceKind: 'hook' as const,
+        target: { kind: 'workspace-root' as const, workspaceId: 'golden-ws' },
+      };
+      const LIST_ON_DAEMON = {
+        sources: [
+          {
+            sourceKind: 'hook' as const,
+            triggerName: 'onWorktreeCreated',
+            origin: 'workspace-hook' as const,
+            actions: [{ type: 'command' as const, command: 'echo daemon' }],
+          },
+        ],
+      };
+      const daemon = session(() => Promise.resolve(LIST_ON_DAEMON));
+      mockGet.mockResolvedValue({ client: daemon.client });
+      const listInProcess = jest.fn(() => Promise.resolve({ sources: [] }));
+
+      await expect(
+        listHookSourcesInDaemon(LIST_PARAMS, listInProcess),
+      ).resolves.toEqual(LIST_ON_DAEMON);
+      expect(daemon.query).toHaveBeenCalledWith(
+        'core.initiatedWork.source.list',
+        { ...LIST_PARAMS, bindOrganizationHooks: true },
+      );
+      expect(listInProcess).not.toHaveBeenCalled();
+    },
+  );
+
+  it('list binds once in process on bindingPending and re-reads from daemon keeping bindOrganizationHooks enabled', async () => {
+    const LIST_PARAMS = {
+      sourceKind: 'hook' as const,
+      target: { kind: 'project' as const, workspaceId: 'org-ws' },
+    };
+    const BOUND_ON_DAEMON = {
+      sources: [
+        {
+          sourceKind: 'hook' as const,
+          triggerName: 'pr:create',
+          origin: 'repo-canopy' as const,
+          actions: [
+            {
+              type: 'chat' as const,
+              prompt: 'Review PR',
+              executionContext: 'org:11111111-1111-4111-8111-111111111111',
+            },
+          ],
+        },
+      ],
+    };
+    let calls = 0;
+    const daemon = session(() => {
+      calls += 1;
+      if (calls === 1) {
+        return refusedWith(
+          'failed_precondition',
+          'core.initiatedWork.source.bindingPending',
+        )();
+      }
+      return Promise.resolve(BOUND_ON_DAEMON);
+    });
+    mockGet.mockResolvedValue({ client: daemon.client });
+    const bindInProcess = jest.fn(() => Promise.resolve(BOUND_ON_DAEMON));
+
+    await expect(
+      listHookSourcesInDaemon(LIST_PARAMS, bindInProcess),
+    ).resolves.toEqual(BOUND_ON_DAEMON);
+    expect(bindInProcess).toHaveBeenCalledTimes(1);
+    expect(daemon.query.mock.calls).toEqual([
+      [
+        'core.initiatedWork.source.list',
+        { ...LIST_PARAMS, bindOrganizationHooks: true },
+      ],
+      [
+        'core.initiatedWork.source.list',
+        { ...LIST_PARAMS, bindOrganizationHooks: true },
+      ],
+    ]);
+  });
+
+  it('list propagates unsafeConfig refusal without falling back to in-process', async () => {
+    const daemon = session(
+      refusedWith(
+        'failed_precondition',
+        'core.initiatedWork.source.unsafeConfig',
+      ),
+    );
+    mockGet.mockResolvedValue({ client: daemon.client });
+    const listInProcess = jest.fn(() => Promise.resolve({ sources: [] }));
+
+    await expect(
+      listHookSourcesInDaemon(
+        {
+          sourceKind: 'hook',
+          target: { kind: 'project', workspaceId: 'symlink-ws' },
+        },
+        listInProcess,
+      ),
+    ).rejects.toMatchObject({
+      payload: {
+        kind: 'failed_precondition',
+        code: 'core.initiatedWork.source.unsafeConfig',
+      },
+    });
+    expect(listInProcess).not.toHaveBeenCalled();
+  });
+
+  it('list fails closed as unavailable if the daemon refuses bindingPending twice', async () => {
+    const daemon = session(
+      refusedWith(
+        'failed_precondition',
+        'core.initiatedWork.source.bindingPending',
+      ),
+    );
+    mockGet.mockResolvedValue({ client: daemon.client });
+    const bindInProcess = jest.fn(() => Promise.resolve({ sources: [] }));
+
+    await expect(
+      listHookSourcesInDaemon(
+        {
+          sourceKind: 'hook',
+          target: { kind: 'project', workspaceId: 'org-ws' },
+        },
+        bindInProcess,
+      ),
+    ).rejects.toMatchObject({
+      payload: {
+        kind: 'unavailable',
+        retry: { kind: 'same_request' },
+      },
+    });
+    expect(bindInProcess).toHaveBeenCalledTimes(1);
+    expect(daemon.query).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(['internal failure', 'normalizer mismatch'] as const)(
+    'list fails closed without an in-process list when the retry after bindingPending answers with an %s',
+    async (retryAnswer) => {
+      const UNCONFIRMED_IN_PROCESS = {
+        sources: [
+          {
+            sourceKind: 'hook' as const,
+            triggerName: 'pr:create',
+            origin: 'repo-canopy' as const,
+            actions: [{ type: 'chat' as const, prompt: 'Review PR' }],
+          },
+        ],
+      };
+      let calls = 0;
+      const daemon = session(() => {
+        calls += 1;
+        if (calls === 1) {
+          return refusedWith(
+            'failed_precondition',
+            'core.initiatedWork.source.bindingPending',
+          )();
+        }
+        return retryAnswer === 'internal failure'
+          ? refusedWith('internal')()
+          : Promise.resolve({
+              sources: [
+                {
+                  sourceKind: 'hook',
+                  triggerName: 'pr:create',
+                  origin: 'repo-canopy',
+                  actions: [{ type: 'command' }],
+                },
+              ],
+            });
+      });
+      mockGet.mockResolvedValue({ client: daemon.client });
+      const bindInProcess = jest.fn(() =>
+        Promise.resolve(UNCONFIRMED_IN_PROCESS),
+      );
+
+      await expect(
+        listHookSourcesInDaemon(
+          {
+            sourceKind: 'hook',
+            target: { kind: 'project', workspaceId: 'org-ws' },
+          },
+          bindInProcess,
+        ),
+      ).rejects.toMatchObject({
+        payload: {
+          kind: 'unavailable',
+          message:
+            "This project's organization hooks couldn't be bound. Try again in a moment.",
+          retry: { kind: 'same_request' },
+        },
+      });
+      // The bind ran once; its in-process list was never returned.
+      expect(bindInProcess).toHaveBeenCalledTimes(1);
+      expect(daemon.query).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it('list fails closed on latched daemon and falls back on internal error or normalizer mismatch', async () => {
+    const LIST_PARAMS = {
+      sourceKind: 'hook' as const,
+      target: { kind: 'workspace-root' as const, workspaceId: 'golden-ws' },
+    };
+    const LIST_IN_PROCESS = {
+      sources: [
+        {
+          sourceKind: 'hook' as const,
+          triggerName: 'pr:create',
+          origin: 'workspace-hook' as const,
+          actions: [{ type: 'command' as const, command: 'echo fallback' }],
+        },
+      ],
+    };
+    const listInProcess = jest.fn(() => Promise.resolve(LIST_IN_PROCESS));
+
+    mockLatched = true;
+    await expect(
+      listHookSourcesInDaemon(LIST_PARAMS, listInProcess),
+    ).rejects.toMatchObject({
+      payload: { kind: 'unavailable', retry: { kind: 'same_request' } },
+    });
+    expect(listInProcess).not.toHaveBeenCalled();
+
+    mockLatched = false;
+    mockLogWarn.mockReset();
+    mockGet.mockResolvedValue({
+      client: session(refusedWith('internal')).client,
+    });
+    await expect(
+      listHookSourcesInDaemon(LIST_PARAMS, listInProcess),
+    ).resolves.toEqual(LIST_IN_PROCESS);
+    expect(listInProcess).toHaveBeenCalledTimes(1);
+    expectFallbackLog({ reason: 'untyped_failure', code: 'internal' });
+
+    mockLogWarn.mockReset();
+    listInProcess.mockClear();
+    mockGet.mockResolvedValue({
+      client: session(() =>
+        Promise.resolve({
+          sources: [
+            {
+              sourceKind: 'hook',
+              triggerName: 'pr:create',
+              origin: 'workspace-hook',
+              actions: [{ type: 'command' }],
+            },
+          ],
+        }),
+      ).client,
+    });
+    await expect(
+      listHookSourcesInDaemon(LIST_PARAMS, listInProcess),
+    ).resolves.toEqual(LIST_IN_PROCESS);
+    expect(listInProcess).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -4454,6 +4798,38 @@ describe('core.catalog.skill.list daemon route (CAN-4483)', () => {
     ]);
   });
 
+  it('reads on the daemon when main reaches the data folder through a symlink (CAN-10542)', async () => {
+    const fs = jest.requireActual<typeof CatalogFsModule>('node:fs');
+    const os = jest.requireActual<typeof CatalogOsModule>('node:os');
+    const path = jest.requireActual<typeof CatalogPathModule>('node:path');
+    const base = fs.realpathSync(
+      fs.mkdtempSync(path.join(os.tmpdir(), 'skill-data-root-')),
+    );
+    try {
+      const real = path.join(base, 'data');
+      const link = path.join(base, 'link');
+      fs.mkdirSync(real);
+      fs.symlinkSync(real, link, 'dir');
+      mockFilesContext.mockResolvedValue({
+        authorityId: 'local',
+        canonicalDataRoot: real,
+      });
+      mockDataDir = link;
+      const daemon = session(() => Promise.resolve(ON_DAEMON));
+      mockGet.mockResolvedValue({ client: daemon.client });
+      await read();
+      expect(mockGet).toHaveBeenCalledTimes(1);
+      expect(daemon.query).toHaveBeenCalledWith(
+        'core.catalog.skill.list',
+        PARAMS,
+      );
+      expect(mockReadInProcess).not.toHaveBeenCalled();
+      expect(logged()).toEqual([]);
+    } finally {
+      fs.rmSync(base, { recursive: true, force: true });
+    }
+  });
+
   it('reads in process when the daemon is found unreachable, and notes the fallback', async () => {
     mockGet.mockRejectedValue(
       markUnreachable(new Error('refused'), 'connect_timeout'),
@@ -8178,6 +8554,8 @@ describe('local memory consolidation stale-alert hygiene (CAN-9870)', () => {
   });
 });
 
+import type * as ApprovalsSymlinkRouteModule from '../daemon-approvals-route';
+
 describe('approval rules daemon route equivalence and remote-bridge guard (CAN-3166)', () => {
   // These cases drive main's own preferences writer (its write fences and
   // updatePreferencesFile). The compiled rows make the daemon that writer
@@ -9185,6 +9563,106 @@ describe('approval rules daemon route equivalence and remote-bridge guard (CAN-3
       expect(persisted.globalApprovalRules).toEqual([]);
     } finally {
       resetPreferencesLoadErrorForTests();
+    }
+  });
+
+  it('opens the approval session when the data folder is reached through a symlink, and still refuses another folder (CAN-10542)', async () => {
+    // The daemon reports the real path (macOS: /private/var/...) while main
+    // keeps the path it was given (/var/...). Both name one folder, so every
+    // core.approval.* call must reach the daemon, never "unavailable".
+    const fs = jest.requireActual<typeof CatalogFsModule>('node:fs');
+    const os = jest.requireActual<typeof CatalogOsModule>('node:os');
+    const path = jest.requireActual<typeof CatalogPathModule>('node:path');
+    const base = fs.realpathSync(
+      fs.mkdtempSync(path.join(os.tmpdir(), 'approvals-data-root-')),
+    );
+    const real = path.join(base, 'data');
+    const link = path.join(base, 'link');
+    const other = path.join(base, 'other');
+    const mockGet = jest.fn<Promise<{ client: unknown }>, [unknown, unknown]>();
+    const mockFilesContext = jest.fn<Promise<unknown>, []>(() =>
+      Promise.resolve({ authorityId: 'local', canonicalDataRoot: real }),
+    );
+    const ACCESS = '../electron-daemon-access';
+    jest.doMock(ACCESS, () => ({
+      getElectronDaemonConnections: (): unknown => ({
+        get: (caller: unknown, signal: unknown) => mockGet(caller, signal),
+      }),
+      getElectronDaemonFilesContext: (): Promise<unknown> => mockFilesContext(),
+    }));
+    try {
+      fs.mkdirSync(real);
+      fs.mkdirSync(other);
+      fs.symlinkSync(real, link, 'dir');
+      let route: typeof ApprovalsSymlinkRouteModule | undefined;
+      let paths: typeof CatalogPathsModule | undefined;
+      await jest.isolateModulesAsync(async () => {
+        paths = await import('../../lib/paths');
+        route = await import('../daemon-approvals-route');
+      });
+      if (!route || !paths) throw new Error('modules did not load');
+      let dataDir = link;
+      const dataDirSpy = jest
+        .spyOn(paths, 'getDataDir')
+        .mockImplementation((): string => dataDir);
+      try {
+        const query = jest.fn((name: string) =>
+          name === 'core.approval.defaultMode.resolve'
+            ? Promise.resolve({
+                mode: 'auto',
+                resolvedProjectId: 'ws-1',
+                surface: 'worktree',
+              })
+            : Promise.reject(new Error(`Unexpected query: ${name}`)),
+        );
+        mockGet.mockResolvedValue({ client: makeSession({ query }) });
+        const inProcess = jest.fn(() => Promise.resolve('ask' as const));
+        // No sessionProvider: the route opens its own session.
+        await expect(
+          route.resolveApprovalDefaultInDaemon(
+            { projectId: 'ws-1' },
+            {},
+            inProcess,
+          ),
+        ).resolves.toBe('auto');
+        expect(mockGet).toHaveBeenCalledTimes(1);
+        expect(query).toHaveBeenCalledWith(
+          'core.approval.defaultMode.resolve',
+          { projectId: 'ws-1' },
+          expect.any(Object),
+        );
+        expect(inProcess).not.toHaveBeenCalled();
+
+        // An unsymlinked root spelled the same way is unchanged.
+        dataDir = real;
+        mockGet.mockClear();
+        await expect(
+          route.resolveApprovalDefaultInDaemon(
+            { projectId: 'ws-1' },
+            {},
+            inProcess,
+          ),
+        ).resolves.toBe('auto');
+        expect(mockGet).toHaveBeenCalledTimes(1);
+
+        // A different folder is another data root: no session, unavailable.
+        dataDir = other;
+        mockGet.mockClear();
+        await expect(
+          route.resolveApprovalDefaultInDaemon(
+            { projectId: 'ws-1' },
+            {},
+            inProcess,
+          ),
+        ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+        expect(mockGet).not.toHaveBeenCalled();
+        expect(inProcess).not.toHaveBeenCalled();
+      } finally {
+        dataDirSpy.mockRestore();
+      }
+    } finally {
+      forgetDoMock(ACCESS);
+      fs.rmSync(base, { recursive: true, force: true });
     }
   });
 });

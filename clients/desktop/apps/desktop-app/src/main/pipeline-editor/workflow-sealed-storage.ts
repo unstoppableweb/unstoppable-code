@@ -1,11 +1,20 @@
 // Sealed storage for workflow assistant data (workflow assistant history
 // plan, phase 01a). Records are AES-256-GCM envelopes under data keys that OS
-// secure storage wraps; there is no plaintext fallback.
+// secure storage wraps; there is no plaintext fallback. The envelope itself
+// lives in core-runtime; this module owns the key file.
 
-import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
+import { randomBytes } from 'node:crypto';
 import { mkdir, readFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
-import type { SecureStorageFailure } from '@canopy/execution-engine/types/secure-storage';
+import {
+  createWorkflowRecordSealer,
+  isWorkflowSealedEnvelope,
+  WORKFLOW_RECORD_KEY_BYTES as KEY_BYTES,
+  WorkflowSealedStorageError,
+  type WorkflowKeyPurpose,
+  type WorkflowRecordAad,
+  type WorkflowRecordSealer,
+} from '@canopy/core-runtime/node/workflow/sealed-records';
 import { writeFileAtomically } from '../lib/atomic-file';
 import { getWorkflowVaultKeysFilePath } from '../lib/paths';
 import {
@@ -15,39 +24,13 @@ import {
 } from '../lib/secure-storage-policy';
 import { isErrnoException, isRecord } from '../lib/type-guards';
 
-/** Each purpose has its own key, so one key never seals two kinds of record. */
-export type WorkflowKeyPurpose = 'transcript' | 'attachment' | 'metadata';
-
-/**
- * Authenticated, unencrypted context. Holds only identifiers a reader knows
- * before it opens the record; `purpose` names the record kind.
- */
-export interface WorkflowRecordAad {
-  readonly purpose: string;
-  readonly [field: string]: string | number;
-}
-
-export type WorkflowSealedStorageErrorCode =
-  | 'secure_storage_unavailable'
-  | 'key_file_invalid'
-  | 'envelope_invalid'
-  | 'authentication_failed';
-
-/** Carries no plaintext and no key material. */
-export class WorkflowSealedStorageError extends Error {
-  readonly code: WorkflowSealedStorageErrorCode;
-  readonly secureStorageFailure: SecureStorageFailure | null;
-
-  constructor(
-    code: WorkflowSealedStorageErrorCode,
-    secureStorageFailure: SecureStorageFailure | null = null,
-  ) {
-    super(`Workflow sealed storage failed: ${code}`);
-    this.name = 'WorkflowSealedStorageError';
-    this.code = code;
-    this.secureStorageFailure = secureStorageFailure;
-  }
-}
+export {
+  isWorkflowSealedEnvelope,
+  WorkflowSealedStorageError,
+  type WorkflowKeyPurpose,
+  type WorkflowRecordAad,
+  type WorkflowSealedStorageErrorCode,
+} from '@canopy/core-runtime/node/workflow/sealed-records';
 
 /** The OS secure storage operations the key file needs. */
 export type WorkflowVaultEncryptionPort = Pick<
@@ -68,36 +51,9 @@ export interface WorkflowSealedStorage {
   ): Promise<Buffer>;
 }
 
-// `CWF1` plus a NUL, so no text reader mistakes an envelope for a document.
-const MAGIC = Buffer.from('CWF1\0', 'latin1');
-const IV_BYTES = 12;
-const TAG_BYTES = 16;
-const KEY_BYTES = 32;
-const CIPHER = 'aes-256-gcm';
-const AAD_VERSION = 1;
 const KEY_FILE_VERSION = 1;
 
 type WorkflowVaultKeys = Readonly<Record<WorkflowKeyPurpose, Buffer>>;
-
-/** True when `bytes` starts like a sealed workflow envelope. */
-export function isWorkflowSealedEnvelope(bytes: Uint8Array): boolean {
-  return (
-    bytes.byteLength >= MAGIC.byteLength + IV_BYTES + TAG_BYTES &&
-    MAGIC.equals(bytes.subarray(0, MAGIC.byteLength))
-  );
-}
-
-/** Sorted keys, so the same context always authenticates the same bytes. */
-function encodeAad(aad: WorkflowRecordAad): Buffer {
-  const fields: Record<string, string | number> = {
-    ...aad,
-    version: AAD_VERSION,
-  };
-  const ordered = Object.keys(fields)
-    .sort()
-    .map((key) => [key, fields[key]]);
-  return Buffer.from(JSON.stringify(ordered), 'utf8');
-}
 
 function secureStorageError(error: unknown): WorkflowSealedStorageError {
   return new WorkflowSealedStorageError(
@@ -203,63 +159,32 @@ export function createWorkflowSealedStorage(options: {
   keysFilePath: string;
   encryption: WorkflowVaultEncryptionPort;
 }): WorkflowSealedStorage {
-  let keys: Promise<WorkflowVaultKeys> | null = null;
-  const getKeys = (): Promise<WorkflowVaultKeys> => {
-    if (keys) return keys;
-    const loading = loadOrCreateKeys(options.keysFilePath, options.encryption);
-    keys = loading;
+  let sealer: Promise<WorkflowRecordSealer> | null = null;
+  const getSealer = (): Promise<WorkflowRecordSealer> => {
+    if (sealer) return sealer;
+    const loading = loadOrCreateKeys(
+      options.keysFilePath,
+      options.encryption,
+    ).then(createWorkflowRecordSealer);
+    sealer = loading;
     // A failure isn't cached: secure storage can become available later.
     loading.catch(() => {
-      if (keys === loading) keys = null;
+      if (sealer === loading) sealer = null;
     });
     return loading;
   };
 
   const storage: WorkflowSealedStorage = {
     async seal(purpose, aad, plaintext) {
-      const key = (await getKeys())[purpose];
-      const iv = randomBytes(IV_BYTES);
-      const cipher = createCipheriv(CIPHER, key, iv, {
-        authTagLength: TAG_BYTES,
-      });
-      cipher.setAAD(encodeAad(aad));
-      const ciphertext = Buffer.concat([
-        cipher.update(
-          typeof plaintext === 'string'
-            ? Buffer.from(plaintext, 'utf8')
-            : plaintext,
-        ),
-        cipher.final(),
-      ]);
-      return Buffer.concat([MAGIC, iv, ciphertext, cipher.getAuthTag()]);
+      return (await getSealer()).seal(purpose, aad, plaintext);
     },
 
     async open(purpose, aad, envelope) {
+      // Checked first, so a bad envelope never touches the key file.
       if (!isWorkflowSealedEnvelope(envelope)) {
         throw new WorkflowSealedStorageError('envelope_invalid');
       }
-      const key = (await getKeys())[purpose];
-      const bytes = Buffer.from(
-        envelope.buffer,
-        envelope.byteOffset,
-        envelope.byteLength,
-      );
-      const iv = bytes.subarray(MAGIC.byteLength, MAGIC.byteLength + IV_BYTES);
-      const tag = bytes.subarray(bytes.byteLength - TAG_BYTES);
-      const ciphertext = bytes.subarray(
-        MAGIC.byteLength + IV_BYTES,
-        bytes.byteLength - TAG_BYTES,
-      );
-      const decipher = createDecipheriv(CIPHER, key, iv, {
-        authTagLength: TAG_BYTES,
-      });
-      decipher.setAAD(encodeAad(aad));
-      decipher.setAuthTag(tag);
-      try {
-        return Buffer.concat([decipher.update(ciphertext), decipher.final()]);
-      } catch {
-        throw new WorkflowSealedStorageError('authentication_failed');
-      }
+      return (await getSealer()).open(purpose, aad, envelope);
     },
   };
   return Object.freeze(storage);

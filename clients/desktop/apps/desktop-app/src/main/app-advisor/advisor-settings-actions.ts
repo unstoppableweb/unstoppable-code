@@ -125,7 +125,11 @@ function operationFailure(error: unknown, fallback: string): Response {
       case 'unauthenticated':
         return failure('authorization_conflict', error.payload.message);
       default:
-        return failure('execution_failed', error.payload.message, true);
+        return failure(
+          'execution_failed',
+          error.payload.message,
+          error.payload.retry.kind !== 'never',
+        );
     }
   }
   return failure(

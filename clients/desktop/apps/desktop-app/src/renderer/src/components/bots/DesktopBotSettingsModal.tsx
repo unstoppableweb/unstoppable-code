@@ -15,8 +15,11 @@ import {
 } from 'react';
 import {
   BotsWriteRefusedError,
+  type BotsClient,
   type BotsWriteFailureReason,
 } from '@canopy/app-core';
+import type { BotGmailTriggerSettings } from '@canopy/protocol/bots/bot-triggers';
+import type { GmailTriggerStatusReply } from '@canopy/protocol/bots/gmail-trigger-status';
 import { useOptionalCanopyClient } from '@canopy/app-state/CanopyClientProvider';
 import {
   useBotSettingsDialog,
@@ -28,13 +31,17 @@ import {
   BotPluginsSaveFailure,
   BotSettingsDialog,
   BotResumeAfterUsageLimitsSetting,
+  BotSchedulesPanel,
   BotTriggersPanel,
   BotWorkAtOnceSetting,
   linearConnectionPort,
   SIGNED_OUT_LINEAR_CONNECTION,
+  useBotGmailStatus,
   useBotTelegramTrigger,
   useLinearTriggerConnection,
   type BotDeleteStopSharing,
+  type BotGmailStatusHost,
+  type BotGmailTrigger,
   type BotTelegramTrigger,
   type BotWorkAtOnceValue,
   type LinearTriggerConnection,
@@ -66,6 +73,7 @@ import {
   useDesktopBotTriggers,
   useDesktopBotTriggersEnabled,
 } from '@/lib/bots/desktop-bot-triggers';
+import { useDesktopBotSchedules } from '@/lib/bots/desktop-bot-schedules';
 import { useDesktopBotWebhook } from '@/lib/bots/desktop-bot-webhook';
 import { useDesktopBotComputerSetup } from '@/lib/bots/desktop-bot-computer-setup';
 import { useCanopyCloudAccountId } from '@/hooks/useCanopyCloudConnected';
@@ -303,6 +311,10 @@ function BotTriggersTab({
     state.change,
   );
   const canopy = useOptionalCanopyClient();
+  const gmail = useDesktopGmailTrigger(
+    canopy?.capabilities.bots === true ? canopy.bots : undefined,
+    state.triggers?.gmail,
+  );
   const accountId = useCanopyCloudAccountId();
   const client =
     canopy?.capabilities.accountOrganizationSettings === true
@@ -337,6 +349,7 @@ function BotTriggersTab({
       thisComputer={thisComputer}
       slack={slack}
       {...(telegram === undefined ? {} : { telegram })}
+      gmail={gmail}
       createdFromTemplate={state.createdFromTemplate}
       testIdPrefix="bot-settings"
     />
@@ -361,6 +374,45 @@ function BotTriggersTab({
       />
     </DesktopMessagingAppsProvider>
   );
+}
+
+const GMAIL_UNAVAILABLE: Promise<GmailTriggerStatusReply> = Promise.resolve({
+  state: 'unavailable',
+});
+
+/**
+ * The Gmail tab for this computer (CAN-10507): the computer's Gmail poller
+ * status, read again whenever this Bot's Gmail is set up, removed or turned
+ * on or off; Check again; and Connect Gmail in Claude, which opens
+ * claude.ai's connectors page through the Plugins page's own channel.
+ */
+function useDesktopGmailTrigger(
+  bots: BotsClient | undefined,
+  settings: BotGmailTriggerSettings | null | undefined,
+): BotGmailTrigger {
+  const host = useMemo<BotGmailStatusHost>(
+    () => ({
+      read: (): Promise<GmailTriggerStatusReply> =>
+        bots?.gmailTriggerStatus?.() ?? GMAIL_UNAVAILABLE,
+      check: (): Promise<GmailTriggerStatusReply> =>
+        bots?.checkGmailTriggers?.() ?? GMAIL_UNAVAILABLE,
+    }),
+    [bots],
+  );
+  const revision =
+    settings === null || settings === undefined
+      ? 'none'
+      : String(settings.events.new_mail);
+  const { status, check } = useBotGmailStatus(host, revision);
+  return {
+    status,
+    check,
+    onConnect: (): void => {
+      window.mcpServers
+        .openProviderConnectorSettings({ provider: 'claude' })
+        .catch(reportClientAppError);
+    },
+  };
 }
 
 /**
@@ -548,6 +600,33 @@ function useDeleteSharing(dialog: BotSettingsDialogControls): {
   };
 }
 
+/**
+ * CAN-10513: a custom Bot's Schedules tab, from the automations store. Edit
+ * and New close Settings and open the Workflows editor.
+ */
+function BotSchedulesTab({
+  botId,
+  onClose,
+}: {
+  readonly botId: string;
+  readonly onClose: () => void;
+}): JSX.Element {
+  const state = useDesktopBotSchedules(botId, onClose);
+  return (
+    <BotSchedulesPanel
+      mode="edit"
+      schedules={state.schedules}
+      timeZone={state.timeZone}
+      now={state.now}
+      onRetry={state.retry}
+      actions={state.actions}
+      pendingIds={state.pendingIds}
+      failure={state.failure}
+      testIdPrefix="bot-settings"
+    />
+  );
+}
+
 export function DesktopBotSettingsModal({
   botId,
   onClose,
@@ -611,6 +690,13 @@ export function DesktopBotSettingsModal({
                 repositories={repositories}
                 slack={slack}
               />
+            ),
+          }
+        : {})}
+      {...(dialog.editable && bot !== null
+        ? {
+            schedules: (): JSX.Element => (
+              <BotSchedulesTab key={botId} botId={botId} onClose={close} />
             ),
           }
         : {})}

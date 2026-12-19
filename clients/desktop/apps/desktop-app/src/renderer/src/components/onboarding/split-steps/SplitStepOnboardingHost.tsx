@@ -31,7 +31,10 @@ import {
   type OnboardingDataChoicesState,
   type OnboardingStepId,
 } from './useOnboardingSteps';
-import { useOnboardingActiveStore } from './onboardingActive';
+import {
+  useOnboardingActiveStore,
+  useOnboardingReport,
+} from './onboardingActive';
 import {
   endOnboardingReplay,
   onboardingReplayAvailable,
@@ -235,7 +238,7 @@ export function SplitStepOnboardingHost({
       cancelled = true;
     };
   }, []);
-  const [eligible, dismissEligible] = useFirstRunEligibility();
+  const [eligible, dismissEligible, eligibility] = useFirstRunEligibility();
   // Owed terms hold the flow open to its end, not only until they are
   // accepted on the first step.
   const [termsOwed, setTermsOwed] = useState(acceptTerms !== null);
@@ -388,6 +391,7 @@ export function SplitStepOnboardingHost({
   });
   // Git passed first: a returning user's gate alone closes once Git is in.
   const showing = firstRun || gate !== null;
+  useOnboardingReport('split', showing, eligibility);
   useEffect(() => {
     useOnboardingActiveStore.setState({ active: showing });
     return (): void => useOnboardingActiveStore.setState({ active: false });

@@ -11,12 +11,19 @@ import {
 } from './pr-poller-scheduler';
 import {
   buildPullRequestSweepDocuments,
+  PULL_REQUEST_SWEEP_CHUNK_SIZE,
   decodePullRequestSweepResponse,
   planPullRequestRead,
   type BranchPullRequestLookup,
   type PullRequestFingerprint,
   type PullRequestSweepRemote,
 } from './pr-sweep';
+import {
+  assertStands,
+  latchedPrPollerGuard,
+  PR_POLLER_STALE_READ_MESSAGE,
+  type PrPollerGuard,
+} from './pr-poller-guard';
 import { reusablePrGraphQlState } from './pr-tracking-graphql';
 import type {
   PreparedRepoRefresh,
@@ -34,6 +41,10 @@ import type {
 } from './pr-tracking-snapshot';
 
 const SWEEP_TIMEOUT_MS = 30_000;
+
+/** A chunk that no longer stands: the broker's terminal cancellation. */
+const chunkCancelled = (): GitHubBrokerError =>
+  new GitHubBrokerError('cancelled', PR_POLLER_STALE_READ_MESSAGE);
 
 export function isGitHubRateLimitError(
   error: unknown,
@@ -68,20 +79,54 @@ export async function fetchPullRequestSweep(
   options: {
     dispatchScope: PrTrackingDispatchScope | undefined;
     priority?: 'high' | 'normal';
+    /**
+     * Rechecked before each chunk is dispatched: a branch whose worktrees
+     * no longer stand (or whose read identity changed) is never sent, and
+     * nothing is sent once no branch stands.
+     */
+    branchStands?: (branch: string) => boolean;
+    /**
+     * Opens the signal that aborts one chunk's request once any branch it
+     * asks for stops standing; that chunk is then rebuilt from the branches
+     * that still stand.
+     */
+    openSignal?: (stands: () => boolean) => {
+      signal: AbortSignal;
+      close(): void;
+    };
   },
 ): Promise<Map<string, BranchPullRequestLookup>> {
-  const { dispatchScope } = options;
+  const { dispatchScope, branchStands } = options;
   if (!isBoundDispatchScope(dispatchScope)) {
     throw new Error('GitHub credential unavailable.');
   }
   const lookups = new Map<string, BranchPullRequestLookup>();
-  for (const document of buildPullRequestSweepDocuments(remote, branches)) {
+  // Pop in request order. Rebuild only the affected chunk if membership
+  // changes during a broker wait, without rescanning all unsent branches.
+  const pending = Array.from(new Set(branches)).reverse();
+  while (pending.length > 0) {
+    const live: string[] = [];
+    while (pending.length && live.length < PULL_REQUEST_SWEEP_CHUNK_SIZE) {
+      const branch = pending.pop();
+      if (branch !== undefined && (!branchStands || branchStands(branch)))
+        live.push(branch);
+    }
+    const [document] = buildPullRequestSweepDocuments(remote, live);
+    if (!document) break;
+    const chunkStands = (): boolean =>
+      !branchStands || document.branches.every(branchStands);
+    const opened = options.openSignal?.(chunkStands);
     try {
       const response = await broker.dispatch(
         PR_TRACKING_OPERATION,
         () =>
           broker.current().execute(
             async (client) => {
+              // The broker may queue or retry: rechecked where the request
+              // is actually made, and again by the transport right before it
+              // sends (after the credential wait). Terminal, so the broker
+              // never retries it.
+              if (!chunkStands()) throw chunkCancelled();
               const raw = await client.request('POST /graphql', {
                 query: document.query,
                 variables: document.variables,
@@ -103,6 +148,8 @@ export async function fetchPullRequestSweep(
               timeoutMs: SWEEP_TIMEOUT_MS,
               resource: 'graphql',
               caller: 'pr-poller',
+              requestStands: chunkStands,
+              ...(opened && { signal: opened.signal }),
             },
           ),
         dispatchScope,
@@ -114,9 +161,17 @@ export async function fetchPullRequestSweep(
       ).forEach((lookup, branch) => lookups.set(branch, lookup));
     } catch (error) {
       if (isGitHubRateLimitError(error)) throw error;
+      if (!chunkStands()) {
+        // Membership changed while the chunk waited or was sent: ask again
+        // for the branches that still stand.
+        pending.push(...live.reverse());
+        continue;
+      }
       for (const branch of document.branches) {
         lookups.set(branch, { kind: 'unresolved' });
       }
+    } finally {
+      opened?.close();
     }
   }
   return lookups;
@@ -191,6 +246,20 @@ export interface PrPollerSweepRead<R extends SweepRepoRead> {
     read: R,
     lookup: BranchPullRequestLookup,
     staged: Map<string, SweptTarget>,
+    /**
+     * The worktree's guard: checked before the read starts and, with the
+     * identity, right before the read is staged and `pr_swept` is emitted.
+     */
+    guard: PrPollerGuard,
+    /** Aborts the read's GitHub requests once the guard falls. */
+    signal?: AbortSignal,
+    /**
+     * Called when the read's own identity check fails while `guard` still
+     * stands: the caller fails its shared latch, so nothing later (the
+     * recorder's outcome included) treats the attempt as current, even
+     * once the identity comes back.
+     */
+    lapse?: () => void,
   ): Promise<RepoPrTrackingData>;
 }
 
@@ -216,10 +285,27 @@ export function createPrPollerSweepRead<R extends SweepRepoRead>(
     ports.pauseSweep({ retryAt: error.retryAt });
   }
 
+  /** The read's identity; a failure is reported to the caller's latch. */
+  function identityStands(read: R, lapse?: () => void): boolean {
+    if (ports.isIdentityCurrent(read)) return true;
+    lapse?.();
+    return false;
+  }
+
   /** Call synchronously right after the last await, before using the read. */
-  function assertIdentityCurrent(read: R): void {
-    if (!ports.isIdentityCurrent(read)) {
+  function assertIdentityCurrent(read: R, lapse?: () => void): void {
+    if (!identityStands(read, lapse)) {
       throw new Error('GitHub acquisition identity changed.');
+    }
+  }
+
+  async function verify(read: R, lapse?: () => void): Promise<void> {
+    try {
+      await ports.verifyIdentity(read);
+    } catch (error) {
+      // The credential can look current again by the recorder's next check.
+      lapse?.();
+      throw error;
     }
   }
 
@@ -228,7 +314,16 @@ export function createPrPollerSweepRead<R extends SweepRepoRead>(
     read: R,
     lookup: BranchPullRequestLookup,
     staged: Map<string, SweptTarget>,
+    guard: PrPollerGuard,
+    signal?: AbortSignal,
+    lapse?: () => void,
   ): Promise<RepoPrTrackingData> {
+    assertStands(guard);
+    // The read's one guard (worktree and identity), latched and reused by
+    // the notice, every request and the checks before the read is used.
+    const readGuard = latchedPrPollerGuard(
+      () => guard() && identityStands(read, lapse),
+    );
     // The swept-target key joins `key` and the storage key with a NUL; a key
     // that is empty or holds one could name another worktree's target.
     if (key === '' || key.includes('\0')) {
@@ -264,10 +359,16 @@ export function createPrPollerSweepRead<R extends SweepRepoRead>(
     }
     const options: PrTrackingReadOptions = {
       includeCommentCollections: read.includeCommentCollections,
-      onCommentFetchSkipped: ports.notifyCommentFetchSkipped,
+      // A notice names the repository: none once the read no longer stands.
+      onCommentFetchSkipped: (message, rateLimit) => {
+        if (readGuard()) ports.notifyCommentFetchSkipped(message, rateLimit);
+      },
       priority: 'normal',
       caller: 'pr-poller',
       dispatchScope: read.dispatchScope,
+      ...(signal && { signal }),
+      // Its own abort path, checked at every request of the read.
+      requestStands: readGuard,
     };
     if (lookup.kind === 'unresolved') {
       const trackingData = await ports.reader.fetchRepoPrTrackingDataForRemote(
@@ -277,8 +378,10 @@ export function createPrPollerSweepRead<R extends SweepRepoRead>(
       );
       // The apply step verifies again; this keeps a read that crossed an
       // identity change out of the staged cache as well.
-      await ports.verifyIdentity(read);
-      assertIdentityCurrent(read);
+      await verify(read, lapse);
+      assertIdentityCurrent(read, lapse);
+      assertStands(guard);
+      assertStands(readGuard);
       ports.rememberRead(
         key,
         read,
@@ -338,9 +441,11 @@ export function createPrPollerSweepRead<R extends SweepRepoRead>(
               : {}),
           });
     const { trackingData } = result;
-    await ports.verifyIdentity(read);
-    // No await between this check, the staging and the event.
-    assertIdentityCurrent(read);
+    await verify(read, lapse);
+    // No await between these checks, the staging and the event.
+    assertIdentityCurrent(read, lapse);
+    assertStands(guard);
+    assertStands(readGuard);
     ports.rememberRead(
       key,
       read,

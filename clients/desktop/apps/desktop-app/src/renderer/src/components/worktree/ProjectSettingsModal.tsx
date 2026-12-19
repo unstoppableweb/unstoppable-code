@@ -1543,6 +1543,7 @@ export function ProjectSettingsModal({
       await window.api.linkRemote({
         repoPath: project.repoPath,
         remoteUrl: url,
+        workspaceId: project.id,
       });
       setRemoteUrl(url);
       setLinkUrl('');

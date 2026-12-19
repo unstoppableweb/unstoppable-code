@@ -117,6 +117,14 @@ export const CODEX_DELEGATION_PLANNING_CONTINUATION =
 export const CODEX_DELEGATION_GRANTS_REVOKED_CONTINUATION =
   "<system_instruction>The parent chat's rules no longer allow writes within your granted paths, so the rest of this task is read-only: shell commands can no longer write, and each file edit needs the parent's approval. Continue the interrupted request, and report any changes that are still needed.</system_instruction>";
 
+/**
+ * Hidden continuation after the parent's rules stopped allowing network
+ * access (or Bot mode held the root's turn) during a turn with hosted web
+ * search. The run goes on with search off.
+ */
+const CODEX_DELEGATION_SEARCH_REVOKED_CONTINUATION =
+  "<system_instruction>The parent chat's rules no longer allow network access, so web search is no longer available. Continue the interrupted request without it, and say what you couldn't check.</system_instruction>";
+
 /** Hidden continuation when planning ended before the new thread opened. */
 const CODEX_DELEGATION_RESUME_CONTINUATION =
   '<system_instruction>Continue the interrupted request.</system_instruction>';
@@ -218,6 +226,11 @@ export function buildCodexDelegationThreadParams(options: {
   readonly commandPath?: string;
   readonly toolchainReadRoots?: readonly string[];
   readonly temporaryDirectory?: string;
+  /**
+   * Turns the provider's hosted search off: the parent's policy denies the
+   * network access a search needs, and hosted search bypasses app approvals.
+   */
+  readonly webSearchDisabled?: boolean;
 }): ThreadStartParams {
   const config = applyCodexMultiAgentConfig(options.config, { enabled: false });
   // Dotted overrides otherwise retain their insertion order and can outrank
@@ -297,7 +310,10 @@ export function buildCodexDelegationThreadParams(options: {
         unified_exec: true,
         skip_host_skill_discovery: true,
       },
-      web_search: 'disabled',
+      // Otherwise no `web_search` override: a child, read-only ones included,
+      // gets the provider's native web search exactly as its parent chat
+      // does. The user's own Codex config and managed requirements decide it.
+      ...(options.webSearchDisabled ? { web_search: 'disabled' } : {}),
       'features.memories': false,
     },
   };
@@ -566,15 +582,17 @@ export function createCodexDelegationRunner(options: {
         candidate: CodexDelegationPreparation,
         writePaths: readonly string[] = [],
         permissionProfile: CodexDelegationSandboxProfileName = CODEX_DELEGATION_READ_ONLY_PROFILE,
+        webSearchDisabled = false,
       ): ThreadStartParams =>
         buildCodexDelegationThreadParams({
           cwd: candidate.tools.cwd,
+          webSearchDisabled,
           model: candidate.model,
           fastMode: context.request.task.fastMode,
           config: candidate.config ?? {},
           writePaths,
           permissionProfile,
-          instructions: `${candidate.tools.instructions('codex')}${childDelegationGuidance(delegation)}${delegateAppToolGuidance(candidate.appTools, 'codex')}\nNative shell commands run with your login-shell PATH, a private writable TMPDIR and no network. Use exec_command with login:false to preserve the delegated command environment. Global/system Git configuration is disabled. Git metadata remains read-only even when source edits have explicit grants.${candidate.tools.gitAccess.commandDirectories[0] ? ` The native Git executable is ${path.join(candidate.tools.gitAccess.commandDirectories[0], hostOperatingSystem() === 'win32' ? 'git.exe' : 'git')}; use that absolute path if a login shell overrides PATH.` : ''}${childLedgerGuidance(ledger)}`,
+          instructions: `${candidate.tools.instructions('codex')}${childDelegationGuidance(delegation)}${delegateAppToolGuidance(candidate.appTools, 'codex')}\nNative shell commands run with your login-shell PATH, a private writable TMPDIR and no network. For current or public information, use your web search tool when you have one; say so when you have none. Use exec_command with login:false to preserve the delegated command environment. Global/system Git configuration is disabled. Git metadata remains read-only even when source edits have explicit grants.${candidate.tools.gitAccess.commandDirectories[0] ? ` The native Git executable is ${path.join(candidate.tools.gitAccess.commandDirectories[0], hostOperatingSystem() === 'win32' ? 'git.exe' : 'git')}; use that absolute path if a login shell overrides PATH.` : ''}${childLedgerGuidance(ledger)}`,
           ambientMcp: ambientMcp ?? {},
           selectedCapabilityRoots: candidate.selectedCapabilityRoots,
           selectedMcpServers: candidate.selectedMcpServers,
@@ -651,6 +669,10 @@ export function createCodexDelegationRunner(options: {
       // longer allow a grant.
       let threadWrites = false;
       let threadReadOnly: 'planning' | 'grants' | undefined;
+      // Whether the live thread opened with hosted search off, and the
+      // parent's policy context key that decision was made under.
+      let threadWebSearchDisabled = false;
+      let threadSearchPolicyKey: string | undefined;
       const openThread = async (
         candidate: CodexDelegationPreparation,
         resumeSessionId: string | undefined,
@@ -663,7 +685,20 @@ export function createCodexDelegationRunner(options: {
           (await candidate.tools.codexSandboxWritesRevoked());
         const writePaths = revoked ? [] : grants;
         const permissionProfile = sandboxProfile(candidate, writePaths);
-        const params = threadParams(candidate, writePaths, permissionProfile);
+        const searchPolicyKey = candidate.tools.policyContextKey();
+        // Fails closed, as the check during a turn does.
+        const webSearchDisabled = await candidate.tools
+          .codexWebSearchDenied()
+          .catch((error: unknown): boolean => {
+            options.reportError(error);
+            return true;
+          });
+        const params = threadParams(
+          candidate,
+          writePaths,
+          permissionProfile,
+          webSearchDisabled,
+        );
         const advertisedTools = delegateTools(candidate, '');
         if (advertisedTools) params.dynamicTools = advertisedTools.specs;
         // Resume does not carry dynamic tools or capability roots, so any run
@@ -675,9 +710,13 @@ export function createCodexDelegationRunner(options: {
           advertisedTools !== undefined ||
           grants.length > 0 ||
           threadWrites ||
+          // Resuming a loaded thread keeps its config, `web_search` included.
+          webSearchDisabled !== threadWebSearchDisabled ||
           Boolean(candidate.selectedCapabilityRoots?.length) ||
           Boolean(Object.keys(candidate.selectedMcpServers ?? {}).length);
         threadWrites = permissionProfile === CODEX_DELEGATION_WRITE_PROFILE;
+        threadWebSearchDisabled = webSearchDisabled;
+        threadSearchPolicyKey = searchPolicyKey;
         threadReadOnly = threadWrites
           ? undefined
           : !candidate.tools.writable()
@@ -807,11 +846,12 @@ export function createCodexDelegationRunner(options: {
       let transcriptInterrupt: Promise<void> | undefined;
       // Written from the event callback while a turn runs. One interrupt
       // stops the provider turn (not the delegated run) for a delivered
-      // capability reload, or to continue read-only because the root
-      // started to plan or the parent's rules denied a grant.
+      // capability reload, to continue read-only because the root started to
+      // plan or the parent's rules denied a grant, or to continue without
+      // hosted search because the parent's rules now deny network access.
       const turnStop: {
         interrupt?: Promise<void>;
-        readOnly?: 'planning' | 'grants';
+        readOnly?: 'planning' | 'grants' | 'search';
       } = {};
       let lastTranscript = 0;
       let lastProgress = 0;
@@ -834,6 +874,7 @@ export function createCodexDelegationRunner(options: {
             segmentPrepared.providerGatedMcpServers ?? [],
           );
           const segmentWrites = threadWrites;
+          const segmentSearch = !threadWebSearchDisabled;
           segmentPrepared.tools.setCodexTurnWrites(segmentWrites);
           // Known-safe commands and commands a native `.rules` file approves
           // run inside the sandbox without a parent approval, so declining
@@ -847,15 +888,17 @@ export function createCodexDelegationRunner(options: {
           let turnIdKnown = false;
           let currentTurnId: string | undefined;
           let turnSettled = false;
-          const stoppable = (): boolean =>
-            segmentWrites &&
+          const restartable = (): boolean =>
             turnIdKnown &&
             !turnSettled &&
             !turnStop.interrupt &&
             !transcriptLimitExceeded &&
             !context.signal.aborted;
-          const stopReadOnly = (reason: 'planning' | 'grants'): void => {
-            if (!stoppable()) return;
+          const stoppable = (): boolean => segmentWrites && restartable();
+          const stopReadOnly = (
+            reason: 'planning' | 'grants' | 'search',
+          ): void => {
+            if (reason === 'search' ? !restartable() : !stoppable()) return;
             turnStop.readOnly = reason;
             turnStop.interrupt = segment.interrupt().catch((error: unknown) => {
               options.reportError(error);
@@ -904,6 +947,45 @@ export function createCodexDelegationRunner(options: {
             else if (segmentPrepared.tools.codexSandboxWritesNarrowing())
               stopReadOnly('grants');
             else checkGrants(force);
+          };
+          // Hosted search bypasses app approvals, so a thread that has it is
+          // checked like a grant: at once when the policy context key changed
+          // or a native approval is requested, otherwise at most every
+          // CODEX_DELEGATION_GRANT_CHECK_MS. Once the parent's rules deny
+          // network access, the turn stops and the next thread opens with
+          // search off. A failed evaluation fails closed.
+          let searchCheck: Promise<void> | undefined;
+          let searchCheckedAt = 0;
+          let searchPolicyKey = threadSearchPolicyKey;
+          const checkSearchAuthority = (force: boolean): void => {
+            if (!segmentSearch || searchCheck || !restartable()) return;
+            const policyKey = segmentPrepared.tools.policyContextKey();
+            const now = Date.now();
+            if (
+              !force &&
+              policyKey === searchPolicyKey &&
+              now - searchCheckedAt < CODEX_DELEGATION_GRANT_CHECK_MS
+            )
+              return;
+            searchCheckedAt = now;
+            searchPolicyKey = policyKey;
+            searchCheck = segmentPrepared.tools
+              .codexWebSearchDenied()
+              .catch((error: unknown): boolean => {
+                options.reportError(error);
+                return true;
+              })
+              .then((denied) => {
+                searchCheck = undefined;
+                if (denied) stopReadOnly('search');
+              })
+              .catch((error: unknown) => {
+                options.reportError(error);
+              });
+          };
+          const checkAuthority = (force = false): void => {
+            checkWriteAuthority(force);
+            checkSearchAuthority(force);
           };
           const turn = segment.runTurn({
             input: input.map(
@@ -967,7 +1049,7 @@ export function createCodexDelegationRunner(options: {
                 }
               : {}),
             nativeApprovalPolicy: (method, request, requestSignal) => {
-              checkWriteAuthority(true);
+              checkAuthority(true);
               return segmentPrepared.tools.approveCodex(
                 method,
                 request,
@@ -1006,8 +1088,8 @@ export function createCodexDelegationRunner(options: {
               ) {
                 turnIdKnown = true;
                 // The runtime records the turn id after this callback.
-                queueMicrotask(() => checkWriteAuthority());
-              } else checkWriteAuthority();
+                queueMicrotask(() => checkAuthority());
+              } else checkAuthority();
               segmentPrepared.tools.observeCodex(event.method, event.params);
               progress.receive(event);
               transcript.codex(event);
@@ -1090,17 +1172,18 @@ export function createCodexDelegationRunner(options: {
             },
           });
           // Provider events can pause for a while (a silent command, or the
-          // model thinking), so the plan state and the grants are also
-          // rechecked on a timer.
-          const writeCheck = segmentWrites
-            ? setInterval((): void => {
-                try {
-                  checkWriteAuthority();
-                } catch (error) {
-                  options.reportError(error);
-                }
-              }, CODEX_DELEGATION_PLAN_CHECK_MS)
-            : undefined;
+          // model thinking), so the plan state, the grants and hosted search
+          // are also rechecked on a timer.
+          const writeCheck =
+            segmentWrites || segmentSearch
+              ? setInterval((): void => {
+                  try {
+                    checkAuthority();
+                  } catch (error) {
+                    options.reportError(error);
+                  }
+                }, CODEX_DELEGATION_PLAN_CHECK_MS)
+              : undefined;
           writeCheck?.unref?.();
           let turnOutcome:
             | Awaited<ReturnType<CodexThreadHandle['runTurn']>>
@@ -1253,17 +1336,20 @@ export function createCodexDelegationRunner(options: {
           if (context.signal.aborted) break;
           const madeReadOnly =
             segmentWrites && !threadWrites ? threadReadOnly : undefined;
-          input =
-            madeReadOnly === 'planning'
-              ? [...continuation, CODEX_DELEGATION_PLANNING_CONTINUATION]
+          const notices = [
+            ...(madeReadOnly === 'planning'
+              ? [CODEX_DELEGATION_PLANNING_CONTINUATION]
               : madeReadOnly === 'grants'
-                ? [
-                    ...continuation,
-                    CODEX_DELEGATION_GRANTS_REVOKED_CONTINUATION,
-                  ]
-                : continuation.length
-                  ? continuation
-                  : [CODEX_DELEGATION_RESUME_CONTINUATION];
+                ? [CODEX_DELEGATION_GRANTS_REVOKED_CONTINUATION]
+                : []),
+            ...(segmentSearch && threadWebSearchDisabled
+              ? [CODEX_DELEGATION_SEARCH_REVOKED_CONTINUATION]
+              : []),
+          ];
+          input =
+            continuation.length || notices.length
+              ? [...continuation, ...notices]
+              : [CODEX_DELEGATION_RESUME_CONTINUATION];
         }
       } catch (error) {
         if (context.signal.aborted) reload?.controller.cancel();

@@ -1,14 +1,16 @@
 /**
- * CAN-10301 (A1) golden suite, run by conformance.test.ts: Electron main
- * sends the shared-run comment writes (runs:comments create, reply and
- * setStatus, and the shared_run.comment.* agent actions) to core-daemon,
- * bound to its signed-in account under the caller's key. Signed in, the
- * daemon is the only writer: a write it declines before sending is a typed,
- * retryable failure. Signed out, the write runs in process. A daemon it
+ * CAN-10301 / CAN-9907 golden suite, run by conformance.test.ts: Electron main
+ * sends all five core.publication.comment.* operations (runs:comments channels
+ * and shared_run.comment.* agent actions) through core-daemon, with no
+ * in-process comment adapter. Signed in, the daemon is the only writer: a write
+ * it declines before sending is a typed, retryable failure. Signed out, writes
+ * fail as unauthenticated without calling any in-process writer. A daemon main
  * cannot reach is a typed failure; a reply lost or abandoned once the call
  * reached the daemon is an uncertain send, and such a key never goes to a
  * replacement daemon.
  */
+import { ipcMain } from 'electron';
+import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
 import { CanopyOperationError } from '@canopy/core-runtime';
 import {
   PUBLICATION_COMMENT_ERROR_CODES,
@@ -17,13 +19,14 @@ import {
 import {
   listRunCommentsForIpc,
   markRunCommentsSeenForIpc,
+  registerRunsHandlers,
 } from '../../ipc/runs';
 import { markUnreachable } from '../../canopy-runtime/electron-daemon-connection';
 import type { ElectronDaemonClient } from '../../canopy-runtime/electron-daemon-host';
 import type { CanopyCloudAccountReadResult } from '../../lib/canopy-cloud-account-store';
 import type { ElectronDaemonSession } from '../../canopy-runtime/electron-daemon-connection';
-import { createCorePublicationAdapter } from '../../canopy-runtime/core-publication-adapter';
 import {
+  createDaemonPublicationCommentHandlers,
   listPublicationComments,
   markPublicationCommentsSeen,
   requestPublicationCommentPoll,
@@ -43,9 +46,6 @@ const CHAT = { projectId: 'proj-a', worktreeId: 'wt-a', chatId: 'chat-a' };
 const RESULT = {
   comments: { commentThreads: [], commentRevision: 1, viewerUserId: 'u1' },
 };
-const IN_PROCESS = {
-  comments: { commentThreads: [], commentRevision: 9, viewerUserId: 'u1' },
-};
 
 interface Sent {
   readonly name: string;
@@ -61,7 +61,6 @@ function harness(options: {
 }): {
   deps: PublicationCommentRouteDeps;
   sent: Sent[];
-  inProcess: jest.Mock<Promise<typeof IN_PROCESS>, []>;
   /** A replacement daemon: a new connection, with none of the old receipts. */
   restart: () => void;
 } {
@@ -76,7 +75,6 @@ function harness(options: {
   let client = connect();
   return {
     sent,
-    inProcess: jest.fn(() => Promise.resolve(IN_PROCESS)),
     restart: () => {
       client = connect();
     },
@@ -116,7 +114,7 @@ export function registerSharedRunCommentRouteSuite(): void {
   registerSharedRunCommentWatchRouteSuite();
   describe('CAN-10301 main sends the shared-run comment writes to core-daemon', () => {
     it('sends each write by name under the key, bound to the signed-in account', async () => {
-      const { deps, sent, inProcess } = harness({ account: 'acct-1' });
+      const { deps, sent } = harness({ account: 'acct-1' });
       const signal = new AbortController().signal;
       const writes: PublicationCommentWrite[] = [
         CREATE,
@@ -134,7 +132,6 @@ export function registerSharedRunCommentRouteSuite(): void {
           sendPublicationCommentWrite(
             write,
             { idempotencyKey: `key-${write.name}`, signal },
-            inProcess,
             deps,
           ),
         ).resolves.toEqual(RESULT);
@@ -151,20 +148,37 @@ export function registerSharedRunCommentRouteSuite(): void {
           },
         })),
       );
-      expect(inProcess).not.toHaveBeenCalled();
     });
 
-    it('runs in process only when signed out; a daemon decline is a typed, retryable failure', async () => {
-      const signedOut = harness({});
+    it('refuses signed-out writes as unauthenticated without calling the daemon; a daemon decline is a typed, retryable failure', async () => {
+      const options: Parameters<typeof harness>[0] = {};
+      const signedOut = harness(options);
       await expect(
         sendPublicationCommentWrite(
           CREATE,
           { idempotencyKey: 'k1' },
-          signedOut.inProcess,
           signedOut.deps,
         ),
-      ).resolves.toEqual(IN_PROCESS);
+      ).rejects.toMatchObject({
+        payload: {
+          kind: 'unauthenticated',
+          retry: {
+            kind: 'after_refresh',
+            resource: 'core.publication.comment.list',
+          },
+        },
+      });
       expect(signedOut.sent).toEqual([]);
+      // Nothing was sent while signed out, so signing in lets the same key go to the daemon.
+      options.account = 'acct-1';
+      await expect(
+        sendPublicationCommentWrite(
+          CREATE,
+          { idempotencyKey: 'k1' },
+          signedOut.deps,
+        ),
+      ).resolves.toEqual(RESULT);
+      expect(signedOut.sent).toHaveLength(1);
 
       const declined = harness({
         account: 'acct-1',
@@ -175,7 +189,6 @@ export function registerSharedRunCommentRouteSuite(): void {
         sendPublicationCommentWrite(
           CREATE,
           { idempotencyKey: 'k2' },
-          declined.inProcess,
           declined.deps,
         ),
       ).rejects.toMatchObject({
@@ -185,10 +198,9 @@ export function registerSharedRunCommentRouteSuite(): void {
         },
       });
       expect(declined.sent).toHaveLength(1);
-      expect(declined.inProcess).not.toHaveBeenCalled();
     });
 
-    it('never runs in process after any other daemon answer', async () => {
+    it('maps unreachable, lost-after-dispatch, and daemon refusals without any local fallback', async () => {
       // A connect timeout before the call reached the daemon carries
       // `never`, but nothing was sent: the same key may send again.
       const unreachable = markUnreachable(
@@ -204,7 +216,6 @@ export function registerSharedRunCommentRouteSuite(): void {
         sendPublicationCommentWrite(
           CREATE,
           { idempotencyKey: 'k3' },
-          down.inProcess,
           down.deps,
         ),
       ).rejects.toMatchObject({
@@ -233,7 +244,6 @@ export function registerSharedRunCommentRouteSuite(): void {
         sendPublicationCommentWrite(
           CREATE,
           { idempotencyKey: 'k4' },
-          lost.inProcess,
           lost.deps,
         ),
       ).rejects.toMatchObject({
@@ -253,24 +263,16 @@ export function registerSharedRunCommentRouteSuite(): void {
         sendPublicationCommentWrite(
           CREATE,
           { idempotencyKey: 'k5' },
-          refused.inProcess,
           refused.deps,
         ),
       ).rejects.toMatchObject({ payload: { kind: 'not_found' } });
-      for (const run of [down, lost, refused])
-        expect(run.inProcess).not.toHaveBeenCalled();
     });
 
     it('never sends a key that may have landed to a replacement daemon', async () => {
       const options: Parameters<typeof harness>[0] = { account: 'acct-1' };
       const run = harness(options);
       const send = (key: string): Promise<unknown> =>
-        sendPublicationCommentWrite(
-          CREATE,
-          { idempotencyKey: key },
-          run.inProcess,
-          run.deps,
-        );
+        sendPublicationCommentWrite(CREATE, { idempotencyKey: key }, run.deps);
       // Landed on one daemon: the same connection replays from its receipt.
       await expect(send('landed')).resolves.toEqual(RESULT);
       await expect(send('landed')).resolves.toEqual(RESULT);
@@ -321,16 +323,14 @@ export function registerSharedRunCommentRouteSuite(): void {
       // A key refused before sending may send again.
       await expect(send('refused')).resolves.toEqual(RESULT);
       expect(run.sent).toHaveLength(1);
-      // Signed out, a key only the daemon holds a receipt for never runs in
-      // process, where it would be sent again.
+      // Signed out, a key only the daemon holds a receipt for still reports uncertain.
       delete options.account;
       await expect(send('landed')).rejects.toMatchObject({
         payload: { code: PUBLICATION_COMMENT_ERROR_CODES.SEND_UNCERTAIN },
       });
-      expect(run.inProcess).not.toHaveBeenCalled();
     });
 
-    it('refuses a write when the account cannot be read, rather than writing in process', async () => {
+    it('refuses a write when the account cannot be read', async () => {
       const read = (value: unknown): CanopyCloudAccountReadResult =>
         value as CanopyCloudAccountReadResult;
       expect(
@@ -355,7 +355,6 @@ export function registerSharedRunCommentRouteSuite(): void {
           },
         });
       }
-      // The route never falls to the in-process writer on a failed read.
       const run = harness({ account: 'acct-1' });
       const deps: PublicationCommentRouteDeps = {
         ...run.deps,
@@ -368,55 +367,210 @@ export function registerSharedRunCommentRouteSuite(): void {
         sendPublicationCommentWrite(
           CREATE,
           { idempotencyKey: 'unreadable' },
-          run.inProcess,
           deps,
         ),
       ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
-      expect(run.inProcess).not.toHaveBeenCalled();
       expect(run.sent).toEqual([]);
     });
 
-    it('never sends a key main wrote in process to the daemon', async () => {
-      // A credential stored without an account id writes in process; once a
-      // refresh adds the id, a replay of that key must not reach the daemon,
-      // which has no receipt for it.
-      const options: Parameters<typeof harness>[0] = {};
-      const run = harness(options);
-      const send = (key: string): Promise<unknown> =>
+    it('refreshes a credential stored without an account id to route writes to core-daemon, or refuses retryably under the same key', async () => {
+      const read = (value: unknown): CanopyCloudAccountReadResult =>
+        value as CanopyCloudAccountReadResult;
+      const idless = {
+        status: 'ok',
+        entry: { apiKey: 'key-1', capabilities: [] },
+      };
+      let stored: unknown = idless;
+      const run = harness({ account: 'acct-1' });
+      const refreshedDeps: PublicationCommentRouteDeps = {
+        ...run.deps,
+        signedInAccountId: relayAccountOf(
+          () => Promise.resolve(read(stored)),
+          () => {
+            stored = {
+              status: 'ok',
+              entry: { ...idless.entry, account: { id: 'acct-refreshed' } },
+            };
+            return Promise.resolve();
+          },
+          { kind: 'same_idempotency_key' },
+        ),
+      };
+      await expect(
         sendPublicationCommentWrite(
           CREATE,
-          { idempotencyKey: key },
-          run.inProcess,
-          run.deps,
-        );
-      await expect(send('keyless')).resolves.toEqual(IN_PROCESS);
-      options.account = 'acct-1';
-      await expect(send('keyless')).rejects.toMatchObject({
+          { idempotencyKey: 'keyless-refreshed' },
+          refreshedDeps,
+        ),
+      ).resolves.toEqual(RESULT);
+      expect(run.sent).toHaveLength(1);
+      expect(run.sent[0]?.options.metadata).toEqual({
+        idempotencyKey: 'keyless-refreshed',
+        expectedCloudAccountId: 'acct-refreshed',
+      });
+
+      const stuckRun = harness({ account: 'acct-1' });
+      const stuckDeps: PublicationCommentRouteDeps = {
+        ...stuckRun.deps,
+        signedInAccountId: relayAccountOf(
+          () => Promise.resolve(read(idless)),
+          () => Promise.reject(new Error('offline')),
+          { kind: 'same_idempotency_key' },
+        ),
+      };
+      await expect(
+        sendPublicationCommentWrite(
+          CREATE,
+          { idempotencyKey: 'keyless-stuck' },
+          stuckDeps,
+        ),
+      ).rejects.toMatchObject({
         payload: {
+          kind: 'unavailable',
+          retry: { kind: 'same_idempotency_key' },
+        },
+      });
+      expect(stuckRun.sent).toEqual([]);
+    });
+
+    it('preserves commentSendUncertain (retry never) when legacy credential refresh fails for a previously dispatched key', async () => {
+      const read = (value: unknown): CanopyCloudAccountReadResult =>
+        value as CanopyCloudAccountReadResult;
+      const idless = {
+        status: 'ok',
+        entry: { apiKey: 'key-1', capabilities: [] },
+      };
+      const run = harness({ account: 'acct-1' });
+      // First dispatch succeeds and records the daemon receipt for this key.
+      await expect(
+        sendPublicationCommentWrite(
+          CREATE,
+          { idempotencyKey: 'dispatched-then-refresh-fails' },
+          run.deps,
+        ),
+      ).resolves.toEqual(RESULT);
+      expect(run.sent).toHaveLength(1);
+
+      // A later retry hits a failing legacy credential refresh, which would
+      // normally throw `unavailable` with `same_idempotency_key`. Because the
+      // key already has a daemon receipt, it must report SEND_UNCERTAIN with
+      // retry `never` instead.
+      const failingRefreshDeps: PublicationCommentRouteDeps = {
+        ...run.deps,
+        signedInAccountId: relayAccountOf(
+          () => Promise.resolve(read(idless)),
+          () => Promise.reject(new Error('offline')),
+          { kind: 'same_idempotency_key' },
+        ),
+      };
+      await expect(
+        sendPublicationCommentWrite(
+          CREATE,
+          { idempotencyKey: 'dispatched-then-refresh-fails' },
+          failingRefreshDeps,
+        ),
+      ).rejects.toMatchObject({
+        payload: {
+          kind: 'unavailable',
           code: PUBLICATION_COMMENT_ERROR_CODES.SEND_UNCERTAIN,
           retry: { kind: 'never' },
         },
       });
-      expect(run.sent).toEqual([]);
-      // Refused in process before anything was sent (no account): the key
-      // may go to the daemon later.
-      delete options.account;
-      run.inProcess.mockRejectedValueOnce(
-        new CanopyOperationError({
-          kind: 'unauthenticated',
-          message: 'Sign in to send this comment.',
-          retry: {
-            kind: 'after_refresh',
-            resource: 'core.publication.comment.list',
-          },
-        }),
-      );
-      await expect(send('signed-out')).rejects.toMatchObject({
-        payload: { kind: 'unauthenticated' },
-      });
-      options.account = 'acct-1';
-      await expect(send('signed-out')).resolves.toEqual(RESULT);
       expect(run.sent).toHaveLength(1);
+
+      // Same invariant when a concurrent call dispatches to the daemon while
+      // this call is awaiting a failing legacy credential refresh.
+      let releaseRefresh = (): void => undefined;
+      const slowRefresh = new Promise<void>((resolve) => {
+        releaseRefresh = resolve;
+      });
+      const concurrentRefreshDeps: PublicationCommentRouteDeps = {
+        ...run.deps,
+        signedInAccountId: relayAccountOf(
+          () => Promise.resolve(read(idless)),
+          () => slowRefresh.then(() => Promise.reject(new Error('offline'))),
+          { kind: 'same_idempotency_key' },
+        ),
+      };
+      const first = sendPublicationCommentWrite(
+        CREATE,
+        { idempotencyKey: 'concurrent-dispatch-then-refresh-fails' },
+        concurrentRefreshDeps,
+      );
+      await expect(
+        sendPublicationCommentWrite(
+          CREATE,
+          { idempotencyKey: 'concurrent-dispatch-then-refresh-fails' },
+          run.deps,
+        ),
+      ).resolves.toEqual(RESULT);
+      releaseRefresh();
+      await expect(first).rejects.toMatchObject({
+        payload: {
+          kind: 'unavailable',
+          code: PUBLICATION_COMMENT_ERROR_CODES.SEND_UNCERTAIN,
+          retry: { kind: 'never' },
+        },
+      });
+      expect(run.sent).toHaveLength(2);
+    });
+
+    it('authorizes IPC senders synchronously via resolveCaller before dispatching comment writes', async () => {
+      const handlers = new Map<
+        string,
+        (event: unknown, ...args: unknown[]) => Promise<unknown>
+      >();
+      const handleSpy = jest
+        .spyOn(ipcMain, 'handle')
+        .mockImplementation((channel, listener) => {
+          handlers.set(
+            channel,
+            listener as unknown as (
+              event: unknown,
+              ...args: unknown[]
+            ) => Promise<unknown>,
+          );
+        });
+      const resolveCaller = jest.fn(() => {
+        throw new Error('unauthorized sender');
+      });
+      try {
+        registerRunsHandlers(
+          {
+            query: jest.fn(),
+            instruction: jest.fn(),
+          } as never,
+          resolveCaller as never,
+        );
+        const event = { sender: { id: 42 } };
+        const createHandler = handlers.get(IPC_CHANNELS.runsCommentsCreate);
+        const replyHandler = handlers.get(IPC_CHANNELS.runsCommentsReply);
+        const setStatusHandler = handlers.get(
+          IPC_CHANNELS.runsCommentsSetStatus,
+        );
+        expect(createHandler).toBeDefined();
+        expect(replyHandler).toBeDefined();
+        expect(setStatusHandler).toBeDefined();
+        await expect(
+          createHandler?.(event, { ...CHAT, body: 'Hello' }),
+        ).rejects.toThrow('unauthorized sender');
+        await expect(
+          replyHandler?.(event, { ...CHAT, threadId: 'web:t1', body: 'Reply' }),
+        ).rejects.toThrow('unauthorized sender');
+        await expect(
+          setStatusHandler?.(event, {
+            ...CHAT,
+            threadId: 'web:t1',
+            status: 'resolved',
+          }),
+        ).rejects.toThrow('unauthorized sender');
+        expect(resolveCaller).toHaveBeenCalledTimes(3);
+        expect(resolveCaller).toHaveBeenNthCalledWith(1, event);
+        expect(resolveCaller).toHaveBeenNthCalledWith(2, event);
+        expect(resolveCaller).toHaveBeenNthCalledWith(3, event);
+      } finally {
+        handleSpy.mockRestore();
+      }
     });
 
     it('reserves a key at dispatch, so a concurrent same-key call never reaches a replacement daemon (CAN-10351)', async () => {
@@ -431,7 +585,6 @@ export function registerSharedRunCommentRouteSuite(): void {
       const first = sendPublicationCommentWrite(
         CREATE,
         { idempotencyKey: 'raced' },
-        run.inProcess,
         run.deps,
       );
       for (let i = 0; i < 10 && run.sent.length === 0; i += 1)
@@ -442,7 +595,6 @@ export function registerSharedRunCommentRouteSuite(): void {
         sendPublicationCommentWrite(
           CREATE,
           { idempotencyKey: 'raced' },
-          run.inProcess,
           run.deps,
         ),
       ).rejects.toMatchObject({
@@ -472,7 +624,6 @@ export function registerSharedRunCommentRouteSuite(): void {
         sendPublicationCommentWrite(
           CREATE,
           { idempotencyKey: 'expired' },
-          run.inProcess,
           run.deps,
         ),
       ).rejects.toBe(expired);
@@ -482,7 +633,6 @@ export function registerSharedRunCommentRouteSuite(): void {
         sendPublicationCommentWrite(
           CREATE,
           { idempotencyKey: 'expired' },
-          run.inProcess,
           run.deps,
         ),
       ).resolves.toEqual(RESULT);
@@ -496,7 +646,6 @@ export function registerSharedRunCommentRouteSuite(): void {
         sendPublicationCommentWrite(
           CREATE,
           { idempotencyKey: 'landed-then-reread' },
-          run.inProcess,
           run.deps,
         );
       await expect(send()).resolves.toEqual(RESULT);
@@ -542,7 +691,6 @@ export function registerSharedRunCommentRouteSuite(): void {
         sendPublicationCommentWrite(
           CREATE,
           { idempotencyKey: 'daemon-receipt-only' },
-          run.inProcess,
           run.deps,
         );
       options.answer = (): Promise<unknown> =>
@@ -583,19 +731,14 @@ export function registerSharedRunCommentRouteSuite(): void {
         ...run.deps,
         signedInAccountId: () => accountRead.then(() => undefined),
       };
-      run.inProcess.mockImplementation(() =>
-        Promise.reject(refusal('unauthenticated')),
-      );
       const first = sendPublicationCommentWrite(
         CREATE,
         { idempotencyKey: 'overlap' },
-        run.inProcess,
         signedOut,
       ).catch((error: unknown) => error);
       const second = sendPublicationCommentWrite(
         CREATE,
         { idempotencyKey: 'overlap' },
-        run.inProcess,
         run.deps,
       );
       for (let i = 0; i < 10 && run.sent.length === 0; i += 1)
@@ -609,7 +752,6 @@ export function registerSharedRunCommentRouteSuite(): void {
         sendPublicationCommentWrite(
           CREATE,
           { idempotencyKey: 'overlap' },
-          run.inProcess,
           run.deps,
         ),
       ).rejects.toMatchObject({
@@ -647,7 +789,6 @@ export function registerSharedRunCommentRouteSuite(): void {
           sendPublicationCommentWrite(
             CREATE,
             { idempotencyKey: 'both-unsent' },
-            run.inProcess,
             run.deps,
           );
         const calls = [
@@ -683,7 +824,6 @@ export function registerSharedRunCommentRouteSuite(): void {
         sendPublicationCommentWrite(
           CREATE,
           { idempotencyKey: 'stopped', signal: stop.signal },
-          run.inProcess,
           run.deps,
         ),
       ).rejects.toMatchObject({
@@ -696,7 +836,6 @@ export function registerSharedRunCommentRouteSuite(): void {
         sendPublicationCommentWrite(
           CREATE,
           { idempotencyKey: 'stopped' },
-          run.inProcess,
           run.deps,
         ),
       ).rejects.toMatchObject({
@@ -716,7 +855,6 @@ export function registerSharedRunCommentRouteSuite(): void {
         sendPublicationCommentWrite(
           CREATE,
           { idempotencyKey: 'early', signal: stop.signal },
-          run.inProcess,
           run.deps,
         ),
       ).rejects.toMatchObject({ payload: { kind: 'cancelled' } });
@@ -726,7 +864,6 @@ export function registerSharedRunCommentRouteSuite(): void {
         sendPublicationCommentWrite(
           CREATE,
           { idempotencyKey: 'early' },
-          run.inProcess,
           run.deps,
         ),
       ).resolves.toEqual(RESULT);
@@ -1051,15 +1188,16 @@ function registerSharedRunCommentWatchRouteSuite(): void {
         calls.filter((call) => call.name === 'core.publication.comment.poll')
           .length;
       const signal = new AbortController().signal;
-      // The dispatcher's list, served by the adapter as in production.
-      const adapter = createCorePublicationAdapter({
+      // The dispatcher's list, served by the daemon route handler as in production.
+      const handlers = createDaemonPublicationCommentHandlers({
         list: (chat, request) =>
           listPublicationComments(chat, request, clocked),
         markSeen: markPublicationCommentsSeen,
+        write: sendPublicationCommentWrite,
       });
       const dispatcher = {
         query: async (_name: string, params: unknown): Promise<unknown> =>
-          await adapter.queries['core.publication.comment.list'](
+          await handlers.queries['core.publication.comment.list'](
             params as never,
             { signal, metadata: {}, caller: { principalId: 'p' } } as never,
           ),
@@ -1257,7 +1395,7 @@ function registerSharedRunCommentWatchRouteSuite(): void {
       ).rejects.toThrow('down');
     });
 
-    it("forwards the dispatcher's list and markSeen to the daemon, and sends no mark after a cancel", async () => {
+    it('forwards all five dispatcher comment operations to the daemon route, and sends nothing after a cancel or close', async () => {
       const list = jest.fn(
         (): Promise<{
           comments: null;
@@ -1274,7 +1412,18 @@ function registerSharedRunCommentWatchRouteSuite(): void {
           return Promise.resolve({ seenRevision: 3, unreadCount: 0 });
         },
       );
-      const adapter = createCorePublicationAdapter({ list, markSeen });
+      const write = jest.fn<
+        Promise<typeof RESULT>,
+        [
+          PublicationCommentWrite,
+          { readonly idempotencyKey: string; readonly signal?: AbortSignal },
+        ]
+      >(() => Promise.resolve(RESULT));
+      const handlers = createDaemonPublicationCommentHandlers({
+        list,
+        markSeen,
+        write,
+      });
       const live = new AbortController();
       const context = (signal: AbortSignal, key?: string): never =>
         ({
@@ -1283,7 +1432,7 @@ function registerSharedRunCommentWatchRouteSuite(): void {
           caller: { principalId: 'p' },
         }) as never;
       await expect(
-        adapter.queries['core.publication.comment.list'](
+        handlers.queries['core.publication.comment.list'](
           CHAT,
           context(live.signal),
         ),
@@ -1291,7 +1440,7 @@ function registerSharedRunCommentWatchRouteSuite(): void {
       expect(list).toHaveBeenCalledWith(CHAT, { signal: live.signal });
       // The caller's deadline goes along (review 7).
       const deadlineAt = new Date(Date.now() + 5_000).toISOString();
-      await adapter.queries['core.publication.comment.list'](CHAT, {
+      await handlers.queries['core.publication.comment.list'](CHAT, {
         signal: live.signal,
         metadata: { deadlineAt },
         caller: { principalId: 'p' },
@@ -1302,7 +1451,7 @@ function registerSharedRunCommentWatchRouteSuite(): void {
       });
       const params = { publicationId: 'pub-1', throughRevision: 3 };
       await expect(
-        adapter.instructions['core.publication.comment.markSeen'](
+        handlers.instructions['core.publication.comment.markSeen'](
           params,
           context(live.signal, 'mark-key'),
         ),
@@ -1316,7 +1465,7 @@ function registerSharedRunCommentWatchRouteSuite(): void {
       const stopped = new AbortController();
       stopped.abort('cancelled');
       await expect(
-        adapter.instructions['core.publication.comment.markSeen'](
+        handlers.instructions['core.publication.comment.markSeen'](
           params,
           context(stopped.signal, 'mark-2'),
         ),
@@ -1324,7 +1473,7 @@ function registerSharedRunCommentWatchRouteSuite(): void {
       // A deadline only means the caller stopped waiting: the mark still goes.
       const late = new AbortController();
       late.abort('deadline');
-      await adapter.instructions['core.publication.comment.markSeen'](
+      await handlers.instructions['core.publication.comment.markSeen'](
         params,
         context(late.signal, 'mark-3'),
       );
@@ -1333,7 +1482,7 @@ function registerSharedRunCommentWatchRouteSuite(): void {
       // Cancelled once the session is held: the late check refuses it
       // (review 4).
       const held = new AbortController();
-      await adapter.instructions['core.publication.comment.markSeen'](
+      await handlers.instructions['core.publication.comment.markSeen'](
         params,
         context(held.signal, 'mark-4'),
       );
@@ -1345,6 +1494,111 @@ function registerSharedRunCommentWatchRouteSuite(): void {
         refused = error;
       }
       expect(refused).toMatchObject({ payload: { kind: 'cancelled' } });
+
+      // All three comment writes forward to the daemon route under the caller's key and signal.
+      await expect(
+        handlers.instructions['core.publication.comment.create'](
+          { ...CHAT, body: 'Hello' },
+          context(live.signal, 'create-key'),
+        ),
+      ).resolves.toEqual(RESULT);
+      await expect(
+        handlers.instructions['core.publication.comment.reply'](
+          { ...CHAT, threadId: 'web:t1', body: 'Reply' },
+          context(live.signal, 'reply-key'),
+        ),
+      ).resolves.toEqual(RESULT);
+      await expect(
+        handlers.instructions['core.publication.comment.update'](
+          { ...CHAT, threadId: 'web:t1', status: 'resolved' },
+          context(live.signal, 'update-key'),
+        ),
+      ).resolves.toEqual(RESULT);
+      expect(write).toHaveBeenNthCalledWith(
+        1,
+        {
+          name: 'core.publication.comment.create',
+          params: { ...CHAT, body: 'Hello' },
+        },
+        expect.objectContaining({
+          idempotencyKey: 'create-key',
+          signal: expect.any(AbortSignal) as unknown,
+        }),
+      );
+      expect(write).toHaveBeenNthCalledWith(
+        2,
+        {
+          name: 'core.publication.comment.reply',
+          params: { ...CHAT, threadId: 'web:t1', body: 'Reply' },
+        },
+        expect.objectContaining({
+          idempotencyKey: 'reply-key',
+          signal: expect.any(AbortSignal) as unknown,
+        }),
+      );
+      expect(write).toHaveBeenNthCalledWith(
+        3,
+        {
+          name: 'core.publication.comment.update',
+          params: { ...CHAT, threadId: 'web:t1', status: 'resolved' },
+        },
+        expect.objectContaining({
+          idempotencyKey: 'update-key',
+          signal: expect.any(AbortSignal) as unknown,
+        }),
+      );
+      await expect(
+        handlers.instructions['core.publication.comment.create'](
+          { ...CHAT, body: 'Cancelled' },
+          context(stopped.signal, 'cancelled-create'),
+        ),
+      ).rejects.toMatchObject({ payload: { kind: 'cancelled' } });
+      expect(write).toHaveBeenCalledTimes(3);
+
+      // Closing the runtime cancels any in-flight dispatcher write and waits
+      // for it to settle, then refuses further writes and marks before dispatch.
+      let finishPendingWrite: (() => void) | undefined;
+      let forwardedSignal: AbortSignal | undefined;
+      write.mockImplementationOnce(
+        (
+          _write: PublicationCommentWrite,
+          request: { readonly signal?: AbortSignal },
+        ) => {
+          forwardedSignal = request.signal;
+          return new Promise<typeof RESULT>((resolve) => {
+            finishPendingWrite = (): void => resolve(RESULT);
+          });
+        },
+      );
+      const pendingWrite = handlers.instructions[
+        'core.publication.comment.create'
+      ]({ ...CHAT, body: 'In flight' }, context(live.signal, 'in-flight-key'));
+      expect(forwardedSignal?.aborted).toBe(false);
+      let closeSettled = false;
+      const closingPromise = handlers.close().then(() => {
+        closeSettled = true;
+      });
+      await Promise.resolve();
+      expect(forwardedSignal?.aborted).toBe(true);
+      expect(closeSettled).toBe(false);
+      finishPendingWrite?.();
+      await expect(pendingWrite).resolves.toEqual(RESULT);
+      await closingPromise;
+      expect(closeSettled).toBe(true);
+      await expect(
+        handlers.instructions['core.publication.comment.create'](
+          { ...CHAT, body: 'After close' },
+          context(live.signal, 'after-close-create'),
+        ),
+      ).rejects.toMatchObject({ payload: { kind: 'cancelled' } });
+      await expect(
+        handlers.instructions['core.publication.comment.markSeen'](
+          params,
+          context(live.signal, 'after-close-mark'),
+        ),
+      ).rejects.toMatchObject({ payload: { kind: 'cancelled' } });
+      expect(write).toHaveBeenCalledTimes(4);
+      expect(markSeen).toHaveBeenCalledTimes(3);
     });
 
     it('retries when a cached session is reconnecting, and names the signed-in account on every open, reopening on a change (review 2)', async () => {

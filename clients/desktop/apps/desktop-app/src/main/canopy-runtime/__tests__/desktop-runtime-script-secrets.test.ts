@@ -38,14 +38,39 @@ import {
   registerUserEnvironmentInjector,
 } from '@canopy/execution-engine/pipelines/config-paths';
 import {
+  createLegacyPatGenerationReader,
   createUserEnvironmentVault,
+  deriveRemoteControlDeviceId,
   legacyPatCiphertextGeneration,
+  observeRemoteControlDeviceKeySource,
   type UserEnvironmentInjectorPort,
   type VaultFamilyAuthority,
 } from '@canopy/core-runtime/node/vault';
 import type { GitHubCredentialUse } from '@canopy/core-runtime/node/git/github-credential-lease';
 import { defaultEnvironmentNames } from '@canopy/core-runtime/user-environment';
 import type { ExecutionSecretBinding } from '@canopy/protocol/canopy-core';
+import type {
+  CoreIntegrationCredentialClearParams,
+  CoreIntegrationCredentialResult,
+  CoreIntegrationCredentialSetParams,
+  VaultFamilySeedParams,
+  VaultFamilySeedResult,
+} from '@canopy/protocol/canopy-core';
+import {
+  createDaemonCredentialRoute,
+  type DaemonCredentialClient,
+  type DaemonCredentialSession,
+} from '../daemon-credential-route';
+import {
+  createDeviceKeySeedSource,
+  RemoteAccessStore,
+  type DeviceKeySeedRead,
+} from '../../remote-control/remote-access-store';
+import {
+  exportDeviceKeyPair,
+  generateDeviceKeyPair,
+} from '../../remote-control/crypto/device-key';
+import type { SecretStoragePolicy } from '../../lib/secure-storage-policy';
 
 let mockRoot: string;
 jest.mock('@canopy/execution-engine/canopy-paths', () => {
@@ -2733,5 +2758,230 @@ describe('the daemon environments copy matches main (CAN-10295)', () => {
       generation: legacyPatCiphertextGeneration(readFileSync(fixturePath())),
     });
     expect(seed.kind === 'seed' && seed.material).toContain(canaries[0]);
+  });
+});
+
+// CAN-5865 q-11 route B (L10b): the route's sealed family entry and the
+// Windows device-key seed source. The sender is compiled off; these cases
+// hold the gate the switch turns on.
+describe('the sealed device-key seed reaches only a proven daemon (CAN-5865)', () => {
+  const MIRROR = 'remote-control-device-key.mirror';
+  const GENERATION = 'c'.repeat(64);
+  const sent: { name: string; params: unknown }[] = [];
+  const sealedKeys: Uint8Array[] = [];
+
+  class FakeClient implements DaemonCredentialClient {
+    readonly signal = new AbortController().signal;
+    readonly manifest = { has: (): boolean => true };
+    constructor(
+      readonly serverProven: boolean,
+      private readonly sealing: 'seal' | 'throw' = 'seal',
+    ) {}
+    sealForProvenServer(
+      family: string,
+      generation: string,
+      material: Uint8Array,
+    ): Promise<string> {
+      sealedKeys.push(material);
+      if (this.sealing === 'throw' || !this.serverProven)
+        return Promise.reject(new Error('Not proven.'));
+      return Promise.resolve(`cvs1.sealed-${family}-${generation}`);
+    }
+    instruction(
+      name: 'core.integration.credential.set',
+      params: CoreIntegrationCredentialSetParams,
+    ): Promise<CoreIntegrationCredentialResult>;
+    instruction(
+      name: 'core.integration.credential.clear',
+      params: CoreIntegrationCredentialClearParams,
+    ): Promise<CoreIntegrationCredentialResult>;
+    instruction(
+      name: 'core.vault.family.seed',
+      params: VaultFamilySeedParams,
+    ): Promise<VaultFamilySeedResult>;
+    instruction(name: string, params: unknown): Promise<unknown> {
+      sent.push({ name, params });
+      return Promise.resolve({ family: MIRROR, outcome: 'committed' });
+    }
+  }
+  const sessionOf = (
+    current: () => DaemonCredentialClient,
+  ): DaemonCredentialSession => ({
+    signal: new AbortController().signal,
+    get client(): DaemonCredentialClient {
+      return current();
+    },
+    lease: { state: 'active' },
+  });
+  const deviceKey = generateDeviceKeyPair();
+  const pkcs8 = exportDeviceKeyPair(deviceKey);
+  const plaintextForms = [
+    pkcs8.toString('base64'),
+    pkcs8.toString('base64url'),
+    pkcs8.toString('hex'),
+  ];
+  const keyRead = (): Promise<DeviceKeySeedRead> =>
+    Promise.resolve({
+      kind: 'seed',
+      generation: GENERATION,
+      key: Buffer.from(pkcs8),
+    });
+  async function seeded(
+    sessions: readonly DaemonCredentialSession[],
+    read: () => Promise<DeviceKeySeedRead> = keyRead,
+  ): Promise<void> {
+    const route = createDaemonCredentialRoute({
+      familySeeds: [{ family: MIRROR, sealed: true, read }],
+    });
+    for (const session of sessions) route.observe(session);
+    await route.seed();
+    await route.seedFamily(MIRROR);
+    await route.seed();
+  }
+  beforeEach(() => {
+    sent.length = 0;
+    sealedKeys.length = 0;
+  });
+  afterEach(() => {
+    // Whatever was read, sealed or not, is zero-filled.
+    for (const key of sealedKeys)
+      expect(key.every((byte) => byte === 0)).toBe(true);
+    for (const { params } of sent)
+      for (const form of plaintextForms)
+        expect(JSON.stringify(params)).not.toContain(form);
+  });
+
+  it('sends nothing without a proven client, nor when sealing throws', async () => {
+    const read = jest.fn(keyRead);
+    await seeded([sessionOf(() => new FakeClient(false))], read);
+    expect(read).not.toHaveBeenCalled();
+    await seeded([sessionOf(() => new FakeClient(true, 'throw'))]);
+    expect(sealedKeys.length).toBeGreaterThan(0);
+    expect(sent).toEqual([]);
+    await seeded([sessionOf(() => new FakeClient(true))], () =>
+      Promise.resolve({ kind: 'none' }),
+    );
+    expect(sent).toEqual([]);
+  });
+
+  it('sends only the seal, to the first proven session, never the plaintext key', async () => {
+    const unproven = new FakeClient(false);
+    const proven = new FakeClient(true);
+    await seeded([sessionOf(() => unproven), sessionOf(() => proven)]);
+    expect(sent.length).toBeGreaterThan(0);
+    for (const call of sent)
+      expect(call).toEqual({
+        name: 'core.vault.family.seed',
+        params: {
+          family: MIRROR,
+          generation: GENERATION,
+          material: `cvs1.sealed-${MIRROR}-${GENERATION}`,
+          ifAbsent: true,
+        },
+      });
+    for (const key of sealedKeys) expect(key).toHaveLength(pkcs8.length);
+  });
+
+  it('re-reads the session client after the key read: a replaced, unproven client gets nothing', async () => {
+    let current: DaemonCredentialClient = new FakeClient(true);
+    const readKeys: Uint8Array[] = [];
+    await seeded([sessionOf(() => current)], async () => {
+      // A recovery replaced the lease's client while the key was read.
+      current = new FakeClient(false);
+      const read = await keyRead();
+      if (read.kind === 'seed') readKeys.push(read.key);
+      return read;
+    });
+    expect(sent).toEqual([]);
+    expect(sealedKeys).toEqual([]);
+    // The key read for nothing is zero-filled too.
+    expect(readKeys.length).toBeGreaterThan(0);
+    for (const key of readKeys)
+      expect(key.every((byte) => byte === 0)).toBe(true);
+  });
+
+  it('hashes the key file as raw bytes, writes the public record, and stays home without it', async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'device-key-seed-'));
+    try {
+      const identityPath = join(directory, 'remote-control-identity.key');
+      const recordPath = join(directory, 'remote-control-identity.pub');
+      // A reversible stand-in for safeStorage.
+      const secretStorage: SecretStoragePolicy = {
+        getStatus: () => ({ state: 'secure', backend: 'test' }),
+        isWriteAvailable: () => true,
+        nativeEncryptionAvailable: () => true,
+        assertCanRead: () => undefined,
+        assertCanWrite: () => undefined,
+        encrypt: (text) => Buffer.from(text, 'utf8').reverse(),
+        decrypt: (ciphertext) =>
+          Buffer.from(ciphertext).reverse().toString('utf8'),
+      };
+      const source = (
+        enabled: boolean,
+      ): ReturnType<typeof createDeviceKeySeedSource> =>
+        createDeviceKeySeedSource({
+          identityPath,
+          secretStorage,
+          deviceIdRecord: { enabled, path: recordPath },
+        });
+      expect(await source(true).read()).toEqual({ kind: 'none' });
+      const written = jest.fn();
+      const store = new RemoteAccessStore({
+        settingsPath: join(directory, 'remote-control.json'),
+        identityPath,
+        secretStorage,
+        onIdentityWritten: written,
+      });
+      const identity = await store.identity();
+      // A new key re-seeds once; loading a saved one doesn't.
+      expect(written).toHaveBeenCalledTimes(1);
+      await new RemoteAccessStore({
+        settingsPath: join(directory, 'remote-control.json'),
+        identityPath,
+        secretStorage,
+        onIdentityWritten: written,
+      }).identity();
+      expect(written).toHaveBeenCalledTimes(1);
+      const bytes = readFileSync(identityPath);
+      // The file ends in a newline the text reader trims: only the raw bytes
+      // match the daemon's generation.
+      expect(bytes.at(-1)).toBe(0x0a);
+      const read = await source(true).read();
+      expect(read).toEqual({
+        kind: 'seed',
+        generation: legacyPatCiphertextGeneration(bytes),
+        key: exportDeviceKeyPair(identity),
+      });
+      expect(read.kind === 'seed' && read.generation).not.toBe(
+        legacyPatCiphertextGeneration(
+          Buffer.from(bytes.toString('utf8').trim()),
+        ),
+      );
+      expect(JSON.parse(readFileSync(recordPath, 'utf8'))).toEqual({
+        version: 1,
+        deviceId: identity.deviceId,
+        publicKey: identity.publicKey,
+      });
+      // What the daemon's mirror family checks it against: the generation
+      // reader over the same file, and the device ID in the record.
+      const daemonIdentity = { brandId: 'canopy', build: 'development' };
+      await expect(
+        createLegacyPatGenerationReader({
+          identity: daemonIdentity,
+          paths: [identityPath],
+        })(daemonIdentity),
+      ).resolves.toBe(read.kind === 'seed' && read.generation);
+      await expect(
+        observeRemoteControlDeviceKeySource({ dataRoot: directory }),
+      ).resolves.toEqual({ kind: 'present', generation: identity.deviceId });
+      expect(
+        read.kind === 'seed' && deriveRemoteControlDeviceId(read.key),
+      ).toBe(identity.deviceId);
+      // Without the record, the key stays home.
+      rmSync(recordPath);
+      expect(await source(false).read()).toEqual({ kind: 'none' });
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
   });
 });

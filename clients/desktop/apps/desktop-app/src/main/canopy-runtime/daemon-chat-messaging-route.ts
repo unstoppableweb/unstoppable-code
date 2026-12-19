@@ -15,7 +15,10 @@ import type {
   CanopyInstructionResult,
   CanopyRequestMetadata,
 } from '@canopy/protocol/canopy-core';
-import { capturedLegacyChatMessageCommand } from './core-chat-message-command-adapter';
+import {
+  agentSendFromCaller,
+  capturedLegacyChatMessageCommand,
+} from './core-chat-message-command-adapter';
 import type { ChatScopeGuard } from './daemon-chat-route';
 import {
   assertDaemonChatWriter,
@@ -131,6 +134,8 @@ export function routeChatMessagingInstructions(
   const daemon = options.daemon ?? electronDaemonChatMessagingWrites;
   return {
     'core.chat.message.send': async (params, context) => {
+      // CAN-9909 SO-1: never relayed on main's peer, whatever the route.
+      if (params.agentSend !== undefined) throw agentSendFromCaller();
       if (route() !== 'daemon' || !isRoutableSend(params)) {
         return inProcess['core.chat.message.send'](params, context);
       }

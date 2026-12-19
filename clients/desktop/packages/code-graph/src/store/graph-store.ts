@@ -22,9 +22,11 @@ import { repositoryRowId } from '../ids';
 import {
   deleteSymbolFtsForFiles,
   deleteSymbolFtsForRepository,
+  invalidateSymbolFtsMapping,
   replaceSymbolFtsForFiles,
 } from './fts';
 import {
+  cachedStatement,
   getMetadataValue,
   isRecord,
   optionalNumber,
@@ -286,11 +288,22 @@ const HOT_STATEMENTS = {
     'UPDATE files SET absolute_path = ?, size_bytes = ?, mtime_ns = ?, updated_at = ? WHERE id = ?',
 };
 
+const REPLACE_FILE_SQL = `INSERT OR REPLACE INTO files (id, repository_id, relative_path, absolute_path, language, content_hash, size_bytes, mtime_ns, line_count, grammar_id, grammar_abi, parse_status, has_errors, updated_at)
+  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
+const DELETE_FILE_SYMBOLS_SQL = 'DELETE FROM symbols WHERE file_id = ?';
+const DELETE_FILE_EDGES_SQL = 'DELETE FROM edges WHERE source_file_id = ?';
+const INSERT_SYMBOL_SQL = `INSERT OR REPLACE INTO symbols (${SYMBOL_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
+const INSERT_EDGE_SQL = `INSERT OR REPLACE INTO edges (${EDGE_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
+
 export class CodeGraphStore {
   private readonly hotStatements = new Map<
     keyof typeof HOT_STATEMENTS,
     CodeGraphStatement
   >();
+
+  // While true, fact writers skip per-file symbol FTS maintenance; see
+  // `beginBulkSymbolFts`.
+  private bulkSymbolFts = false;
 
   private prepareHot(key: keyof typeof HOT_STATEMENTS): CodeGraphStatement {
     const existing = this.hotStatements.get(key);
@@ -308,6 +321,24 @@ export class CodeGraphStore {
       work,
     ): void => work(),
   ) {}
+
+  /**
+   * Defers symbol FTS maintenance for a large batch of fact writes. The
+   * mapping marker is removed inside the caller's transaction, so the
+   * engine's post-writer repair (`isSymbolFtsMappingTrusted`) rebuilds both
+   * indexes and their rowid map once from the final facts instead of once per
+   * file. A rollback restores the marker with the old indexes. Callers must
+   * end the batch with `endBulkSymbolFts` and then rebuild.
+   */
+  public beginBulkSymbolFts(): void {
+    if (this.bulkSymbolFts) return;
+    invalidateSymbolFtsMapping(this.db);
+    this.bulkSymbolFts = true;
+  }
+
+  public endBulkSymbolFts(): void {
+    this.bulkSymbolFts = false;
+  }
 
   public upsertRepository(input: {
     repoId: string;
@@ -495,63 +526,36 @@ export class CodeGraphStore {
         facts.file.repositoryId,
       );
       // Capture and remove mapped old rowids before replacing file/symbol facts.
-      this.measureSymbolFts(() =>
-        deleteSymbolFtsForFiles(this.db, [facts.file.id]),
-      );
+      // A bulk build defers both index updates to one rebuild at its end.
+      if (!this.bulkSymbolFts)
+        this.measureSymbolFts(() =>
+          deleteSymbolFtsForFiles(this.db, [facts.file.id]),
+        );
       const repositoryRow = repositoryRowId(facts.file.repositoryId);
-      this.db
-        .prepare(
-          `INSERT OR REPLACE INTO files (id, repository_id, relative_path, absolute_path, language, content_hash, size_bytes, mtime_ns, line_count, grammar_id, grammar_abi, parse_status, has_errors, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        )
-        .run(
-          facts.file.id,
-          repositoryRow,
-          facts.file.relativePath,
-          facts.file.absolutePath,
-          facts.file.language,
-          facts.file.contentHash,
-          facts.file.sizeBytes,
-          facts.file.mtimeNs,
-          facts.file.lineCount,
-          facts.file.grammarId,
-          facts.file.grammarAbi,
-          facts.file.parseStatus,
-          facts.file.hasErrors ? 1 : 0,
-          facts.file.updatedAt,
-        );
-      this.db
-        .prepare('DELETE FROM symbols WHERE file_id = ?')
-        .run(facts.file.id);
-      this.db
-        .prepare('DELETE FROM edges WHERE source_file_id = ?')
-        .run(facts.file.id);
-      const insertSymbol = this.db.prepare(
-        `INSERT OR REPLACE INTO symbols (${SYMBOL_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      cachedStatement(this.db, REPLACE_FILE_SQL).run(
+        facts.file.id,
+        repositoryRow,
+        facts.file.relativePath,
+        facts.file.absolutePath,
+        facts.file.language,
+        facts.file.contentHash,
+        facts.file.sizeBytes,
+        facts.file.mtimeNs,
+        facts.file.lineCount,
+        facts.file.grammarId,
+        facts.file.grammarAbi,
+        facts.file.parseStatus,
+        facts.file.hasErrors ? 1 : 0,
+        facts.file.updatedAt,
       );
-      for (const symbol of facts.symbols) {
-        insertSymbol.run(
-          symbol.id,
-          repositoryRow,
-          symbol.fileId,
-          symbol.kind,
-          symbol.name,
-          symbol.qualifiedName,
-          symbol.parentSymbolId,
-          symbol.lineStart,
-          symbol.lineEnd,
-          symbol.byteStart,
-          symbol.byteEnd,
-          symbol.signature,
-          symbol.exported ? 1 : 0,
-          symbol.isTest ? 1 : 0,
-          JSON.stringify(symbol.extra),
-        );
-      }
+      cachedStatement(this.db, DELETE_FILE_SYMBOLS_SQL).run(facts.file.id);
+      cachedStatement(this.db, DELETE_FILE_EDGES_SQL).run(facts.file.id);
+      this.insertSymbolRows(facts.symbols, repositoryRow);
       this.insertEdgeRows(facts.edges, repositoryRow);
-      this.measureSymbolFts(() =>
-        replaceSymbolFtsForFiles(this.db, [facts.file.id]),
-      );
+      if (!this.bulkSymbolFts)
+        this.measureSymbolFts(() =>
+          replaceSymbolFtsForFiles(this.db, [facts.file.id]),
+        );
     });
   }
 
@@ -574,29 +578,36 @@ export class CodeGraphStore {
    */
   public insertSymbols(symbols: readonly CodeGraphSymbolRecord[]): void {
     withImmediateTransaction(this.db, () => {
-      const insertSymbol = this.db.prepare(
-        `INSERT OR REPLACE INTO symbols (${SYMBOL_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      );
       for (const symbol of symbols) {
-        insertSymbol.run(
-          symbol.id,
-          repositoryRowId(symbol.repositoryId),
-          symbol.fileId,
-          symbol.kind,
-          symbol.name,
-          symbol.qualifiedName,
-          symbol.parentSymbolId,
-          symbol.lineStart,
-          symbol.lineEnd,
-          symbol.byteStart,
-          symbol.byteEnd,
-          symbol.signature,
-          symbol.exported ? 1 : 0,
-          symbol.isTest ? 1 : 0,
-          JSON.stringify(symbol.extra),
-        );
+        this.insertSymbolRows([symbol], repositoryRowId(symbol.repositoryId));
       }
     });
+  }
+
+  private insertSymbolRows(
+    symbols: readonly CodeGraphSymbolRecord[],
+    repositoryRow: string,
+  ): void {
+    const insertSymbol = cachedStatement(this.db, INSERT_SYMBOL_SQL);
+    for (const symbol of symbols) {
+      insertSymbol.run(
+        symbol.id,
+        repositoryRow,
+        symbol.fileId,
+        symbol.kind,
+        symbol.name,
+        symbol.qualifiedName,
+        symbol.parentSymbolId,
+        symbol.lineStart,
+        symbol.lineEnd,
+        symbol.byteStart,
+        symbol.byteEnd,
+        symbol.signature,
+        symbol.exported ? 1 : 0,
+        symbol.isTest ? 1 : 0,
+        JSON.stringify(symbol.extra),
+      );
+    }
   }
 
   public insertEdges(edges: readonly CodeGraphEdgeRecord[]): void {
@@ -611,9 +622,7 @@ export class CodeGraphStore {
     edges: readonly CodeGraphEdgeRecord[],
     repositoryRow: string,
   ): void {
-    const insertEdge = this.db.prepare(
-      `INSERT OR REPLACE INTO edges (${EDGE_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    );
+    const insertEdge = cachedStatement(this.db, INSERT_EDGE_SQL);
     for (const edge of edges) {
       insertEdge.run(
         edge.id,
@@ -654,7 +663,8 @@ export class CodeGraphStore {
     withImmediateTransaction(this.db, () => {
       new SqliteResolutionDependencyWriter(this.db).invalidateMetadata(repoId);
       const repositoryRow = repositoryRowId(repoId);
-      const selectFile = this.db.prepare(
+      const selectFile = cachedStatement(
+        this.db,
         'SELECT id FROM files WHERE repository_id = ? AND relative_path = ?',
       );
       for (const relativePath of relativePaths) {
@@ -664,12 +674,13 @@ export class CodeGraphStore {
         }
         const fileId = requireString(requireRow(found), 'id');
         // Mapping rows retain old ids while the facts are removed below.
-        this.measureSymbolFts(() => deleteSymbolFtsForFiles(this.db, [fileId]));
-        this.db.prepare('DELETE FROM symbols WHERE file_id = ?').run(fileId);
-        this.db
-          .prepare('DELETE FROM edges WHERE source_file_id = ?')
-          .run(fileId);
-        this.db.prepare('DELETE FROM files WHERE id = ?').run(fileId);
+        if (!this.bulkSymbolFts)
+          this.measureSymbolFts(() =>
+            deleteSymbolFtsForFiles(this.db, [fileId]),
+          );
+        cachedStatement(this.db, DELETE_FILE_SYMBOLS_SQL).run(fileId);
+        cachedStatement(this.db, DELETE_FILE_EDGES_SQL).run(fileId);
+        cachedStatement(this.db, 'DELETE FROM files WHERE id = ?').run(fileId);
       }
     });
   }

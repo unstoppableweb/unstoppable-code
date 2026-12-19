@@ -243,7 +243,7 @@ function PostsTo({
   disabled,
 }: StartChatPostsToProps & { readonly step: object }): ReactNode {
   const projects = useProjectsStore((state) => state.projects);
-  // Every active custom Bot while Bots are on in Labs (BOTS-15); `null`
+  // Every active custom Bot while Bots are on (BOTS-15); `null`
   // while they are off, so the picker lists what it did before Bots.
   const bots = deriveWorkflowTargetBots(useSharedBotsSnapshot());
   // A place picked but not yet written: a chat belongs to its task, and a

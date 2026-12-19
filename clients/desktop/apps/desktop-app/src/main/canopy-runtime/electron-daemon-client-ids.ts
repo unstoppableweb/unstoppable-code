@@ -97,10 +97,14 @@ export const ELECTRON_MAIN_CLIENT_IDS: Readonly<
   'electron-main:config-updates': shared(),
   'electron-main:cost-reads': shared(READS),
   'electron-main:delegation-control': shared(),
+  // CAN-9905 / CAN-4171: turn ratings, outbox and org-memory feedback on core-daemon.
+  'electron-main:feedback': shared(),
   'electron-main:hooks-config': shared(),
   'electron-main:hook-source-reads': shared(READS),
   'electron-main:integration-credential': shared(),
   'electron-main:invocable-inventory': shared(),
+  // CAN-9911: sole-owner capability & pipeline package analysis registry.
+  'electron-main:package-analysis': shared(),
   // CAN-9905 LG-3a: forwarded Ledger calls and the host channel; nothing
   // keyed by the id or its lease.
   'electron-main:ledger': shared(),
@@ -155,6 +159,7 @@ export const ELECTRON_MAIN_CLIENT_IDS: Readonly<
   'electron-main:catalog-selection': shared(), // #13305
   'electron-main:process-pids': shared(), // #13641
   'electron-main:codex-seeds': shared(), // CAN-9909 P4a
+  'electron-main:claude-worker-runtime': shared(), // CAN-9909 W-a1'
   'electron-main:automation-runs': shared(), // #12847, #13618
   'electron-main:pipeline-packages': shared(), // #12847
   'electron-main:automation-store': shared(), // #13618
@@ -188,6 +193,10 @@ export const ELECTRON_MAIN_CLIENT_IDS: Readonly<
   // CAN-9910: the Slack interest block list's read and add.
   'electron-main:slack-interest-block-list': shared(
     'unary read and add calls; lease-bound, like the other shared reads',
+  ),
+  // CAN-9910: Orchestrator managed instructions and workspace settings.
+  'electron-main:app-advisor-workspace': shared(
+    'unary scaffold, load, and keyed save calls on the shared desktop peer session',
   ),
   // CAN-9912 L6: the external project import's provider presence query.
   'electron-main:external-provider-presence': shared(READS),
@@ -307,6 +316,8 @@ export const ELECTRON_MAIN_CLIENT_IDS: Readonly<
   // CAN-10119: live share comments (unary) and a viewer's comment events.
   'electron-main:live-share-comments': shared(),
   'electron-main:live-share-comment-events': events(),
+  // CAN-9905: Linear issue search over the daemon's mirrored Linear token.
+  'electron-main:linear-issue-search': shared(),
   'electron-main:live-share-transcript': {
     lane: 'owner',
     reason:

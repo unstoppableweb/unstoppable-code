@@ -83,9 +83,9 @@ export const ONBOARDING_TIP_COPY: Readonly<
     title: () => 'Your connectors stay out of organization projects',
     body: () => 'Add one to a project to use it there.',
   },
-  // Not a slot tip: the line the first steered message wears behind the
-  // Steer by default Labs experiment (`FirstSteerNoteView`, CAN-10306),
-  // followed by Change, which opens the "When a turn is running" picker.
+  // Not a slot tip: the line the first steered message wears
+  // (`FirstSteerNoteView`, CAN-10306), followed by Change, which opens the
+  // "When a turn is running" picker.
   'steer-by-default': {
     placement: 'composer',
     icon: <SteerIcon size={20} />,

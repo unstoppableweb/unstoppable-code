@@ -355,6 +355,7 @@ type _QueryNamesAreExact = Expect<
     | 'core.pullRequest.referencePreview.origin'
     | 'core.pullRequest.referencePreview.read'
     | 'core.terminal.settings.get'
+    | 'core.config.usageDataPolicy.get'
   >
 >;
 type _WorkerNamesAreExact = Expect<
@@ -472,6 +473,7 @@ type _CoreNamesAreExact = Expect<
     | 'core.pullRequest.referencePreview.origin'
     | 'core.pullRequest.referencePreview.read'
     | 'core.terminal.settings.get'
+    | 'core.config.usageDataPolicy.get'
     | 'core.workspace.instructions.get'
     | 'core.workspace.item.get'
     | 'core.workspace.item.list'
@@ -2073,6 +2075,7 @@ describe('universal Canopy query registry', () => {
       'core.pullRequest.referencePreview.origin',
       'core.pullRequest.referencePreview.read',
       'core.terminal.settings.get',
+      'core.config.usageDataPolicy.get',
     ]);
     expect(
       CORE_QUERY_DEFINITIONS['core.pullRequest.mergeQueue.get'],
@@ -3407,6 +3410,7 @@ describe('common request and error contracts', () => {
       'core.chat.transfer.list',
       'core.chat.transientRetry.snapshot.get',
       'core.chat.visual.read',
+      'core.config.usageDataPolicy.get',
       'core.cost.chat.get',
       'core.cost.pipelineRun.get',
       'core.cost.scope.get',
@@ -7899,5 +7903,46 @@ describe('execution budget table (CAN-9910 drain D1)', () => {
       repositories: ['ext-repo'],
     });
     expect(def.result.safeParse(mixed).success).toBe(true);
+  });
+
+  it('pins core.config.usageDataPolicy.get strict params and additive result fields (CAN-9905)', () => {
+    const def =
+      canopyCore.CORE_QUERY_DEFINITIONS['core.config.usageDataPolicy.get'];
+    expect(def.params.safeParse({}).success).toBe(true);
+    expect(
+      def.params.safeParse({ custodySignedOutConfirmed: true }).success,
+    ).toBe(true);
+    expect(def.params.safeParse({ unknownParam: true }).success).toBe(false);
+
+    const additiveResult = {
+      preferences: {
+        productAnalytics: true,
+        sessionReplay: true,
+        errorReports: true,
+        activeUseSignal: true,
+        featureFlagIdentity: true,
+        skillSafetyCheck: true,
+        futurePreference: true,
+      },
+      effective: {
+        productAnalytics: true,
+        sessionReplay: false,
+        errorReports: true,
+        activeUseSignal: true,
+        featureFlagIdentity: true,
+        skillSafetyCheck: true,
+        futurePreference: false,
+      },
+      prohibitedBy: {
+        sessionReplay: {
+          organizationName: 'Acme Corp',
+          futureReason: 'org-policy-v2',
+        },
+        futureFlow: { organizationName: 'Acme Corp' },
+      },
+      futureMetadata: { revision: 2 },
+    };
+    const parsed = def.result.safeParse(additiveResult);
+    expect(parsed.success).toBe(true);
   });
 });

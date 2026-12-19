@@ -3,7 +3,10 @@ import {
   type ChatAgentSentInfo,
 } from '@canopy/protocol/remote-control/shell';
 import { chatAgentSent } from '@canopy/protocol/remote-control/shell/external-agent-sender';
-import { AGENT_SENT_BOT_NAME_MAX_LENGTH } from '@canopy/protocol/remote-control/shell/input-delivery';
+import {
+  AGENT_SENT_BOT_NAME_MAX_LENGTH,
+  isAgentSenderProjectOwner,
+} from '@canopy/protocol/remote-control/shell/input-delivery';
 import {
   APP_ADVISOR_PROJECT_ID,
   APP_ADVISOR_WORKTREE_ID,
@@ -247,19 +250,8 @@ function validateSource(source: AgentSenderRuntimeSource): void {
   validateSafeId(source.chatId, 'chatId');
 }
 
-function isProjectOwnerContext(value: unknown): value is ProjectOwnerContext {
-  if (!isRecord(value)) return false;
-  if (value.kind === 'personal') return true;
-  return (
-    value.kind === 'organization' &&
-    typeof value.organizationId === 'string' &&
-    value.organizationId.trim().length > 0 &&
-    value.organizationId.length <= 256 &&
-    // Control characters in an owner ID must be refused, so the regex names them.
-    // eslint-disable-next-line no-control-regex
-    !/[\u0000-\u001f\u007f-\u009f]/.test(value.organizationId)
-  );
-}
+/** Main's provenance owner check, shared with the core-daemon (CAN-9909 SO-1). */
+const isProjectOwnerContext = isAgentSenderProjectOwner;
 
 function sameOwner(
   left: ProjectOwnerContext | { kind: 'none' },

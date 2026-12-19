@@ -49,6 +49,7 @@ import type {
   ClaudeTerminalLaunchConfig,
   ClaudeTerminalLaunchConfigInput,
   ClaudeTerminalPermission,
+  ClaudeTerminalRuntimeFile,
 } from '@canopy/desktop-shared/node/claude/claude-worker/claude-terminal-launch-config';
 
 /**
@@ -96,27 +97,43 @@ function stubNames(base: string): { js: string; stub: string } {
   };
 }
 
-async function writeHookScriptPair(input: {
-  runtimeDir: string;
-  baseName: string;
-  jsSource: string;
-  nodePath: string;
-}): Promise<string> {
+/**
+ * One launch file, staged before any write. `legacyMode` is the mode the
+ * builder's own writer gives it (unset keeps the umask default), so a session
+ * whose host owns its runtime folder writes exactly what it wrote before.
+ */
+interface StagedRuntimeFile extends ClaudeTerminalRuntimeFile {
+  legacyMode?: number;
+  /** A failed chmod fails the launch, as a hook stub's always did. */
+  strictMode?: true;
+}
+
+function stageHookScriptPair(
+  files: StagedRuntimeFile[],
+  input: {
+    runtimeDir: string;
+    baseName: string;
+    jsSource: string;
+    nodePath: string;
+  },
+): string {
   const names = stubNames(input.baseName);
-  const jsPath = path.join(input.runtimeDir, names.js);
-  const stubPath = path.join(input.runtimeDir, names.stub);
-  await writeFile(jsPath, input.jsSource, 'utf8');
-  await writeFile(
-    stubPath,
-    hostOperatingSystem() === 'win32'
-      ? buildWindowsNodeStub(names.js, input.nodePath)
-      : buildPosixNodeStub(names.js, input.nodePath),
-    'utf8',
+  files.push(
+    { path: names.js, content: input.jsSource, mode: 'private' },
+    {
+      path: names.stub,
+      content:
+        hostOperatingSystem() === 'win32'
+          ? buildWindowsNodeStub(names.js, input.nodePath)
+          : buildPosixNodeStub(names.js, input.nodePath),
+      mode: 'executable',
+      ...(hostOperatingSystem() !== 'win32' && {
+        legacyMode: 0o755,
+        strictMode: true,
+      }),
+    },
   );
-  if (process.platform !== 'win32') {
-    await chmod(stubPath, 0o755);
-  }
-  return stubPath;
+  return path.join(input.runtimeDir, names.stub);
 }
 
 async function chmodIfSupported(filePath: string, mode: number): Promise<void> {
@@ -130,16 +147,46 @@ async function chmodIfSupported(filePath: string, mode: number): Promise<void> {
   }
 }
 
-async function writeNoopCaffeinateShim(runtimeDir: string): Promise<string[]> {
-  if (process.platform !== 'darwin') {
+function stageNoopCaffeinateShim(
+  files: StagedRuntimeFile[],
+  runtimeDir: string,
+): string[] {
+  if (hostOperatingSystem() !== 'darwin') {
     return [];
   }
-  const shimDir = path.join(runtimeDir, 'bin');
-  const shimPath = path.join(shimDir, 'caffeinate');
-  await mkdir(shimDir, { recursive: true, mode: RUNTIME_DIR_MODE });
-  await writeFile(shimPath, '#!/bin/sh\nexit 0\n', 'utf8');
-  await chmodIfSupported(shimPath, 0o755);
-  return [shimDir];
+  files.push({
+    path: 'bin/caffeinate',
+    content: '#!/bin/sh\nexit 0\n',
+    mode: 'executable',
+    legacyMode: 0o755,
+  });
+  return [path.join(runtimeDir, 'bin')];
+}
+
+/**
+ * The builder's own writer, for a session whose host owns its runtime folder
+ * (an interactive Claude terminal): the folder it created, files in order.
+ */
+async function writeStagedRuntimeFiles(
+  runtimeDir: string,
+  files: readonly StagedRuntimeFile[],
+): Promise<void> {
+  for (const file of files) {
+    const target = path.join(runtimeDir, ...file.path.split('/'));
+    if (path.dirname(target) !== runtimeDir)
+      await mkdir(path.dirname(target), {
+        recursive: true,
+        mode: RUNTIME_DIR_MODE,
+      });
+    await writeFile(target, file.content, {
+      encoding: 'utf8',
+      ...(file.legacyMode === TOKEN_FILE_MODE && { mode: TOKEN_FILE_MODE }),
+    });
+    if (file.legacyMode !== undefined)
+      await (file.strictMode
+        ? chmod(target, file.legacyMode)
+        : chmodIfSupported(target, file.legacyMode));
+  }
 }
 
 function buildSettings(
@@ -385,15 +432,22 @@ export async function buildClaudeTerminalLaunchConfig(
     throw new Error(CLAUDE_TERMINAL_MODEL_POLICY_REFUSAL);
   }
 
-  await mkdir(input.runtimeDir, { recursive: true, mode: RUNTIME_DIR_MODE });
-  await chmodIfSupported(input.runtimeDir, RUNTIME_DIR_MODE);
+  // A host that does not own the folder (a Claude worker's is core-daemon's,
+  // CAN-9909 W-a1') gets every file in one call at the end; otherwise the
+  // builder creates the folder and writes them itself.
+  const writeRuntimeFiles = input.writeRuntimeFiles;
+  if (!writeRuntimeFiles) {
+    await mkdir(input.runtimeDir, { recursive: true, mode: RUNTIME_DIR_MODE });
+    await chmodIfSupported(input.runtimeDir, RUNTIME_DIR_MODE);
+  }
+  const runtimeFiles: StagedRuntimeFile[] = [];
   const nodePath = (await getDesktopNodeRuntime()).nodeProcess.command;
   const server = getDesktopIntegrationServer();
   const appMcpUrl = server.getCanopyWorktreeMcpUrl(input.sessionKey);
   const hookUrl = server.getClaudeTerminalHookUrl(input.sessionKey);
   const baseUrl = new URL(appMcpUrl).origin;
 
-  const callbackStub = await writeHookScriptPair({
+  const callbackStub = stageHookScriptPair(runtimeFiles, {
     nodePath,
     runtimeDir: input.runtimeDir,
     baseName: DESKTOP_INTEGRATION_HOOK_SCRIPT_FILENAME.replace(/\.js$/, ''),
@@ -401,7 +455,7 @@ export async function buildClaudeTerminalLaunchConfig(
       hookUrl,
     }),
   });
-  const rtkStub = await writeHookScriptPair({
+  const rtkStub = stageHookScriptPair(runtimeFiles, {
     nodePath,
     runtimeDir: input.runtimeDir,
     baseName: 'rtk-hook-wrapper',
@@ -410,7 +464,7 @@ export async function buildClaudeTerminalLaunchConfig(
   const pathPrepend =
     input.preventClaudeNativeCaffeinate === false
       ? []
-      : await writeNoopCaffeinateShim(input.runtimeDir);
+      : stageNoopCaffeinateShim(runtimeFiles, input.runtimeDir);
 
   // Managed terminals for regular worktree/cowork chats participate in the
   // global default-plugin overlay; purpose-built surfaces keep only their
@@ -483,15 +537,10 @@ export async function buildClaudeTerminalLaunchConfig(
     ...(input.mcpServers ?? {}),
   };
 
-  const settingsPath = path.join(
-    input.runtimeDir,
-    `${BRAND.internalName}-settings.json`,
-  );
-  const mcpConfigPath = path.join(
-    input.runtimeDir,
-    `${BRAND.internalName}-mcp.json`,
-  );
-  const runtimePath = path.join(input.runtimeDir, 'runtime.json');
+  const settingsName = `${BRAND.internalName}-settings.json`;
+  const mcpConfigName = `${BRAND.internalName}-mcp.json`;
+  const settingsPath = path.join(input.runtimeDir, settingsName);
+  const mcpConfigPath = path.join(input.runtimeDir, mcpConfigName);
   // Clamp to the model's supported tiers, then merge thinking-derived session
   // settings (currently only `ultracode` for the Ultra tier) into the settings
   // file passed via `--settings`.
@@ -517,54 +566,69 @@ export async function buildClaudeTerminalLaunchConfig(
     terminalSettings,
     claudeModAdmission?.settings,
   );
-  await writeFile(settingsPath, JSON.stringify(settings, null, 2), 'utf8');
-  await writeFile(
-    mcpConfigPath,
-    JSON.stringify(
-      buildMcpConfig({
-        appMcpUrl,
-        authToken: input.authToken,
-        resolvedMcpServers,
-        canopyServerName: input.canopyMcpServerName,
-      }),
-      null,
-      2,
-    ),
-    { encoding: 'utf8', mode: TOKEN_FILE_MODE },
+  runtimeFiles.push(
+    {
+      path: settingsName,
+      content: JSON.stringify(settings, null, 2),
+      mode: 'private',
+    },
+    {
+      path: mcpConfigName,
+      content: JSON.stringify(
+        buildMcpConfig({
+          appMcpUrl,
+          authToken: input.authToken,
+          resolvedMcpServers,
+          canopyServerName: input.canopyMcpServerName,
+        }),
+        null,
+        2,
+      ),
+      mode: 'private',
+      legacyMode: TOKEN_FILE_MODE,
+    },
+    {
+      path: 'runtime.json',
+      content: JSON.stringify(
+        {
+          version: 1,
+          projectId: input.projectId,
+          worktreeId: input.worktreeId,
+          chatId: input.chatId,
+          sessionKey: input.sessionKey,
+          sdkSessionId: input.sdkSessionId,
+          createdAt: Date.now(),
+        },
+        null,
+        2,
+      ),
+      mode: 'private',
+    },
+    {
+      path: `${BRAND.internalName}-env.json`,
+      content: JSON.stringify(
+        {
+          [brandEnvName('CLAUDE_TERMINAL_MODE')]: '1',
+          [brandEnvName('PROJECT_ID')]: input.projectId,
+          [brandEnvName('WORKTREE_ID')]: input.worktreeId,
+          [brandEnvName('CHAT_ID')]: input.chatId,
+          [brandEnvName('CLAUDE_SESSION_ID')]: input.sdkSessionId,
+        },
+        null,
+        2,
+      ),
+      mode: 'private',
+    },
   );
-  await chmodIfSupported(mcpConfigPath, TOKEN_FILE_MODE);
-  await writeFile(
-    runtimePath,
-    JSON.stringify(
-      {
-        version: 1,
-        projectId: input.projectId,
-        worktreeId: input.worktreeId,
-        chatId: input.chatId,
-        sessionKey: input.sessionKey,
-        sdkSessionId: input.sdkSessionId,
-        createdAt: Date.now(),
-      },
-      null,
-      2,
-    ),
-    'utf8',
-  );
-  await writeFile(
-    path.join(input.runtimeDir, `${BRAND.internalName}-env.json`),
-    JSON.stringify(
-      {
-        [brandEnvName('CLAUDE_TERMINAL_MODE')]: '1',
-        [brandEnvName('PROJECT_ID')]: input.projectId,
-        [brandEnvName('WORKTREE_ID')]: input.worktreeId,
-        [brandEnvName('CHAT_ID')]: input.chatId,
-        [brandEnvName('CLAUDE_SESSION_ID')]: input.sdkSessionId,
-      },
-      null,
-      2,
-    ),
-    'utf8',
-  );
+  if (writeRuntimeFiles)
+    await writeRuntimeFiles(
+      runtimeFiles.map(({ path: name, content, mode }) => ({
+        path: name,
+        content,
+        mode,
+      })),
+    );
+  else await writeStagedRuntimeFiles(input.runtimeDir, runtimeFiles);
 
   const permission = resolvePermission(input);
   const args = [

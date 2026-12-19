@@ -43,7 +43,7 @@ import {
   type ConfigGetParamsSchema,
   type ConfigGetResult,
 } from '@canopy/protocol/canopy-core';
-import { getDataDir } from '../lib/paths';
+import { getDataDir, isSameDataRoot } from '../lib/paths';
 import {
   getElectronDaemonConnections,
   getElectronDaemonFilesContext,
@@ -100,7 +100,8 @@ async function askDaemon<T>(
     // Without a trusted host no daemon can start.
     throw markUnreachable(error, 'host_unavailable');
   }
-  if (context.canonicalDataRoot !== dataDir) return IN_PROCESS;
+  if (!(await isSameDataRoot(context.canonicalDataRoot, dataDir)))
+    return IN_PROCESS;
   const caller: CanopyCallerDescriptor = {
     principalId: 'local-desktop-user',
     clientInstanceId: 'electron-main:config-reads',

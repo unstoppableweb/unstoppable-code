@@ -515,7 +515,10 @@ interface StandaloneChatState {
     preferredEntryId?: string,
     options?: { attentionLanding?: boolean; canReveal?: () => boolean },
   ) => Promise<boolean>;
-  createChatProject: (name: string) => Promise<ChatProjectData>;
+  createChatProject: (
+    name: string,
+    submissionId?: string,
+  ) => Promise<ChatProjectData>;
   /**
    * Seeds a new cowork project from a curated Blueprint (CAN-2964). Curated
    * seeds are deliberately NOT installs: they carry no lineage claim, so the
@@ -1695,11 +1698,20 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
       return true;
     },
 
-    createChatProject: async (name: string): Promise<ChatProjectData> => {
-      const response = await window.api.chatProject.create({ name });
+    createChatProject: async (
+      name: string,
+      submissionId?: string,
+    ): Promise<ChatProjectData> => {
+      const response = await window.api.chatProject.create({
+        name,
+        ...(submissionId !== undefined ? { submissionId } : {}),
+      });
       set((state) => ({
+        // A resend can confirm a project a refresh already listed.
         chatProjects: sortChatProjects([
-          ...state.chatProjects,
+          ...state.chatProjects.filter(
+            (project) => project.id !== response.project.id,
+          ),
           response.project,
         ]),
         chatProjectsLoaded: true,

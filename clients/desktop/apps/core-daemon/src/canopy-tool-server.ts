@@ -12,8 +12,10 @@ import {
 } from '@canopy/execution-engine/node/canopy-tools/session-operations';
 import {
   createCanopyToolServer,
+  type CanopyToolClaudeHookHandler,
   type CanopyToolKey,
   type CanopyToolServerRegistration,
+  type CanopyToolStructuredResult,
   type CanopyToolUiPort,
 } from '@canopy/execution-engine/node/canopy-tools/tool-server';
 
@@ -140,10 +142,86 @@ export interface DaemonCanopyToollessRoutes {
   ): CanopyToolServerRegistration;
 }
 
+/**
+ * Which memory tools a Claude worker's route serves. Workers run Claude with
+ * `bypassPermissions`, so a read-only or report-only worker stays so only
+ * because its route has no tool that writes (Electron main's
+ * `resolveClaudeWorkerMemoryToolExposure` derives it from the launch).
+ */
+export type DaemonClaudeWorkerMemoryExposure =
+  | 'read-write'
+  | 'read-only'
+  | 'none';
+
+/** One unattended Claude worker launch, as the daemon's worker runner registers it. */
+export interface DaemonClaudeWorkerSession {
+  /**
+   * The launch's session key: one live route per key, so a retry closes its
+   * predecessor's route before it registers again.
+   */
+  sessionKey: string;
+  projectId: string;
+  worktreeId: string;
+  /** The chat the worker records under (its own id when it has no chat). */
+  chatId: string;
+  /** The Claude session id, recorded with saved memory. */
+  sessionId?: string;
+  memoryExposure: DaemonClaudeWorkerMemoryExposure;
+  /** Answers the worker's Claude hook events. */
+  hooks: CanopyToolClaudeHookHandler;
+  /** The worker's ReportStructuredResult tool, when it owes one. */
+  structuredResult?: CanopyToolStructuredResult;
+  /** Aborts the route's in-flight calls and hooks, as the launch settles. */
+  signal?: AbortSignal;
+}
+
+export interface DaemonClaudeWorkerRouteRegistration extends CanopyToolServerRegistration {
+  readonly hookUrl: string;
+}
+
+/**
+ * The per-session routes of unattended Claude workers (CAN-9909 B1): each
+ * worker launch gets its own MCP endpoint and hook endpoint under one bearer
+ * token, in place of Electron main's integration server. Inert until the
+ * daemon's worker runner (B4) registers its launches; interactive Claude
+ * terminals keep Electron main's server.
+ */
+export interface DaemonClaudeWorkerRoutes {
+  /**
+   * Registers a worker launch's route. Refused before the server listens and
+   * while another live route holds the session key.
+   */
+  register(
+    session: DaemonClaudeWorkerSession,
+  ): DaemonClaudeWorkerRouteRegistration;
+  /** Whether a live route holds the session key. */
+  has(sessionKey: string): boolean;
+}
+
 export interface DaemonCanopyToolServer {
   readonly service: RuntimeService;
   readonly routes: DaemonCanopyToolRoutes;
   readonly toolless: DaemonCanopyToollessRoutes;
+  readonly claudeWorkers: DaemonClaudeWorkerRoutes;
+}
+
+/**
+ * The memory families a worker route serves for its exposure. The worker
+ * surface's other families (chat search, the Agent Ledger, pipeline agent
+ * actions) are not served by the daemon yet, so they are not listed and
+ * every call to them fails closed.
+ */
+function workerMemoryToolKeys(
+  exposure: DaemonClaudeWorkerMemoryExposure,
+): readonly CanopyToolKey[] {
+  switch (exposure) {
+    case 'read-write':
+      return DAEMON_SERVED_TOOL_KEYS;
+    case 'read-only':
+      return ['search_memory', 'read_memory'];
+    case 'none':
+      return [];
+  }
 }
 
 export function createDaemonCanopyToolServer(options: {
@@ -160,6 +238,7 @@ export function createDaemonCanopyToolServer(options: {
     authorityId: options.authorityId,
   };
   const memory = memoryDispatcher(options.dispatcher);
+  const workerRoutes = new Map<string, CanopyToolServerRegistration>();
   return {
     service: {
       name: DAEMON_CANOPY_TOOL_SERVER_SERVICE,
@@ -181,8 +260,14 @@ export function createDaemonCanopyToolServer(options: {
               message: 'The Canopy tool server is not listening.',
               reason: 'not_listening',
             },
-      // Cancel-work: close the listener and its in-flight calls.
-      stop: { 3: () => server.stop() },
+      // Cancel-work: close the listener and its in-flight calls. Its routes
+      // go with it, so worker session keys are free again.
+      stop: {
+        3: () => {
+          workerRoutes.clear();
+          return server.stop();
+        },
+      },
     },
     routes: {
       register: (session) => {
@@ -215,6 +300,68 @@ export function createDaemonCanopyToolServer(options: {
               readCanopyToolMemory(memory, caller, { ...request, ...scope }),
           },
         });
+      },
+    },
+    claudeWorkers: {
+      has: (sessionKey) => workerRoutes.has(sessionKey),
+      register: (session) => {
+        const { sessionKey } = session;
+        if (workerRoutes.has(sessionKey)) {
+          throw new Error(
+            'A Claude worker route is already registered for this session.',
+          );
+        }
+        const scope = {
+          projectId: session.projectId,
+          worktreeId: session.worktreeId,
+        };
+        const registration = server.register({
+          serverName: options.serverName,
+          served: new Set(workerMemoryToolKeys(session.memoryExposure)),
+          ...(session.signal && { signal: session.signal }),
+          claudeHooks: session.hooks,
+          ...(session.structuredResult && {
+            structuredResult: session.structuredResult,
+          }),
+          runtime: {
+            saveLocalMemory: (request) =>
+              saveCanopyToolMemory(memory, caller, {
+                ...request,
+                ...scope,
+                chatId: session.chatId,
+                provider: 'claude',
+                ...(session.sessionId !== undefined && {
+                  sessionId: session.sessionId,
+                }),
+              }),
+            searchLocalMemory: (request) =>
+              searchCanopyToolMemory(memory, caller, { ...request, ...scope }),
+            readLocalMemory: (request) =>
+              readCanopyToolMemory(memory, caller, { ...request, ...scope }),
+          },
+        });
+        const { hookUrl } = registration;
+        if (hookUrl === undefined) {
+          registration.close();
+          throw new Error('The Canopy tool server gave no hook endpoint.');
+        }
+        let closed = false;
+        const workerRegistration: DaemonClaudeWorkerRouteRegistration = {
+          routeId: registration.routeId,
+          url: registration.url,
+          authorization: registration.authorization,
+          hookUrl,
+          close: () => {
+            if (closed) return;
+            closed = true;
+            registration.close();
+            if (workerRoutes.get(sessionKey) === registration) {
+              workerRoutes.delete(sessionKey);
+            }
+          },
+        };
+        workerRoutes.set(sessionKey, registration);
+        return workerRegistration;
       },
     },
     toolless: {

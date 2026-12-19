@@ -61,6 +61,8 @@ export interface CoreFeedbackHost {
       method: 'GET' | 'POST' | 'PATCH' | 'DELETE';
       body?: object;
       workOwner?: string;
+      /** Pins the request to the account that initiated it when defined. */
+      expectedAccountId?: string;
       /** The caller's abort; ends the request (CAN-9910). */
       signal?: AbortSignal;
     },
@@ -101,7 +103,7 @@ export interface CoreFeedbackHandlers {
     typeof CORE_FEEDBACK_INSTRUCTION_DEFINITIONS
   >;
   /** Uploads every queued rating the signed-in account may send. Not a protocol operation. */
-  flush(): Promise<void>;
+  flush(signal?: AbortSignal): Promise<void>;
 }
 
 const TURNS = '/api/v1/feedback/turns';
@@ -181,6 +183,7 @@ export function createCoreFeedbackHandlers(
   };
   const post = async (
     rating: TurnFields & { workOwner?: string },
+    options?: { expectedAccountId?: string; signal?: AbortSignal },
   ): Promise<string | undefined> => {
     const posted = await host.cloud(TURNS, {
       method: 'POST',
@@ -188,6 +191,10 @@ export function createCoreFeedbackHandlers(
       ...(rating.workOwner === undefined
         ? {}
         : { workOwner: rating.workOwner }),
+      ...(options?.expectedAccountId === undefined
+        ? {}
+        : { expectedAccountId: options.expectedAccountId }),
+      ...(options?.signal === undefined ? {} : { signal: options.signal }),
     });
     if (typeof posted !== 'object' || posted === null) return undefined;
     const feedbackId = CoreFeedbackTurnSummarySchema.shape.feedbackId.safeParse(
@@ -197,8 +204,10 @@ export function createCoreFeedbackHandlers(
   };
 
   let flushing: Promise<void> | null = null;
-  const flushOnce = async (): Promise<void> => {
+  const flushOnce = async (signal?: AbortSignal): Promise<void> => {
+    if (signal?.aborted) return;
     const accountId = await host.accountId();
+    if (signal?.aborted) return;
     // Entries bound to another account stay for that account: uploading them
     // under this one would disclose them to the wrong person.
     const entries = (await host.outbox.read()).filter(
@@ -207,26 +216,41 @@ export function createCoreFeedbackHandlers(
     const settled: string[] = [];
     try {
       for (const entry of entries) {
+        if (signal?.aborted) return;
         // Credentials resolve per request: stop if the account changed mid-run.
         if ((await host.accountId()) !== accountId) return;
         try {
-          const feedbackId = await post(entry);
+          const feedbackId = await post(entry, {
+            ...(accountId === undefined
+              ? {}
+              : { expectedAccountId: accountId }),
+            ...(signal === undefined ? {} : { signal }),
+          });
           if (
             feedbackId !== undefined &&
             (entry.reason !== undefined || entry.comment !== undefined)
-          )
+          ) {
+            if (signal?.aborted) return;
+            if ((await host.accountId()) !== accountId) return;
             await host.cloud(`${TURNS}/${encodeURIComponent(feedbackId)}`, {
               method: 'PATCH',
               body: detailOf(entry),
+              ...(accountId === undefined
+                ? {}
+                : { expectedAccountId: accountId }),
+              ...(signal === undefined ? {} : { signal }),
             });
+          }
           settled.push(entry.clientUserMessageId);
         } catch (error) {
-          if (host.retryable(error)) return;
+          if (signal?.aborted || host.retryable(error)) return;
           settled.push(entry.clientUserMessageId);
         }
       }
     } finally {
-      await host.outbox.removeBatch(settled);
+      if (settled.length > 0) {
+        await host.outbox.removeBatch(settled);
+      }
     }
   };
 
@@ -247,7 +271,12 @@ export function createCoreFeedbackHandlers(
         // A cancelled call neither sends nor queues: its caller was told it failed.
         if (context.signal.aborted) return { recorded: false, queued: false };
         try {
-          const feedbackId = await post(rating);
+          const feedbackId = await post(
+            rating,
+            accountId === undefined
+              ? undefined
+              : { expectedAccountId: accountId },
+          );
           await host.outbox.remove(params.clientUserMessageId, accountId);
           return {
             recorded: true,
@@ -292,6 +321,9 @@ export function createCoreFeedbackHandlers(
             {
               method: 'PATCH',
               body: detail,
+              ...(accountId === undefined
+                ? {}
+                : { expectedAccountId: accountId }),
             },
           );
           return { recorded: true, queued: false };
@@ -314,6 +346,9 @@ export function createCoreFeedbackHandlers(
             `${TURNS}/${encodeURIComponent(params.feedbackId)}`,
             {
               method: 'DELETE',
+              ...(accountId === undefined
+                ? {}
+                : { expectedAccountId: accountId }),
             },
           );
           return { cleared: true };
@@ -355,11 +390,18 @@ export function createCoreFeedbackHandlers(
     queries: {
       'core.feedback.turn.list': async (params, context) => {
         turnsOn();
+        const beforeAccountId = await host.accountId();
         let rows: unknown[] = [];
         try {
           const listed = await host.cloud(
             `${TURNS}?clientChatId=${encodeURIComponent(params.clientChatId)}`,
-            { method: 'GET', signal: context.signal },
+            {
+              method: 'GET',
+              signal: context.signal,
+              ...(beforeAccountId === undefined
+                ? {}
+                : { expectedAccountId: beforeAccountId }),
+            },
           );
           if (
             typeof listed === 'object' &&
@@ -374,6 +416,8 @@ export function createCoreFeedbackHandlers(
         // An aborted read is not an empty server list.
         if (context.signal.aborted) throw canopyCancelledError();
         const accountId = await host.accountId();
+        // Discard delayed server rows if custody switched accounts mid-request.
+        if (accountId !== beforeAccountId) rows = [];
         const byMessage = new Map<string, TurnSummary>();
         for (const row of rows) {
           const summary = serverRow(row);
@@ -419,8 +463,8 @@ export function createCoreFeedbackHandlers(
         };
       },
     },
-    flush: () =>
-      (flushing ??= flushOnce().finally(() => {
+    flush: (signal?: AbortSignal) =>
+      (flushing ??= flushOnce(signal).finally(() => {
         flushing = null;
       })),
   };

@@ -34,8 +34,6 @@ export type SendWhileRunningSaveFailure =
 export interface SendWhileRunningAccountState {
   /** The account the last read answered for; `null` before one answers. */
   readonly account: string | null;
-  /** Labs "Steer by default" for that account; `null` before a read. */
-  readonly steerByDefault: boolean | null;
   /** The choice the account holds, as last read or saved. */
   readonly saved: SendWhileRunning | null;
   /** The newest pick while its save runs. */
@@ -49,7 +47,6 @@ export interface SendWhileRunningAccountState {
 
 const INITIAL: SendWhileRunningAccountState = {
   account: null,
-  steerByDefault: null,
   saved: null,
   requested: null,
   loaded: false,
@@ -94,7 +91,7 @@ function update(
 }
 
 /**
- * Reads the account's choice and Labs state again, after the saves already
+ * Reads the account's choice again, after the saves already
  * queued for it. A read superseded by a newer one changes nothing; one that
  * a pick overtook reads again behind that pick's save. A read that fails, or
  * that an account reload overtook, leaves the choice unknown until a read
@@ -127,7 +124,6 @@ export async function readSendWhileRunningAccountChoice(
       return await readSendWhileRunningAccountChoice(client);
     update(store, {
       account: loaded.account,
-      steerByDefault: loaded.steerByDefault,
       saved: loaded.sendWhileRunning,
       loaded: true,
       reading: false,
@@ -183,14 +179,11 @@ export function pickSendWhileRunningAccountChoice(
 export function sendWhileRunningAccountSendChoice(
   state: SendWhileRunningAccountState,
 ): RunningTurnSendChoice {
-  return runningTurnSendChoice(
-    {
-      loaded: state.loaded && !state.reading,
-      confirmed: state.saved ?? undefined,
-      saving: state.requested !== null,
-    },
-    state.steerByDefault === true,
-  );
+  return runningTurnSendChoice({
+    loaded: state.loaded && !state.reading,
+    confirmed: state.saved ?? undefined,
+    saving: state.requested !== null,
+  });
 }
 
 /** The state now, for a send's press-time decision. */
@@ -266,9 +259,6 @@ export function sendWhileRunningAccountPicker(
 } {
   return {
     value: state.requested ?? state.saved,
-    fallback: resolveSendWhileRunningPreference(
-      null,
-      state.steerByDefault === true,
-    ),
+    fallback: resolveSendWhileRunningPreference(null),
   };
 }

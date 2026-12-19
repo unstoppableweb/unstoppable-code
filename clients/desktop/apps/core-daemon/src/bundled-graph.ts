@@ -744,6 +744,8 @@ interface DaemonCoreOptions {
   readonly labsExperiments?: RuntimeModule;
   /** CAN-9905: space notification policy + served campaign config. */
   readonly notifications?: RuntimeModule;
+  /** CAN-9905: `core.feedback.*` turn ratings, outbox and org memory feedback. */
+  readonly feedback?: RuntimeModule;
   /**
    * `core.bots.share.*` Share, Publish update, Stop sharing and a delete's
    * share steps (CAN-9910): only where the daemon's Cloud-account authority
@@ -765,8 +767,9 @@ interface DaemonCoreOptions {
   /** `core.workspace.cowork.folder.check` (CAN-9912 L6). */
   readonly coworkFolderCheck?: RuntimeModule;
   /**
-   * `core.initiatedWork.source.get` over the data root (CAN-9076), bundled or
-   * split; binding an organization's hooks stays with Electron main.
+   * `core.initiatedWork.source.get` and `core.initiatedWork.source.list` over
+   * the data root (CAN-9076, CAN-9910), bundled or split; binding an
+   * organization's hooks stays with Electron main.
    */
   readonly hookSources?: RuntimeModule;
   /**
@@ -824,10 +827,14 @@ interface DaemonCoreOptions {
   readonly orgProjectLinks?: RuntimeModule;
   /** `core.slack.interestBlockList.*`, the Slack interest block list (CAN-9910). */
   readonly slackInterestBlockList?: RuntimeModule;
+  /** `core.appAdvisor.{instructions,settings}.*`, Orchestrator instructions and settings (CAN-9910). */
+  readonly appAdvisorWorkspace?: RuntimeModule;
   /** `core.share.resolve`, the deep-link landing's share read (CAN-9913 L7). */
   readonly share?: RuntimeModule;
   /** `core.chat.transfer.list`, Cloud only (CAN-9199 L2 T1). */
   readonly chatTransfer?: RuntimeModule;
+  /** `core.memory.orgFeedback.get`, Cloud only (CAN-9910). */
+  readonly orgMemoryFeedback?: RuntimeModule;
   readonly pipelineShared?: RuntimeModule;
   /** `core.automation.shared.*` cloud reads, writes and public links (CAN-9910). */
   readonly automationShared?: RuntimeModule;
@@ -868,10 +875,14 @@ interface DaemonCoreOptions {
   readonly catalogCollectionEntries?: RuntimeModule;
   /** Catalog source upsert and delete for main's peer (CAN-9911 L5). */
   readonly catalogSourceWrites?: RuntimeModule;
+  /** Sole-owner capability & pipeline package analysis registry (CAN-9911). */
+  readonly packageAnalysis?: RuntimeModule;
   /** Stars the build brand's repository with the bundled `gh` (CAN-9907). */
   readonly integrationSourceRepository?: RuntimeModule;
   /** Probes candidate Linear API tokens; stores nothing (CAN-9905). */
   readonly integrationCredentialValidate?: RuntimeModule;
+  /** Searches Linear issues over the mirrored Linear token (CAN-9905). */
+  readonly integrationLinearIssuesSearch?: RuntimeModule;
   /**
    * `core.providerAuth.*` (CAN-9909 A3); the daemon is the one writer of the
    * native Claude and Codex auth state.
@@ -945,12 +956,16 @@ interface DaemonCoreOptions {
   readonly agentProcessPids?: RuntimeModule;
   /** CAN-9909 P4a: Codex reconstruction seeds, their single writer. */
   readonly agentCodexSeeds?: RuntimeModule;
+  /** CAN-9909 W-a1': Claude worker runtime folders, their single writer. */
+  readonly agentClaudeWorkerRuntime?: RuntimeModule;
   /** CAN-9911: skill share nudges and skill use counts, their single writer. */
   readonly skillShareNudges?: RuntimeModule;
   /** CAN-9911: repeat-task skill suggestions, their single writer. */
   readonly skillSuggestions?: RuntimeModule;
   /** Electron main's PR watcher refresh ledger (CAN-9912). */
   readonly githubRefreshLedger?: RuntimeModule;
+  /** CAN-9912 S3f: the PR poller, inert until the S4 cutover. */
+  readonly githubPrPoller?: RuntimeModule;
   /**
    * `core.catalog.mcpAccount.*` daemon-served cloud operations (CAN-3166 S12):
    * read queries (`get`, `list`, `tools.listUpstream`) and narrow-grant writes
@@ -1176,6 +1191,7 @@ function coreModules(options: DaemonCoreOptions): RuntimeModule[] {
     ...(options.featureFlags ? [options.featureFlags] : []),
     ...(options.labsExperiments ? [options.labsExperiments] : []),
     ...(options.notifications ? [options.notifications] : []),
+    ...(options.feedback ? [options.feedback] : []),
     ...(options.workspaceInstructions ? [options.workspaceInstructions] : []),
     ...(options.workspaceRepoRules ? [options.workspaceRepoRules] : []),
     ...(options.coworkFolderCheck ? [options.coworkFolderCheck] : []),
@@ -1205,8 +1221,10 @@ function coreModules(options: DaemonCoreOptions): RuntimeModule[] {
     ...(options.orgProjectCatalog ? [options.orgProjectCatalog] : []),
     ...(options.orgProjectLinks ? [options.orgProjectLinks] : []),
     ...(options.slackInterestBlockList ? [options.slackInterestBlockList] : []),
+    ...(options.appAdvisorWorkspace ? [options.appAdvisorWorkspace] : []),
     ...(options.share ? [options.share] : []),
     ...(options.chatTransfer ? [options.chatTransfer] : []),
+    ...(options.orgMemoryFeedback ? [options.orgMemoryFeedback] : []),
     ...(options.pipelineShared ? [options.pipelineShared] : []),
     ...(options.automationShared ? [options.automationShared] : []),
     ...(options.pluginReads ? [options.pluginReads] : []),
@@ -1228,11 +1246,15 @@ function coreModules(options: DaemonCoreOptions): RuntimeModule[] {
       ? [options.catalogCollectionEntries]
       : []),
     ...(options.catalogSourceWrites ? [options.catalogSourceWrites] : []),
+    ...(options.packageAnalysis ? [options.packageAnalysis] : []),
     ...(options.integrationSourceRepository
       ? [options.integrationSourceRepository]
       : []),
     ...(options.integrationCredentialValidate
       ? [options.integrationCredentialValidate]
+      : []),
+    ...(options.integrationLinearIssuesSearch
+      ? [options.integrationLinearIssuesSearch]
       : []),
     ...(options.providerAuth ? [options.providerAuth] : []),
     ...(options.automationStore ? [options.automationStore] : []),
@@ -1255,9 +1277,13 @@ function coreModules(options: DaemonCoreOptions): RuntimeModule[] {
     ...(options.agentDeferredTools ? [options.agentDeferredTools] : []),
     ...(options.agentProcessPids ? [options.agentProcessPids] : []),
     ...(options.agentCodexSeeds ? [options.agentCodexSeeds] : []),
+    ...(options.agentClaudeWorkerRuntime
+      ? [options.agentClaudeWorkerRuntime]
+      : []),
     ...(options.skillShareNudges ? [options.skillShareNudges] : []),
     ...(options.skillSuggestions ? [options.skillSuggestions] : []),
     ...(options.githubRefreshLedger ? [options.githubRefreshLedger] : []),
+    ...(options.githubPrPoller ? [options.githubPrPoller] : []),
     ...(options.mcpAccountOps ? [options.mcpAccountOps] : []),
     ...(options.delegationControl ? [options.delegationControl] : []),
     ...(options.observabilityReads ? [options.observabilityReads] : []),

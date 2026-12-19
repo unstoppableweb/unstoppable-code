@@ -56,6 +56,14 @@ export interface CloudAccountAuthoritySnapshot {
    * it; absent when the credential is not refused.
    */
   readonly credentialRefused?: true;
+  /**
+   * True when a policy refresh for `credentialGeneration` observed a newer
+   * policy from Cloud whose save did not commit, so the stored record may be
+   * stale and must not leave prior allows in force until a fresh policy
+   * commits. Distinct from ordinary `sessionExpired`, where last-known
+   * prohibitions continue to apply.
+   */
+  readonly policyUnavailable?: true;
 }
 
 export type CloudAccountAuthorityRead =
@@ -171,6 +179,13 @@ export interface CloudAccountAuthority {
     outcome: 'accepted' | 'rejected' | 'forbidden' | 'unknown',
     signal?: AbortSignal,
   ): Promise<CloudAccountRejectionResult>;
+  /**
+   * Synchronous: whether a refusal of `credentialGeneration` (or, given
+   * `apiKey`, a probe's refusal of that key) has taken effect in memory. It
+   * holds even while a credential replacement's write is pending, when the
+   * refusal raises no account-change notice for an older generation.
+   */
+  isCredentialRefused(credentialGeneration: number, apiKey?: string): boolean;
   /** Broker/sign-in refusal, fenced to the credential generation the request used. */
   recordCredentialRejected(
     credentialGeneration: number,
@@ -559,12 +574,15 @@ export function createCloudAccountAuthority(options: {
       (stored?.credentialGeneration === credentialGeneration &&
         (stored.credential === 'rejected' ||
           stored.credential === 'forbidden'));
+    const policyUnavailable =
+      unavailablePolicyGenerations.has(credentialGeneration);
     return {
       kind: 'ok',
       record,
       credentialGeneration,
       ...view,
       ...(refused ? { credentialRefused: true as const } : {}),
+      ...(policyUnavailable ? { policyUnavailable: true as const } : {}),
     };
   }
 
@@ -1064,6 +1082,10 @@ export function createCloudAccountAuthority(options: {
     },
     beginProbe: () => session.begin(),
     isProbeSuperseded: (probe) => session.isSuperseded(probe),
+    isCredentialRefused: (credentialGeneration, apiKey) =>
+      pendingRefusals.has(credentialGeneration) ||
+      (apiKey !== undefined &&
+        probeRefusals.has(cloudAccountCredentialDigest(apiKey))),
     withAccountFence: (operation) => queue.run(operation),
 
     provision: async (...args) => {

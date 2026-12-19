@@ -49,29 +49,51 @@ const encodeQuery = (value: string): string =>
     /[!'()*]/g,
     (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`,
   );
+/** The broker's terminal abort: never retried, and it ends the whole read. */
+const readCancelled = (): GitHubBrokerError =>
+  new GitHubBrokerError('cancelled', 'The PR read no longer stands.');
+const readStands = (options?: snap.PrTrackingReadOptions): boolean =>
+  !options?.signal?.aborted &&
+  (!options?.requestStands || options.requestStands());
 /** One logical read's requests; `get` revalidates by path with the ETag cache. */
 function readerFor(
   broker: Broker,
   options?: snap.PrTrackingReadOptions,
 ): Reader {
+  const requestStands = options?.requestStands;
   const read: Read = async (run, isData, extra) => {
-    const result = await broker.current().execute(
-      async (client) => {
-        const { status, headers, data } = await run(client);
-        if (status === 200 && !isData(data)) throw malformed('read');
-        return { status, headers, data: data as never };
-      },
-      {
-        priority: options?.priority === 'high' ? 'interactive' : 'background',
-        operation: 'read',
-        idempotency: 'safe',
-        timeoutMs: READ_TIMEOUT_MS,
-        ...(options?.caller ? { caller: options.caller } : {}),
-        ...(options?.signal ? { signal: options.signal } : {}),
-        ...extra,
-      },
-    );
-    return result.data;
+    if (!readStands(options)) throw readCancelled();
+    try {
+      const result = await broker.current().execute(
+        async (client) => {
+          // Before the request; the transport checks again right before it
+          // sends, after its credential wait.
+          if (!readStands(options)) throw readCancelled();
+          const { status, headers, data } = await run(client);
+          if (status === 200 && !isData(data)) throw malformed('read');
+          return { status, headers, data: data as never };
+        },
+        {
+          priority: options?.priority === 'high' ? 'interactive' : 'background',
+          operation: 'read',
+          idempotency: 'safe',
+          timeoutMs: READ_TIMEOUT_MS,
+          ...(options?.caller ? { caller: options.caller } : {}),
+          ...(options?.signal ? { signal: options.signal } : {}),
+          ...extra,
+          // A guarded read is never shared: each caller's request runs under
+          // its own guard (the ETag cache still serves it).
+          ...(requestStands ? { requestStands, coalesce: false as const } : {}),
+        },
+      );
+      if (!readStands(options)) throw readCancelled();
+      return result.data;
+    } catch (error) {
+      // An abort the broker saw as a network failure is still the read's
+      // own cancellation: terminal, so no optional collection swallows it.
+      if (!readStands(options)) throw readCancelled();
+      throw error;
+    }
   };
   const get: Reader['get'] = (path, isData) =>
     read((c) => c.send({ method: 'GET', path }), isData, {
@@ -294,7 +316,8 @@ export function createPrTrackingReader(deps: {
   ): Promise<T> => {
     const scope = options?.dispatchScope ?? (await deps.resolveScope());
     const read = await broker.dispatch(PR_TRACKING_OPERATION, run, scope);
-    options?.signal?.throwIfAborted(); // an aborted read never yields data
+    // An aborted read never yields data.
+    if (!readStands(options)) throw readCancelled();
     return read;
   };
   return {

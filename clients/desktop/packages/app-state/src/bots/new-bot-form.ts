@@ -1,10 +1,13 @@
 import type { BotsNewBotRequest } from '@canopy/app-core';
 import {
-  botStarterTemplate,
   renderBotDefaultInstructions,
-  type BotStarterTemplateId,
+  renderBotTemplateInstructions,
 } from '@canopy/app-core/bots';
 import type { BotGlyph } from '@canopy/protocol/bot-glyph';
+import {
+  botTemplate,
+  type BotTemplateId,
+} from '@canopy/protocol/bots/bot-templates';
 import { botNameTaken } from '@canopy/protocol/ui-labels';
 import {
   BOT_DESCRIPTION_MAX_LENGTH,
@@ -20,8 +23,12 @@ const PREVIEW_NAME = 'New Bot';
 
 /** What the New Bot form holds (BOTS-26). */
 export interface NewBotDraft {
-  /** The starter template the form was last filled from; null for blank. */
-  readonly templateId: BotStarterTemplateId | null;
+  /**
+   * The built-in template the form was last filled from (CAN-10494); null
+   * for a Bot started from scratch. Create names it, and the instructions
+   * add its Job section.
+   */
+  readonly templateId: BotTemplateId | null;
   readonly name: string;
   readonly description: string;
   readonly glyph: BotGlyph;
@@ -42,9 +49,9 @@ export interface NewBotValidation {
 
 const DEFAULT_GLYPH: BotGlyph = { kind: 'default' };
 
-/** A blank form, or one filled from a starter template. */
+/** A blank form, or one filled from a built-in template. */
 export function newBotDraft(
-  templateId: BotStarterTemplateId | null = null,
+  templateId: BotTemplateId | null = null,
 ): NewBotDraft {
   return applyNewBotTemplate(
     {
@@ -60,15 +67,15 @@ export function newBotDraft(
 }
 
 /**
- * Fills the name, description and avatar from a starter template (or clears
- * them for blank). Pins and instructions the person wrote are kept.
+ * Fills the name, description and avatar from a built-in template (or
+ * clears them for a Bot from scratch). Pins and instructions the person
+ * wrote are kept.
  */
 export function applyNewBotTemplate(
   draft: NewBotDraft,
-  templateId: BotStarterTemplateId | null,
+  templateId: BotTemplateId | null,
 ): NewBotDraft {
-  const template =
-    templateId === null ? undefined : botStarterTemplate(templateId);
+  const template = templateId === null ? undefined : botTemplate(templateId);
   if (template === undefined)
     return {
       ...draft,
@@ -91,13 +98,21 @@ function trimmedDescription(draft: NewBotDraft): string | null {
   return description === '' ? null : description;
 }
 
-/** The orchestration template for the form's current name and description. */
+/**
+ * The orchestration template for the form's current name and description,
+ * with the built-in template's Job section when the form came from one.
+ */
 export function newBotTemplateInstructions(draft: NewBotDraft): string {
   const name = draft.name.trim();
-  return renderBotDefaultInstructions({
+  const input = {
     name: name === '' ? PREVIEW_NAME : name,
     description: trimmedDescription(draft),
-  });
+  };
+  const template =
+    draft.templateId === null ? undefined : botTemplate(draft.templateId);
+  return template === undefined
+    ? renderBotDefaultInstructions(input)
+    : renderBotTemplateInstructions(template, input);
 }
 
 /** The instructions the form shows: the person's, or the template's. */
@@ -169,8 +184,11 @@ export function isNewBotDraftValid(validation: NewBotValidation): boolean {
 
 /**
  * The create request. Instructions are sent only when they differ from the
- * template main writes for this name and description, so an untouched form
- * leaves the new Bot's home to the same template.
+ * orchestration template main writes for this name and description, so an
+ * untouched blank form leaves the new Bot's home to the same template. A
+ * built-in template's Job section always differs, so it is always sent. The
+ * template itself is named by its id and version only (CAN-10494); main
+ * checks both against its own list.
  */
 export function newBotRequest(
   draft: NewBotDraft,
@@ -178,11 +196,17 @@ export function newBotRequest(
 ): BotsNewBotRequest {
   const name = draft.name.trim();
   const description = trimmedDescription(draft);
-  const template = renderBotDefaultInstructions({ name, description });
-  const instructions =
-    draft.instructions === null || draft.instructions === template
-      ? undefined
-      : draft.instructions;
+  const scaffold = renderBotDefaultInstructions({ name, description });
+  const shown =
+    draft.instructions ??
+    newBotTemplateInstructions({
+      ...draft,
+      name,
+      description: description ?? '',
+    });
+  const instructions = shown === scaffold ? undefined : shown;
+  const template =
+    draft.templateId === null ? undefined : botTemplate(draft.templateId);
   return {
     idempotencyKey,
     name,
@@ -190,5 +214,8 @@ export function newBotRequest(
     ...(draft.glyph.kind === 'default' ? {} : { glyph: draft.glyph }),
     pins: [...draft.pins],
     ...(instructions === undefined ? {} : { instructions }),
+    ...(template === undefined
+      ? {}
+      : { template: { id: template.id, version: template.version } }),
   };
 }

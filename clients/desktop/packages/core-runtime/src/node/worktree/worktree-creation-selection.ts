@@ -2,7 +2,7 @@ import {
   refuseWorktreeCreation,
   WorktreeCreationRefusedError,
   type WorktreeCreationRefusal,
-} from '@canopy/core-runtime/node/worktree/create-orchestration';
+} from './create-orchestration';
 
 /** The workspace kinds that have Git worktrees. */
 export type WorktreeCreationWorkspaceKind = 'single-repo' | 'multi-repo';

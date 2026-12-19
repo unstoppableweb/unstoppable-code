@@ -9772,6 +9772,22 @@ describe('daemon bots route seam (CAN-9910)', () => {
 
         const accountAScope = 'https://cloud.test:account-a';
         const accountBScope = 'https://cloud.test:account-b';
+        // The flag is the only Bots switch (CAN-10543): each account's
+        // targeting serves its own value. Stored choices below are inert.
+        const servedBots = new Map<string, string>([
+          [accountAScope, 'offered'],
+          [accountBScope, 'hidden'],
+          ['local', 'hidden'],
+        ]);
+        let currentScope = accountAScope;
+        const activateLabs = (session: {
+          scope: string;
+          signedIn: boolean;
+          ready: boolean;
+        }): Promise<void> => {
+          currentScope = session.scope;
+          return labs.activate(session);
+        };
         const files = new Map<string, unknown>([
           [
             '/mem/choices.json',
@@ -9805,7 +9821,8 @@ describe('daemon bots route seam (CAN-9910)', () => {
               },
               contextIdentity: '0'.repeat(64),
               liveValues: {
-                [CLIENT_FEATURE_FLAGS.canopyDesktopLabsBots.key]: 'offered',
+                [CLIENT_FEATURE_FLAGS.canopyDesktopLabsBots.key]:
+                  servedBots.get(currentScope) ?? 'hidden',
               },
             }),
             fetchChoices: (
@@ -10032,8 +10049,12 @@ describe('daemon bots route seam (CAN-9910)', () => {
           expect(appendIdleChatDisplayMessage).toHaveBeenCalledTimes(1);
           appendIdleChatDisplayMessage.mockClear();
 
-          // (a) Experiment disable -> refused with terminal 'missing', no write, no retry.
+          // (a) Flag served off -> refused with terminal 'missing', no write, no retry.
+          // A stored off alone changes nothing (CAN-10543).
           await labs.setChoice({ experimentId: 'bots', enabled: false });
+          expect(isBotsExperimentEnabled()).toBe(true);
+          servedBots.set(accountAScope, 'hidden');
+          labs.availabilityChanged();
           expect(isBotsExperimentEnabled()).toBe(false);
           const afterDisable =
             await runDeliveryThroughOwnerAppend('turn-disabled');
@@ -10048,9 +10069,10 @@ describe('daemon bots route seam (CAN-9910)', () => {
           });
 
           // (b) Account switch to Account B (Bots off) -> refused with 'missing', no write, no retry.
-          await labs.setChoice({ experimentId: 'bots', enabled: true });
+          servedBots.set(accountAScope, 'offered');
+          labs.availabilityChanged();
           expect(isBotsExperimentEnabled()).toBe(true);
-          await labs.activate({
+          await activateLabs({
             scope: accountBScope,
             signedIn: true,
             ready: true,
@@ -10068,14 +10090,15 @@ describe('daemon bots route seam (CAN-9910)', () => {
             pending: [],
           });
 
-          // (c) Sign-out from Account A (Bots on) -> refused with 'missing', no write, no retry.
-          await labs.activate({
+          // (c) Sign-out from Account A (Bots on) -> the flag served to the local
+          // scope is hidden here -> refused with 'missing', no write, no retry.
+          await activateLabs({
             scope: accountAScope,
             signedIn: true,
             ready: true,
           });
           expect(isBotsExperimentEnabled()).toBe(true);
-          await labs.activate({ scope: 'local', signedIn: false, ready: true });
+          await activateLabs({ scope: 'local', signedIn: false, ready: true });
           expect(isBotsExperimentEnabled()).toBe(false);
           const afterSignOut =
             await runDeliveryThroughOwnerAppend('turn-signed-out');
@@ -10090,14 +10113,14 @@ describe('daemon bots route seam (CAN-9910)', () => {
           });
 
           // (d) Mid-await sign-out during sender display lookup still blocks the write.
-          await labs.activate({
+          await activateLabs({
             scope: accountAScope,
             signedIn: true,
             ready: true,
           });
           expect(isBotsExperimentEnabled()).toBe(true);
           readTabsHook = async (): Promise<void> => {
-            await labs.activate({
+            await activateLabs({
               scope: 'local',
               signedIn: false,
               ready: true,

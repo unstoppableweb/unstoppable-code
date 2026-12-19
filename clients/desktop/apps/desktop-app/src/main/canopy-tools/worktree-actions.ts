@@ -874,7 +874,7 @@ function pipelineInputDetails(
       min: input.min ?? null,
       max: input.max ?? null,
       // The picker the Run form shows, declared or inferred from the steps;
-      // only `project` renders one today. Absent otherwise, so inputs without
+      // `project` and `task` render one today. Absent otherwise, so inputs without
       // a picker keep their existing shape.
       ...(picker ? { picker } : {}),
     };

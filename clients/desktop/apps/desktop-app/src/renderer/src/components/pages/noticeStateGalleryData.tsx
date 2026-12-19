@@ -887,7 +887,7 @@ export const NOTICE_GALLERY_SECTIONS: readonly NoticeGallerySection[] = [
       {
         id: 'settings-next-turn',
         title: 'Settings change during a reply',
-        note: 'Labs "Steer by default" only. The running reply keeps its old settings, so a new message queues with the settings_change reason (CAN-7356).',
+        note: 'The running reply keeps its old settings, so a new message queues with the settings_change reason (CAN-7356).',
         intent: 'neutral',
         heading: SETTINGS_NEXT_TURN_NOTICE_COPY.title,
         message: SETTINGS_NEXT_TURN_NOTICE_COPY.message,

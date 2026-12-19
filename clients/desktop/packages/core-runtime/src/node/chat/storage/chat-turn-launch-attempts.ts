@@ -7,6 +7,16 @@
  * `CHAT_TURN_LAUNCH_ATTEMPTS_PER_SCOPE` records; an evicted record raises the
  * durable spent-generation floor, so a receipt at or under it never launches.
  */
+import { z } from 'zod';
+import type { PersistedCommandReceipt } from '@canopy/agent-transcript/chat-state/types';
+import { parseBotModeOrigins } from '@canopy/protocol/bots/bot-mode-origins';
+import { CoreChatMessageSendAgentSendSchema } from '@canopy/protocol/canopy-core';
+import { isBotId } from '@canopy/protocol/chat-targets';
+import {
+  isAgentSenderProjectOwner,
+  parseChatAgentSentInfo,
+} from '@canopy/protocol/remote-control/shell/input-delivery';
+import { isValidId } from '../../identifiers';
 import { isRecord } from '../../type-guards';
 
 export const CHAT_TURN_LAUNCH_ATTEMPTS_PER_SCOPE = 64;
@@ -37,6 +47,16 @@ export type ChatTurnRunOutcome = (typeof CHAT_TURN_RUN_OUTCOMES)[number];
 export type ChatTurnLaunchAttemptState =
   (typeof CHAT_TURN_LAUNCH_ATTEMPT_STATES)[number];
 
+/**
+ * CAN-9909 SO-1: the facts of an agent send, stored on its attempt at mint
+ * with the prompt: the hidden sender context its turn is launched with and
+ * main's acceptance evidence. Their presence marks the attempt as an agent
+ * send's, which a launch reads before any claim.
+ */
+export type ChatTurnLaunchAttemptAgentSend = NonNullable<
+  PersistedCommandReceipt['agentSend']
+>;
+
 export interface ChatTurnLaunchAttemptRecord {
   readonly attemptRef: string;
   readonly admissionGeneration: number;
@@ -49,6 +69,8 @@ export interface ChatTurnLaunchAttemptRecord {
   /** The value-free launch settings stored at mint (Ruling 09:03 OQ-2). */
   readonly intent?: Readonly<Record<string, unknown>>;
   readonly queueEntryId?: string;
+  /** CAN-9909 SO-1: an agent send's facts; see {@link ChatTurnLaunchAttemptAgentSend}. */
+  readonly agentSend?: ChatTurnLaunchAttemptAgentSend;
   readonly claim?: {
     readonly launchRequestId: string;
     readonly intentDigest: string;
@@ -84,6 +106,71 @@ const generation = (value: unknown): value is number =>
 const text = (value: unknown): value is string =>
   typeof value === 'string' && value.length > 0 && value.length <= 512;
 
+// The wire envelope permits extension fields. Only the evidence main knows
+// how to revalidate can be accepted or recovered as a pending agent send.
+const senderFields = CoreChatMessageSendAgentSendSchema.shape;
+const originId = z.string().refine(isValidId);
+const senderFacts = z.strictObject({
+  hiddenContext: senderFields.hiddenContext,
+  provenance: z.strictObject({
+    ...senderFields.provenance.shape,
+    botModeOrigins: z.unknown().optional(),
+    agentOrigin: z
+      .strictObject({
+        projectId: originId,
+        worktreeId: originId,
+        chatId: originId,
+      })
+      .optional(),
+    automationContinuation: z.literal(true).optional(),
+  }),
+});
+
+export function isChatTurnAgentSend(
+  value: unknown,
+  messageId: string,
+): value is ChatTurnLaunchAttemptAgentSend {
+  const parsed = senderFacts.safeParse(value);
+  if (!parsed.success) return false;
+  const {
+    acceptedInputId,
+    botModeOrigins,
+    sender,
+    owner,
+    agentOrigin,
+    automationContinuation,
+  } = parsed.data.provenance;
+  if (
+    acceptedInputId !== messageId ||
+    !isValidId(acceptedInputId) ||
+    parseBotModeOrigins(botModeOrigins).kind === 'garbled'
+  )
+    return false;
+  const accepted = parseChatAgentSentInfo({
+    sender,
+    chatTitle: '',
+    projectLabel: '',
+  })?.sender;
+  if (
+    !accepted ||
+    accepted.kind === 'cloud_chat' ||
+    Object.keys(sender).length !== Object.keys(accepted).length
+  )
+    return false;
+  if (
+    accepted.kind !== 'pipeline' &&
+    (agentOrigin !== undefined || automationContinuation !== undefined)
+  )
+    return false;
+  const ownerKeys = Object.keys(owner).length;
+  if (accepted.kind === 'bot')
+    return isBotId(accepted.botId) && owner.kind === 'none' && ownerKeys === 1;
+  return (
+    isAgentSenderProjectOwner(owner) &&
+    ownerKeys === (owner.kind === 'organization' ? 2 : 1)
+  );
+}
+
 function isRecordEntry(value: unknown): value is ChatTurnLaunchAttemptRecord {
   if (!isRecord(value)) return false;
   const claim = value.claim;
@@ -100,6 +187,9 @@ function isRecordEntry(value: unknown): value is ChatTurnLaunchAttemptRecord {
     ) &&
     (value.intent === undefined || isRecord(value.intent)) &&
     (value.queueEntryId === undefined || text(value.queueEntryId)) &&
+    // A garbled agent send's facts make the ledger unreadable: fail closed.
+    (value.agentSend === undefined ||
+      isChatTurnAgentSend(value.agentSend, value.messageId)) &&
     (value.reason === undefined || text(value.reason)) &&
     (value.stopRequestId === undefined || text(value.stopRequestId)) &&
     (value.blockingTurnId === undefined || text(value.blockingTurnId)) &&

@@ -2088,7 +2088,7 @@ function botsStorageUnavailable(message: string): CanopyOperationError {
 
 function botsGateMirrorFailed(): CanopyOperationError {
   return botsStorageUnavailable(
-    'Bots could not save the Labs setting the background service reads. Try again.',
+    'Bots could not save the setting the background service reads. Try again.',
   );
 }
 

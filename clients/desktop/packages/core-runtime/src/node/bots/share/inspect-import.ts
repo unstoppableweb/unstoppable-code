@@ -229,7 +229,7 @@ const COPIES_UNREADABLE: SharedBotRefusal = refusal(
 );
 const EXPERIMENT_OFF: SharedBotRefusal = refusal(
   'experiment_off',
-  'Bots is a Labs feature.',
+  "Bots aren't available.",
 );
 export {
   ACCOUNT_CHANGED_MESSAGE as SHARED_BOT_ACCOUNT_CHANGED_MESSAGE,
@@ -1356,7 +1356,7 @@ export function createSharedBotImporter<ModelFields extends object>(
     } catch (error) {
       if (error instanceof RoutineFencedError) return error.refusal;
       return error instanceof SharedBotRoutinesUnfinishedError && error.labsOff
-        ? refusal('experiment_off', 'Bots is a Labs feature.')
+        ? refusal('experiment_off', "Bots aren't available.")
         : UNFINISHED;
     }
   };

@@ -8,6 +8,7 @@ import {
 import { reportMainAppError } from '@canopy/desktop-instrumentation/node';
 import {
   EnvironmentConfigValidationError,
+  onEnvironmentConfigReconciledCommit,
   readEnvironmentConfigView,
   writeEnvironmentConfig,
 } from '../lib/user-environment-store';
@@ -38,7 +39,30 @@ async function revokeDelegationsAfterEnvironmentChange(): Promise<void> {
   }
 }
 
+async function refreshRuntimesAfterEnvironmentChange(): Promise<void> {
+  // The write is already durable (or confirmed on disk after an uncertain
+  // reply). Refresh failures must not report that this credential operation was
+  // discarded or invite a duplicate save.
+  try {
+    invalidateUserEnvironmentInjectionCache();
+    await revokeDelegationsAfterEnvironmentChange();
+    await destroySessionsByProvider('ollama');
+    await getOllamaService().handleUserEnvironmentChanged();
+  } catch (error) {
+    logMainProcessWarn(
+      '[user-environment] Saved config; runtime refresh failed',
+      error,
+    );
+  }
+}
+
+let stopReconciledCommitRefresh: (() => void) | undefined;
+
 export function registerUserEnvironmentHandlers(): void {
+  stopReconciledCommitRefresh?.();
+  stopReconciledCommitRefresh = onEnvironmentConfigReconciledCommit(
+    refreshRuntimesAfterEnvironmentChange,
+  );
   initializeUserEnvironmentRuntime();
 
   registerIpcHandler(
@@ -67,19 +91,7 @@ export function registerUserEnvironmentHandlers(): void {
       try {
         const result: SaveEnvironmentConfigSuccessResponse =
           await writeEnvironmentConfig(data);
-        // The write is already durable. Refresh failures must not report that
-        // this credential operation was discarded or invite a duplicate save.
-        try {
-          invalidateUserEnvironmentInjectionCache();
-          await revokeDelegationsAfterEnvironmentChange();
-          await destroySessionsByProvider('ollama');
-          await getOllamaService().handleUserEnvironmentChanged();
-        } catch (error) {
-          logMainProcessWarn(
-            '[user-environment] Saved config; runtime refresh failed',
-            error,
-          );
-        }
+        await refreshRuntimesAfterEnvironmentChange();
         return result;
       } catch (error) {
         if (isStoredSecretError(error)) {

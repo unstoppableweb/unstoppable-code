@@ -7,15 +7,9 @@ import {
 } from '@canopy/app-state';
 import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
 import { isBotProjectId } from '@canopy/protocol/chat-targets';
-import { STEER_BY_DEFAULT_EXPERIMENT } from '@canopy/protocol/experiments';
 import { isWebCoreScope } from '@/lib/chat-authority';
 import { isTypedSteerChatTarget } from '@/lib/cowork';
 import { isPairedCoworkWorkspace } from '@/paired-computers/paired-computers-sidebar-store';
-import {
-  isLabsExperimentEnabled,
-  useLabsExperimentEnabled,
-  useLabsExperimentsStore,
-} from '@/stores/labsExperimentsStore';
 import { pairedComputerAddress } from '@/stores/remoteControlStore';
 import {
   ensureSendWhileRunningSubscription,
@@ -31,13 +25,7 @@ import type { SendMessageDispatchOptions } from './types';
 
 /** The choice as the stores hold it now, for a send's press-time decision. */
 export function readRunningTurnSendChoice(): RunningTurnSendChoice {
-  return runningTurnSendChoice(
-    useSendWhileRunningStore.getState(),
-    isLabsExperimentEnabled(
-      useLabsExperimentsStore.getState().snapshot,
-      STEER_BY_DEFAULT_EXPERIMENT.id,
-    ),
-  );
+  return runningTurnSendChoice(useSendWhileRunningStore.getState());
 }
 
 /** The same choice, followed for a composer's running-turn placeholder. */
@@ -45,16 +33,10 @@ export function useRunningTurnSendChoice(): RunningTurnSendChoice {
   const loaded = useSendWhileRunningStore((state) => state.loaded);
   const confirmed = useSendWhileRunningStore((state) => state.confirmed);
   const saving = useSendWhileRunningStore((state) => state.saving);
-  const steerByDefaultEnabled = useLabsExperimentEnabled(
-    STEER_BY_DEFAULT_EXPERIMENT.id,
-  );
   useEffect(() => {
     ensureSendWhileRunningSubscription();
   }, []);
-  return runningTurnSendChoice(
-    { loaded, confirmed, saving },
-    steerByDefaultEnabled,
-  );
+  return runningTurnSendChoice({ loaded, confirmed, saving });
 }
 
 const DELIVERY_ROW_WAITING_STATES: ReadonlySet<string> = new Set([
@@ -102,7 +84,6 @@ export function decideDesktopRunningTurnSend(
   choice: RunningTurnSendChoice,
 ): RunningTurnSendDecision {
   return decideRunningTurnSend({
-    steerByDefaultEnabled: choice.steerByDefaultEnabled,
     preference: choice.preference,
     hostAcceptsSteerIntent: hostAcceptsSteerIntent(projectId),
     steeringCapabilities: runtime?.steeringCapabilities,

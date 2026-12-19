@@ -6,6 +6,7 @@ import {
   LEDGER_MIRROR_CAPABILITIES_HEADER,
   LEDGER_MIRROR_VERSION_HEADER,
 } from '@canopy/protocol/ledger-sync';
+import { AI_CREDITS_WORK_OWNER_HEADER } from '@canopy/protocol/llm-gateway';
 import { PIPELINE_PACKAGE_VERSION_HEADER } from '@canopy/protocol/pipelines';
 
 /**
@@ -206,6 +207,11 @@ const EXTRA_HEADERS: ReadonlyMap<string, RegExp> = new Map([
   [LEDGER_MIRROR_CAPABILITIES_HEADER.toLowerCase(), /^operations$/],
   // The capability package version a shared-skill read speaks (CAN-9911 S2).
   [PIPELINE_PACKAGE_VERSION_HEADER.toLowerCase(), /^[1-9][0-9]{0,2}$/],
+  // Turn feedback work-owner attribution (CAN-9905 / CAN-4171): `personal` or `org:<uuid>`.
+  [
+    AI_CREDITS_WORK_OWNER_HEADER.toLowerCase(),
+    /^(?:personal|org:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/,
+  ],
 ]);
 
 /** The names CloudAccountRequest.headers may carry. */

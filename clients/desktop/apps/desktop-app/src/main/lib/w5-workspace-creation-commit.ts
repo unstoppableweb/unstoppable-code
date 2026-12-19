@@ -122,6 +122,7 @@ function refuseBotProjectId(workspaceId: string): void {
 export async function commitWorkspaceCreation<T>(
   work: () => Promise<T>,
   workspaceIds: readonly string[] = [],
+  beforeDecision?: () => void,
 ): Promise<T> {
   workspaceIds.forEach(refuseBotProjectId);
   const scope = context.getStore();
@@ -143,10 +144,17 @@ export async function commitWorkspaceCreation<T>(
   ];
   // Publication precedes activation/reconciliation and the final response.
   // Keep the keyed reservation open; the boundary records its outcome last.
+  const scopeBeforeDecision = scope.options.beforeDecision;
   const publication: W5CommitOptions = {
     operation: scope.options.operation,
     expectedRevisions: scope.options.expectedRevisions,
-    beforeDecision: scope.options.beforeDecision,
+    beforeDecision:
+      beforeDecision || scopeBeforeDecision
+        ? (): void => {
+            beforeDecision?.();
+            scopeBeforeDecision?.();
+          }
+        : undefined,
     reservationId: scope.identityReservationId,
   };
   const result = await commitW5BoundaryStep(publication, locks, work);

@@ -159,6 +159,19 @@ export function createCoreCatalogSkillSharedModule(port: {
             ...call(context, false),
             result: DISCARD_BODY,
           }),
+        // CAN-10540: main's `deleteSharedSkill`; main has already checked the
+        // share's resource context and clears its own links after the answer.
+        'core.catalog.skill.shared.delete': (
+          { skillId }: { skillId: string },
+          context: CanopyHandlerContext,
+        ) =>
+          cloudRequest(cloud, {
+            operation: 'core.catalog.skill.shared.delete',
+            path: skillPath(skillId),
+            method: 'DELETE',
+            ...call(context, false),
+            result: DISCARD_BODY,
+          }),
       },
       streams: {},
     },

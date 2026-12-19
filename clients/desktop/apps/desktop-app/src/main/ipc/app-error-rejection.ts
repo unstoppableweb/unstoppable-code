@@ -27,6 +27,7 @@ import { IPC_PRIVATE_CHANNELS } from './channel-policy';
 import { reportMainAppError } from '@canopy/desktop-instrumentation/node';
 import { classifySystemError } from '@canopy/desktop-shared/node/lib/app-error-classification';
 import {
+  allowlistedIpcOperationCode,
   IpcAppErrorRejection,
   safeLegacyErrorText,
   safeErrorProperty,
@@ -38,7 +39,10 @@ import {
   readIpcOperationFailure,
 } from '@canopy/desktop-shared/ipc/operation-failure';
 import { operationFailurePresentation } from '@canopy/protocol/app-errors/operation-codes';
-import { CanopyErrorReferenceIdSchema } from '@canopy/protocol/canopy-core';
+import {
+  CANOPY_OUTCOME_UNKNOWN_CODE,
+  CanopyErrorReferenceIdSchema,
+} from '@canopy/protocol/canopy-core';
 import {
   RpcClosedError,
   RpcRemoteError,
@@ -119,6 +123,19 @@ export const MCP_ACCOUNT_UNCERTAIN_WRITE = {
   },
 } as const;
 
+/**
+ * An Orchestrator (App Advisor) instructions or settings save main sent to
+ * core-daemon without a definite answer (CAN-9910): fixed refresh-first copy
+ * preserved through stable IPC presentation.
+ */
+export const APP_ADVISOR_UNCERTAIN_WRITE = {
+  code: CANOPY_OUTCOME_UNKNOWN_CODE,
+  copy: {
+    title: 'The change may have completed.',
+    description: 'Reload to check before you save again.',
+  },
+} as const;
+
 function legacyCopyText(copy: AppError['copy']): string {
   return `Error: ${copy.title}${copy.description ? ` ${copy.description}` : ''}`;
 }
@@ -130,10 +147,20 @@ function wireError(
 ): AppError {
   const detail = { ...error.detail };
   delete detail.stack;
+  const stableOperationCode = allowlistedIpcOperationCode(
+    error.detail.operationCode,
+  );
   return AppErrorSchema.parse({
     ...error,
     copy: raw ? error.copy : stableCopy,
-    detail: raw ? detail : { message: error.code },
+    detail: raw
+      ? detail
+      : {
+          message: error.code,
+          ...(stableOperationCode === undefined
+            ? {}
+            : { operationCode: stableOperationCode }),
+        },
   });
 }
 
@@ -486,9 +513,16 @@ export function toIpcRejection(
       channel === IPC_CHANNELS.appAdvisorSaveClaudeMd &&
       thrown instanceof OrchestratorInstructionsConflictError
         ? OrchestratorInstructionsConflictError.copy
-        : operationFailure?.code === MCP_ACCOUNT_UNCERTAIN_WRITE.code
-          ? MCP_ACCOUNT_UNCERTAIN_WRITE.copy
-          : getAppErrorDefinition(error.code).copy;
+        : (channel === IPC_CHANNELS.appAdvisorSaveClaudeMd ||
+              channel === IPC_CHANNELS.appAdvisorSettingsSave ||
+              // Remote Control's settings save (CAN-5985) carries the same
+              // instructions and settings writes.
+              channel === IPC_CHANNELS.appAdvisorSettingsPatch) &&
+            operationFailure?.code === APP_ADVISOR_UNCERTAIN_WRITE.code
+          ? APP_ADVISOR_UNCERTAIN_WRITE.copy
+          : operationFailure?.code === MCP_ACCOUNT_UNCERTAIN_WRITE.code
+            ? MCP_ACCOUNT_UNCERTAIN_WRITE.copy
+            : getAppErrorDefinition(error.code).copy;
     return new IpcAppErrorRejection(
       raw || preservesLegacyErrorText(channel, legacy)
         ? legacy

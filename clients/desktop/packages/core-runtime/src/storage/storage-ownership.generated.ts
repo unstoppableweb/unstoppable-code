@@ -2,6 +2,15 @@
 import type { StorageOwnershipRow } from './writer-authority';
 export const STORAGE_OWNERSHIP = [
   {
+    "id": "app_advisor_instruction_save",
+    "transitionOwner": "daemon",
+    "currentWriters": [
+      "daemon"
+    ],
+    "schemaVersion": 2,
+    "backupPolicy": "none"
+  },
+  {
     "id": "app_advisor_messaging_conversations",
     "transitionOwner": "legacy",
     "currentWriters": [
@@ -12,6 +21,15 @@ export const STORAGE_OWNERSHIP = [
     "admittedWriters": [
       "main/remote-control/host/hosted-orchestrator-desktop"
     ]
+  },
+  {
+    "id": "app_advisor_settings",
+    "transitionOwner": "daemon",
+    "currentWriters": [
+      "daemon"
+    ],
+    "schemaVersion": 1,
+    "backupPolicy": "none"
   },
   {
     "id": "app_advisor_slack_conversations",
@@ -139,6 +157,18 @@ export const STORAGE_OWNERSHIP = [
     "backupPolicy": "none",
     "admittedWriters": [
       "packages/core-runtime/src/node/agent/process-pid-files.ts"
+    ]
+  },
+  {
+    "id": "claude_worker_runtime",
+    "transitionOwner": "daemon",
+    "currentWriters": [
+      "daemon"
+    ],
+    "schemaVersion": "none",
+    "backupPolicy": "none",
+    "admittedWriters": [
+      "packages/core-runtime/src/node/agent/claude-worker-runtime-files.ts"
     ]
   },
   {
@@ -1039,6 +1069,18 @@ export const STORAGE_OWNERSHIP = [
     "backupPolicy": "required_before_flip",
     "workPackage": "W5",
     "backupShape": "namespace_backup"
+  },
+  {
+    "id": "turn_feedback_outbox",
+    "transitionOwner": "daemon",
+    "currentWriters": [
+      "daemon"
+    ],
+    "schemaVersion": 1,
+    "backupPolicy": "none",
+    "admittedWriters": [
+      "packages/core-runtime/src/node/feedback/turn-feedback-outbox.ts"
+    ]
   },
   {
     "id": "w5_destructive_lifecycles",

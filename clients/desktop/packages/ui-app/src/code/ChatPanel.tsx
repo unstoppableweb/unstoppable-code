@@ -437,7 +437,6 @@ export function ChatPanel({
   // the web, and Remote Control has not announced the steer fields), so the
   // shared decision says queue and the composer says so (CAN-7353).
   const runningTurnSendMode = decideRunningTurnSend({
-    steerByDefaultEnabled: false,
     preference: undefined,
     hostAcceptsSteerIntent: false,
     steeringCapabilities: thread?.steeringCapabilities,

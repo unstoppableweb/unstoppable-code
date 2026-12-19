@@ -261,7 +261,11 @@ import {
   type AdvisorCollectionSharingHost,
 } from '../../app-advisor/advisor-collection-sharing-actions';
 import { createSharedSkill, updateSharedSkill } from '../canopy-server-client';
-import { SkillSecretDetectedError } from '../../sharing/share-operation-result';
+import {
+  PackageAnalysisMissingError,
+  ShareStageError,
+  SkillSecretDetectedError,
+} from '../../sharing/share-operation-result';
 import {
   publishSkillToCloud,
   type KeepInStepDeps,
@@ -269,6 +273,7 @@ import {
   type PublishSkillDeps,
 } from '../publish-skill-to-cloud';
 import type * as PublishSkillModule from '../publish-skill-to-cloud';
+import type * as ShareOperationResultModule from '../../sharing/share-operation-result';
 import type * as SkillServiceModule from '../skill-service';
 import type * as LockFileModule from '../lock-file';
 import type * as ResourceLanesModule from '../resource-lanes';
@@ -667,6 +672,23 @@ describe('publishing a skill to the cloud (core.catalog.entry.publish) refuses a
     );
     expect(error).toBeInstanceOf(CatalogHostRefusedError);
     expect(error).toMatchObject({ refusal: 'publish-secret-detected' });
+    expect(creates).toEqual([]);
+  });
+
+  it('sends a blob that vanished mid-upload back to review, never calling the cloud unreachable (CAN-9911)', async () => {
+    const { deps, creates } = publishFakes(PLACEHOLDER_SKILL);
+    deps.commitPackage = (): Promise<never> =>
+      Promise.reject(
+        new ShareStageError('upload', new PackageAnalysisMissingError()),
+      );
+    const error: unknown = await publishSkillToCloud(ENTRY, PKG, deps, {
+      expectedAccountId: 'acct-1',
+    }).then(
+      () => undefined,
+      (caught: unknown) => caught,
+    );
+    expect(error).toBeInstanceOf(CatalogHostRefusedError);
+    expect(error).toMatchObject({ refusal: 'publish-package-stale' });
     expect(creates).toEqual([]);
   });
 
@@ -1145,6 +1167,7 @@ describe('Skill crash recovery (CAN-7733)', () => {
     | 'consent'
     | 'updateFails'
     | 'commitFails'
+    | 'blobVanished'
     | 'packageRace'
     | 'commit';
   interface World {
@@ -1179,6 +1202,9 @@ describe('Skill crash recovery (CAN-7733)', () => {
 
   // The cloud error class the latest fresh module sees, so instanceof holds.
   let CloudError: ClientModule['CanopyCloudClientError'];
+  type ShareResultModule = typeof ShareOperationResultModule;
+  // The restarted module's own error classes, so `instanceof` holds.
+  let shareResult: ShareResultModule | undefined;
   const restarted = (): PublishModule => {
     let loaded: PublishModule | undefined;
     jest.isolateModules(() => {
@@ -1186,6 +1212,9 @@ describe('Skill crash recovery (CAN-7733)', () => {
       CloudError = jest.requireMock<ClientModule>(
         '../../canopy-cloud/client',
       ).CanopyCloudClientError;
+      shareResult = jest.requireActual<ShareResultModule>(
+        '../../sharing/share-operation-result',
+      );
     });
     if (loaded === undefined) throw new Error('publish module not loaded');
     return loaded;
@@ -1359,6 +1388,18 @@ describe('Skill crash recovery (CAN-7733)', () => {
           world.fired.push('commit');
           world.exitAt = undefined;
           return Promise.reject(new Exit('commit'));
+        }
+        if (world.exitAt === 'blobVanished') {
+          world.fired.push('blobVanished');
+          world.exitAt = undefined;
+          if (shareResult === undefined)
+            return Promise.reject(new Error('share module not loaded'));
+          return Promise.reject(
+            new shareResult.ShareStageError(
+              'upload',
+              new shareResult.PackageAnalysisMissingError(),
+            ),
+          );
         }
         if (world.exitAt === 'commitFails') {
           world.fired.push('commitFails');
@@ -1543,6 +1584,17 @@ describe('Skill crash recovery (CAN-7733)', () => {
       expect(linked.copy?.package?.digest).toBe(digestFor(['res-r']));
     },
   );
+
+  it('a blob that vanishes mid-upload sends a cloud chat send back to consent (CAN-9911)', async () => {
+    const linked = linkedWorld(V1);
+    linked.raw = V2;
+    linked.exitAt = 'blobVanished';
+    expect((await keepInStep(restarted(), linked)).usedLastCopy).toEqual([
+      { name: 'helper', reason: 'needs_consent' },
+    ]);
+    expect(linked.fired).toEqual(['blobVanished']);
+    expect(linked.updates).toBe(0);
+  });
 
   it('a copy at this text but shared more widely since is refused and left as it is', async () => {
     const linked = linkedWorld(V1);

@@ -4,10 +4,16 @@ import type { GitRepositoryReader } from '@canopy/core-runtime/node/git/reposito
 import type { OrgProjectCatalogService } from '@canopy/core-runtime/node/org-projects/catalog-service';
 import { createCoreOrgProjectFolderInspectionModule } from '@canopy/core-runtime/node/org-projects/folder-inspection';
 import {
-  createCoreOrgProjectLinksModule,
+  createOrgProjectLinksService,
   createW5OrgProjectLinksWorkspaces,
   readStrictOriginUrl,
+  type OrgProjectLinksService,
 } from '@canopy/core-runtime/node/org-projects/links-service';
+import { defineRuntimeModule } from '@canopy/core-runtime';
+import {
+  CORE_ORG_PROJECT_LINKS_INSTRUCTION_DEFINITIONS,
+  CORE_ORG_PROJECT_LINKS_QUERY_DEFINITIONS,
+} from '@canopy/protocol/canopy-core';
 import type { CanopyJsonSourcePort } from '@canopy/core-runtime/node/script/canopy-json-port';
 import type { DaemonWorkspaceContextStore } from '@canopy/core-runtime/node/workspace/daemon-workspace-context';
 
@@ -18,6 +24,17 @@ import type { DaemonWorkspaceContextStore } from '@canopy/core-runtime/node/work
  * CAN-9912: also compose `core.orgProject.folder.inspect` over the same
  * catalog, W5 records, Git reader and `canopyJson`.
  */
+const ORG_PROJECT_LINKS_SERVICES = new WeakMap<
+  RuntimeModule,
+  Pick<OrgProjectLinksService, 'list'>
+>();
+
+export function orgProjectLinksServiceOf(
+  module: RuntimeModule | undefined,
+): Pick<OrgProjectLinksService, 'list'> | undefined {
+  return module ? ORG_PROJECT_LINKS_SERVICES.get(module) : undefined;
+}
+
 export function createDaemonOrgProjectLinksModule(options: {
   readonly catalog: Pick<OrgProjectCatalogService, 'peek' | 'refresh'>;
   readonly workspaceContext: DaemonWorkspaceContextStore;
@@ -29,7 +46,7 @@ export function createDaemonOrgProjectLinksModule(options: {
   readonly canopyJson: CanopyJsonSourcePort;
 }): RuntimeModule {
   const git = options.git;
-  const links = createCoreOrgProjectLinksModule({
+  const service = createOrgProjectLinksService({
     context: options.workspaceContext,
     peekCatalog: (context) => options.catalog.peek(context),
     workspaces: createW5OrgProjectLinksWorkspaces(options.dataRoot),
@@ -47,6 +64,25 @@ export function createDaemonOrgProjectLinksModule(options: {
     linksFile: join(options.dataRoot, 'org-project-links.json'),
     rename: { platform: options.os },
   });
+  const links = defineRuntimeModule({
+    name: 'core.orgProject.links',
+    plane: 'core',
+    definitions: {
+      queries: CORE_ORG_PROJECT_LINKS_QUERY_DEFINITIONS,
+      instructions: CORE_ORG_PROJECT_LINKS_INSTRUCTION_DEFINITIONS,
+      streams: {},
+    },
+    handlers: {
+      queries: {
+        'core.orgProject.links.list': (params) => service.list(params),
+      },
+      instructions: {
+        'core.orgProject.links.decide': (params, context) =>
+          service.decide(params, context.signal),
+      },
+      streams: {},
+    },
+  });
   const folder = createCoreOrgProjectFolderInspectionModule({
     catalog: options.catalog,
     dataRoot: options.dataRoot,
@@ -55,7 +91,7 @@ export function createDaemonOrgProjectLinksModule(options: {
     canopyJson: options.canopyJson,
     platform: options.os,
   });
-  return {
+  const combined: RuntimeModule = {
     ...links,
     definitions: {
       ...links.definitions,
@@ -66,4 +102,6 @@ export function createDaemonOrgProjectLinksModule(options: {
       queries: { ...links.handlers.queries, ...folder.handlers.queries },
     },
   };
+  ORG_PROJECT_LINKS_SERVICES.set(combined, service);
+  return combined;
 }

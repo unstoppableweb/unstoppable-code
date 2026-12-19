@@ -1372,9 +1372,8 @@ export interface PreferencesData extends TerminalDrawerPreferences {
    * Settings → Chat → "When a turn is running" (CAN-7351): whether a message
    * sent while a turn runs steers it or waits in the queue, for every chat on
    * this computer. Unset until the person picks one; read it through
-   * `resolveSendWhileRunningPreference`, which then follows the Labs "Steer
-   * by default" experiment. Normalization drops anything but `steer` or
-   * `queue`.
+   * `resolveSendWhileRunningPreference`, which then means Steer
+   * (CAN-10532). Normalization drops anything but `steer` or `queue`.
    */
   sendWhileRunning?: SendWhileRunning;
   windowBounds: WindowBounds | null;

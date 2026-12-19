@@ -12,6 +12,7 @@ import type {
 } from '@canopy/core-runtime/node/workspace/lifecycle-commands';
 import {
   CoreLifecycleRefusedError,
+  worktreeCreationWireRefusal,
   type CoreLifecycleRefusalShape,
 } from '@canopy/core-runtime/node/workspace/lifecycle-wire-errors';
 import { w5DaemonReceiptCaller } from '@canopy/core-runtime/node/w5/workspace-metadata/receipt-caller';
@@ -74,7 +75,7 @@ import {
   resolveWorktreeCreationSelection,
   WorktreeCreationRefusedError,
   type WorktreeCreationWorkspaceKind,
-} from './worktree-creation-selection';
+} from '@canopy/core-runtime/node/worktree/worktree-creation-selection';
 
 /*
  * The desktop host behind the registered lifecycle commands: the creates
@@ -137,27 +138,6 @@ const WORKSPACE_REFUSALS: Readonly<
   'already-tracked': { kind: 'already_exists', retry: 'never' },
 };
 
-const WORKTREE_REFUSALS: Readonly<
-  Record<WorktreeCreationRefusedError['reason'], CoreLifecycleRefusalShape>
-> = {
-  'invalid-branch-name': INVALID,
-  'invalid-selection': INVALID,
-  'invalid-repository-selection': INVALID,
-  'branch-not-found': { kind: 'not_found', retry: 'never' },
-  'base-not-found': { kind: 'not_found', retry: 'never' },
-  'branch-reserved': { ...INVALID_STATE, retry: 'refresh' },
-  'checkout-reserved': { ...INVALID_STATE, retry: 'refresh' },
-  'branch-checked-out': { ...INVALID_STATE, retry: 'refresh' },
-  'base-task-detached': INVALID_STATE,
-  'read-only-scope': INVALID_STATE,
-  'unsupported-workspace': INVALID_STATE,
-  'configuration-unavailable': INVALID_STATE_REFRESH,
-  // CAN-10092: retry once one of the Bot's tasks finishes.
-  'bot-work-limit': INVALID_STATE_REFRESH,
-  // CAN-10101: the key was released; the same request may run again.
-  'bot-work-limit-unreadable': { kind: 'unavailable', retry: 'same-key' },
-};
-
 const ARCHIVE_REFUSALS: Readonly<
   Record<WorktreeArchiveRefusal, CoreLifecycleRefusalShape>
 > = {
@@ -191,13 +171,9 @@ function wireRefusal(error: unknown): unknown {
       WORKSPACE_REFUSALS[error.reason],
       error,
     );
+  // The shared table (CAN-10304), so the daemon's create answers alike.
   if (error instanceof WorktreeCreationRefusedError)
-    return new CoreLifecycleRefusedError(
-      error.reason,
-      error.message,
-      WORKTREE_REFUSALS[error.reason],
-      error,
-    );
+    return worktreeCreationWireRefusal(error);
   if (error instanceof WorktreeArchiveRefusedError)
     return refusal(
       error.reason,

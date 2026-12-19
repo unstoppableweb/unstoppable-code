@@ -24,6 +24,15 @@ import type { BrowserWindow } from 'electron';
 import { CLOUD_ACCOUNT_AUTHORITY_COMPOSITION_SELECTED as daemonSharing } from '@canopy/core-runtime/node/cloud-account/activation';
 import { sharedPipelineDaemon } from './daemon-shared-route';
 import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
+import { packageAnalysisDirectoryEntriesDigest } from '@canopy/core-runtime/node/catalog/package-analysis/registry';
+import {
+  bindCloudCopyAnalysisInDaemon,
+  cancelPackageAnalysisInDaemon,
+  inspectPackageAnalysisInDaemon,
+  prepareCommitPackageAnalysisInDaemon,
+  readPackageAnalysisBlobInDaemon,
+  registerPackageAnalysisInDaemon,
+} from '../lib/daemon-package-analysis-route';
 import {
   PipelineDefinitionSourceError,
   type PipelineDefinitionInstall,
@@ -42,7 +51,6 @@ import {
   analyzePipelinePackage,
   buildPipelineCapabilityPackageSources,
   loadPipelinePluginCollectionPreferences,
-  pipelinePackageAnalysisIsStale,
   pluginCollectionSelectionRequests,
   subjectCapabilityRequests,
   type PipelinePackageAnalysisInternal,
@@ -290,7 +298,6 @@ import {
 import { sendToWebContents } from '../lib/web-contents-send';
 import type { GitIgnoredAnswer } from './cloud-copy-git-ignored';
 
-const ANALYSIS_LIMIT = 8;
 /** Attempts per blob PUT. Writes are content-addressed, so repeats are safe. */
 const RETRY_ATTEMPTS = 3;
 /** Attempts to prepare an upload; an abandoned prepared upload expires. */
@@ -342,26 +349,65 @@ export const cloudCopySubjectMatches = (
   recorded.marketplaceId === expected.marketplaceId &&
   recorded.pluginName === expected.pluginName;
 
-const analyses = new Map<
-  string,
-  PipelinePackageAnalysisInternal & {
-    shareSource?: PipelineShareSource;
-    shareBytes?: string;
-    /** Set only by an analysis made for a cloud copy of this item. */
-    cloudCopy?: CloudCopySubject;
-    /** The account a cloud copy analysis was issued for (CAN-6176). */
-    cloudCopyAccountId?: string;
-    /** The audience the consent dialog showed for its cloud copy. */
-    cloudCopyAudience?: CloudCopyAudience;
-    /** The skill a skill analysis read its folder from, and its SKILL.md. */
-    skill?: {
-      sourceId: string;
-      skillName: string;
-      rawSkill: string;
-      cloudCopy?: true;
-    };
-  }
->();
+interface PackageAnalysisRegistrationExtras {
+  shareSource?: PipelineShareSource;
+  shareBytes?: string;
+  /** Set only by an analysis made for a cloud copy of this item. */
+  cloudCopy?: CloudCopySubject;
+  /** The skill a skill analysis read its folder from, and its SKILL.md. */
+  skill?: {
+    sourceId: string;
+    skillName: string;
+    rawSkill: string;
+    cloudCopy?: true;
+  };
+}
+
+/**
+ * Registers a completed analysis in `core-daemon`, the sole owner of the live
+ * package analysis registry (CAN-9911). Zero in-memory copy is kept in main.
+ */
+async function registerAnalysisInDaemon(
+  analysis: PipelinePackageAnalysisInternal,
+  extras: PackageAnalysisRegistrationExtras = {},
+): Promise<void> {
+  const blobs = Array.from(analysis.blobs.entries()).map(([sha256, bytes]) => ({
+    sha256,
+    dataBase64: Buffer.from(bytes).toString('base64'),
+  }));
+  // Only a ready analysis is ever checked for staleness, so a blocked one
+  // (for example over the file budget) registers without its snapshot and
+  // keeps its actionable review instead of exceeding the protocol bounds.
+  const ready = analysis.summary.state === 'ready';
+  await registerPackageAnalysisInDaemon({
+    summary: analysis.summary,
+    optionalBindings: analysis.optionalBindings,
+    ...(analysis.publisherNoteSources !== undefined
+      ? { publisherNoteSources: analysis.publisherNoteSources }
+      : {}),
+    blobs,
+    sourceStats: ready ? analysis.sourceStats : [],
+    sourceDirectories: ready
+      ? analysis.sourceDirectories.map((directory) => ({
+          path: directory.path,
+          ...packageAnalysisDirectoryEntriesDigest(directory.entries),
+          ...(directory.missing === true ? { missing: true as const } : {}),
+        }))
+      : [],
+    ...(analysis.secretRefusal !== undefined
+      ? { secretRefusal: analysis.secretRefusal }
+      : {}),
+    ...(extras.shareSource !== undefined
+      ? { shareSource: extras.shareSource }
+      : {}),
+    ...(extras.shareBytes !== undefined
+      ? { shareBytes: extras.shareBytes }
+      : {}),
+    ...(extras.cloudCopy !== undefined ? { cloudCopy: extras.cloudCopy } : {}),
+    ...(extras.skill !== undefined ? { skill: extras.skill } : {}),
+  });
+}
+
 const activeAnalysisRequests = new Map<string, symbol>();
 const dismissalWriteQueues = new Map<string, Promise<void>>();
 const degradedDismissalReads = new Set<symbol>();
@@ -735,18 +781,6 @@ export async function capabilityInventoryEntryIdsByKey(
     result[key] = Array.from(ids);
   }
   return result;
-}
-
-function pruneAnalyses(): void {
-  const now = Date.now();
-  for (const [id, analysis] of Array.from(analyses.entries())) {
-    if (Date.parse(analysis.summary.expiresAt) <= now) analyses.delete(id);
-  }
-  while (analyses.size > ANALYSIS_LIMIT) {
-    const oldest = analyses.keys().next().value;
-    if (!oldest) break;
-    analyses.delete(oldest);
-  }
 }
 
 function portableRepoRuntimeName(cwd: string): string {
@@ -1289,7 +1323,6 @@ export async function analyzePackageRequest(
   input: PipelinePackageAnalyzeRequest,
   options: { persistDismissals?: boolean } = {},
 ): Promise<PipelinePackageAnalysisSummary> {
-  pruneAnalyses();
   const source: PipelineShareSource | undefined =
     pipelineResourceContextEnabled()
       ? (input.sourcePipeline ??
@@ -1408,11 +1441,10 @@ export async function analyzePackageRequest(
         requestToken,
         analysis.summary.dismissedInvocations ?? [],
       );
-    analyses.set(analysis.summary.analysisId, {
-      ...analysis,
-      ...(source ? { shareSource: source, shareBytes: input.rawPipeline } : {}),
-    });
-    pruneAnalyses();
+    await registerAnalysisInDaemon(
+      analysis,
+      source ? { shareSource: source, shareBytes: input.rawPipeline } : {},
+    );
     return analysis.summary;
   } finally {
     degradedDismissalReads.delete(requestToken);
@@ -1482,7 +1514,6 @@ export async function analyzeAutomationCapabilityPackage(
   input: AnalyzeAutomationCapabilityPackageInput,
   options: AnalyzeAutomationCapabilityPackageOptions = {},
 ): Promise<PipelinePackageAnalysisSummary> {
-  pruneAnalyses();
   if (input.activityId !== undefined)
     validateId(input.activityId, 'activityId');
   if (input.worktree) {
@@ -1790,8 +1821,7 @@ export async function analyzeAutomationCapabilityPackage(
       requestToken,
       analysis.summary.dismissedInvocations ?? [],
     );
-    analyses.set(analysis.summary.analysisId, analysis);
-    pruneAnalyses();
+    await registerAnalysisInDaemon(analysis);
     const unpackageableSelectionLabels = Array.from(
       new Set([
         ...effectiveSelections.mcpServerRefs.map((server) => server.serverId),
@@ -1944,7 +1974,6 @@ export interface AnalyzeSubjectCapabilityPackageInput {
 export async function analyzeSubjectCapabilityPackage(
   input: AnalyzeSubjectCapabilityPackageInput,
 ): Promise<PipelinePackageAnalysisSummary> {
-  pruneAnalyses();
   const requestToken = Symbol(input.scopeKey);
   activeAnalysisRequests.set(input.scopeKey, requestToken);
   try {
@@ -2018,7 +2047,7 @@ export async function analyzeSubjectCapabilityPackage(
       requestToken,
       analysis.summary.dismissedInvocations ?? [],
     );
-    analyses.set(analysis.summary.analysisId, analysis);
+    await registerAnalysisInDaemon(analysis);
     const summary: PipelinePackageAnalysisSummary = {
       ...analysis.summary,
       ...(effectiveSelections.warnings.length > 0
@@ -2073,6 +2102,14 @@ export interface AnalyzeSkillCapabilityPackageInput {
    * with git-ignored ones, and listed in the summary.
    */
   cloudCopy?: true;
+  /**
+   * Optional immediate account/audience binding for trusted server-driven
+   * cloud-copy analyses (such as keep-in-step skill republishing).
+   */
+  cloudCopyBinding?: {
+    accountId: string;
+    audience: CloudCopyAudience;
+  };
 }
 
 /**
@@ -2094,7 +2131,6 @@ export async function analyzeSkillCapabilityPackage(
   input: AnalyzeSkillCapabilityPackageInput,
   options: { persistDismissals?: boolean } = {},
 ): Promise<PipelinePackageAnalysisSummary> {
-  pruneAnalyses();
   if (input.worktree) {
     validateId(input.worktree.projectId, 'projectId');
     validateId(input.worktree.worktreeId, 'worktreeId');
@@ -2178,8 +2214,7 @@ export async function analyzeSkillCapabilityPackage(
         requestToken,
         analysis.summary.dismissedInvocations ?? [],
       );
-    analyses.set(analysis.summary.analysisId, {
-      ...analysis,
+    await registerAnalysisInDaemon(analysis, {
       skill: {
         sourceId: input.sourceId,
         skillName: input.skillName,
@@ -2187,7 +2222,13 @@ export async function analyzeSkillCapabilityPackage(
         ...(input.cloudCopy === true ? { cloudCopy: true as const } : {}),
       },
     });
-    pruneAnalyses();
+    if (input.cloudCopy === true && input.cloudCopyBinding !== undefined) {
+      await bindCloudCopyAnalysis(
+        analysis.summary.analysisId,
+        input.cloudCopyBinding.accountId,
+        input.cloudCopyBinding.audience,
+      );
+    }
     return analysis.summary;
   } finally {
     degradedDismissalReads.delete(requestToken);
@@ -2255,7 +2296,6 @@ export async function analyzePluginForCloudCopy(input: {
   marketplaceId: string;
   pluginName: string;
 }): Promise<PipelinePackageAnalysisSummary> {
-  pruneAnalyses();
   const { inventory, sources } = await loadPipelinePackageInventorySources();
   const key = `plugin:${input.marketplaceId}:${input.pluginName}`;
   const members = inventory.entries.filter(
@@ -2286,15 +2326,13 @@ export async function analyzePluginForCloudCopy(input: {
       bindingKey: CAPABILITY_PACKAGE_SUBJECT_BINDING_KEY,
     })),
   });
-  analyses.set(analysis.summary.analysisId, {
-    ...analysis,
+  await registerAnalysisInDaemon(analysis, {
     cloudCopy: {
       kind: 'plugin',
       marketplaceId: input.marketplaceId,
       pluginName: input.pluginName,
     },
   });
-  pruneAnalyses();
   return analysis.summary;
 }
 
@@ -2305,39 +2343,30 @@ export async function analyzePluginForCloudCopy(input: {
  * the skill and supplied the content separately, so an analysis of one skill's
  * folder must not vouch for another skill's bytes.
  */
-export function skillAnalysisSubject(
+export async function skillAnalysisSubject(
   analysisId: string,
-): SkillAnalysisSubject | null {
-  pruneAnalyses();
-  const analysis = analyses.get(analysisId);
-  return analysis?.skill && Date.parse(analysis.summary.expiresAt) > Date.now()
-    ? {
-        sourceId: analysis.skill.sourceId,
-        skillName: analysis.skill.skillName,
-        contentHash: analysis.summary.pipelineContentHash,
-        cloudCopy: analysis.skill.cloudCopy === true,
-        accountId: analysis.cloudCopyAccountId ?? null,
-        audience: analysis.cloudCopyAudience ?? null,
-      }
-    : null;
+): Promise<SkillAnalysisSubject | null> {
+  const inspected = await inspectPackageAnalysisInDaemon({ analysisId });
+  return inspected.found ? inspected.skillSubject : null;
 }
 
 /**
  * Records the account a cloud copy analysis was issued for, so its publish
  * goes only to that account (CAN-6176). Nothing for any other analysis.
  */
-export function bindCloudCopyAnalysis(
+export async function bindCloudCopyAnalysis(
   analysisId: string,
   accountId: string,
   audience: CloudCopyAudience,
-): void {
-  const analysis = analyses.get(analysisId);
-  if (analysis && (analysis.cloudCopy || analysis.skill?.cloudCopy === true))
-    analyses.set(analysisId, {
-      ...analysis,
-      cloudCopyAccountId: accountId,
-      cloudCopyAudience: audience,
-    });
+): Promise<void> {
+  const result = await bindCloudCopyAnalysisInDaemon({
+    analysisId,
+    accountId,
+    audience,
+  });
+  if (!result.bound) {
+    throw new PackageAnalysisMissingError();
+  }
 }
 
 export interface PackageConsentFacts {
@@ -2360,29 +2389,23 @@ export interface PackageConsentFacts {
  * and the ones it left out, so a later republish can be held to the same
  * consent. Null when the analysis expired or never existed.
  */
-export function packageAnalysisConsentFacts(
+export async function packageAnalysisConsentFacts(
   analysisId: string,
   selectedOptionalResourceIds: readonly string[],
-): PackageConsentFacts | null {
-  pruneAnalyses();
-  const analysis = analyses.get(analysisId);
-  if (!analysis || Date.parse(analysis.summary.expiresAt) <= Date.now())
-    return null;
-  const facts = consentFactsOf(analysis.summary, selectedOptionalResourceIds);
-  return analysis.secretRefusal === undefined
-    ? facts
-    : { ...facts, secretRefusal: analysis.secretRefusal };
+): Promise<PackageConsentFacts | null> {
+  const inspected = await inspectPackageAnalysisInDaemon({
+    analysisId,
+    selectedOptionalResourceIds: [...selectedOptionalResourceIds],
+  });
+  return inspected.found ? inspected.consentFacts : null;
 }
 
 /** An analysis's package resources by local id; null once it expired. */
-export function packageAnalysisResources(
+export async function packageAnalysisResources(
   analysisId: string,
-): PipelinePackageManifestV1['resources'] | null {
-  pruneAnalyses();
-  const analysis = analyses.get(analysisId);
-  if (!analysis || Date.parse(analysis.summary.expiresAt) <= Date.now())
-    return null;
-  return analysis.summary.manifest?.resources ?? [];
+): Promise<PipelinePackageManifestV1['resources'] | null> {
+  const inspected = await inspectPackageAnalysisInDaemon({ analysisId });
+  return inspected.found ? inspected.resources : null;
 }
 
 /**
@@ -2425,8 +2448,43 @@ export function consentFactsOf(
   };
 }
 
-export function cancelPackageAnalysis(analysisId: string): void {
-  analyses.delete(analysisId);
+export function cancelPackageAnalysis(analysisId: string): Promise<void> {
+  const promise = cancelPackageAnalysisInDaemon({ analysisId }).then(
+    () => undefined,
+  );
+  // Attach a rejection observer so legacy fire-and-forget callers (notably
+  // `skills:package-cancel-analysis` while `skill-handlers.ts` is owned by a
+  // parallel PR) cannot trigger an unhandled main-process rejection, while
+  // awaiting callers still observe the exact daemon failure.
+  void promise.catch((error: unknown) => {
+    logMainProcessWarn('[pipelines] Package analysis cancellation failed', {
+      analysisId,
+      code:
+        error instanceof CanopyOperationError
+          ? (error.payload.code ?? error.payload.kind)
+          : 'unknown',
+    });
+  });
+  return promise;
+}
+
+async function cancelPackageAnalysisBestEffort(
+  analysisId: string,
+): Promise<void> {
+  try {
+    await cancelPackageAnalysisInDaemon({ analysisId });
+  } catch (error) {
+    logMainProcessWarn(
+      '[pipelines] Post-operation package analysis cleanup failed',
+      {
+        analysisId,
+        code:
+          error instanceof CanopyOperationError
+            ? (error.payload.code ?? error.payload.kind)
+            : 'unknown',
+      },
+    );
+  }
 }
 
 export function selectPipelinePackageManifest(
@@ -2663,58 +2721,98 @@ async function runBounded<T>(
  * `dependency-review`, deleting a stale one, and, for a cloud copy, one that
  * wasn't made for a cloud copy of exactly `cloudCopyOf`.
  */
+async function prepareAnalyzedCapabilityPackageInDaemon(request: {
+  analysisId: string;
+  selectedOptionalResourceIds: readonly string[];
+  cloudCopyOf?: CloudCopySubject;
+  cloudCopyAccountId?: string;
+  cloudCopyAudience?: CloudCopyAudience;
+  expectedShareSource?: PipelineShareSource;
+  checkSkillSecret?: boolean;
+}): Promise<{
+  manifest: PipelinePackageManifestV1;
+  readBlob: (sha256: string) => Promise<Uint8Array>;
+  shareBytes?: string;
+}> {
+  const prepared = await prepareCommitPackageAnalysisInDaemon({
+    analysisId: request.analysisId,
+    selectedOptionalResourceIds: [...request.selectedOptionalResourceIds],
+    ...(request.cloudCopyOf !== undefined
+      ? { cloudCopyOf: request.cloudCopyOf }
+      : {}),
+    ...(request.cloudCopyAccountId !== undefined
+      ? { cloudCopyAccountId: request.cloudCopyAccountId }
+      : {}),
+    ...(request.cloudCopyAudience !== undefined
+      ? { cloudCopyAudience: request.cloudCopyAudience }
+      : {}),
+    ...(request.expectedShareSource !== undefined
+      ? { expectedShareSource: request.expectedShareSource }
+      : {}),
+    ...(request.checkSkillSecret === true ? { checkSkillSecret: true } : {}),
+  });
+  switch (prepared.status) {
+    case 'missing':
+      throw new PackageAnalysisMissingError();
+    case 'cloud_copy_mismatch':
+      throw new ShareOperationError(
+        'dependency-review',
+        'This review was not made for adding this item to the cloud. Review it again.',
+        'prepare',
+      );
+    case 'share_source_mismatch':
+      throw new Error('Workflow unavailable (unknown-provenance)');
+    case 'blocked':
+      throw new PackageAnalysisBlockedError(prepared.secretRefusal);
+    case 'stale':
+      throw new ShareOperationError(
+        'dependency-review',
+        'Dependency files changed since analysis. Review the updated dependency list before sharing.',
+        'prepare',
+      );
+    case 'skill_secret_detected':
+      throw new SkillSecretDetectedError(prepared.message, 'prepare');
+    case 'ready':
+      return {
+        manifest: prepared.manifest,
+        readBlob: async (sha256) => {
+          try {
+            return await readPackageAnalysisBlobInDaemon({
+              analysisId: request.analysisId,
+              sha256,
+            });
+          } catch (error) {
+            if (
+              error instanceof CanopyOperationError &&
+              (error.payload.code === 'core.catalog.packageAnalysis.notFound' ||
+                error.payload.code ===
+                  'core.catalog.packageAnalysis.blobNotFound')
+            ) {
+              throw new PackageAnalysisMissingError();
+            }
+            throw error;
+          }
+        },
+        ...(prepared.shareBytes !== undefined
+          ? { shareBytes: prepared.shareBytes }
+          : {}),
+      };
+  }
+}
+
 export async function readAnalyzedCapabilityPackage(request: {
   analysisId: string;
   selectedOptionalResourceIds: readonly string[];
   cloudCopyOf?: CloudCopySubject;
   /** With `cloudCopyOf`: the account the analysis must have been issued for. */
   cloudCopyAccountId?: string;
+  /** With `cloudCopyOf`: the consented audience the analysis was bound to. */
+  cloudCopyAudience?: CloudCopyAudience;
 }): Promise<{
   manifest: PipelinePackageManifestV1;
-  readBlob: (sha256: string) => Uint8Array;
+  readBlob: (sha256: string) => Promise<Uint8Array>;
 }> {
-  pruneAnalyses();
-  const analysis = analyses.get(request.analysisId);
-  if (!analysis || Date.parse(analysis.summary.expiresAt) <= Date.now())
-    throw new PackageAnalysisMissingError();
-  if (
-    request.cloudCopyOf !== undefined &&
-    (!cloudCopySubjectMatches(analysis.cloudCopy, request.cloudCopyOf) ||
-      analysis.cloudCopyAccountId === undefined ||
-      analysis.cloudCopyAccountId !== request.cloudCopyAccountId)
-  ) {
-    throw new ShareOperationError(
-      'dependency-review',
-      'This review was not made for adding this item to the cloud. Review it again.',
-      'prepare',
-    );
-  }
-  // This state check is load-bearing even though blocked analyses now retain
-  // a partial manifest for publisher review.
-  if (analysis.summary.state !== 'ready' || !analysis.summary.manifest) {
-    throw new PackageAnalysisBlockedError(analysis.secretRefusal);
-  }
-  if (await pipelinePackageAnalysisIsStale(analysis)) {
-    analyses.delete(request.analysisId);
-    throw new ShareOperationError(
-      'dependency-review',
-      'Dependency files changed since analysis. Review the updated dependency list before sharing.',
-      'prepare',
-    );
-  }
-  return {
-    manifest: selectPipelinePackageManifest(
-      analysis.summary.manifest,
-      request.selectedOptionalResourceIds,
-      analysis.optionalBindings,
-      analysis.publisherNoteSources,
-    ),
-    readBlob: (sha256) => {
-      const bytes = analysis.blobs.get(sha256);
-      if (!bytes) throw new Error(`Analyzed package blob ${sha256} is missing`);
-      return bytes;
-    },
-  };
+  return prepareAnalyzedCapabilityPackageInDaemon(request);
 }
 
 /**
@@ -2785,14 +2883,20 @@ async function commitAnalyzedCapabilityPackage(
   request: {
     analysisId: string;
     selectedOptionalResourceIds: string[];
+    cloudCopyAccountId?: string;
+    cloudCopyAudience?: CloudCopyAudience;
   },
   getWindow?: () => BrowserWindow | null,
   beforeCommit?: () => Promise<void>,
   credentialContext?: CanopyCloudCredentialContext,
   stillInTime?: () => void,
 ): Promise<{ uploadId: string; packageRef: PipelinePackageRef }> {
-  const { manifest, readBlob } = await readAnalyzedCapabilityPackage(request);
-  assertSkillPackageHoldsNoSecret(analyses.get(request.analysisId)?.skill);
+  const { manifest, readBlob } = await prepareAnalyzedCapabilityPackageInDaemon(
+    {
+      ...request,
+      checkSkillSecret: true,
+    },
+  );
   return commitCapabilityPackageUpload(
     manifest,
     readBlob,
@@ -3080,24 +3184,32 @@ export async function createPackagedSharedPipeline(
         ? { kind: 'stored', id: request.sourcePipelineId }
         : undefined))
     : undefined;
-  const analysis = analyses.get(request.analysisId);
+  const inspected = await inspectPackageAnalysisInDaemon({
+    analysisId: request.analysisId,
+  });
   // A used, evicted or pre-restart analysis is gone: the share is
   // refused either way, as a review to redo rather than an unknown owner
   // (CAN-10122). The provenance check below is unchanged.
-  if (!analysis) throw new PackageAnalysisMissingError();
-  if (scoped && (source || analysis.shareSource)) {
+  if (!inspected.found) throw new PackageAnalysisMissingError();
+  if (scoped && (source || inspected.shareSource)) {
     if (
       !source ||
-      !analysis.shareSource ||
-      !isDeepStrictEqual(source, analysis.shareSource) ||
-      analysis.shareBytes === undefined
+      !inspected.shareSource ||
+      !isDeepStrictEqual(source, inspected.shareSource) ||
+      inspected.hasShareBytes !== true
     )
       throw new Error('Workflow unavailable (unknown-provenance)');
     await withShareStage('access', () =>
       assertPipelineShareSourceContext(source),
     );
   }
-  const rawPipeline = source ? analysis.shareBytes : request.rawPipeline;
+  const prepared = await prepareAnalyzedCapabilityPackageInDaemon({
+    analysisId: request.analysisId,
+    selectedOptionalResourceIds: request.selectedOptionalResourceIds ?? [],
+    ...(source ? { expectedShareSource: source } : {}),
+    checkSkillSecret: true,
+  });
+  const rawPipeline = source ? prepared.shareBytes : request.rawPipeline;
   if (rawPipeline === undefined)
     throw new Error('Workflow unavailable (unknown-provenance)');
   const authorize = async (): Promise<void> => {
@@ -3109,8 +3221,9 @@ export async function createPackagedSharedPipeline(
     else await authorizeSharedPipelineCreate(request);
   };
   if (scoped) await withShareStage('access', authorize);
-  const committed = await commitAnalyzedCapabilityPackage(
-    request,
+  const committed = await commitCapabilityPackageUpload(
+    prepared.manifest,
+    prepared.readBlob,
     getWindow,
     scoped ? authorize : undefined,
   );
@@ -3138,7 +3251,7 @@ export async function createPackagedSharedPipeline(
     : await (source
         ? createSharedPipeline(publication, () => Promise.resolve(rawPipeline))
         : createSharedPipeline(publication));
-  analyses.delete(request.analysisId);
+  await cancelPackageAnalysisBestEffort(request.analysisId);
   return created;
 }
 
@@ -3220,9 +3333,11 @@ export async function updateSharedPipelinePreservingPackage(
   };
   const summary = await analyzePackageRequest({ rawPipeline });
   try {
-    const analysis = analyses.get(summary.analysisId);
+    const inspected = await inspectPackageAnalysisInDaemon({
+      analysisId: summary.analysisId,
+    });
     if (
-      !analysis ||
+      !inspected.found ||
       summary.state !== 'ready' ||
       !summary.manifest ||
       summary.blockers.length > 0
@@ -3245,14 +3360,14 @@ export async function updateSharedPipelinePreservingPackage(
         )
         .flatMap((group) => group.map((resource) => resource.id)),
     );
-    const selectedOptionalResourceIds = analysis.optionalBindings
+    const selectedOptionalResourceIds = inspected.optionalBindings
       .flatMap((binding) => binding.resourceIds)
       .filter((id) => previousResourceIds.has(id));
     const included = selectPipelinePackageManifest(
       summary.manifest,
       selectedOptionalResourceIds,
-      analysis.optionalBindings,
-      analysis.publisherNoteSources,
+      inspected.optionalBindings,
+      inspected.publisherNoteSources,
     ).resources;
     const needsConsent = included.some(
       (resource) =>
@@ -3275,7 +3390,7 @@ export async function updateSharedPipelinePreservingPackage(
       committedPackageUploadId: committed.uploadId,
     });
   } finally {
-    analyses.delete(summary.analysisId);
+    await cancelPackageAnalysisBestEffort(summary.analysisId);
   }
 }
 
@@ -3336,12 +3451,63 @@ export async function createSubjectCapabilityPackage(
   capabilityPackage: PipelinePackageRef;
   committedPackageUploadId: string;
 }> {
+  // Generic entry, reached from renderer IPC: only these two fields are ever
+  // projected, so caller-supplied cloud-copy context never reaches the daemon
+  // and a cloud-copy review can only be committed through
+  // `createSkillCloudCopyCapabilityPackage` (CAN-9911).
   const committed = await commitAnalyzedCapabilityPackage(
     {
       analysisId: request.analysisId,
-      selectedOptionalResourceIds: request.selectedOptionalResourceIds ?? [],
+      selectedOptionalResourceIds: [
+        ...(request.selectedOptionalResourceIds ?? []),
+      ],
     },
     getWindow,
+    undefined,
+    credentialContext,
+    stillInTime,
+  );
+  return {
+    capabilityPackage: committed.packageRef,
+    committedPackageUploadId: committed.uploadId,
+  };
+}
+
+/**
+ * Commit a skill cloud-copy review (CAN-6176, CAN-9911). Main-process only:
+ * the account comes from the pinned upload credentials, never from a caller,
+ * so the package always lands in the account the review was bound to.
+ */
+export async function createSkillCloudCopyCapabilityPackage(
+  request: {
+    analysisId: string;
+    selectedOptionalResourceIds: readonly string[];
+  },
+  audience: CloudCopyAudience,
+  credentialContext: CanopyCloudCredentialContext,
+  stillInTime?: () => void,
+): Promise<{
+  capabilityPackage: PipelinePackageRef;
+  committedPackageUploadId: string;
+}> {
+  const accountId = credentialContext.apiKey
+    ? credentialContext.account?.id.trim()
+    : undefined;
+  if (!accountId) {
+    throw new ShareOperationError(
+      'dependency-review',
+      'This review was not made for adding this item to the cloud. Review it again.',
+      'prepare',
+    );
+  }
+  const committed = await commitAnalyzedCapabilityPackage(
+    {
+      analysisId: request.analysisId,
+      selectedOptionalResourceIds: [...request.selectedOptionalResourceIds],
+      cloudCopyAccountId: accountId,
+      cloudCopyAudience: audience,
+    },
+    undefined,
     undefined,
     credentialContext,
     stillInTime,

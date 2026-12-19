@@ -574,3 +574,32 @@ export const ASK_USER_TIMEOUT_MESSAGE =
   'Do not call AskUserQuestion again for this question. Instead, ask your ' +
   'question(s) directly to the user as plain text in your reply and wait for ' +
   'their response.';
+
+/*
+ * The worker's ReportStructuredResult tool (CAN-9909 B1): one source for its
+ * name, description and replies, shared by Electron main's integration server
+ * and core-daemon's Canopy tool server so a worker sees the same tool on both.
+ */
+
+export const REPORT_STRUCTURED_RESULT_TOOL_NAME = 'ReportStructuredResult';
+
+export const REPORT_STRUCTURED_RESULT_DESCRIPTION =
+  'Report the final structured result for this worker task. Call this exactly once with arguments that match the provided JSON Schema, then stop.';
+
+/** What the route's host decided about the reported arguments. */
+export type ReportStructuredResultOutcome =
+  | { ok: true }
+  | { ok: false; error?: string };
+
+/** The tool result text the worker reads back. */
+export function reportStructuredResultReply(result: {
+  ok: boolean;
+  error?: string;
+}): { text: string; isError: boolean } {
+  return result.ok
+    ? { text: 'Structured result recorded. Stop now.', isError: false }
+    : {
+        text: `The ReportStructuredResult arguments did not match the required schema: ${result.error ?? 'validation failed'}. Fix the arguments and call ReportStructuredResult again before stopping.`,
+        isError: true,
+      };
+}

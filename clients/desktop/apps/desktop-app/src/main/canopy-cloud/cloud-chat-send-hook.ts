@@ -5,6 +5,7 @@ import {
   CORE_TRANSPORT_INSTRUCTION_DEFINITIONS,
   type CanopyJsonRpcMessage,
 } from '@canopy/protocol/canopy-core';
+import { agentSendFromCaller } from '../canopy-runtime/core-chat-message-command-adapter';
 import type {
   RelayBindingConnection,
   RelayBindingProvider,
@@ -281,6 +282,10 @@ export function withCloudChatSendHook(
     close: (error) => connection.close(error),
     send: async (message: CanopyJsonRpcMessage, options) => {
       if ('method' in message && message.method === 'core.chat.message.send') {
+        // Only the sending host can resolve an agent's identity. Even checking
+        // for stale skills can republish a copy on the caller's behalf.
+        if (isRecord(message.params) && 'agentSend' in message.params)
+          throw agentSendFromCaller();
         const margin = Math.min(CLOUD_CHAT_SEND_HOOK_MARGIN_MS, timeoutMs / 2);
         const notes = await withTimeout(
           beforeCloudChatSend(

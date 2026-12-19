@@ -1,4 +1,5 @@
 import {
+  automationRowDeleteOptions,
   pipelineShareLinkItemId,
   scheduledUserPipeline,
   workflowCallerCount,
@@ -622,10 +623,7 @@ export function WorkflowsLibraryTab({
   // Main deletes a workflow page's row, the whole workflow, in one write.
   const removeAutomationRow = useCallback(
     (activity: ScheduledActivity): Promise<void> =>
-      automations.remove(
-        activity,
-        activity.workflowSchedule ? { workflow: true } : undefined,
-      ),
+      automations.remove(activity, automationRowDeleteOptions(activity)),
     [automations],
   );
   const deletePlan =

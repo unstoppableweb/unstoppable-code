@@ -9382,6 +9382,67 @@ describe('portable CanopyClient adapter (golden)', () => {
     };
     expect(await readTriggers()).toBeNull();
     expect(bots).not.toHaveProperty('botTriggers');
+    // A custom Bot's schedules (CAN-10512): the same rules, and a row keeps
+    // only the keys the tab shows.
+    const row = {
+      id: 'chat-1',
+      name: 'Morning summary',
+      kind: 'chat',
+      schedule: { kind: 'cron', expression: '0 9 * * 1-5' },
+      status: { kind: 'on' },
+      nextRunAt: '2026-12-18T09:00:00.000Z',
+      local: true,
+      switchable: true,
+    };
+    let readsSchedules = false;
+    let schedulesLink: 'active' | 'reconnecting' = 'reconnecting';
+    let schedulesReply: () => unknown = () => ({
+      status: 'ok',
+      timeZone: 'Europe/Kyiv',
+      rows: [{ ...row, prompt: 'not shown', inputs: { token: 'x' } }],
+    });
+    const scheduling = harness(
+      { [C.botsSchedulesRead]: () => schedulesReply() },
+      {
+        botsSupport: () => 'supported',
+        botSchedulesSupported: () => readsSchedules,
+        subscribeConnectionStatus: (handler) => {
+          handler({ status: schedulesLink, occurredAt: NOW });
+          return (): void => undefined;
+        },
+      },
+    );
+    const readSchedules = (): Promise<unknown> | undefined =>
+      scheduling.client.bots?.botSchedules?.(triggersBotId);
+    expect(await readSchedules()).toBeNull();
+    schedulesLink = 'active';
+    expect(await readSchedules()).toEqual({ status: 'unsupported' });
+    expect(scheduling.fake.calls).toEqual([]);
+    readsSchedules = true;
+    expect(await readSchedules()).toEqual({
+      status: 'ok',
+      timeZone: 'Europe/Kyiv',
+      rows: [row],
+    });
+    expect(scheduling.fake.calls).toEqual([
+      call(C.botsSchedulesRead, { botId: triggersBotId }),
+    ]);
+    schedulesReply = (): unknown => ({ status: 'off' });
+    expect(await readSchedules()).toEqual({ status: 'off' });
+    // An unknown kind or a missing zone can't be shown: it can't say.
+    for (const malformed of [
+      { status: 'ok', rows: [] },
+      { status: 'ok', timeZone: 'UTC', rows: [{ ...row, kind: 'webhook' }] },
+      { status: 'refused', message: 'x' },
+    ]) {
+      schedulesReply = (): unknown => malformed;
+      expect(await readSchedules()).toBeNull();
+    }
+    schedulesReply = (): unknown => {
+      throw new Error('offline');
+    };
+    expect(await readSchedules()).toBeNull();
+    expect(bots).not.toHaveProperty('botSchedules');
     // Other registry writes are not served over Remote Control.
     await expect(
       bots.delete({
@@ -9396,6 +9457,7 @@ describe('portable CanopyClient adapter (golden)', () => {
         ...context.fake.calls,
         ...suggesting.fake.calls,
         ...reading.fake.calls,
+        ...scheduling.fake.calls,
       ].map((entry) => entry.channel),
       suggesting.fake.listened,
     );
@@ -9406,6 +9468,7 @@ describe('portable CanopyClient adapter (golden)', () => {
         ...context.fake.calls,
         ...suggesting.fake.calls,
         ...reading.fake.calls,
+        ...scheduling.fake.calls,
       ].map((entry) => entry.channel),
     );
     observe(observedListens, 'member:bots', suggesting.fake.listened);

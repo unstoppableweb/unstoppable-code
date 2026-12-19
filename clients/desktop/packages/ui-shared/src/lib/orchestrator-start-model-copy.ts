@@ -8,7 +8,7 @@ export interface OrchestratorStartModelRowCopy {
 
 /**
  * The model row's copy, shared by the desktop dialog and Remote Control. With
- * Labs › Bots on, the row edits the Default Bot model (CAN-7405, BOTS-26),
+ * Bots on, the row edits the Default Bot model (CAN-7405, BOTS-26),
  * which replaced the Orchestrator's own model for every Bot chat; otherwise
  * it edits the Orchestrator's model.
  */

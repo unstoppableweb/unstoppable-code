@@ -1,43 +1,19 @@
 /**
- * When queued turn ratings (CAN-1521) upload. The ratings themselves are
- * `core.feedback.*` (CAN-4171 B3a), served by `core-feedback-adapter`.
+ * Legacy startup/account-change flush entrypoints (CAN-1521).
+ *
+ * Since CAN-9905, core-daemon is the sole owner and writer of
+ * `turn_feedback_outbox` and flushes queued turn ratings automatically on
+ * daemon startup and on Cloud-account changes and confirmations. Electron main
+ * neither reads nor writes the outbox file; these hooks stay as no-ops so
+ * existing startup wiring requires no behavioral edits.
  */
 
-import {
-  subscribeCanopyCloudAccountChanges,
-  subscribeCanopyCloudAccountConfirmations,
-} from '../lib/canopy-cloud-account-store';
-import { flushCoreFeedbackOutbox } from '../canopy-runtime/core-feedback-adapter';
-
-/** Uploads the queued ratings the signed-in account may send. */
+/** No-op: core-daemon owns and flushes `turn_feedback_outbox` directly. */
 export function flushTurnFeedbackOutbox(): Promise<void> {
-  return flushCoreFeedbackOutbox();
+  return Promise.resolve();
 }
 
-/**
- * Flush queued ratings whenever the signed-in Canopy Cloud account changes or
- * a refresh confirms it.
- * This is the sign-in hook that makes "rate while signed out, then sign in"
- * work. Returns an unsubscribe closure.
- */
+/** No-op: core-daemon flushes on its own Cloud-account change/confirm events. */
 export function subscribeTurnFeedbackFlush(): () => void {
-  const unsubscribeChanges = subscribeCanopyCloudAccountChanges(
-    (account): void => {
-      if (account === null) {
-        return;
-      }
-      void flushTurnFeedbackOutbox();
-    },
-  );
-  // A refresh that confirms the unchanged account means the server is
-  // reachable again, so ratings queued while offline get another try.
-  const unsubscribeConfirmations = subscribeCanopyCloudAccountConfirmations(
-    (): void => {
-      void flushTurnFeedbackOutbox();
-    },
-  );
-  return (): void => {
-    unsubscribeChanges();
-    unsubscribeConfirmations();
-  };
+  return (): void => undefined;
 }

@@ -753,10 +753,7 @@ import {
   type ContinuableTabLike,
 } from '@/lib/chatProviderLock';
 import { isContinuableHarnessPair } from '@canopy/desktop-shared/lib/chat-continuation';
-import {
-  BOTS_EXPERIMENT_ID,
-  STEER_BY_DEFAULT_EXPERIMENT,
-} from '@canopy/protocol/experiments';
+import { BOTS_EXPERIMENT_ID } from '@canopy/protocol/experiments';
 import {
   formatShortcut,
   matchesShortcut,
@@ -3844,20 +3841,16 @@ function ChatInputContent({
   );
   const isStreaming =
     (composerTurn.activity !== 'idle' || cloudTurnStarting) && !pendingExit;
-  // Labs "Steer by default" (CAN-7356): the running reply keeps the settings
-  // it started with, so say before sending that a new message will queue.
-  // A paired chat follows its host's Labs choice, so this computer's flag
-  // doesn't speak for it.
-  const steerByDefault = useLabsExperimentEnabled(
-    STEER_BY_DEFAULT_EXPERIMENT.id,
-  );
+  // The running reply keeps the settings it started with (CAN-7356), so say
+  // before sending that a new message will queue. A paired chat follows its
+  // host's own rule, which an older host may still gate on Labs, so this
+  // computer doesn't speak for it.
   const sessionSettingsChanged = useChatTabRenderState(
     composerChatTarget,
     ({ runtime }) =>
       runtime?.steeringCapabilities?.steerBlockedReason === 'settings_change',
   );
   const showSettingsNextTurn =
-    steerByDefault &&
     isStreaming &&
     sessionSettingsChanged &&
     pairedComputerProjectId === undefined;
@@ -4415,9 +4408,7 @@ function ChatInputContent({
   // Whether a send now asks to steer the running turn or waits in the queue
   // (CAN-7353). Only this composer's own native send carries the request.
   const runningTurnSendChoice = useRunningTurnSendChoice();
-  const noteSteeredSend = useFirstSteerNoteArming(
-    runningTurnSendChoice.steerByDefaultEnabled,
-  );
+  const noteSteeredSend = useFirstSteerNoteArming();
   const runningTurnSendMode = useChatTabRenderState(
     composerChatTarget,
     (entry) =>

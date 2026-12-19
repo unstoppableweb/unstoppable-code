@@ -9,7 +9,7 @@ import { resolveReplayLocation } from '@canopy/execution-engine/node/pipelines/e
 import { codexServablePluginCollections } from '@canopy/execution-engine/node/pipelines/daemon-host/codex-plugin-mcp';
 import { resolvePipelineModelAliasTarget } from '@canopy/execution-engine/node/pipelines/executor/step-runner';
 import type { ExecutionState } from '@canopy/execution-engine/types/pipeline';
-import { stat } from 'node:fs/promises';
+import { realpath, stat } from 'node:fs/promises';
 import * as path from 'node:path';
 import { isClaudePipelineWorkerTurnedOff } from '../lib/claude-tui-workers';
 import { readPreferencesFile } from '../lib/preferences-store';
@@ -153,6 +153,24 @@ function hasClaudeRecoveryCheckpoint(stored: ExecutionState): boolean {
         (step.agent_recovery.harness ?? 'claude') === 'claude',
     ),
   );
+}
+
+/**
+ * The folder a checkout path names, symlinks followed: the daemon's launch
+ * can keep a real path (macOS `/private/var/...`) where the app's replay
+ * resolves the same worktree through a symlink (`/var/...`), and that is
+ * still the checkout the daemon checked. A folder that is gone keeps its
+ * resolved spelling, as before, so it never matches a live folder's real
+ * path and the run goes on in the app (fail closed). The check and the
+ * daemon's own resolution are moments apart, so a symlink retargeted in
+ * between is the same check-to-execute window every daemon control has.
+ */
+async function checkoutIdentity(folder: string): Promise<string> {
+  try {
+    return await realpath(folder);
+  } catch {
+    return path.resolve(folder);
+  }
 }
 
 /**
@@ -374,10 +392,14 @@ export async function daemonWorkerControlTarget(
   // The daemon resolves the run's actions in the checkout its launch kept
   // and runs Node/TSX steps only with the runtime that launch carried.
   const daemonRepoPath = replayRepoPath(stored, undefined);
-  const sameCheckout =
-    daemonRepoPath === undefined || repoPath === undefined
-      ? daemonRepoPath === repoPath
-      : path.resolve(daemonRepoPath) === path.resolve(repoPath);
+  let sameCheckout = daemonRepoPath === repoPath;
+  if (daemonRepoPath !== undefined && repoPath !== undefined) {
+    const [kept, replayed] = await Promise.all([
+      checkoutIdentity(daemonRepoPath),
+      checkoutIdentity(repoPath),
+    ]);
+    sameCheckout = kept === replayed;
+  }
   if (
     !sameCheckout ||
     (requiresNodeRuntime && check.mark.desktopNodeRuntime !== true)

@@ -6240,6 +6240,11 @@ const canopyApi: CanopyApi = {
       }),
     saveSettings: (request) =>
       ipcRenderer.invoke(IPC_CHANNELS.botsSettingsSave, request),
+    // CAN-10506: main admits only this computer's own windows.
+    gmailTriggerStatus: () =>
+      ipcRenderer.invoke(IPC_CHANNELS.botsGmailStatusRead),
+    checkGmailTriggers: () =>
+      ipcRenderer.invoke(IPC_CHANNELS.botsGmailStatusCheck),
     // CAN-9946: main admits only this computer's own windows.
     generateAvatar: (request) =>
       ipcRenderer.invoke(IPC_CHANNELS.botsGenerateAvatar, request),

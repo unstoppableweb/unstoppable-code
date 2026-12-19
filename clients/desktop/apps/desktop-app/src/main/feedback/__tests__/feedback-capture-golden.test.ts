@@ -29,6 +29,7 @@ import {
 // handlers are projections over core.feedback.* on a real dispatcher, which
 // owns the local-only refusal and the memory access gate for every caller.
 import { app, safeStorage } from 'electron';
+import { CanopyClientError } from '@canopy/core-client';
 import {
   CanopyOperationError,
   createCanopyDispatcher,
@@ -56,9 +57,26 @@ import { BRAND } from '@canopy/brand/current';
 import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
 import { AI_CREDITS_WORK_OWNER_HEADER } from '@canopy/protocol/llm-gateway';
 import { MEMORY_SEARCH_CAPABILITY } from '@canopy/protocol/memory';
+import {
+  cloudAccountCredentialDigest,
+  createCloudAccountAuthority,
+  createCloudAccountRequestPort,
+  readCloudAccountRecord,
+  type CloudAccountAuthority,
+  type CloudAccountCustody,
+  type CloudAccountCustodyDocument,
+  type CloudAccountRecord,
+} from '@canopy/core-runtime/node/cloud-account/daemon';
+import {
+  createDaemonFeedbackModule,
+  createDaemonTurnFeedbackOutbox,
+  type DaemonFeedbackModule,
+} from '@canopy/core-runtime/node/feedback';
+import {
+  DAEMON_FEEDBACK_PLATFORMS,
+  type FeedbackDaemonClient,
+} from '../../canopy-runtime/daemon-feedback-route';
 import type * as CloudConfig from '../../canopy-cloud/config';
-import type * as WorkOwner from '../../agents/work-owner';
-import type * as Outbox from '../turn-feedback-outbox';
 import {
   clearCanopyCloudAccount,
   invalidateCanopyCloudAccountCache,
@@ -96,29 +114,188 @@ const mockWorkOwnerHold: { value: Promise<void>; reached: boolean } = {
   value: Promise.resolve(),
   reached: false,
 };
-jest.mock('../../agents/work-owner', () => ({
-  ...jest.requireActual<typeof WorkOwner>('../../agents/work-owner'),
-  resolveAiCreditsScopeOwner: async (): Promise<object> => {
-    mockWorkOwnerHold.reached = true;
-    await mockWorkOwnerHold.value;
-    return { kind: 'organization', organizationId: ORG };
-  },
-}));
 
-// The build profile the owner and the cloud chokepoint read.
+// The build profile the daemon feedback owner and the cloud chokepoint read.
 const mockLocalOnly = { value: false };
 jest.mock('../../local-only/profile', () => ({
   ...jest.requireActual<object>('../../local-only/profile'),
   isLocalOnlyBuild: (): boolean => mockLocalOnly.value,
 }));
 
+// In-memory daemon Cloud-account custody + request port + feedback module for
+// the golden suite, wired behind the production desktop adapter and route.
+let daemonCustodyDoc: CloudAccountCustodyDocument | null = null;
+let daemonCustodyRevision = 0;
+let daemonAuthority: CloudAccountAuthority | null = null;
+let daemonFeedback: DaemonFeedbackModule | null = null;
+let daemonFlushOnAccountChange = false;
+let daemonSessionOverride: (() => Promise<FeedbackDaemonClient>) | null = null;
+
+function buildDaemonFeedbackHarness(): {
+  authority: CloudAccountAuthority;
+  feedback: DaemonFeedbackModule;
+  client: FeedbackDaemonClient;
+} {
+  let revision = daemonCustodyRevision;
+  const currentPin = (): {
+    pin: { ref: { vaultId: string; entryId: string }; revision: number };
+  } => ({
+    pin: { ref: { vaultId: 'golden', entryId: 'cloud-account' }, revision },
+  });
+  const custody: CloudAccountCustody = {
+    read: () => {
+      if (daemonCustodyDoc === null) {
+        return Promise.resolve({ kind: 'absent' });
+      }
+      return Promise.resolve({
+        kind: 'ok',
+        document: daemonCustodyDoc,
+        pin: currentPin(),
+      });
+    },
+    commit: (input) => {
+      revision += 1;
+      daemonCustodyRevision = revision;
+      daemonCustodyDoc = {
+        version: 1,
+        endpointAuthority: null,
+        state: input.state,
+        credentialGeneration: input.credentialGeneration,
+        record: input.record,
+        ...(input.provenance ? { provenance: input.provenance } : {}),
+        ...(input.connectReceipts
+          ? { connectReceipts: input.connectReceipts }
+          : {}),
+      };
+      return Promise.resolve({
+        kind: 'committed',
+        document: daemonCustodyDoc,
+        pin: currentPin(),
+      });
+    },
+    resetUnreadable: (credentialGeneration) => {
+      revision += 1;
+      daemonCustodyRevision = revision;
+      daemonCustodyDoc = {
+        version: 1,
+        endpointAuthority: null,
+        state: 'active',
+        credentialGeneration,
+        record: null,
+      };
+      return Promise.resolve({
+        kind: 'committed',
+        document: daemonCustodyDoc,
+        pin: currentPin(),
+      });
+    },
+  };
+  const authority = createCloudAccountAuthority({
+    custody,
+    events: {
+      onChange: (record) => {
+        if (record !== null && daemonFlushOnAccountChange) {
+          daemonFeedback?.triggerFlush();
+        }
+      },
+      onConfirm: () => {
+        if (daemonFlushOnAccountChange) {
+          daemonFeedback?.triggerFlush();
+        }
+      },
+    },
+  });
+  const cloud = {
+    baseUrl: BASE,
+    wellKnownNamespace: BRAND.web.wellKnownNamespace,
+    apiNamespace: BRAND.web.apiNamespace,
+  };
+  const requests = createCloudAccountRequestPort({
+    authority,
+    baseUrl: BASE,
+    fetch: (...args) => globalThis.fetch(...args),
+  });
+  const feedback = createDaemonFeedbackModule({
+    dataRoot: ISOLATED_DIRS.CANOPY_DATA_DIR,
+    platform: 'linux',
+    buildVersion: app.getVersion(),
+    localOnly: () => mockLocalOnly.value,
+    cloud,
+    cloudAccount: { authority, requests },
+    resolveWorkOwner: async () => {
+      mockWorkOwnerHold.reached = true;
+      await mockWorkOwnerHold.value;
+      return `org:${ORG}`;
+    },
+  });
+  const daemonDispatcher = createCanopyDispatcher({
+    profile: 'core',
+    definitions: {
+      queries: CORE_FEEDBACK_QUERY_DEFINITIONS,
+      instructions: CORE_FEEDBACK_INSTRUCTION_DEFINITIONS,
+      streams: {},
+    },
+    handlers: {
+      queries: feedback.module.handlers.queries,
+      instructions: feedback.module.handlers.instructions,
+      streams: {},
+    },
+  });
+  const daemonCaller: CanopyCallerDescriptor = {
+    principalId: 'local-desktop-user',
+    clientInstanceId: 'electron-main:feedback',
+    authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+    interfaceKind: 'desktop',
+    grants: [FEEDBACK_GRANTS.read, FEEDBACK_GRANTS.write],
+  };
+  const servedOps = new Set<string>([
+    ...Object.keys(CORE_FEEDBACK_QUERY_DEFINITIONS),
+    ...Object.keys(CORE_FEEDBACK_INSTRUCTION_DEFINITIONS),
+  ]);
+  const client: FeedbackDaemonClient = {
+    manifest: {
+      has: (kind, name) => kind === 'operations' && servedOps.has(name),
+    } as FeedbackDaemonClient['manifest'],
+    query: ((name, params, options) =>
+      daemonDispatcher.query(
+        name as keyof typeof CORE_FEEDBACK_QUERY_DEFINITIONS,
+        params as never,
+        {
+          caller: daemonCaller,
+          ...(options?.metadata ? { metadata: options.metadata } : {}),
+          ...(options?.signal ? { signal: options.signal } : {}),
+        },
+      )) as FeedbackDaemonClient['query'],
+    instruction: ((name, params, options) =>
+      daemonDispatcher.instruction(
+        name as keyof typeof CORE_FEEDBACK_INSTRUCTION_DEFINITIONS,
+        params as never,
+        {
+          caller: daemonCaller,
+          ...(options?.metadata ? { metadata: options.metadata } : {}),
+          ...(options?.signal ? { signal: options.signal } : {}),
+        },
+      )) as FeedbackDaemonClient['instruction'],
+  };
+  daemonAuthority = authority;
+  daemonFeedback = feedback;
+  return { authority, feedback, client };
+}
+
 let dispatcher: FeedbackDispatcher | null = null;
-/** core.feedback.* on a real dispatcher over the desktop adapter. */
+/** core.feedback.* on a real desktop dispatcher routed to the daemon module. */
 function feedbackDispatcher(): FeedbackDispatcher {
+  const harness = buildDaemonFeedbackHarness();
   const { createCoreFeedbackAdapter } = jest.requireActual<
     typeof FeedbackAdapter
   >('../../canopy-runtime/core-feedback-adapter');
-  const owner = createCoreFeedbackAdapter();
+  const owner = createCoreFeedbackAdapter({
+    platform: 'darwin',
+    session: () =>
+      daemonSessionOverride
+        ? daemonSessionOverride()
+        : Promise.resolve(harness.client),
+  });
   return createCanopyDispatcher({
     profile: 'core',
     definitions: {
@@ -230,13 +407,50 @@ interface Sent {
 type Reply = { status: number; json?: unknown } | 'offline';
 let sent: Sent[] = [];
 // A reply may be held open to run a step while that request is in flight.
-let serve: (request: Sent) => Reply | Promise<Reply> = () => 'offline';
+let serve: (
+  request: Sent,
+  signal?: AbortSignal | null,
+) => Reply | Promise<Reply> = () => 'offline';
+
+async function provisionDaemonAccount(
+  entry: CanopyCloudAccountEntry | null,
+): Promise<void> {
+  if (!daemonAuthority) {
+    dispatcher ??= feedbackDispatcher();
+  }
+  const authority = daemonAuthority;
+  if (!authority) return;
+  const current = await authority.read();
+  const generation = current.kind === 'ok' ? current.credentialGeneration : 0;
+  const expectedDigest =
+    current.kind === 'ok' && current.record
+      ? cloudAccountCredentialDigest(current.record.apiKey)
+      : null;
+  const record: CloudAccountRecord | null = entry
+    ? readCloudAccountRecord(entry)
+    : null;
+  const result = await authority.provision(
+    record ? record.entry : null,
+    expectedDigest,
+    undefined,
+    generation,
+  );
+  if (
+    result.kind !== 'provisioned' &&
+    result.kind !== 'unchanged' &&
+    result.kind !== 'cleared'
+  ) {
+    throw new Error(`Unexpected daemon provision outcome: ${result.kind}`);
+  }
+}
 
 async function signIn(entry: CanopyCloudAccountEntry | null): Promise<void> {
   await clearCanopyCloudAccount();
   resetCanopyCloudSessionCredential();
   invalidateCanopyCloudAccountCache();
   if (entry) await saveCanopyCloudAccount(entry);
+  await provisionDaemonAccount(null);
+  if (entry) await provisionDaemonAccount(entry);
 }
 
 async function invoke<T>(channel: string, ...args: unknown[]): Promise<T> {
@@ -322,7 +536,7 @@ beforeAll(() => {
       workOwner: headers.get(AI_CREDITS_WORK_OWNER_HEADER),
     };
     sent.push(request);
-    return Promise.resolve(serve(request)).then((reply) => {
+    return Promise.resolve(serve(request, init?.signal)).then((reply) => {
       if (reply === 'offline') throw new TypeError('fetch failed');
       return new Response(JSON.stringify(reply.json ?? {}), {
         status: reply.status,
@@ -337,6 +551,8 @@ beforeAll(() => {
 
 beforeEach(async () => {
   mockLocalOnly.value = false;
+  daemonSessionOverride = null;
+  daemonFlushOnAccountChange = false;
   sent = [];
   serve = (): Reply => 'offline';
   resetOutbox();
@@ -436,6 +652,9 @@ describe('turn feedback as the desktop serves it (CAN-4171)', () => {
         queuedAt: 'set',
       });
     }
+    // The 401 above evicted the daemon's Cloud session; re-authenticate before
+    // testing that a live session drops a permanent 400 instead of queueing it.
+    await signIn(ACCOUNT_A);
     resetOutbox();
     serve = (): Reply => ({ status: 400 });
     expect(await invoke(IPC_CHANNELS.turnFeedbackRate, RATE)).toEqual({
@@ -610,15 +829,13 @@ describe('turn feedback as the desktop serves it (CAN-4171)', () => {
     });
 
     // A restart reads the same file: the queue lives on disk, not in memory.
-    let onDisk: string[] = [];
-    await jest.isolateModulesAsync(async () => {
-      const fresh = jest.requireActual<typeof Outbox>(
-        '../turn-feedback-outbox',
-      );
-      onDisk = (await fresh.readTurnFeedbackOutbox()).map(
-        (entry) => entry.clientUserMessageId,
-      );
+    const freshOutbox = createDaemonTurnFeedbackOutbox({
+      dataRoot: ISOLATED_DIRS.CANOPY_DATA_DIR,
+      platform: 'linux',
     });
+    const onDisk = (await freshOutbox.read()).map(
+      (entry) => entry.clientUserMessageId,
+    );
     expect(onDisk).toEqual([
       'msg-unbound',
       'msg-b',
@@ -627,7 +844,8 @@ describe('turn feedback as the desktop serves it (CAN-4171)', () => {
       'msg-a3',
     ]);
 
-    // Signing in flushes: a 400 drops that entry, a 503 stops the run there.
+    // Signing in flushes via the daemon's Cloud-account change hook:
+    // a 400 drops that entry, a 503 stops the run there.
     sent = [];
     let posts = 0;
     serve = ({ method, body }): Reply => {
@@ -639,12 +857,12 @@ describe('turn feedback as the desktop serves it (CAN-4171)', () => {
       return { status: 200, json: { feedbackId: UNBOUND_FEEDBACK_ID } };
     };
     await signIn(null);
+    daemonFlushOnAccountChange = true;
     const unsubscribe = subscribeTurnFeedbackFlush();
     try {
-      await saveCanopyCloudAccount(ACCOUNT_A);
+      await signIn(ACCOUNT_A);
       // Only the account listener starts this flush; it settles the outbox in
-      // one write, so three entries left means the run has ended. A read that
-      // lands mid-write does not parse yet.
+      // one write, so three entries left means the run has ended.
       await until(() => {
         try {
           return posts === 3 && outbox()?.entries.length === 3;
@@ -653,6 +871,7 @@ describe('turn feedback as the desktop serves it (CAN-4171)', () => {
         }
       });
     } finally {
+      daemonFlushOnAccountChange = false;
       unsubscribe();
     }
     expect(
@@ -706,7 +925,12 @@ describe('turn feedback as the desktop serves it (CAN-4171)', () => {
       await held;
       return { status: 200, json: { feedbackId: UNBOUND_FEEDBACK_ID } };
     };
-    const flush = flushTurnFeedbackOutbox();
+    // Electron main's legacy flush helper is a no-op; core-daemon owns flushes.
+    await expect(flushTurnFeedbackOutbox()).resolves.toBeUndefined();
+    if (!daemonFeedback) {
+      throw new Error('Expected daemonFeedback harness to be initialized.');
+    }
+    const flush = daemonFeedback.flush();
     await until(() => sent.length === 1);
     await signIn(ACCOUNT_B);
     release();
@@ -1254,6 +1478,300 @@ describe('core.feedback.* on the desktop dispatcher (CAN-4171 B3a)', () => {
       }),
     ).toEqual({ recorded: false });
     expect(sent).toEqual([]);
+  });
+
+  it('routes core.feedback.* on darwin, linux and win32 and fails closed without a local fallback when the daemon is unavailable (CAN-9905)', async () => {
+    expect(DAEMON_FEEDBACK_PLATFORMS).toEqual({
+      darwin: true,
+      linux: true,
+      win32: true,
+    });
+    serve = (): Reply => ({ status: 200, json: { feedbackId: FEEDBACK_ID } });
+    daemonSessionOverride = (): Promise<FeedbackDaemonClient> =>
+      Promise.reject(new Error('daemon down'));
+    expect(
+      await refusal(
+        owner().instruction('core.feedback.turn.rate', RATE, {
+          caller: FEEDBACK_CALLER,
+        }),
+      ),
+    ).toBe('unavailable');
+    expect(await invoke(IPC_CHANNELS.turnFeedbackRate, RATE)).toEqual({
+      recorded: false,
+      queued: false,
+    });
+    expect(
+      await invoke(IPC_CHANNELS.turnFeedbackList, {
+        clientChatId: RATE.clientChatId,
+      }),
+    ).toEqual({ feedback: [] });
+    expect(
+      await invoke(IPC_CHANNELS.turnFeedbackClear, {
+        clientUserMessageId: RATE.clientUserMessageId,
+      }),
+    ).toEqual({ cleared: false });
+    expect(
+      await invoke(IPC_CHANNELS.orgMemoryFeedbackSubmit, {
+        organizationExternalId: ORG,
+        searchId: MEMORY.searchId,
+        factId: MEMORY.factId,
+        rating: 'like',
+      }),
+    ).toEqual({ recorded: false });
+    expect(sent).toEqual([]);
+    expect(outbox()).toBeNull();
+  });
+
+  it('refuses memory feedback when the organization teams billing is lapsed (CAN-9905)', async () => {
+    await signIn(
+      account('account-lapsed', {
+        orgBillingStates: [
+          {
+            organizationId: ORG,
+            organizationName: 'Golden Org',
+            teamsEntitled: false,
+          },
+        ],
+      }),
+    );
+    serve = (): Reply => ({ status: 200, json: { recorded: true } });
+    expect(
+      await owner().instruction('core.feedback.submit', MEMORY, {
+        caller: FEEDBACK_CALLER,
+        metadata: { idempotencyKey: '14141414-1414-4141-8141-141414141414' },
+      }),
+    ).toEqual({ recorded: false });
+    expect(sent).toEqual([]);
+  });
+
+  it('preserves CanopyClientError safety refusals across the daemon route (CAN-9905)', async () => {
+    const clientRefusal = (
+      kind: 'failed_precondition' | 'permission_denied',
+      message: string,
+    ): FeedbackDaemonClient => ({
+      manifest: {
+        has: (): boolean => true,
+        operations: new Set<string>(),
+        events: new Set<string>(),
+        streams: new Set<string>(),
+      },
+      query: (): never => {
+        throw new CanopyClientError({
+          kind,
+          message,
+          retry: { kind: 'never' },
+        });
+      },
+      instruction: (): never => {
+        throw new CanopyClientError({
+          kind,
+          message,
+          retry: { kind: 'never' },
+        });
+      },
+    });
+    daemonSessionOverride = (): Promise<FeedbackDaemonClient> =>
+      Promise.resolve(
+        clientRefusal(
+          'failed_precondition',
+          'Turn feedback is off in a local-only build.',
+        ),
+      );
+    expect(
+      await refusal(
+        owner().instruction('core.feedback.turn.rate', RATE, {
+          caller: FEEDBACK_CALLER,
+        }),
+      ),
+    ).toBe('failed_precondition');
+    expect(
+      await refusal(
+        owner().query(
+          'core.feedback.turn.list',
+          { clientChatId: RATE.clientChatId },
+          { caller: FEEDBACK_CALLER },
+        ),
+      ),
+    ).toBe('failed_precondition');
+
+    daemonSessionOverride = (): Promise<FeedbackDaemonClient> =>
+      Promise.resolve(clientRefusal('permission_denied', 'Peer required.'));
+    expect(
+      await refusal(
+        owner().instruction('core.feedback.submit', MEMORY, {
+          caller: FEEDBACK_CALLER,
+          metadata: { idempotencyKey: '15151515-1515-4151-8151-151515151515' },
+        }),
+      ),
+    ).toBe('permission_denied');
+  });
+
+  it('fences flush POST and PATCH to the owning account when custody switches mid-POST (CAN-9905)', async () => {
+    await signIn(ACCOUNT_A);
+    serve = (): Reply => ({ status: 503 });
+    expect(
+      await invoke(IPC_CHANNELS.turnFeedbackRate, {
+        ...RATE,
+        clientUserMessageId: 'msg-detail-switch',
+      }),
+    ).toEqual({ recorded: false, queued: true });
+    expect(
+      await invoke(IPC_CHANNELS.turnFeedbackDetail, {
+        clientUserMessageId: 'msg-detail-switch',
+        reason: 'got-stuck',
+        comment: 'private comment for account A',
+      }),
+    ).toEqual({ recorded: false, queued: true });
+
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    sent = [];
+    serve = async (request): Promise<Reply> => {
+      if (request.method === 'POST') {
+        await held;
+        return { status: 200, json: { feedbackId: FEEDBACK_ID } };
+      }
+      return { status: 404 };
+    };
+    if (!daemonFeedback) {
+      throw new Error('Expected daemonFeedback harness to be initialized.');
+    }
+    const flushPromise = daemonFeedback.flush();
+    await until(() => sent.length === 1);
+    // Switch from Account A to Account B while Account A's POST is in flight.
+    await signIn(ACCOUNT_B);
+    release();
+    await flushPromise;
+
+    // Account B's credential must never be used for Account A's follow-up PATCH,
+    // and Account A's queued entry must remain preserved in the outbox.
+    expect(sent.map((r) => [r.method, r.authorization])).toEqual([
+      ['POST', `Bearer ${ACCOUNT_A.apiKey}`],
+    ]);
+    expect(outbox()?.entries.map((e) => e.clientUserMessageId)).toEqual([
+      'msg-detail-switch',
+    ]);
+  });
+
+  it('withholds delayed memory-feedback and turn-list responses when custody switches mid-request (CAN-9905)', async () => {
+    await signIn(ACCOUNT_A);
+    let releaseMemory!: () => void;
+    const heldMemory = new Promise<void>((resolve) => {
+      releaseMemory = resolve;
+    });
+    sent = [];
+    serve = async (): Promise<Reply> => {
+      await heldMemory;
+      return {
+        status: 200,
+        json: {
+          recorded: false,
+          feedback: {
+            rating: 'like',
+            comment: 'account-A secret duplicate comment',
+            createdAt: '2026-12-18T10:00:00.000Z',
+          },
+        },
+      };
+    };
+    const submitPromise = owner().instruction('core.feedback.submit', MEMORY, {
+      caller: FEEDBACK_CALLER,
+      metadata: { idempotencyKey: '16161616-1616-4161-8161-161616161616' },
+    });
+    await until(() => sent.length === 1);
+    await signIn(ACCOUNT_B);
+    releaseMemory();
+    expect(await submitPromise).toEqual({ recorded: false });
+
+    let releaseList!: () => void;
+    const heldList = new Promise<void>((resolve) => {
+      releaseList = resolve;
+    });
+    sent = [];
+    serve = async (): Promise<Reply> => {
+      await heldList;
+      return {
+        status: 200,
+        json: {
+          feedback: [
+            {
+              feedbackId: FEEDBACK_ID,
+              clientUserMessageId: 'msg-belonging-to-B',
+              rating: 'up',
+              hasComment: true,
+              createdAt: '2026-12-18T10:00:00.000Z',
+              updatedAt: '2026-12-18T10:00:00.000Z',
+            },
+          ],
+        },
+      };
+    };
+    const listPromise = owner().query(
+      'core.feedback.turn.list',
+      { clientChatId: RATE.clientChatId },
+      { caller: FEEDBACK_CALLER },
+    );
+    await until(() => sent.length === 1);
+    await signIn(ACCOUNT_A);
+    releaseList();
+    expect(await listPromise).toEqual({ feedback: [] });
+  });
+
+  it('cancels and settles an active flush before draining outbox writes on daemon stop (CAN-9905)', async () => {
+    await signIn(ACCOUNT_A);
+    serve = (): Reply => ({ status: 503 });
+    expect(
+      await invoke(IPC_CHANNELS.turnFeedbackRate, {
+        ...RATE,
+        clientUserMessageId: 'msg-stop-1',
+      }),
+    ).toEqual({ recorded: false, queued: true });
+    expect(
+      await invoke(IPC_CHANNELS.turnFeedbackDetail, {
+        clientUserMessageId: 'msg-stop-1',
+        reason: 'got-stuck',
+        comment: 'held during shutdown',
+      }),
+    ).toEqual({ recorded: false, queued: true });
+
+    let releasePost!: () => void;
+    const heldPost = new Promise<void>((resolve) => {
+      releasePost = resolve;
+    });
+    let abortedDuringFlush = false;
+    sent = [];
+    serve = async (_request, signal): Promise<Reply> => {
+      if (signal) {
+        signal.addEventListener('abort', () => {
+          abortedDuringFlush = true;
+          releasePost();
+        });
+      }
+      await heldPost;
+      return { status: 200, json: { feedbackId: FEEDBACK_ID } };
+    };
+    if (!daemonFeedback) {
+      throw new Error('Expected daemonFeedback harness to be initialized.');
+    }
+    const stopService = daemonFeedback.module.services?.[0];
+    if (!stopService?.stop?.[3]) {
+      throw new Error('Expected core.feedback.outbox phase-3 stop service.');
+    }
+    const flushPromise = daemonFeedback.flush();
+    await until(() => sent.length === 1);
+    await stopService.stop[3](new AbortController().signal);
+    await flushPromise;
+    // Release any lingering promise and verify ZERO follow-up PATCH or disk
+    // removal occurred after shutdown settled.
+    releasePost();
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(abortedDuringFlush).toBe(true);
+    expect(sent.map((r) => r.method)).toEqual(['POST']);
+    expect(outbox()?.entries.map((e) => e.clientUserMessageId)).toEqual([
+      'msg-stop-1',
+    ]);
   });
 });
 

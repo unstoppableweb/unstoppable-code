@@ -12,14 +12,15 @@ import {
   CorePullRequestStatusDataSchema,
   CorePullRequestWorktreeStatusSchema,
 } from './poller';
+import { CorePullRequestPollerPrStateReadParamsSchema } from './poller-state';
+import { CoreHookActionSchema } from '../initiatedWork/sources';
 
 /*
  * The pull request poller's event stream (CAN-9912 S3b): what Electron
  * main's GitHub poller (`main/lib/github-poller.ts`) pushes to the window and
  * to its in-process observers today, for core-daemon to push once the poller
  * moves there. Only the launching desktop's proven peer holds the grant.
- * Nothing serves it yet: the daemon module and the desktop route land in
- * later slices, and the `pr_advanced` variant lands with its producer.
+ * core-daemon's poller module serves it (S3f); the desktop route lands in S4.
  */
 
 const ID = z.string().min(1).max(512);
@@ -87,6 +88,71 @@ export const CorePullRequestPollerPrSweptEventSchema = z.strictObject({
   status: CorePullRequestStatusDataSchema.optional(),
 });
 
+/** A hook firing's ledger outcome; `duplicate` names the run recorded before. */
+export const CorePullRequestPollerHookAcceptanceSchema = z.strictObject({
+  triggerName: z.string().min(1).max(128),
+  status: z.enum(['accepted', 'duplicate', 'stopped', 'keyReused']),
+  operationId: ID.optional(),
+  code: z.string().min(1).max(128).optional(),
+});
+
+/**
+ * The committed snapshot an advance fired from, by reference: the snapshot
+ * itself (comments, reviews, checks) can outgrow one stream frame. Main
+ * reads it (`prState.read`) and compares `capturedAt`; a newer snapshot means
+ * a later advance supersedes this one.
+ */
+export const CorePullRequestPollerSnapshotRefSchema = z.strictObject({
+  capturedAt: z.string().min(1).max(64),
+  repository: z.string().min(1).max(512),
+  number: z.number().int().positive().max(1_000_000_000),
+  headSha: z.string().max(128),
+  state: z.enum(['open', 'closed', 'merged', 'draft']),
+});
+
+/**
+ * A repository's PR snapshot advanced and fired configured hooks: the ledger
+ * already recorded each firing (`acceptances`). Main runs them with the
+ * actions resolved for this read, tells its hook watchers, and projects the
+ * snapshot paths itself: no host path crosses.
+ */
+export const CorePullRequestPollerPrAdvancedEventSchema = z.strictObject({
+  type: z.literal('pr_advanced'),
+  ...WorktreeTarget,
+  target: z.enum(['project', 'workspace-root', 'workspace-repo']),
+  repoId: ID.optional(),
+  repoName: z.string().min(1).max(512),
+  repoStorageKey:
+    CorePullRequestPollerPrStateReadParamsSchema.shape.repoStorageKey,
+  /** Every trigger the advance fired, in hook catalog order. */
+  triggers: z.array(z.string().min(1).max(128)).max(64),
+  /** The configured actions of each fired trigger, as this read resolved them. */
+  actionsByTrigger: z.record(
+    z.string().min(1).max(128),
+    z.array(CoreHookActionSchema).max(64),
+  ),
+  /**
+   * The fired triggers' hook keys this worktree pauses, as the watchers are
+   * told; never the worktree's whole pause set, so at most one per trigger.
+   */
+  pausedHookKeys: z.array(z.string().min(1).max(1024)).max(64),
+  timeoutSeconds: z.number().int().nonnegative().max(1e9),
+  acceptances: z.array(CorePullRequestPollerHookAcceptanceSchema).max(64),
+  snapshot: CorePullRequestPollerSnapshotRefSchema,
+});
+
+/**
+ * Hook runs the ledger accepted for an advance whose read stopped standing
+ * (the GitHub identity or the worktree changed) before dispatch. It names
+ * only the accepted operations: main starts each from its ledger record,
+ * as its hook recovery does, and tells no watcher. No PR data crosses.
+ */
+export const CorePullRequestPollerPrHooksAcceptedEventSchema = z.strictObject({
+  type: z.literal('pr_hooks_accepted'),
+  ...WorktreeTarget,
+  operationIds: z.array(ID).min(1).max(64),
+});
+
 export const CorePullRequestPollerEventSchema = z.discriminatedUnion('type', [
   CorePullRequestPollerPrStatusEventSchema,
   CorePullRequestPollerPrStatusPersistedEventSchema,
@@ -98,31 +164,49 @@ export type CorePullRequestPollerEvent = z.output<
   typeof CorePullRequestPollerEventSchema
 >;
 
+// Stream opens identify a method, without a negotiated operation version.
+export const CorePullRequestPollerEventV2Schema = z.discriminatedUnion('type', [
+  ...CorePullRequestPollerEventSchema.options,
+  CorePullRequestPollerPrAdvancedEventSchema,
+  CorePullRequestPollerPrHooksAcceptedEventSchema,
+]);
+export type CorePullRequestPollerEventV2 = z.output<
+  typeof CorePullRequestPollerEventV2Schema
+>;
+
 const POLLER_EVENTS_ERROR_SCHEMA = inherentOperationErrorSchema([
   'core.pullRequest.poller.unavailable',
 ]);
 
+const pollerStream = {
+  plane: 'core',
+  domain: 'pullRequest',
+  version: 1,
+  placement: 'core-only',
+  idempotency: 'inherent',
+  requiredGrants: [CORE_PULL_REQUEST_POLLER_GRANTS.host],
+  error: POLLER_EVENTS_ERROR_SCHEMA,
+  // Events are live; a reopened stream replays nothing.
+  params: z.strictObject({
+    cursor: CanopyStreamCursorSchema.nullable().optional(),
+  }),
+  openResult: z.strictObject({
+    subscriptionId: ID,
+    acceptedCursor: CanopyStreamCursorSchema.nullable(),
+  }),
+  end: CanopyStreamEndSchema.extend({
+    error: POLLER_EVENTS_ERROR_SCHEMA.nullable(),
+  }),
+} as const;
+
 export const CORE_PULL_REQUEST_POLLER_STREAM_DEFINITIONS =
   defineCanopyStreamRegistry('core', {
     'core.pullRequest.poller.events': defineCanopyStream({
-      plane: 'core',
-      domain: 'pullRequest',
-      version: 1,
-      placement: 'core-only',
-      idempotency: 'inherent',
-      requiredGrants: [CORE_PULL_REQUEST_POLLER_GRANTS.host],
-      error: POLLER_EVENTS_ERROR_SCHEMA,
-      // Events are live; a reopened stream replays nothing.
-      params: z.strictObject({
-        cursor: CanopyStreamCursorSchema.nullable().optional(),
-      }),
-      openResult: z.strictObject({
-        subscriptionId: ID,
-        acceptedCursor: CanopyStreamCursorSchema.nullable(),
-      }),
+      ...pollerStream,
       item: CorePullRequestPollerEventSchema,
-      end: CanopyStreamEndSchema.extend({
-        error: POLLER_EVENTS_ERROR_SCHEMA.nullable(),
-      }),
+    }),
+    'core.pullRequest.poller.eventsV2': defineCanopyStream({
+      ...pollerStream,
+      item: CorePullRequestPollerEventV2Schema,
     }),
   });

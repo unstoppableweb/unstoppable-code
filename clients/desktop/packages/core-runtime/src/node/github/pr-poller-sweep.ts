@@ -10,9 +10,11 @@
 //   it before the reads and the apply, and before the commit; once the poller
 //   stops, the sweep pauses nothing, applies nothing and commits no swept
 //   target. (S3d's recorder may still close a ledger attempt it opened.)
-// - M2: `trackedEntry(key) === entry` is rechecked before every phase-3
-//   refresh, inside it before the reads and the apply, and again before
-//   `commitSweptTargets`.
+// - M2: each worktree's guard (the poller's one guard, sampled before its
+//   first await: same tracked entry, same `createdAt`, no removal pending,
+//   poller running) is rechecked before every phase-3 refresh, inside it
+//   before each read, before each `pr_swept`, before the apply, and again
+//   before `commitSweptTargets`.
 // - M3: the sweep never prunes or writes the scheduler's tracked entries.
 //   (S3d's `recordedRefresh` keeps desktop's cleanup of a worktree whose
 //   removal is already pending; that is the recorder's, not the sweep's.)
@@ -30,7 +32,17 @@ import {
   type PrPollerSweepRead,
   type SweepRepoRead,
 } from './pr-poller-sweep-read';
-import type { PrReadIdentity, SweptTarget } from './pr-poller-refresh';
+import {
+  assertStands,
+  latchedPrPollerGuard,
+  type PrPollerGuard,
+  type PrPollerGuardSignals,
+} from './pr-poller-guard';
+import type {
+  PrReadIdentity,
+  RecordedRefresh,
+  SweptTarget,
+} from './pr-poller-refresh';
 import type { BranchPullRequestLookup } from './pr-sweep';
 import type { RepoPrTrackingData } from './pr-tracking-model';
 import type { GitHubRepositoryRef } from './request-handle';
@@ -65,6 +77,12 @@ export interface SweepRunRecorder {
 
 export type SweepRefreshRead<R> = R & {
   trackingData: RepoPrTrackingData | null;
+  /**
+   * The worktree's latched guard the sweep read under; the advance reuses
+   * it as the read's guard (`RepoRefreshRead.stands`).
+   */
+  stands: PrPollerGuard;
+  lapse: () => void;
 };
 
 type Ids = [projectId: string, worktreeId: string];
@@ -78,8 +96,13 @@ export interface PrPollerSweepPorts<
 > {
   readonly broker: Pick<DaemonGitHubBroker, 'dispatch' | 'current'>;
   readonly swept: PrPollerSweepRead<R>;
-  /** The scheduler's tracked entry for `key`, never created (M2). */
-  trackedEntry(key: string): E | undefined;
+  /**
+   * The poller's guard for this entry, sampled now (M2): the composition's
+   * one guard source, so a sweep and an interactive refresh agree.
+   */
+  sampleGuard(entry: E): PrPollerGuard;
+  /** Aborts a read's GitHub requests in flight once its guard falls. */
+  readonly guardSignals?: PrPollerGuardSignals;
   /** True once the poller stopped (M1). */
   isStopped(): boolean;
   resolveRefreshTargets(...ids: Ids): Promise<T[]>;
@@ -104,11 +127,7 @@ export interface PrPollerSweepPorts<
    * live entry, and the sweep adds no other path to `tracked` (M3).
    */
   recordedRefresh(
-    ...args: [
-      ...Ids,
-      refresh: () => Promise<S | null>,
-      isCurrent: () => boolean,
-    ]
+    ...args: [...Ids, refresh: RecordedRefresh<S>, isCurrent: () => boolean]
   ): Promise<S | null>;
   /**
    * Advances and publishes the worktree's PR state. `isCurrent` is false once
@@ -138,6 +157,8 @@ export interface SweepWorktree<E, R> {
   entry: E;
   key: string;
   reads: R[] | null;
+  /** Sampled before the worktree's first await. */
+  guard: PrPollerGuard;
 }
 
 export interface PrPollerSweep<E extends SweepTrackedEntry> {
@@ -180,12 +201,13 @@ export function createPrPollerSweep<
 >(ports: PrPollerSweepPorts<E, I, R, T, S>): PrPollerSweep<E> {
   async function prepareSweepWorktree(
     entry: E,
-  ): Promise<SweepWorktree<E, R> | null> {
-    // M2: two id pairs must never share one key (and so one swept target).
-    if (!isKeyableId(entry.projectId) || !isKeyableId(entry.worktreeId)) {
-      return null;
-    }
+    guard: PrPollerGuard,
+  ): Promise<SweepWorktree<E, R>> {
     const key = worktreeKey(entry.projectId, entry.worktreeId);
+    // Checked once at sampling, before any await: a worktree whose removal is
+    // already pending is never prepared, and its guard stays fallen even if
+    // that removal rolls back while other worktrees are prepared.
+    if (!guard()) return { entry, key, reads: null, guard };
     try {
       const targets = await ports.resolveRefreshTargets(
         entry.projectId,
@@ -196,62 +218,78 @@ export function createPrPollerSweep<
         entry.worktreeId,
         targets,
       );
-      return { entry, key, reads: prepared };
+      return { entry, key, reads: prepared, guard };
     } catch {
-      return { entry, key, reads: null };
+      return { entry, key, reads: null, guard };
     }
   }
 
   const isCurrent = (worktree: SweepWorktree<E, R>): boolean =>
-    !ports.isStopped() && ports.trackedEntry(worktree.key) === worktree.entry;
-
-  /** M1/M2: throws (so S3d's recorder writes nothing) once superseded. */
-  function assertCurrent(worktree: SweepWorktree<E, R>): void {
-    if (!isCurrent(worktree)) throw new Error('The swept worktree changed.');
-  }
+    !ports.isStopped() && worktree.guard();
 
   async function refreshSweptWorktree(
     worktree: SweepWorktree<E, R>,
     lookups: Map<string, Map<string, BranchPullRequestLookup>>,
     scriptTimeoutMinutes: number,
-    identity: I,
+    /**
+     * The worktree's one latched guard (worktree and sampled identity): the
+     * recorder's preflight, every read, the apply, each read's guard in the
+     * advance, the swept-target commit and the recorder's outcome share it,
+     * so once any of them sees it fall, none of them stands again.
+     */
+    stillCurrent: PrPollerGuard,
+    bindReadGuard: (readGuard: PrPollerGuard) => void,
+    /** Fails `stillCurrent` when a read's own identity check fails. */
+    lapse: () => void,
   ): Promise<S | null> {
     const { entry, key, reads } = worktree;
-    assertCurrent(worktree);
+    assertStands(stillCurrent);
     if (reads === null) {
       throw new Error('Could not resolve the worktree repositories.');
     }
+    // The recorder answers, and records, nothing for a switched account.
+    bindReadGuard(stillCurrent);
     if (reads.length === 0) {
-      return ports.applyEmptyRefresh(entry.projectId, entry.worktreeId, () =>
-        isCurrent(worktree),
+      return ports.applyEmptyRefresh(
+        entry.projectId,
+        entry.worktreeId,
+        stillCurrent,
       );
     }
     const staged = new Map<string, SweptTarget>();
     const completed: SweepRefreshRead<R>[] = [];
-    for (const read of reads) {
-      const lookup = read.remote
-        ? lookups.get(remoteKey(read.remote))?.get(read.branchName)
-        : undefined;
-      completed.push({
-        ...read,
-        trackingData: read.branchName
-          ? await ports.swept.readSwept(
-              key,
-              read,
-              lookup ?? { kind: 'unresolved' },
-              staged,
-            )
-          : null,
-      });
+    const opened = ports.guardSignals?.open(stillCurrent);
+    try {
+      for (const read of reads) {
+        const lookup = read.remote
+          ? lookups.get(remoteKey(read.remote))?.get(read.branchName)
+          : undefined;
+        completed.push({
+          ...read,
+          // The advance reuses this guard for the read instead of building
+          // its own identity latch.
+          stands: stillCurrent,
+          lapse,
+          trackingData: read.branchName
+            ? await ports.swept.readSwept(
+                key,
+                read,
+                lookup ?? { kind: 'unresolved' },
+                staged,
+                // Worktree and identity, before the read and before its event.
+                stillCurrent,
+                opened?.signal,
+                lapse,
+              )
+            : null,
+        });
+      }
+    } finally {
+      opened?.close();
     }
-    const identityCurrent = (): boolean =>
-      reads.every((read) => !read.remote) || ports.isIdentityCurrent(identity);
-    const stillCurrent = (): boolean =>
-      isCurrent(worktree) && identityCurrent();
-    assertCurrent(worktree);
-    if (!identityCurrent()) {
-      throw new Error('GitHub acquisition identity changed.');
-    }
+    assertStands(stillCurrent);
+    // The same latched guard: an identity the advance saw fall fails the
+    // commit and the recorder's outcome even if it has come back since.
     const status = await ports.applyRepoRefreshes(
       entry.projectId,
       entry.worktreeId,
@@ -277,14 +315,22 @@ export function createPrPollerSweep<
   // The scheduler stamps `lastSweepAt` before it calls the sweep, as desktop
   // `runSweep` did before its first await.
   async function runSweep(entries: E[], run: SweepRunRecorder): Promise<void> {
+    // Claim every entry together. A refresh started while preparing another
+    // worktree must supersede this sweep, including for its last worktree.
+    if (ports.isStopped()) return;
+    const sampled = entries
+      .filter(
+        (entry) =>
+          isKeyableId(entry.projectId) && isKeyableId(entry.worktreeId),
+      )
+      .map((entry) => ({ entry, guard: ports.sampleGuard(entry) }));
     const scriptTimeoutMinutes = await ports.readScriptTimeoutMinutes();
     run.beginPhase1();
     const worktrees: SweepWorktree<E, R>[] = [];
-    for (const entry of entries) {
+    for (const { entry, guard } of sampled) {
       if (ports.isStopped()) return;
       const prepareStartedAt = ports.now();
-      const worktree = await prepareSweepWorktree(entry);
-      if (worktree) worktrees.push(worktree);
+      worktrees.push(await prepareSweepWorktree(entry, guard));
       run.recordPrepareWorktree(ports.now() - prepareStartedAt);
     }
     run.endPhase1();
@@ -306,7 +352,12 @@ export function createPrPollerSweep<
     run.beginPhase2();
     const branchesByRemote = new Map<
       string,
-      { remote: GitHubRepositoryRef; branches: string[] }
+      {
+        remote: GitHubRepositoryRef;
+        branches: string[];
+        /** The worktrees asking for each branch. */
+        askedBy: Map<string, SweepWorktree<E, R>[]>;
+      }
     >();
     for (const worktree of worktrees) {
       for (const read of worktree.reads ?? []) {
@@ -314,11 +365,21 @@ export function createPrPollerSweep<
         const group = branchesByRemote.get(remoteKey(read.remote)) ?? {
           remote: read.remote,
           branches: [],
+          askedBy: new Map<string, SweepWorktree<E, R>[]>(),
         };
         group.branches.push(read.branchName);
+        group.askedBy.set(read.branchName, [
+          ...(group.askedBy.get(read.branchName) ?? []),
+          worktree,
+        ]);
         branchesByRemote.set(remoteKey(read.remote), group);
       }
     }
+    // A branch is looked up only while a worktree asking for it still
+    // stands under the sampled identity (checked before every chunk).
+    const sampledIdentityCurrent = latchedPrPollerGuard(
+      () => !needsIdentity || ports.isIdentityCurrent(identity),
+    );
 
     const lookups = new Map<string, Map<string, BranchPullRequestLookup>>();
     for (const [groupKey, group] of Array.from(branchesByRemote.entries())) {
@@ -332,6 +393,11 @@ export function createPrPollerSweep<
         continue;
       }
       const lookupStartedAt = ports.now();
+      const signals = ports.guardSignals;
+      const branchStands = (branch: string): boolean =>
+        !ports.isStopped() &&
+        sampledIdentityCurrent() &&
+        (group.askedBy.get(branch) ?? []).some(isCurrent);
       try {
         lookups.set(
           groupKey,
@@ -339,7 +405,16 @@ export function createPrPollerSweep<
             ports.broker,
             group.remote,
             group.branches,
-            { dispatchScope: identity.dispatchScope },
+            {
+              dispatchScope: identity.dispatchScope,
+              branchStands,
+              ...(signals && {
+                openSignal: (
+                  stands: () => boolean,
+                ): ReturnType<PrPollerGuardSignals['open']> =>
+                  signals.open(stands),
+              }),
+            },
           ),
         );
         run.recordLookup(
@@ -354,7 +429,7 @@ export function createPrPollerSweep<
           'failed',
         );
         if (isGitHubRateLimitError(error)) {
-          stopForRateLimit(run, error);
+          if (sampledIdentityCurrent()) stopForRateLimit(run, error);
           return;
         }
         lookups.set(groupKey, new Map());
@@ -366,11 +441,22 @@ export function createPrPollerSweep<
     for (const worktree of worktrees) {
       if (ports.isStopped()) return;
       const { entry } = worktree;
-      if (!isCurrent(worktree)) {
+      // No ledger attempt for a replaced worktree or a switched account.
+      if (!isCurrent(worktree) || !sampledIdentityCurrent()) {
         run.recordRefreshSkipped();
         continue;
       }
       const refreshStartedAt = ports.now();
+      // One latch per worktree, from the recorder's preflight to its outcome.
+      // A read's own identity check that fails also fails it (`lapse`).
+      let readLapsed = false;
+      const stillCurrent = latchedPrPollerGuard(
+        () => !readLapsed && isCurrent(worktree) && sampledIdentityCurrent(),
+      );
+      const lapse = (): void => {
+        readLapsed = true;
+        stillCurrent();
+      };
       // S3d's recorder answers null for a worktree superseded mid-read, which
       // would swallow a rate limit the read hit; keep it to pause anyway.
       let rateLimit: GitHubBrokerError | null = null;
@@ -378,20 +464,23 @@ export function createPrPollerSweep<
         await ports.recordedRefresh(
           entry.projectId,
           entry.worktreeId,
-          async () => {
+          async (bindReadGuard) => {
             try {
               return await refreshSweptWorktree(
                 worktree,
                 lookups,
                 scriptTimeoutMinutes,
-                identity,
+                stillCurrent,
+                bindReadGuard,
+                lapse,
               );
             } catch (error) {
               if (isGitHubRateLimitError(error)) rateLimit = error;
               throw error;
             }
           },
-          () => isCurrent(worktree),
+          // Worktree and the sampled identity, from the recorder's preflight.
+          stillCurrent,
         );
         run.recordRefresh(
           ports.now() - refreshStartedAt,
@@ -402,7 +491,8 @@ export function createPrPollerSweep<
         if (isGitHubRateLimitError(error)) rateLimit = error;
       }
       if (rateLimit) {
-        stopForRateLimit(run, rateLimit);
+        if (!readLapsed && sampledIdentityCurrent())
+          stopForRateLimit(run, rateLimit);
         return;
       }
     }

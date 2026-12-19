@@ -119,9 +119,13 @@ async function indexWork<T>(
     throw error;
   }
 }
-async function afterCommit(): Promise<void> {
+async function afterCommit(signal?: AbortSignal): Promise<void> {
   await afterW5Commit(async (): Promise<void> => {
-    await readAllSidebarItems();
+    if (signal?.aborted) return;
+    await readAllSidebarItems(
+      signal === undefined ? undefined : { persistRemovalCleanup: false },
+    );
+    if (signal?.aborted) return;
     scheduleDesktopStructureChanged('structural.cowork-workspace-records');
   });
 }
@@ -481,11 +485,15 @@ export interface CoworkCreationRecord {
  */
 export async function recordNewCoworkWorkspace(
   request: CoworkCreationRecord,
+  signal?: AbortSignal,
 ): Promise<CoworkSidebarItem> {
+  if (signal?.aborted) throw new Error('App is closing');
   return serializeWorkspaceMutation(async () => {
+    if (signal?.aborted) throw new Error('App is closing');
     const name = request.name.trim();
     if (!name) refuse('invalid-request', 'Project name is required');
     const pendingIds = await pendingWorkspaceCreationIds();
+    if (signal?.aborted) throw new Error('App is closing');
     const item = await indexWork(() =>
       applyCoworkCreationAllocation(
         {
@@ -507,27 +515,43 @@ export async function recordNewCoworkWorkspace(
         admitId,
       ),
     );
+    if (signal?.aborted) throw new Error('App is closing');
+    const beforeDecision =
+      signal === undefined
+        ? undefined
+        : (): void => {
+            if (signal.aborted) throw new Error('App is closing');
+          };
     return withLocalWorkspaceCreation(item.id, [getWorkspaceDir(item.id)], () =>
-      commitWorkspaceCreation(() => stageNewCoworkWorkspace(item), [item.id]),
+      commitWorkspaceCreation(
+        () => stageNewCoworkWorkspace(item, signal),
+        [item.id],
+        beforeDecision,
+      ),
     );
   });
 }
 
 async function stageNewCoworkWorkspace(
   item: CoworkSidebarItem,
+  signal?: AbortSignal,
 ): Promise<CoworkSidebarItem> {
+  if (signal?.aborted) throw new Error('App is closing');
   await indexWork(() =>
     applyCoworkCreationDecision(
       { kind: 'cowork.create', item },
       markWorkspaceCreationEffectsStarted,
+      signal,
     ),
   );
+  if (signal?.aborted) throw new Error('App is closing');
   if (!item.owner)
     await applyCoworkCreationManifestDecision(item.id, {
       kind: 'cowork.create.manifest',
       item,
     });
-  await afterCommit();
+  if (signal?.aborted) throw new Error('App is closing');
+  await afterCommit(signal);
   return item;
 }
 

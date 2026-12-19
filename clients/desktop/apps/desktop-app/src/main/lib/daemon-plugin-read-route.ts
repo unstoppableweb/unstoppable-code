@@ -54,7 +54,7 @@ import {
   projectDaemonRecommendedPluginsResult,
 } from '../services/catalog-account-mcp-rows';
 import { logMainProcessWarn } from './main-process-logging';
-import { getDataDir } from './paths';
+import { getDataDir, isSameDataRoot } from './paths';
 import { loadWorkspaceWorktreeCheckoutRoot } from './workspace-persistence';
 
 /** CAN-3166 S8: Electron main's daemon route for `core.catalog.plugin.*` reads. */
@@ -138,21 +138,20 @@ async function runInDaemon<TResult>(
     } catch (error) {
       throw markUnreachable(error, 'host_unavailable');
     }
-    session =
-      context.canonicalDataRoot !== getDataDir()
-        ? null
-        : (
-            await getElectronDaemonConnections().get(
-              {
-                principalId: 'local-desktop-user',
-                clientInstanceId: 'electron-main:catalog-plugin-reads',
-                authorityId: context.authorityId,
-                interfaceKind: 'desktop',
-                grants: [CATALOG_GRANTS.read],
-              },
-              owner.signal,
-            )
-          ).client;
+    session = !(await isSameDataRoot(context.canonicalDataRoot, getDataDir()))
+      ? null
+      : (
+          await getElectronDaemonConnections().get(
+            {
+              principalId: 'local-desktop-user',
+              clientInstanceId: 'electron-main:catalog-plugin-reads',
+              authorityId: context.authorityId,
+              interfaceKind: 'desktop',
+              grants: [CATALOG_GRANTS.read],
+            },
+            owner.signal,
+          )
+        ).client;
   } catch (error) {
     const reason = unreachableReason(error);
     if (reason) return fall('daemon_unreachable', reason, true);

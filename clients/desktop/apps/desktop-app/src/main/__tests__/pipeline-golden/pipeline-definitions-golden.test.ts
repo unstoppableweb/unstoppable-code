@@ -42,11 +42,16 @@ import {
 import type * as NodeFs from 'node:fs';
 import type * as C9910AliasConnection from '../../canopy-runtime/electron-daemon-connection';
 import type * as C9910AliasStore from '@canopy/execution-engine/node/pipelines/plugin-collection-store';
+import {
+  PIPELINE_PLUGIN_CHOICES_UNCONFIRMED_MESSAGE,
+  pluginChoicesSaveFailureMessage,
+} from '@canopy/desktop-shared/lib/pipeline-preference-save';
 import type * as C9910AliasRuntime from '@canopy/core-runtime';
 import type * as C9910AliasPlatform from '@canopy/core-platform';
 import type * as C9910AliasLanes from '../../canopy-runtime/electron-daemon-definitions/electron-daemon-lanes';
 import type * as LocalMetadataClient from '../../pipelines/pipeline-local-metadata-client';
 import type * as InvocableInventoryDaemonHelper from '../helpers/invocable-inventory-daemon';
+import type * as PackageAnalysisDaemonHelper from '../helpers/package-analysis-daemon';
 import type * as NodeFsPromises from 'node:fs/promises';
 import { dirname, join, relative } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
@@ -229,8 +234,7 @@ import { createBotCreateHandler } from '../../ipc/bot-create';
 import { createBotTemplateRoutine } from '../../bots/bot-template-routines';
 import {
   botTemplate,
-  botTemplateProvenance,
-  BotTemplateRefSchema,
+  checkBotTemplateSnapshot,
 } from '@canopy/protocol/bots/bot-templates';
 import type * as PipelinePackageService from '../../pipelines/pipeline-package-service';
 import { getBotRegistryStore } from '../../bots/store-runtime';
@@ -451,6 +455,15 @@ jest.mock('../../lib/daemon-invocable-inventory-route', () =>
       typeof InvocableInventoryDaemonHelper
     >('../helpers/invocable-inventory-daemon')
     .inProcessInvocableInventoryRoute(),
+);
+// The package analysis registry is core-daemon's alone (CAN-9911); jest has
+// no daemon, so the daemon's own registry serves it in process.
+jest.mock('../../lib/daemon-package-analysis-route', () =>
+  jest
+    .requireActual<
+      typeof PackageAnalysisDaemonHelper
+    >('../helpers/package-analysis-daemon')
+    .inProcessPackageAnalysisRoute(),
 );
 jest.mock('../../lib/helper-process', () => ({
   forkHelperProcess: (): unknown => mockForkUtilityProcess(),
@@ -10477,8 +10490,7 @@ describe('workflow schedules (CAN-5782)', () => {
         const { template } = params as { template: unknown };
         return Promise.resolve({
           kind: 'templateProvenance',
-          createdFromTemplate:
-            botTemplateProvenance(BotTemplateRefSchema.parse(template)) ?? null,
+          createdFromTemplate: checkBotTemplateSnapshot(template) ?? null,
         });
       },
       query: (): Promise<never> => Promise.reject(new Error('not used')),
@@ -24328,13 +24340,19 @@ describe("main's model alias choices go to the daemon alone (CAN-9910)", () => {
         };
         const key = metadata.idempotencyKey;
         if (key === undefined) throw new Error('a save needs its key');
-        const request = PipelineModelAliasesSetParamsSchema.parse(params);
+        // Each save parses as the daemon's own definition does.
+        const request =
+          name === 'core.pipeline.preferences.modelAliases.set'
+            ? PipelineModelAliasesSetParamsSchema.parse(params)
+            : module.definitions.instructions[
+                'core.pipeline.preferences.pluginCollections.set'
+              ].params.parse(params);
         saves += 1;
         await options.beforeSave?.();
         let saved: unknown;
         try {
           saved = await dispatcher.instruction(
-            'core.pipeline.preferences.modelAliases.set',
+            name as 'core.pipeline.preferences.modelAliases.set',
             request,
             {
               caller: {
@@ -25207,5 +25225,349 @@ describe("main's model alias choices go to the daemon alone (CAN-9910)", () => {
     } finally {
       await daemon.dispose();
     }
+  });
+
+  describe('plugin collection preferences (CAN-9910)', () => {
+    const SET = 'core.pipeline.preferences.pluginCollections.set';
+    const selections = {
+      collectionIds: ['c1'],
+      skillRefs: [{ sourceId: 'src', skillName: 'lint' }],
+      pluginRefs: [],
+      mcpServerRefs: [],
+      mcpHttpAuthPreferences: [],
+    };
+    const on = { disabledDefaultKeys: [], extraSelections: selections };
+    const off = {
+      disabledDefaultKeys: ['skill:lint'],
+      extraSelections: { ...selections, collectionIds: [] },
+    };
+    // useWorkflowSendAs's own copy for a save that failed.
+    const EDITOR_SAVE_FAILED =
+      "The account this workflow sends as wasn't saved.";
+    const store = (): typeof C9910AliasStore =>
+      jest.requireActual<typeof C9910AliasStore>(
+        '@canopy/execution-engine/node/pipelines/plugin-collection-store',
+      );
+
+    it('saves the IPC preferences on the daemon, normalized as the store took them, and merges a stale base', async () => {
+      const daemon = await standIn();
+      const locator = locatorFor('plugin-collections-save');
+      try {
+        await daemon.sibling();
+        daemon.answerSibling();
+        await expect(
+          invokeIpc(PIPELINE_CHANNELS.SAVE_PLUGIN_COLLECTION_PREFERENCES, {
+            preferences: { a: on },
+          }),
+        ).resolves.toEqual({
+          success: true,
+          data: { ok: false, reason: 'missing-locator' },
+        });
+        expect(daemon.sends).toEqual([]);
+        // Legacy input as the store took it: ids trimmed, a non-object entry
+        // dropped, legacy bundleIds folded in, lists de-duplicated.
+        await expect(
+          invokeIpc(PIPELINE_CHANNELS.SAVE_PLUGIN_COLLECTION_PREFERENCES, {
+            pipelinePreferenceLocator: locator,
+            preferences: {
+              ' a ': {
+                disabledDefaultKeys: [' k ', 'k'],
+                extraSelections: {
+                  ...selections,
+                  collectionIds: [],
+                  bundleIds: ['c1'],
+                },
+              },
+              junk: 'nope',
+            },
+          }),
+        ).resolves.toEqual({
+          success: true,
+          data: {
+            ok: true,
+            preferences: {
+              a: { disabledDefaultKeys: ['k'], extraSelections: selections },
+            },
+            merged: false,
+          },
+        });
+        expect(daemon.sends).toEqual([
+          {
+            name: SET,
+            params: {
+              locator,
+              preferences: {
+                a: { disabledDefaultKeys: ['k'], extraSelections: selections },
+              },
+            },
+            metadata: { deadlineAt: anyText, idempotencyKey: anyText },
+          },
+        ]);
+        // Another writer changes b after this view loaded: the stale base
+        // saves only this view's change to a and keeps b.
+        await store().savePipelinePluginCollectionPreferences(
+          locator,
+          { a: on, b: off },
+          'desktop_cli',
+        );
+        await expect(
+          invokeIpc(PIPELINE_CHANNELS.SAVE_PLUGIN_COLLECTION_PREFERENCES, {
+            pipelinePreferenceLocator: locator,
+            preferences: { a: off, b: on },
+            basePreferences: { a: on, b: on },
+          }),
+        ).resolves.toEqual({
+          success: true,
+          data: { ok: true, preferences: { a: off, b: off }, merged: true },
+        });
+        expect(
+          store().loadPipelinePluginCollectionPreferences(locator),
+        ).toEqual({ a: off, b: off });
+        const keys = daemon.sends.map(
+          (send) =>
+            (send.metadata as { idempotencyKey: string }).idempotencyKey,
+        );
+        expect(new Set(keys).size).toBe(2);
+      } finally {
+        await daemon.dispose();
+      }
+    });
+
+    it.each(['lost reply', 'timeout'] as const)(
+      'reports an unconfirmed save after a dispatched %s without resending',
+      async (loss) => {
+        const reply = Promise.withResolvers<void>();
+        const daemon = await standIn({
+          rpcTimeoutMs: 500,
+          afterSave: () =>
+            loss === 'timeout'
+              ? reply.promise
+              : Promise.reject(new Error('Socket closed')),
+        });
+        const locator = locatorFor('plugin-collections-' + loss);
+        try {
+          await daemon.sibling();
+          daemon.answerSibling();
+          const result = (await invokeIpc(
+            PIPELINE_CHANNELS.SAVE_PLUGIN_COLLECTION_PREFERENCES,
+            {
+              pipelinePreferenceLocator: locator,
+              preferences: { a: on },
+            },
+          )) as { success: boolean; error?: unknown };
+          expect(result).toEqual({
+            success: false,
+            error: PIPELINE_PLUGIN_CHOICES_UNCONFIRMED_MESSAGE,
+          });
+          // The workflow editor shows main's message, not "wasn't saved".
+          expect(
+            pluginChoicesSaveFailureMessage(result, EDITOR_SAVE_FAILED),
+          ).toBe(PIPELINE_PLUGIN_CHOICES_UNCONFIRMED_MESSAGE);
+          expect(daemon.sends.map(({ name }) => name)).toEqual([SET]);
+          expect(daemon.saves()).toBe(1);
+          // The dispatched save committed: unconfirmed, not failed.
+          expect(
+            store().loadPipelinePluginCollectionPreferences(locator),
+          ).toEqual({ a: on });
+        } finally {
+          reply.resolve();
+          await daemon.dispose();
+        }
+      },
+    );
+
+    it.each([
+      ['released', 'cancelled'],
+      ['evicted', 'not_found'],
+      ['moved', 'failed_precondition'],
+    ] as const)(
+      'reports an unconfirmed save when the lease is %s after dispatch',
+      async (fence, kind) => {
+        const { CanopyClientError } = await import('@canopy/core-client');
+        const { markCanopyAnswer } =
+          await import('@canopy/core-client/outcome');
+        const { DAEMON_LEASE_FENCED_MESSAGES } =
+          await import('@canopy/core-runtime/runtime/errors');
+        const { savePipelinePluginCollectionsInDaemon } =
+          await import('../../lib/daemon-pipeline-preferences-route');
+        const daemon = await standIn({
+          afterSave: () => {
+            throw markCanopyAnswer(
+              new CanopyClientError({
+                kind,
+                message: DAEMON_LEASE_FENCED_MESSAGES[fence],
+                retry: { kind: 'same_idempotency_key' },
+              }),
+            );
+          },
+        });
+        try {
+          await expect(
+            savePipelinePluginCollectionsInDaemon({
+              locator: locatorFor('plugin-collections-fenced-' + fence),
+              preferences: { a: on },
+            }),
+          ).rejects.toMatchObject({
+            payload: {
+              kind: 'unavailable',
+              retry: { kind: 'never' },
+              message: unconfirmedWarning,
+            },
+          });
+          expect(daemon.sends).toHaveLength(1);
+          expect(daemon.saves()).toBe(1);
+        } finally {
+          await daemon.dispose();
+        }
+      },
+    );
+
+    it('warns when the daemon deadline expires behind another writer and the save later commits', async () => {
+      const { savePipelinePluginCollectionsInDaemon } =
+        await import('../../lib/daemon-pipeline-preferences-route');
+      const locator = locatorFor('plugin-collections-queued');
+      const lock = join(
+        world.dataDir,
+        'locks',
+        'pipeline-plugin-preferences',
+        'writer.lock',
+      );
+      mkdirSync(dirname(lock), { recursive: true, mode: 0o700 });
+      const answer = jest.fn();
+      const daemon = await standIn({
+        daemonDeadlineMs: 150,
+        onDaemonError: answer,
+      });
+      writeFileSync(
+        lock,
+        JSON.stringify({
+          version: 1,
+          pid: process.pid,
+          nonce: randomUUID(),
+          createdAt: new Date().toISOString(),
+        }),
+        { flag: 'wx' },
+      );
+      try {
+        const result = await savePipelinePluginCollectionsInDaemon({
+          locator,
+          preferences: { a: on },
+        }).catch((error: unknown) => error);
+        expect(
+          store().loadPipelinePluginCollectionPreferences(locator),
+        ).toEqual({});
+        rmSync(lock);
+        // A second writer on the same queue drains the timed-out save.
+        await store().savePipelineModelAliasPreferences(
+          locator,
+          {},
+          'desktop_cli',
+        );
+        expect(
+          store().loadPipelinePluginCollectionPreferences(locator),
+        ).toEqual({ a: on });
+        expect(daemon.sends).toHaveLength(1);
+        expect(answer).toHaveBeenCalledWith(
+          expect.objectContaining({
+            kind: 'unavailable',
+            code: 'core.runtime.outcomeUnknown',
+            retry: { kind: 'never' },
+          }),
+        );
+        expect(result).toMatchObject({
+          payload: {
+            kind: 'unavailable',
+            retry: { kind: 'never' },
+            message: unconfirmedWarning,
+          },
+        });
+      } finally {
+        rmSync(lock, { force: true });
+        await daemon.dispose();
+      }
+    });
+
+    it('fails closed with no write in main: refused, latched, on another data folder or over the request limits', async () => {
+      const { CanopyOperationError } = jest.requireActual<
+        typeof C9910AliasRuntime
+      >('@canopy/core-runtime');
+      let refuse = false;
+      let latched = false;
+      let sameRoot = true;
+      const daemon = await standIn({
+        refuse: () =>
+          refuse
+            ? new CanopyOperationError({
+                kind: 'failed_precondition',
+                code: 'core.pipeline.preferences.writeRefused',
+                message:
+                  'Pipeline preferences were saved by a newer version. Update to change them.',
+                retry: { kind: 'never' },
+              })
+            : undefined,
+        latched: () => latched,
+        sameRoot: () => sameRoot,
+      });
+      const locator = locatorFor('plugin-collections-refused');
+      try {
+        await daemon.sibling();
+        daemon.answerSibling();
+        const before = snapshot();
+        for (const set of [
+          (): void => {
+            refuse = true;
+          },
+          (): void => {
+            refuse = false;
+            latched = true;
+          },
+          (): void => {
+            latched = false;
+            sameRoot = false;
+          },
+        ]) {
+          set();
+          const sent = daemon.sends.length;
+          const result = (await invokeIpc(
+            PIPELINE_CHANNELS.SAVE_PLUGIN_COLLECTION_PREFERENCES,
+            {
+              pipelinePreferenceLocator: locator,
+              preferences: { a: on },
+            },
+          )) as { success: boolean; error?: unknown };
+          expect(result).toEqual({
+            success: false,
+            error: refuse
+              ? 'Pipeline preferences were saved by a newer version. Update to change them.'
+              : retryMessage,
+          });
+          // A definite failure keeps the editor's own "wasn't saved" copy.
+          expect(
+            pluginChoicesSaveFailureMessage(result, EDITOR_SAVE_FAILED),
+          ).toBe(EDITOR_SAVE_FAILED);
+          // Only the refusing daemon was asked; a latched or foreign one never is.
+          expect(daemon.sends.length - sent).toBe(refuse ? 1 : 0);
+          expect(daemon.saves()).toBe(0);
+          expect(snapshot()).toBe(before);
+        }
+        // A stored preference over the request limit cannot go back as the
+        // base: refused before dispatch, and nothing is written.
+        sameRoot = true;
+        const sent = daemon.sends.length;
+        await expect(
+          invokeIpc(PIPELINE_CHANNELS.SAVE_PLUGIN_COLLECTION_PREFERENCES, {
+            pipelinePreferenceLocator: locator,
+            preferences: { a: on },
+            basePreferences: {
+              a: { ...on, disabledDefaultKeys: ['x'.repeat(4097)] },
+            },
+          }),
+        ).resolves.toEqual({ success: false, error: anyText });
+        expect(daemon.sends.length).toBe(sent);
+        expect(snapshot()).toBe(before);
+      } finally {
+        await daemon.dispose();
+      }
+    });
   });
 });

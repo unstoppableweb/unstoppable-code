@@ -11,6 +11,10 @@ import {
   AgentHostRequestRefusedError,
   type AgentHostRequestBroker,
 } from './broker';
+import {
+  createClaudeWorkerToolApprovalPort,
+  type ClaudeWorkerToolApprovalPort,
+} from './claude-worker-approvals';
 
 /*
  * Agent worker owner host-request ports (CAN-9909 PR 7a): portable ports in
@@ -22,7 +26,9 @@ import {
  * - `owner.model.routing` / `owner.model.invocation`: flag-only device-level
  *   model routing and invocation probes for a running agent turn (no proxy
  *   URL/env crosses the channel; the owner unregisters ephemeral proxy routes
- *   before replying).
+ *   before replying);
+ * - `claudeWorker.approval.*`: Claude worker tool approvals on the owner's
+ *   shared approval service (CAN-9909 B2, claude-worker-approvals.ts).
  */
 
 const OWNER_APP_DEADLINE_MS = 10_000;
@@ -136,7 +142,15 @@ export interface AgentHostOwnerPorts {
    */
   readonly wakeLockHook: AgentHostWakeLock;
   readonly modelRouting: AgentOwnerModelRoutingPort;
-  /** Stops reconnect re-assertion and clears pending wake-lock hook state. */
+  /**
+   * Claude worker tool approvals, fail closed (CAN-9909 B2). Inert until the
+   * daemon Claude worker runner (B4) opens sessions.
+   */
+  readonly claudeWorkerApprovals: ClaudeWorkerToolApprovalPort;
+  /**
+   * Stops reconnect re-assertion, clears pending wake-lock hook state, and
+   * closes the Claude worker approval port.
+   */
   close(): void;
 }
 
@@ -392,11 +406,17 @@ export function createAgentHostOwnerPorts(
     },
   };
 
+  const claudeWorkerApprovals = createClaudeWorkerToolApprovalPort(broker);
+
   return {
     app,
     wakeLock,
     wakeLockHook,
     modelRouting,
-    close: () => wakeLockHook.close(),
+    claudeWorkerApprovals,
+    close: () => {
+      wakeLockHook.close();
+      claudeWorkerApprovals.close();
+    },
   };
 }

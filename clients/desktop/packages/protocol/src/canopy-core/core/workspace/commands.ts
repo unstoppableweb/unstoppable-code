@@ -461,6 +461,64 @@ export type CoreWorktreeCreateParams = z.output<
   typeof CoreWorktreeCreateParamsSchema
 >;
 
+/**
+ * Why a host refused a create it does not serve yet, before any effect; the
+ * key is freed (CAN-10304 C1a). It is `capability_unavailable`
+ * `details.reason`, closed and path-free, so a caller can send the same
+ * request to a host that serves it.
+ */
+export const CORE_WORKTREE_CREATE_UNSERVED_REASONS = [
+  // A multi-repository workspace (until C1b), or a Cowork project.
+  'workspace-kind-unserved',
+  // `baseWorktreeId` (until C1a.2).
+  'base-worktree-unserved',
+  // A base the host can't resolve: a qualified, `refs/` or 40-hex base, or
+  // a base resolveBase answers unsupported (found nowhere, D9).
+  'base-ref-unserved',
+  // An option named by `details.field`.
+  'field-unserved',
+] as const;
+export type CoreWorktreeCreateUnservedReason =
+  (typeof CORE_WORKTREE_CREATE_UNSERVED_REASONS)[number];
+
+/**
+ * What `field-unserved` names: a request field, or `localSandbox`, the
+ * app's sandbox choice, which the host can't apply to a new worktree yet.
+ */
+export const CORE_WORKTREE_CREATE_UNSERVED_FIELDS = [
+  'suggestedBranch',
+  'sidebarItemGroupId',
+  'includedRepositoryIds',
+  'baseHeadSha',
+  'targetId',
+  'firstChat',
+  'firstMessage',
+  'localSandbox',
+] as const;
+export type CoreWorktreeCreateUnservedField =
+  (typeof CORE_WORKTREE_CREATE_UNSERVED_FIELDS)[number];
+
+/**
+ * A create refusal's `details` for one of the reasons above. Create's error
+ * schema keeps `details` open, because the web core's refusals carry the
+ * cloud route's details; a host that sends an unserved reason builds its
+ * details through this schema, and a caller parses them with it.
+ */
+export const CoreWorktreeCreateUnservedDetailsSchema = z.union([
+  z.strictObject({
+    reason: z
+      .enum(CORE_WORKTREE_CREATE_UNSERVED_REASONS)
+      .exclude(['field-unserved']),
+  }),
+  z.strictObject({
+    reason: z.literal('field-unserved'),
+    field: z.enum(CORE_WORKTREE_CREATE_UNSERVED_FIELDS),
+  }),
+]);
+export type CoreWorktreeCreateUnservedDetails = z.output<
+  typeof CoreWorktreeCreateUnservedDetailsSchema
+>;
+
 export const CoreWorktreeCreateResultSchema = operationReference.extend({
   worktreeId: id.optional(),
   branchName: z.string().min(1).max(512).optional(),

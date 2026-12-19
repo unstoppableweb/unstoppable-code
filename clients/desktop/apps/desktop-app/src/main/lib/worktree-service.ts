@@ -229,7 +229,7 @@ import {
   resolveWorktreeCreationSelection,
   type WorktreeCreationRefusal,
   type WorktreeSelectionFields,
-} from './worktree-creation-selection';
+} from '@canopy/core-runtime/node/worktree/worktree-creation-selection';
 import { WORKTREE_LIST_STORAGE, withStorageAdmission } from './w5-storage';
 import { electronLiveResourcePort } from './worktree-live-cleanup';
 import {

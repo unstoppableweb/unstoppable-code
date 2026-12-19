@@ -74,8 +74,9 @@ export const HOST_FEATURES: NonNullable<HelloResult['features']> = {
  * Bots are for web Remote Control's Bots list only (CAN-9877): a desktop
  * window reads its own computer's, with the full view. `bots:changed` is a
  * phone's cue to read the Orchestrator's avatar again (CAN-10020). A
- * custom Bot's triggers are for web Remote Control's read-only Bot settings
- * only (CAN-10466): a desktop window shows its own computer's.
+ * custom Bot's triggers (CAN-10466) and schedules (CAN-10512) are for web
+ * Remote Control's read-only Bot settings only: a desktop window shows its
+ * own computer's.
  */
 const NON_DESKTOP_CHANNELS: ReadonlySet<string> = new Set([
   VOICE_CALL_SIGNAL_CHANNEL,
@@ -84,6 +85,7 @@ const NON_DESKTOP_CHANNELS: ReadonlySet<string> = new Set([
   REMOTE_IPC_CHANNELS.organizationSuggestedBotsChanged,
   IPC_CHANNELS.botsChanged,
   REMOTE_IPC_CHANNELS.botsTriggersRead,
+  REMOTE_IPC_CHANNELS.botsSchedulesRead,
 ]);
 
 /**
@@ -181,6 +183,7 @@ const ARGUMENT_CHECKED_INVOKES: ReadonlySet<string> = new Set([
   REMOTE_IPC_CHANNELS.activityReadChatWorkflowAgentTranscript,
   REMOTE_IPC_CHANNELS.organizationSuggestedBotsList,
   REMOTE_IPC_CHANNELS.botsTriggersRead,
+  REMOTE_IPC_CHANNELS.botsSchedulesRead,
   REMOTE_IPC_CHANNELS.slackInterestListTerms,
   REMOTE_IPC_CHANNELS.slackInterestRemoveTerm,
   REMOTE_IPC_CHANNELS.chatCommand,

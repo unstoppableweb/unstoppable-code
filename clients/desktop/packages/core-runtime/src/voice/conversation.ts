@@ -26,6 +26,7 @@ import type { CanopyHandlerContext } from '../runtime/types';
 import {
   PROGRESS_SYSTEM_PROMPT,
   RESULT_SYSTEM_PROMPT,
+  claimsLimit,
   handoffTitle,
   speakable,
   voiceSystemPrompt,
@@ -865,7 +866,8 @@ function repeats(line: string, entry: TrackedHandoff): boolean {
 /**
  * A written progress or landing line as it is spoken, or null when it is
  * not used: empty, long (never cut, since a cut sentence sounds broken),
- * more than two sentences, talking about the handoff, or a repeat.
+ * more than two sentences, talking about the handoff, claiming the work
+ * can't be done, or a repeat.
  */
 function acceptLine(
   text: string,
@@ -875,7 +877,12 @@ function acceptLine(
   const line = speakable(text);
   if (line.length === 0 || line.length > PROGRESS_LINE_MAX_CHARS) return null;
   if (line.split(/(?<=[.!?])\s+/u).length > 2) return null;
-  if (talksHandoff(line, agentLabel) || repeats(line, entry)) return null;
+  if (
+    talksHandoff(line, agentLabel) ||
+    claimsLimit(line) ||
+    repeats(line, entry)
+  )
+    return null;
   return clip(line);
 }
 

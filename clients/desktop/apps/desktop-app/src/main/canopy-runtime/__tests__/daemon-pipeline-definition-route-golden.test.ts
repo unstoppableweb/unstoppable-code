@@ -45,6 +45,8 @@ import type * as HookSourceCanopyPaths from '@canopy/execution-engine/canopy-pat
 import type * as HookSourceProtocol from '@canopy/protocol/canopy-core';
 import type * as HookSourceNodeFs from 'node:fs';
 import type * as HookSourceNodeOs from 'node:os';
+import type * as HookSourceChildProcess from 'node:child_process';
+import type * as HookSourceHookResolver from '../../lib/hook-resolver';
 import {
   createCanopyClient,
   CanopyClientError,
@@ -363,6 +365,10 @@ describe('hook source get parity, desktop and daemon (CAN-9076)', () => {
     HookSourceProtocol.CoreInitiatedWorkSourceGetParams;
   type CoreInitiatedWorkSourceGetResult =
     HookSourceProtocol.CoreInitiatedWorkSourceGetResult;
+  type CoreInitiatedWorkSourceListParams =
+    HookSourceProtocol.CoreInitiatedWorkSourceListParams;
+  type CoreInitiatedWorkSourceListResult =
+    HookSourceProtocol.CoreInitiatedWorkSourceListResult;
   type HookSourceDispatcher = HookSourceHookSourceDispatch.HookSourceDispatcher;
 
   const {
@@ -372,8 +378,12 @@ describe('hook source get parity, desktop and daemon (CAN-9076)', () => {
     realpathSync,
     renameSync,
     statSync,
+    symlinkSync,
   } = jest.requireActual<typeof HookSourceNodeFs>('node:fs');
   const { tmpdir } = jest.requireActual<typeof HookSourceNodeOs>('node:os');
+  const { CoreInitiatedWorkSourceListResultSchema } = jest.requireActual<
+    typeof HookSourceProtocol
+  >('@canopy/protocol/canopy-core');
   const { createCoreInitiatedWorkSourceHandlers } = jest.requireActual<
     typeof HookSourceHookSources
   >('@canopy/core-runtime/node/initiated-work/hook-sources');
@@ -497,13 +507,13 @@ describe('hook source get parity, desktop and daemon (CAN-9076)', () => {
     });
   }
 
-  type Outcome =
-    | { readonly ok: CoreInitiatedWorkSourceGetResult }
+  type Outcome<T = CoreInitiatedWorkSourceGetResult> =
+    | { readonly ok: T }
     | { readonly error: { message: string; payload?: unknown } };
 
-  async function outcome(
-    read: () => Promise<CoreInitiatedWorkSourceGetResult>,
-  ): Promise<Outcome> {
+  async function outcome<T = CoreInitiatedWorkSourceGetResult>(
+    read: () => Promise<T>,
+  ): Promise<Outcome<T>> {
     try {
       return { ok: await read() };
     } catch (error) {
@@ -531,6 +541,23 @@ describe('hook source get parity, desktop and daemon (CAN-9076)', () => {
     if (!get) throw new Error('the daemon module serves no get');
     return (params) =>
       get(params, context) as Promise<CoreInitiatedWorkSourceGetResult>;
+  }
+
+  function daemonListHandler(): (
+    params: CoreInitiatedWorkSourceListParams,
+  ) => Promise<CoreInitiatedWorkSourceListResult> {
+    const list = createCoreInitiatedWorkSourceReadModule(
+      createDaemonHookSourceHost({
+        dataRoot: getCanopyDataDir(),
+        canopyJson,
+        normalizer: desktopWorkspaceConfigNormalizer,
+      }),
+    ).handlers.queries['core.initiatedWork.source.list'];
+    if (!list) throw new Error('the daemon module serves no list');
+    return async (params) =>
+      CoreInitiatedWorkSourceListResultSchema.parse(
+        await list(params, context),
+      );
   }
 
   function daemonGet(): (
@@ -765,28 +792,44 @@ describe('hook source get parity, desktop and daemon (CAN-9076)', () => {
     expect(snapshot(getCanopyDataDir())).toEqual(before);
   });
 
-  it('P8 an unknown repository refuses alike', async () => {
-    const result = await expectSame({
+  // CAN-9910: an untyped daemon failure is redacted to the fixed `internal`
+  // refusal before it leaves the module, so no host path crosses the wire;
+  // main's own read keeps its message for the in-process fallback.
+  const redactedInternal = {
+    error: {
+      message: 'The operation failed.',
+      payload: {
+        kind: 'internal',
+        message: 'The operation failed.',
+        retry: { kind: 'never' },
+      },
+    },
+  };
+
+  it("P8 an unknown repository refuses with main's message in process and redacted on the daemon", async () => {
+    const { desktop, daemon } = await both({
       kind: 'workspace-repo',
       workspaceId: 'hooks-multi',
       repoId: 'gone',
     });
-    expect(result).toEqual({
+    expect(desktop).toEqual({
       error: { message: 'Repo gone not found in project hooks-multi' },
     });
+    expect(daemon).toEqual(redactedInternal);
   });
 
-  it("P9 an invalid repository canopy.json refuses with main's message", async () => {
+  it("P9 an invalid repository canopy.json refuses with main's message in process and redacted on the daemon", async () => {
     writeFileSync(
       join(source, 'api', 'canopy.json'),
       '{"version": 1, "hooks": 7}',
     );
-    const result = await expectSame({
+    const { desktop, daemon } = await both({
       kind: 'workspace-repo',
       workspaceId: 'hooks-multi',
       repoId: 'api',
     });
-    expect('error' in result).toBe(true);
+    expect('error' in desktop).toBe(true);
+    expect(daemon).toEqual(redactedInternal);
   });
 
   it('P10 an invalid target ID refuses as an invalid target', async () => {
@@ -850,6 +893,7 @@ describe('hook source get parity, desktop and daemon (CAN-9076)', () => {
   it("P12 the daemon's read writes nothing under the data root", async () => {
     const before = snapshot(getCanopyDataDir());
     const get = daemonGet();
+    const list = daemonListHandler();
     await get({ kind: 'project', workspaceId: 'hooks-project' });
     await get({ kind: 'workspace-root', workspaceId: 'hooks-multi' });
     await get({
@@ -857,8 +901,266 @@ describe('hook source get parity, desktop and daemon (CAN-9076)', () => {
       workspaceId: 'hooks-multi',
       repoId: 'api',
     });
+    await list({
+      sourceKind: 'hook',
+      target: { kind: 'project', workspaceId: 'hooks-project' },
+    });
+    await list({
+      sourceKind: 'hook',
+      target: { kind: 'workspace-root', workspaceId: 'hooks-multi' },
+    });
+    await list({
+      sourceKind: 'hook',
+      target: {
+        kind: 'workspace-repo',
+        workspaceId: 'hooks-multi',
+        repoId: 'api',
+      },
+    });
     expect(snapshot(getCanopyDataDir())).toEqual(before);
   });
+
+  it('P13 core.initiatedWork.source.list matches Electron main across project, workspace-root, workspace-repo, and invalid target', async () => {
+    const desktopList = createCoreInitiatedWorkSourceHandlers(
+      desktopHookSourceHost,
+    ).queries['core.initiatedWork.source.list'];
+    const daemonList = daemonListHandler();
+    const targets: CoreHookSourceTarget[] = [
+      { kind: 'project', workspaceId: 'hooks-project' },
+      { kind: 'workspace-root', workspaceId: 'hooks-multi' },
+      { kind: 'workspace-repo', workspaceId: 'hooks-multi', repoId: 'api' },
+    ];
+    for (const target of targets) {
+      const desktop = await desktopList(
+        { sourceKind: 'hook', target },
+        context,
+      );
+      const daemon = await daemonList({ sourceKind: 'hook', target });
+      expect(daemon).toEqual(desktop);
+    }
+
+    const desktopBad = await outcome(async () =>
+      desktopList(
+        {
+          sourceKind: 'hook',
+          target: { kind: 'project', workspaceId: '../escape' },
+        },
+        context,
+      ),
+    );
+    const daemonBad = await outcome(() =>
+      daemonList({
+        sourceKind: 'hook',
+        target: { kind: 'project', workspaceId: '../escape' },
+      }),
+    );
+    expect(daemonBad).toEqual(desktopBad);
+    expect(daemonBad).toMatchObject({
+      error: {
+        payload: {
+          kind: 'invalid_argument',
+          code: 'core.initiatedWork.source.invalidTarget',
+        },
+      },
+    });
+  });
+
+  it('P14 core.initiatedWork.source.list refuses with bindingPending for an unbound organization workspace, writes nothing, and returns bound hooks after main binds', async () => {
+    replaceFile(join(source, 'canopy.json'), {
+      version: 1,
+      hooks: {
+        [TRIGGER]: [{ type: 'chat', prompt: 'Review PR' }],
+      },
+    });
+    replaceFile(join(getWorkspaceDir('hooks-org-unbound'), 'workspace.json'), {
+      version: 1,
+      type: 'single-repo',
+      repoPath: source,
+      repos: [],
+      owner: {
+        type: 'organization',
+        organizationId: ORGANIZATION,
+        projectId: '22222222-2222-4222-8222-222222222222',
+        instanceId: '33333333-3333-4333-8333-333333333333',
+        bindingGeneration: 1,
+      },
+    });
+    const before = snapshot(getCanopyDataDir());
+    const daemonList = daemonListHandler();
+    await expect(
+      daemonList({
+        sourceKind: 'hook',
+        target: { kind: 'project', workspaceId: 'hooks-org-unbound' },
+        bindOrganizationHooks: true,
+      }),
+    ).rejects.toMatchObject({
+      payload: {
+        kind: 'failed_precondition',
+        code: 'core.initiatedWork.source.bindingPending',
+        retry: { kind: 'same_request' },
+      },
+    });
+    expect(snapshot(getCanopyDataDir())).toEqual(before);
+
+    // After main binds the organization source hook overlay into workspace.json,
+    // re-reading on the daemon with bindOrganizationHooks: true succeeds and
+    // returns the bound executionContext.
+    replaceFile(join(getWorkspaceDir('hooks-org-unbound'), 'workspace.json'), {
+      version: 1,
+      type: 'single-repo',
+      repoPath: source,
+      repos: [],
+      owner: {
+        type: 'organization',
+        organizationId: ORGANIZATION,
+        projectId: '22222222-2222-4222-8222-222222222222',
+        instanceId: '33333333-3333-4333-8333-333333333333',
+        bindingGeneration: 1,
+      },
+      hooks: {
+        [TRIGGER]: [
+          {
+            type: 'chat',
+            prompt: 'Review PR',
+            executionContext: `org:${ORGANIZATION}`,
+            localExecutionContextOverlay: true,
+          },
+        ],
+      },
+    });
+    const desktopList = createCoreInitiatedWorkSourceHandlers(
+      desktopHookSourceHost,
+    ).queries['core.initiatedWork.source.list'];
+    const target: CoreHookSourceTarget = {
+      kind: 'project',
+      workspaceId: 'hooks-org-unbound',
+    };
+    const fromDaemon = await daemonList({
+      sourceKind: 'hook',
+      target,
+      bindOrganizationHooks: true,
+    });
+    const fromDesktop = await desktopList(
+      { sourceKind: 'hook', target },
+      context,
+    );
+    expect(fromDaemon).toEqual(fromDesktop);
+    expect(fromDaemon).toEqual({
+      sources: [
+        {
+          sourceKind: 'hook',
+          triggerName: TRIGGER,
+          origin: 'repo-canopy',
+          actions: [
+            {
+              type: 'chat',
+              prompt: 'Review PR',
+              executionContext: `org:${ORGANIZATION}`,
+            },
+          ],
+        },
+      ],
+    });
+  });
+
+  it.each<[string, 'root' | 'repo']>([
+    [
+      'a linked project-root canopy.json beside a malformed repository one',
+      'root',
+    ],
+    [
+      'a linked repository canopy.json beside a malformed project-root one',
+      'repo',
+    ],
+  ])(
+    'P15 main refuses %s as unsafeConfig in process, whichever read settles first (CAN-9910)',
+    async (_label, linked) => {
+      const worktree = getWorkspaceWorktreeDir('hooks-multi', 'wt-unsafe');
+      const rootFile = join(worktree, 'canopy.json');
+      const repoFile = join(worktree, 'repos', 'api', 'canopy.json');
+      const outside = join(source, 'outside-canopy.json');
+      replaceFile(outside, {
+        version: 1,
+        hooks: { [TRIGGER]: [command('echo outside')] },
+      });
+      const [linkPath, malformedPath] =
+        linked === 'root' ? [rootFile, repoFile] : [repoFile, rootFile];
+      mkdirSync(join(linkPath, '..'), { recursive: true });
+      mkdirSync(join(malformedPath, '..'), { recursive: true });
+      symlinkSync(outside, linkPath);
+      writeFileSync(malformedPath, '{not valid json');
+      const target: CoreHookSourceTarget = {
+        kind: 'workspace-repo',
+        workspaceId: 'hooks-multi',
+        repoId: 'api',
+        worktreeId: 'wt-unsafe',
+      };
+      const handlers = createCoreInitiatedWorkSourceHandlers(
+        desktopHookSourceHost,
+      ).queries;
+      const unsafe = {
+        payload: {
+          kind: 'failed_precondition',
+          code: 'core.initiatedWork.source.unsafeConfig',
+          retry: { kind: 'never' },
+        },
+      };
+      await expect(
+        handlers['core.initiatedWork.source.list'](
+          { sourceKind: 'hook', target },
+          context,
+        ),
+      ).rejects.toMatchObject(unsafe);
+      await expect(
+        handlers['core.initiatedWork.source.get'](
+          { sourceKind: 'hook', target, triggerName: TRIGGER },
+          context,
+        ),
+      ).rejects.toMatchObject(unsafe);
+    },
+  );
+
+  // A FIFO never settles a blocking read until a writer opens it: the legacy
+  // reader must answer with the repository's failure without waiting on it.
+  (process.platform === 'win32' ? it.skip : it)(
+    'P16 the legacy hook path answers the first failed canopy.json read without waiting on its sibling (CAN-9910)',
+    async () => {
+      const { execFileSync } =
+        jest.requireActual<typeof HookSourceChildProcess>('node:child_process');
+      const { promises: fsPromises } =
+        jest.requireActual<typeof HookSourceNodeFs>('node:fs');
+      const { readWorkspaceRepoHookLayers } = jest.requireActual<
+        typeof HookSourceHookResolver
+      >('../../lib/hook-resolver');
+      const worktree = getWorkspaceWorktreeDir('hooks-multi', 'wt-fifo');
+      const rootFile = join(worktree, 'canopy.json');
+      const repoPath = join(worktree, 'repos', 'api');
+      mkdirSync(repoPath, { recursive: true });
+      writeFileSync(join(repoPath, 'canopy.json'), '{not valid json');
+      execFileSync('mkfifo', [rootFile]);
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const outcome = await Promise.race([
+          readWorkspaceRepoHookLayers('hooks-multi', 'api', {
+            workspaceRootPath: worktree,
+            repoPath,
+          }).then(
+            () => 'resolved',
+            (error: unknown) =>
+              error instanceof Error ? error.name : 'rejected',
+          ),
+          new Promise<string>((resolve) => {
+            timer = setTimeout(() => resolve('waited on sibling'), 2_000);
+          }),
+        ]);
+        expect(outcome).toBe('InvalidCanopyJsonError');
+      } finally {
+        clearTimeout(timer);
+        // Release the blocked FIFO read so no thread stays parked on it.
+        await fsPromises.writeFile(rootFile, '{}');
+      }
+    },
+  );
 });
 
 /** The seeded store and receipts, before any host wrote. */

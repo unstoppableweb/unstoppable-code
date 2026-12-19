@@ -47,10 +47,7 @@ import {
 import { OnboardingAgents } from './OnboardingAgents';
 import { useOnboardingGatewayDraftStore } from './onboardingGatewayDraft';
 import { OnboardingTerms, OnboardingWelcomePoints } from './OnboardingTerms';
-import {
-  BOT_NAME_SUGGESTIONS,
-  type OnboardingBotIdentity as BotIdentity,
-} from './useOnboardingBotIdentity';
+import type { OnboardingBotIdentity as BotIdentity } from './useOnboardingBotIdentity';
 import {
   OTHER_PROJECT,
   type OnboardingFirstJob,
@@ -531,8 +528,7 @@ export function useOnboardingSteps({
             onNameChange={bot.setName}
             nameMaxLength={BOT_NAME_MAX_LENGTH}
             error={bot.error}
-            suggestions={BOT_NAME_SUGGESTIONS}
-            onKeep={bot.keep}
+            suggestions={bot.suggestions}
             tileSeeds={bot.tileSeeds}
             selectedTile={bot.selectedTile}
             onSelectTile={bot.selectTile}

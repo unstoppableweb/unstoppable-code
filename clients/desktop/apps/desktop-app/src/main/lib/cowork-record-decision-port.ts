@@ -254,19 +254,26 @@ export function applyCoworkCreationAllocation(
 export function applyCoworkCreationDecision(
   decision: CoworkCreationDecision,
   beforeScaffold: () => void,
+  signal?: AbortSignal,
 ): Promise<void> {
+  if (signal?.aborted) return Promise.reject(new Error('App is closing'));
   return getWorkspaceIndexRepository().update(async (snapshot) => {
+    if (signal?.aborted) throw new Error('App is closing');
     admitCoworkIndex(snapshot.authority, snapshot.unserved);
     const entries = applyCoworkCreationIndexTo(snapshot.entries, decision);
-    if (decision.item.owner)
+    if (decision.item.owner) {
+      if (signal?.aborted) throw new Error('App is closing');
       await applyCoworkCreationManifestDecision(decision.item.id, {
         kind: 'cowork.create.manifest',
         item: decision.item,
       });
-    if (coworkCreationScaffolds(decision)) {
-      beforeScaffold();
-      await ensureCoworkHomeScaffold(decision.item.id);
     }
+    if (coworkCreationScaffolds(decision)) {
+      if (signal?.aborted) throw new Error('App is closing');
+      beforeScaffold();
+      await ensureCoworkHomeScaffold(decision.item.id, signal);
+    }
+    if (signal?.aborted) throw new Error('App is closing');
     return { result: undefined, entries };
   });
 }

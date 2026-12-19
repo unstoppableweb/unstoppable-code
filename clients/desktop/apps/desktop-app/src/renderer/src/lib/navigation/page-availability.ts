@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useSyncExternalStore } from 'react';
 import { findLabsExperimentForPage } from '@canopy/desktop-shared/lib/labs-experiments';
+import { BOTS_EXPERIMENT_ID } from '@canopy/protocol/experiments';
 import {
   NAVIGATION_PAGE_MAP,
   type NavigationPage,
@@ -128,7 +129,9 @@ export function getPageAvailability(page: NavigationPage): PageAvailability {
       available: false,
       page,
       label: experiment.name,
-      reason: 'experiment',
+      // Bots have no Labs row (CAN-10543): only the flag turns them off.
+      reason:
+        experiment.id === BOTS_EXPERIMENT_ID ? 'feature-flag' : 'experiment',
     };
   }
   return { available: true, page };
@@ -142,7 +145,7 @@ export function getPageAvailability(page: NavigationPage): PageAvailability {
  */
 function getPageExperimentGate(
   page: NavigationPage,
-): { readonly name: string } | null {
+): { readonly id: string; readonly name: string } | null {
   const { snapshot } = useLabsExperimentsStore.getState();
   const entry =
     snapshot?.experiments.find((candidate) => candidate.pages.includes(page)) ??

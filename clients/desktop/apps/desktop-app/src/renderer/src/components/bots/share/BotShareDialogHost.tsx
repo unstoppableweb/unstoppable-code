@@ -8,7 +8,7 @@ import { ShareBotDialog } from './ShareBotDialog';
 /**
  * Renders the Share dialog for the Bot `useBotShareDialogStore` names
  * (CAN-9525). Mounted with the Bots sidebar section, so only while Bots is
- * on in Labs. The default Bot, or a Bot no longer listed, never opens it.
+ * on. The default Bot, or a Bot no longer listed, never opens it.
  */
 export function BotShareDialogHost(): JSX.Element | null {
   const botId = useBotShareDialogStore((state) => state.botId);

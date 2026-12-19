@@ -346,16 +346,6 @@ export function StandaloneChatPage(): JSX.Element {
   );
 
   // ---------------------------------------------------------------------------
-  // Discovery events (WorktreeManager normally owns this but is unmounted here)
-  // ---------------------------------------------------------------------------
-  const subscribeToDiscoveryEvents = useProjectsStore(
-    (s) => s.subscribeToDiscoveryEvents,
-  );
-  useEffect(() => {
-    return subscribeToDiscoveryEvents();
-  }, [subscribeToDiscoveryEvents]);
-
-  // ---------------------------------------------------------------------------
   // Previous worktree restoration
   // ---------------------------------------------------------------------------
   const previousWorktreeRef = useRef<WorktreeSelection | null>(null);

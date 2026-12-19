@@ -185,6 +185,7 @@ export function createDaemonGitHubReadTransport(options: {
     signal,
     githubCliScope,
     credentialScope,
+    stands,
   }) => {
     if (
       (method === 'GET' && body !== undefined) ||
@@ -208,9 +209,16 @@ export function createDaemonGitHubReadTransport(options: {
       expiresAt: performance.now() + LEASE_TTL_MS,
     });
     if (minted.kind !== 'minted') throw refused(minted.reason);
+    // The caller's check, made last: after the lease is minted and the
+    // credential delivered, right before the request goes out.
+    let fell = false;
     try {
       signal.throwIfAborted();
       const delivered = await minted.lease.deliver(lease, (material) => {
+        if (stands !== undefined && !stands()) {
+          fell = true;
+          return null;
+        }
         // A queued request must never spend a different account's quota.
         if (
           (githubCliScope !== undefined &&
@@ -243,6 +251,11 @@ export function createDaemonGitHubReadTransport(options: {
           signal,
         });
       });
+      if (fell)
+        throw new GitHubBrokerError(
+          'cancelled',
+          'The GitHub request no longer stands.',
+        );
       if (delivered.kind !== 'delivered') throw refused(delivered.reason);
       if (delivered.value === null) throw refused('stale');
       return await delivered.value;

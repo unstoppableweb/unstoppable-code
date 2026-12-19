@@ -19,7 +19,7 @@ import {
   isAllowedClaudeTerminalTranscriptPath,
   syncClaudeTerminalTranscript,
 } from './claude-terminal-transcript-sync';
-import { getClaudeWorkerRuntimeDir } from '../lib/paths';
+import { getDaemonClaudeWorkerRuntime } from '../canopy-runtime/daemon-claude-worker-runtime-route';
 import { readPreferencesFile } from '../lib/preferences-store';
 import {
   getEffectiveClaudeWorkerConcurrencyLimit,
@@ -47,7 +47,8 @@ function ensureMainClaudeWorkerHostBound(): void {
       isAllowedClaudeTerminalTranscriptPath(...args),
     syncClaudeTerminalTranscript: (...args) =>
       syncClaudeTerminalTranscript(...args),
-    getClaudeWorkerRuntimeDir: (...args) => getClaudeWorkerRuntimeDir(...args),
+    // Core-daemon keeps each worker's runtime folder (CAN-9909 W-a1').
+    claudeWorkerRuntime: () => getDaemonClaudeWorkerRuntime(),
     readPreferencesFile: () => readPreferencesFile(),
     getEffectiveClaudeWorkerConcurrencyLimit: (...args) =>
       getEffectiveClaudeWorkerConcurrencyLimit(...args),

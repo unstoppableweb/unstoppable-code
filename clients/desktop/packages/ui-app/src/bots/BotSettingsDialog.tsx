@@ -98,6 +98,11 @@ export interface BotSettingsDialogProps {
    */
   readonly triggers?: (slack: ReactNode | null) => ReactNode;
   /**
+   * CAN-10513: the Bot's Schedules tab, after Triggers. Absent, no
+   * Schedules tab.
+   */
+  readonly schedules?: () => ReactNode;
+  /**
    * CAN-9525: the host stops the Bot's share as part of Delete. Absent
    * where the host can't share Bots.
    */
@@ -295,6 +300,7 @@ function EditableBotSettings({
   projects,
   plugins,
   triggers,
+  schedules,
   deleteStopSharing,
   generateAvatar,
   onClose,
@@ -324,6 +330,7 @@ function EditableBotSettings({
       // A custom Bot's Slack settings sit in Triggers (CAN-10305).
       slackPlacement="triggers"
       {...(triggers === undefined ? {} : { triggers })}
+      {...(schedules === undefined ? {} : { schedules })}
       formLayout="stack"
       defaults={
         <Stack gap="item">
@@ -394,7 +401,8 @@ function EditableBotSettings({
 export function BotSettingsDialog(
   props: BotSettingsDialogProps,
 ): JSX.Element | null {
-  const { dialog, settingsClient, projects, triggers, onClose } = props;
+  const { dialog, settingsClient, projects, triggers, schedules, onClose } =
+    props;
   const gone = dialog.bot === null;
   useEffect(() => {
     if (gone) onClose();
@@ -417,13 +425,16 @@ export function BotSettingsDialog(
       // terms, a removal the computer serves to this controller (CAN-9847).
       // With the Bot's read-only triggers (CAN-10466), Slack sits in
       // Triggers, as on desktop (CAN-10305).
-      sections={
-        triggers === undefined
-          ? ['defaults', 'slack']
-          : ['defaults', 'slack', 'triggers']
-      }
+      // Its read-only schedules (CAN-10513) follow Triggers.
+      sections={[
+        'defaults',
+        'slack',
+        ...(triggers === undefined ? [] : ['triggers' as const]),
+        ...(schedules === undefined ? [] : ['schedules' as const]),
+      ]}
       slackPlacement={triggers === undefined ? 'tab' : 'triggers'}
       {...(triggers === undefined ? {} : { triggers })}
+      {...(schedules === undefined ? {} : { schedules })}
       defaultsLabel={BOT_SETTINGS_COPY.generalTab}
       testIdPrefix={PREFIX}
       slackAgent={botSlackAgent(dialog)}
@@ -467,6 +478,8 @@ export interface ReadOnlyBotSettingsDialogProps {
    * as the first sub-tab. Absent, Slack keeps its own tab.
    */
   readonly triggers?: (slack: ReactNode | null) => ReactNode;
+  /** The Bot's read-only Schedules tab (CAN-10513); absent, none. */
+  readonly schedules?: () => ReactNode;
   readonly onClose: () => void;
 }
 
@@ -480,6 +493,7 @@ export function ReadOnlyBotSettingsDialog({
   botId,
   projects,
   triggers,
+  schedules,
   onClose,
 }: ReadOnlyBotSettingsDialogProps): JSX.Element | null {
   const dialog = useBotSettingsDialog(undefined, snapshot, botId);
@@ -488,6 +502,7 @@ export function ReadOnlyBotSettingsDialog({
       dialog={dialog}
       projects={projects}
       {...(triggers === undefined ? {} : { triggers })}
+      {...(schedules === undefined ? {} : { schedules })}
       onClose={onClose}
     />
   );

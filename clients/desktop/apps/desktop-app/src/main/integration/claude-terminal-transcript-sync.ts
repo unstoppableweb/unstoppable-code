@@ -149,6 +149,15 @@ export interface TranscriptSyncRequest {
   turnDiff?: TurnDiffData;
   persistChatState?: boolean;
   runtimeDir?: string;
+  /**
+   * Keeps the cursor where main does not own `runtimeDir` (CAN-9909 W-a1':
+   * a Claude worker's folder is core-daemon's). Unset, main reads and writes
+   * `transcript-cursor.json` in the folder itself.
+   */
+  cursorStore?: {
+    read(): string | undefined;
+    write(content: string): Promise<void>;
+  };
   fallbackTurnTimer?: {
     id: string;
     startedAt?: number;
@@ -822,8 +831,25 @@ function readToolNames(value: unknown): Record<string, string> {
 }
 
 async function readCursor(cursorPath: string): Promise<CursorFile> {
+  let text: string | undefined;
   try {
-    const parsed: unknown = JSON.parse(await readFile(cursorPath, 'utf8'));
+    text = await readFile(cursorPath, 'utf8');
+  } catch {
+    // Missing cursor starts from the beginning.
+  }
+  return parseCursor(text);
+}
+
+function parseCursor(text: string | undefined): CursorFile {
+  if (text === undefined)
+    return {
+      version: 1,
+      offset: 0,
+      importedEventIds: [],
+      updatedAt: Date.now(),
+    };
+  try {
+    const parsed: unknown = JSON.parse(text);
     if (isRecord(parsed) && parsed.version === 1) {
       return {
         version: 1,
@@ -1278,7 +1304,9 @@ async function syncClaudeTerminalTranscriptUnlocked(
       input.chatId,
     );
   const cursorPath = path.join(runtimeDir, 'transcript-cursor.json');
-  const cursor = await readCursor(cursorPath);
+  const cursor = input.cursorStore
+    ? parseCursor(input.cursorStore.read())
+    : await readCursor(cursorPath);
   const candidateTranscriptPath = input.transcriptPath ?? cursor.transcriptPath;
   const transcriptPath =
     candidateTranscriptPath &&
@@ -1612,26 +1640,27 @@ async function syncClaudeTerminalTranscriptUnlocked(
   }
 
   if (shouldAdvanceCursor) {
-    await mkdir(path.dirname(cursorPath), { recursive: true });
-    await writeFile(
-      cursorPath,
-      JSON.stringify(
-        {
-          version: 1,
-          transcriptPath,
-          transcriptIdentity,
-          offset,
-          importedEventIds: Array.from(imported).slice(-500),
-          toolNames: Object.fromEntries(
-            Array.from(toolNames).slice(-MAX_CURSOR_TOOL_NAMES),
-          ),
-          updatedAt: Date.now(),
-        },
-        null,
-        2,
-      ),
-      'utf8',
+    const content = JSON.stringify(
+      {
+        version: 1,
+        transcriptPath,
+        transcriptIdentity,
+        offset,
+        importedEventIds: Array.from(imported).slice(-500),
+        toolNames: Object.fromEntries(
+          Array.from(toolNames).slice(-MAX_CURSOR_TOOL_NAMES),
+        ),
+        updatedAt: Date.now(),
+      },
+      null,
+      2,
     );
+    if (input.cursorStore) {
+      await input.cursorStore.write(content);
+    } else {
+      await mkdir(path.dirname(cursorPath), { recursive: true });
+      await writeFile(cursorPath, content, 'utf8');
+    }
   }
 
   return {

@@ -6,8 +6,10 @@ import {
   type OrgMemoryFeedbackQueryResponse,
 } from '@canopy/desktop-shared/types';
 import { normalizeOrganizationExternalId } from '@canopy/desktop-shared/lib/org-memory';
+import { isUuid } from '@canopy/protocol/uuid';
+import { normalizeUuid } from '@canopy/protocol/workspace-owner';
 import { randomUUID } from 'node:crypto';
-import { getOrgMemoryFeedback } from '../memory/memory-client';
+import { getOrgMemoryFeedbackInDaemon } from '../lib/daemon-org-memory-feedback-route';
 import { validateId } from '../lib/validation';
 import { registerIpcHandler } from './register';
 import { FEEDBACK_IPC_CALLER, type FeedbackDispatcher } from './turn-feedback';
@@ -82,10 +84,21 @@ export function registerOrgMemoryHandlers(
       }
       validateId(request.searchId, 'searchId');
       validateId(request.factId, 'factId');
-      return getOrgMemoryFeedback({
+      const searchId = normalizeUuid(request.searchId);
+      const factId = normalizeUuid(request.factId);
+      if (
+        searchId === null ||
+        factId === null ||
+        !isUuid(organizationExternalId) ||
+        !isUuid(searchId) ||
+        !isUuid(factId)
+      ) {
+        return { feedback: null, canSubmit: false };
+      }
+      return getOrgMemoryFeedbackInDaemon({
         organizationExternalId,
-        searchId: request.searchId,
-        factId: request.factId,
+        searchId,
+        factId,
       });
     },
   );

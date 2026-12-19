@@ -61,11 +61,7 @@ import {
   overlayPublisherSkillInstalls,
 } from './publisher-marketplace';
 import { listPublisherSkills } from '../canopy-cloud/publisher-skill-catalog';
-import {
-  createSharedSkill,
-  deleteSharedSkill,
-  updateSharedSkill,
-} from './canopy-server-client';
+import { createSharedSkill, updateSharedSkill } from './canopy-server-client';
 import { insertCapabilityPackageInstallIfAbsent } from '../pipelines/pipeline-package-install-store';
 import { getPipelinePackageInstallStorePath } from '../lib/paths';
 import { sendToWebContents } from '../lib/web-contents-send';
@@ -377,9 +373,12 @@ export function registerSkillHandlers(): void {
   );
   registerIpcHandler(
     SKILLS_CHANNELS.SHARED_DELETE,
-    async (_event, request: DeleteSharedSkillRequest) => {
-      await assertSkillsSupported();
-      await deleteSharedSkill(request);
+    // CAN-10540: through core-daemon; main keeps the checks, the fallback and
+    // its installed copies' links.
+    async (event, request: DeleteSharedSkillRequest) => {
+      await (
+        await import('../lib/daemon-skill-shared-route')
+      ).deleteSharedSkillViaDaemon(event, request.skillId);
       await service.clearSkillRemoteMetadataByRemoteId(request.skillId);
     },
   );
@@ -416,9 +415,7 @@ export function registerSkillHandlers(): void {
   );
   registerIpcHandler(
     SKILLS_CHANNELS.PACKAGE_CANCEL_ANALYSIS,
-    (_event, analysisId: string) => {
-      cancelPackageAnalysis(analysisId);
-    },
+    (_event, analysisId: string) => cancelPackageAnalysis(analysisId),
   );
   registerIpcHandler(
     SKILLS_CHANNELS.PACKAGE_INSTALL,

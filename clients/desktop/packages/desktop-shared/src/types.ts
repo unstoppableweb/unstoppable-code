@@ -7865,6 +7865,12 @@ export interface GetRemoteUrlResponse {
 export interface LinkRemoteRequest {
   repoPath: string;
   remoteUrl: string;
+  /**
+   * The project `repoPath` belongs to. When `repoPath` is that recorded
+   * project's reference repository, a window's link runs on core-daemon
+   * (worker.git.remote.attach, CAN-9912); otherwise it links in process.
+   */
+  workspaceId?: string;
 }
 
 export interface BrowseDirResponse {
@@ -19561,6 +19567,13 @@ export type AppAdvisorRendererToolRequest =
        * composers ask the question.
        */
       originWorktreeId?: string;
+      /**
+       * CAN-10533: set by main when the person didn't start the asking turn
+       * (a watcher, a schedule or another chat did), from the turn it
+       * recorded at the send. The card then waits in its chat: no Bot,
+       * chat or focus change. Never set from the tool's input.
+       */
+      presentation?: 'background';
     }
   | {
       kind: 'show_files';
@@ -22513,6 +22526,9 @@ export const IPC_CHANNELS = {
   // CAN-10466: a custom Bot's triggers, read only, for web Remote Control's
   // Bot settings; the host serves it to browsers only.
   botsTriggersRead: REMOTE_IPC_CHANNELS.botsTriggersRead,
+  // CAN-10512: a custom Bot's schedules, read only, for web Remote Control's
+  // Bot settings; the host serves it to browsers only.
+  botsSchedulesRead: REMOTE_IPC_CHANNELS.botsSchedulesRead,
   // CAN-9847: an agent's Slack interest terms, and the removal of one, for
   // its Slack tab; Remote Control browsers use them too.
   slackInterestListTerms: REMOTE_IPC_CHANNELS.slackInterestListTerms,
@@ -22531,6 +22547,10 @@ export const IPC_CHANNELS = {
   botsDelete: 'bots:delete',
   botsSettingsLoad: 'bots:settings:load',
   botsSettingsSave: 'bots:settings:save',
+  // CAN-10506: the Gmail poller's status and check now. This computer's own
+  // app windows only.
+  botsGmailStatusRead: 'bots:gmail-status:read',
+  botsGmailStatusCheck: 'bots:gmail-status:check',
   // CAN-9946: generate a Bot avatar from a description. This computer's own
   // app windows only.
   botsGenerateAvatar: 'bots:generate-avatar',

@@ -31,6 +31,11 @@ import { routeClientSource } from '../canopy-runtime/electron-daemon-connection'
 
 export interface DaemonCloudAccountClient {
   readonly signal: AbortSignal;
+  /** Optional daemon identity used to bind reconciliation state to one daemon instance. */
+  readonly identity?: {
+    readonly runtimeId?: string;
+    readonly daemonEpoch?: string;
+  };
   query(
     name: 'core.integration.cloudAccount.custody.get',
     params: { readonly endpointAuthority?: string },
@@ -241,6 +246,8 @@ interface LandableWrite {
 class RequestTimedOut extends Error {}
 
 const REQUEST_TIMEOUT_MS = 10_000;
+/** Longest a route waits in `admissionIdentity()` before it gives up. */
+export const DAEMON_ACCOUNT_ADMISSION_TIMEOUT_MS = REQUEST_TIMEOUT_MS;
 /** Retry same-generation contention only, never a new custody intent. */
 const PROVISION_ATTEMPTS = 3;
 /** Re-asks after a timeout; the daemon's probe deadline is 15 s plus billing. */
@@ -323,6 +330,22 @@ export function createDaemonCloudAccountRoute(options: {
    * next observation, and the daemon's own admission still gates launches.
    */
   provisioned(client?: DaemonCloudAccountClient): boolean;
+  /**
+   * Whether custody reconciliation positively confirmed that this app is
+   * signed out and the daemon holds no credential (including empty `inactive`
+   * custody on a fresh signed-out profile). When `client` is given, requires
+   * positive reconciliation bound to that client or another live client on the
+   * same daemon instance (`runtimeId` + `daemonEpoch`). Returns false when
+   * signed in, unreconciled, or when either the local store or daemon custody
+   * is unreadable.
+   */
+  signedOutConfirmed(client?: DaemonCloudAccountClient): boolean;
+  /**
+   * Notifies listeners whenever a daemon session settles custody
+   * reconciliation (for example, signed-out confirmation or provisioned
+   * account/policy changes). Returns its unsubscribe.
+   */
+  subscribeReconciled(listener: () => void): () => void;
   /** Waits for pending reconciliation and binds launch intent to this account. */
   admissionIdentity(
     client: DaemonCloudAccountClient,
@@ -349,6 +372,7 @@ export function createDaemonCloudAccountRoute(options: {
   idle(): Promise<void>;
 } {
   const sessions = new Map<DaemonCloudAccountSession, Held>();
+  const reconciledListeners = new Set<() => void>();
   let wanted: Target | undefined;
   /** The store's latest commit, whether or not it changed the sign-in. */
   let lastCommitted: Target | undefined;
@@ -586,6 +610,35 @@ export function createDaemonCloudAccountRoute(options: {
     );
   }
 
+  function sameDaemonInstance(
+    a: DaemonCloudAccountClient,
+    b: DaemonCloudAccountClient,
+  ): boolean {
+    if (a === b) return true;
+    const aRuntime = a.identity?.runtimeId;
+    const aEpoch = a.identity?.daemonEpoch;
+    const bRuntime = b.identity?.runtimeId;
+    const bEpoch = b.identity?.daemonEpoch;
+    return (
+      typeof aRuntime === 'string' &&
+      aRuntime.length > 0 &&
+      typeof aEpoch === 'string' &&
+      aEpoch.length > 0 &&
+      aRuntime === bRuntime &&
+      aEpoch === bEpoch
+    );
+  }
+
+  function notifyReconciled(): void {
+    for (const listener of Array.from(reconciledListeners)) {
+      try {
+        listener();
+      } catch {
+        // A failing listener must not disrupt account custody reconciliation.
+      }
+    }
+  }
+
   /**
    * The one writer of an owner's state. Only the owner's own reconciliation
    * passes an outcome; a replaced owner records nothing. A reconciled owner
@@ -598,10 +651,14 @@ export function createDaemonCloudAccountRoute(options: {
   ): void {
     const { held, intent } = owner;
     if (held.owner !== owner) return;
+    const changedDigest = owner.heldDigest !== heldDigest;
     owner.heldDigest = heldDigest;
     if (outcome) owner.outcome = outcome;
     if (outcome === 'reconciled' && intent && held.intent === intent)
       intent.settled = true;
+    if (outcome === 'reconciled' || changedDigest) {
+      notifyReconciled();
+    }
   }
 
   /**
@@ -1011,6 +1068,27 @@ export function createDaemonCloudAccountRoute(options: {
         )
           return true;
       return false;
+    },
+    signedOutConfirmed(given): boolean {
+      if (!options.selected || !wanted || wanted.digest !== null) return false;
+      const client = given && own(given);
+      if (client === null) return false;
+      for (const { session, owner } of sessions.values())
+        if (
+          owner !== undefined &&
+          owner.outcome === 'reconciled' &&
+          usable(session) === owner.client &&
+          (client === undefined || sameDaemonInstance(owner.client, client)) &&
+          owner.heldDigest === null
+        )
+          return true;
+      return false;
+    },
+    subscribeReconciled(listener): () => void {
+      reconciledListeners.add(listener);
+      return (): void => {
+        reconciledListeners.delete(listener);
+      };
     },
     async admissionIdentity(given): Promise<string | undefined> {
       if (!options.selected || wanted?.digest === null) return undefined;

@@ -10,7 +10,12 @@ import {
   createPlatformServices,
   WINDOWS_PROCESS_FILE,
 } from '@canopy/core-platform';
-import { createCanopyDesktopPeerProof } from '@canopy/core-transport';
+import {
+  createCanopyDaemonServerProof,
+  createCanopyDesktopPeerProof,
+  deriveVaultSeedKey,
+  openVaultFamilySeed,
+} from '@canopy/core-transport';
 import { CanopyClientError } from '../../errors';
 import {
   createCanopyDaemonHostLaunch,
@@ -1350,6 +1355,9 @@ describe('daemon host', () => {
     const { dataRootHash } = windowsLaunch;
     expect(ownerCredential.peerProof(dataRootHash)).toBeUndefined();
     expect(ownerCredential.spawnedPid()).toBeNull();
+    // CAN-5865 L10: no origin, so no server identity, before any spawn.
+    expect(ownerCredential.origin()).toBeNull();
+    expect(ownerCredential.spawnServerIdentity(dataRootHash)).toBeUndefined();
     // CAN-10274: the claim token rides the owner payload on stdin only.
     const windowsClaim = { claimId: 'bearer-claim-secret' };
     const claimed = await windowsLaunch.ports.supervisor.spawnDaemon({
@@ -1385,6 +1393,10 @@ describe('daemon host', () => {
     expect(JSON.stringify(claimedRequest.environment)).not.toContain(
       'bearer-claim-secret',
     );
+    // The spawn's server identity; the next spawn's rotation retires it.
+    expect(ownerCredential.origin()).toBe('spawn');
+    const claimedIdentity = ownerCredential.spawnServerIdentity(dataRootHash);
+    if (!claimedIdentity) throw new Error('Expected a spawn server identity.');
     await windowsLaunch.ports.supervisor.terminateDaemon(claimed, signal);
     ownedSpawn.mockClear();
     // A declined Windows migration is a plain spawn, claim included.
@@ -1447,6 +1459,82 @@ describe('daemon host', () => {
         dataRootHash,
       ),
     );
+    // CAN-5865 L10: the spawn origin proves and seals over this spawn's
+    // secret only; a rotation or a takeover retires every captured identity.
+    const retired = 'The daemon spawn secret is no longer current.';
+    expect(() => claimedIdentity.challenge()).toThrow(retired);
+    expect(ownerCredential.origin()).toBe('spawn');
+    const spawnIdentity = ownerCredential.spawnServerIdentity(dataRootHash);
+    if (!spawnIdentity) throw new Error('Expected a spawn server identity.');
+    const spawnSecret = Buffer.from(ownerSecret, 'hex');
+    const challenge = spawnIdentity.challenge();
+    expect(challenge).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    expect(spawnIdentity.challenge()).not.toBe(challenge);
+    const serverProof = createCanopyDaemonServerProof(
+      spawnSecret,
+      'connection-1',
+      dataRootHash,
+      challenge,
+    );
+    expect(spawnIdentity.verify('connection-1', challenge, serverProof)).toBe(
+      true,
+    );
+    expect(spawnIdentity.verify('connection-2', challenge, serverProof)).toBe(
+      false,
+    );
+    expect(
+      spawnIdentity.verify(
+        'connection-1',
+        challenge,
+        createCanopyDesktopPeerProof(spawnSecret, 'connection-1', dataRootHash),
+      ),
+    ).toBe(false);
+    const family = 'remote-control-device-key.mirror';
+    const generation = 'd'.repeat(64);
+    const material = Buffer.from('device-key-pkcs8');
+    const sealed = await spawnIdentity.seal(family, generation, material);
+    expect(
+      openVaultFamilySeed({
+        key: await deriveVaultSeedKey(spawnSecret, dataRootHash, family),
+        family,
+        generation,
+        envelope: sealed,
+      }),
+    ).toEqual(material);
+    // Booleans only, so a failure never prints the secret.
+    expect(
+      JSON.stringify(spawnIdentity).includes(ownerSecret) ||
+        sealed.includes(ownerSecret) ||
+        sealed.includes(material.toString('base64url')),
+    ).toBe(false);
+    expect(() => JSON.stringify(ownerCredential)).toThrow(
+      'A daemon owner credential is not serializable.',
+    );
+    // A takeover: the adopted daemon's pid is recorded too, but the origin
+    // is handover, so a reopened desktop never proves or seals.
+    ownerCredential.candidate();
+    ownerCredential.adoptCandidate({ pid: 5151 });
+    expect(ownerCredential.spawnedPid()).toBe(5151);
+    expect(ownerCredential.origin()).toBe('handover');
+    expect(ownerCredential.spawnServerIdentity(dataRootHash)).toBeUndefined();
+    expect(() => spawnIdentity.challenge()).toThrow(retired);
+    expect(() =>
+      spawnIdentity.verify('connection-1', challenge, serverProof),
+    ).toThrow(retired);
+    await expect(
+      spawnIdentity.seal(family, generation, material),
+    ).rejects.toThrow(retired);
+    // A new spawn's rotation restores the spawn origin, unrecorded until spawned.
+    ownerCredential.rotate();
+    expect(ownerCredential.origin()).toBe('spawn');
+    expect(ownerCredential.spawnServerIdentity(dataRootHash)).toBeUndefined();
+    // A seal that a rotation overtakes mid-derivation is retired too.
+    ownerCredential.recordSpawn({ pid: child.pid });
+    const overtaken = ownerCredential.spawnServerIdentity(dataRootHash);
+    if (!overtaken) throw new Error('Expected a spawn server identity.');
+    const sealing = overtaken.seal(family, generation, material);
+    ownerCredential.rotate();
+    await expect(sealing).rejects.toThrow(retired);
     await windowsLaunch.ports.supervisor.terminateDaemon(owned, signal);
     lstatSpy.mockRestore();
     realpathSpy.mockRestore();

@@ -312,8 +312,7 @@ export function createBotSettingsHandlers(
       );
   };
   const requireEnabled = (): void => {
-    if (!dependencies.isEnabled())
-      throw new Error('Bots are turned off in Labs.');
+    if (!dependencies.isEnabled()) throw new Error("Bots aren't available.");
   };
 
   const edit: BotSettingsHandlers['edit'] = async (event, request) => {

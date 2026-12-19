@@ -53,7 +53,7 @@ export type DaemonWorktreeRepairReach = Omit<
   'host' | 'getReceiptStore' | 'pathFlavor' | 'guard'
 >;
 
-interface DaemonWorktreeRepairInputs {
+export interface DaemonWorktreeRepairInputs {
   readonly dataRoot: string;
   readonly platform: NodeJS.Platform;
   readonly gitHosts: Pick<

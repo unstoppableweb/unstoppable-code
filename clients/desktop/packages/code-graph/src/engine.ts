@@ -82,25 +82,19 @@ import {
   resolveCustomLanguages,
 } from './languages/custom-config';
 import { CodeGraphParserRuntime } from './parser/runtime';
-import { extractFileFacts, isTestFilePath } from './extract/tags-extractor';
+import { isTestFilePath } from './extract/tags-extractor';
+import { nonCodeExtractorForPath } from './extract/extractor-registry';
+import type {
+  FileExtractionJob,
+  FileExtractionResult,
+} from './parse/file-extraction';
 import {
-  extractImportsFromTree,
-  importsToEdges,
-  type ExtractedImport,
-} from './extract/imports';
-import {
-  extractRationale,
-  isRationaleExcludedPath,
-  type ExtractRationaleResult,
-} from './extract/rationale';
-import {
-  extractCanopyPatterns,
-  type ExtractCanopyPatternsResult,
-} from './extract/canopy-patterns';
-import {
-  nonCodeExtractorForPath,
-  type NonCodeExtractorDefinition,
-} from './extract/extractor-registry';
+  InProcessFileExtractor,
+  WorkerThreadFileExtractor,
+  type CodeGraphFileExtractor,
+  type CodeGraphParseWorkerOptions,
+} from './parse/extraction-pool';
+import { getDefaultCodeGraphResourcesDir } from './resources';
 import {
   computeContentHash,
   enumerateSourceFiles,
@@ -191,67 +185,53 @@ function buildOversizedFileFacts(input: {
   };
 }
 
-// Facts for a non-code file whose extractor threw. Mirrors
-// `buildOversizedFileFacts`'s file-symbol-only shape, but the file was
-// already read and hashed by the time extraction ran (unlike the oversized
-// case, which never reads the file), so `contentHash` is populated and
-// `parseStatus` is 'failed' rather than 'skipped_too_large'. Extraction
-// failures never kill the build — the file is still recorded, just without
-// any extracted facts beyond its own file symbol.
-function buildFailedNonCodeFileFacts(input: {
-  repoId: string;
-  relativePath: string;
-  absolutePath: string;
-  extractorId: string;
-  source: string;
-  sizeBytes: number;
-  mtimeNs: string;
-  contentHash: string;
-}): CodeGraphFileFacts {
-  const fileId = fileRowId(input.repoId, input.relativePath);
-  const qualifiedName = fileQualifiedName(input.relativePath);
-  const fileSymbol: CodeGraphSymbolRecord = {
-    id: symbolRowId(input.repoId, qualifiedName),
-    repositoryId: input.repoId,
-    fileId,
-    kind: 'file',
-    name: input.relativePath.split('/').pop() ?? input.relativePath,
-    qualifiedName,
-    parentSymbolId: null,
-    lineStart: 1,
-    lineEnd: Math.max(1, input.source.split('\n').length),
-    byteStart: 0,
-    byteEnd: input.sizeBytes,
-    signature: null,
-    exported: false,
-    isTest: isTestFilePath(input.relativePath),
-    extra: {},
-  };
-  return {
-    file: {
-      id: fileId,
-      repositoryId: input.repoId,
-      relativePath: input.relativePath,
-      absolutePath: input.absolutePath,
-      language: input.extractorId,
-      contentHash: input.contentHash,
-      sizeBytes: input.sizeBytes,
-      mtimeNs: input.mtimeNs,
-      lineCount: null,
-      grammarId: input.extractorId,
-      grammarAbi: null,
-      parseStatus: 'failed',
-      hasErrors: true,
-      updatedAt: Date.now(),
-    },
-    symbols: [fileSymbol],
-    edges: [],
-  };
-}
-
 type ExistingFileIndexEntry = ReturnType<
   CodeGraphStore['listFileIndex']
 >[number];
+
+type FileExtractionTarget =
+  | { kind: 'grammar'; grammar: CodeGraphEffectiveGrammar }
+  | { kind: 'non-code'; extractorId: string };
+
+/** What a file the plan selected needs, decided before any read. */
+type PlannedFileWork =
+  /** No grammar or extractor claims the path. */
+  | { kind: 'skip' }
+  /** Recorded without reading; see `buildOversizedFileFacts`. */
+  | { kind: 'oversized'; extractorId: string }
+  | { kind: 'extract'; target: FileExtractionTarget };
+
+/** A planned file once read and hashed, before the writer applies it. */
+type PreparedFileWork =
+  | { kind: 'read-failed'; error: unknown }
+  | { kind: 'unchanged' }
+  | {
+      kind: 'extract';
+      job: FileExtractionJob;
+      /** Already running on a worker; in process, extraction waits for the writer. */
+      extraction: Promise<FileExtractionResult> | undefined;
+    };
+
+/** SQLite page cache for the build writer, in KiB (256 MiB). */
+const CODE_GRAPH_WRITER_CACHE_KIB = 262_144;
+
+/** Fewest files to extract before a build starts parse worker threads. */
+const PARSE_WORKER_MIN_FILES = 256;
+/** Files read ahead of the writer, at least, and per parse worker. */
+const PREPARE_WINDOW_MIN_FILES = 32;
+const PREPARE_WINDOW_PER_WORKER = 8;
+
+/**
+ * Whether a batch replaces enough of a repository that rebuilding the symbol
+ * search indexes once is cheaper than maintaining them file by file: a cold
+ * build, or a reparse of at least half the repository's files.
+ */
+function deferSymbolFtsForBatch(
+  filesToParse: number,
+  existingFiles: number,
+): boolean {
+  return filesToParse >= 64 && filesToParse * 2 >= existingFiles;
+}
 
 // Per-file result of the grammar/non-code processing helpers below: how the
 // caller's running `buildOrUpdate` counters should change. Files that cannot
@@ -326,7 +306,25 @@ export class CodeGraphEngine {
     // Monotonic clock for build phase timings, and the WAL file they sample.
     private readonly now: () => number,
     private readonly walPath: string,
-  ) {}
+    // Where large builds may extract files on worker threads; undefined
+    // keeps every extraction on this thread.
+    private readonly parseWorkers:
+      | { options: CodeGraphParseWorkerOptions; resourcesDir: string }
+      | undefined,
+  ) {
+    this.inProcessExtractor = new InProcessFileExtractor(runtime);
+  }
+
+  private readonly inProcessExtractor: CodeGraphFileExtractor;
+  /** The running build's worker pool, once a batch started one. */
+  private activeExtractor: CodeGraphFileExtractor | undefined;
+  /** Files this build found changed by content, for starting the pool. */
+  private filesNeedingExtraction = 0;
+  /**
+   * Identifies the running build attempt. A read that completes after its
+   * attempt ended (failed or finished) must neither start nor use a pool.
+   */
+  private extractionAttempt: object | undefined;
 
   /** The running build's timer, for per-file hash timing. */
   private activeTimer: CodeGraphBuildTimer | undefined;
@@ -358,9 +356,19 @@ export class CodeGraphEngine {
     parserRuntime?: CodeGraphParserRuntime;
     /** Monotonic clock for build phase timings; tests inject one. */
     now?: () => number;
+    /**
+     * Lets large builds extract files on worker threads that load this
+     * script (see `serveCodeGraphParseWorkerIfWorkerThread`). Without it,
+     * every file is extracted on the calling thread.
+     */
+    parseWorkers?: CodeGraphParseWorkerOptions;
   }): Promise<CodeGraphEngine> {
     const db = openCodeGraphDatabase(options.dbPath);
     try {
+      // Builds write large indexes in random key order (ids are hashes); a
+      // page cache sized for that working set avoids re-reading pages for
+      // most writes. It only bounds memory SQLite may use for this writer.
+      db.exec(`PRAGMA cache_size = -${CODE_GRAPH_WRITER_CACHE_KIB};`);
       runCodeGraphMigrations(db);
       let engine: CodeGraphEngine | undefined = undefined;
       const store = new CodeGraphStore(db, (work) => {
@@ -392,6 +400,13 @@ export class CodeGraphEngine {
         repositorySetChanged,
         options.now ?? ((): number => performance.now()),
         `${options.dbPath}-wal`,
+        options.parseWorkers === undefined
+          ? undefined
+          : {
+              options: options.parseWorkers,
+              resourcesDir:
+                options.resourcesDir ?? getDefaultCodeGraphResourcesDir(),
+            },
       );
       return engine;
     } catch (error) {
@@ -422,30 +437,48 @@ export class CodeGraphEngine {
     return this.store.listSymbols(repoId);
   }
 
-  // Grammar-backed path: oversized check, hash fastpath, then tags-extraction
-  // parse. Unchanged in behavior from before non-code routing existed — only
-  // extracted out of `buildOrUpdate` to keep that method's branching flat.
-  //
-  // Custom grammars (`origin: 'custom'`, Phase 6 Task 8) run ONLY the generic
-  // tags extraction — definitions/references. The onTree extras below
-  // (import, rationale, and canopy-pattern extraction) walk TS/JS-shaped node
-  // kinds and are skipped for customs, matching the documented
-  // "definitions/references only" contract for custom languages.
-  private async processGrammarFile(input: {
+  /**
+   * Counts one file that missed the hash fast path and returns the extractor
+   * for it. Worker threads start once per build, only after enough files
+   * actually need extraction to pay their startup; custom grammars stay in
+   * process, where the runtime holds the grammar bytes this build validated.
+   */
+  private extractorForNextJob(
+    allowParseWorkers: boolean,
+  ): CodeGraphFileExtractor {
+    this.filesNeedingExtraction++;
+    if (
+      this.activeExtractor === undefined &&
+      this.parseWorkers !== undefined &&
+      allowParseWorkers &&
+      this.filesNeedingExtraction >= PARSE_WORKER_MIN_FILES
+    )
+      this.activeExtractor = new WorkerThreadFileExtractor(
+        this.parseWorkers.options,
+        this.parseWorkers.resourcesDir,
+        this.inProcessExtractor,
+      );
+    return this.activeExtractor ?? this.inProcessExtractor;
+  }
+
+  /**
+   * Applies one planned file's outcome to the store. Files are applied in
+   * plan order, so the single writer sees exactly the sequence a serial build
+   * produces, whatever thread extracted them.
+   */
+  private async applyPlannedFile(input: {
     repoId: string;
     entry: ScannedSourceFile;
-    effectiveGrammar: CodeGraphEffectiveGrammar;
+    planned: PlannedFileWork;
     prior: ExistingFileIndexEntry | undefined;
     forceFullReparse: boolean;
+    prepared: Promise<PreparedFileWork> | undefined;
+    timer: CodeGraphBuildTimer;
   }): Promise<FileProcessOutcome> {
-    const { repoId, entry, effectiveGrammar, prior, forceFullReparse } = input;
-    const grammarDefinition: CodeGraphGrammarDefinition =
-      effectiveGrammar.definition;
-    const isCustomGrammar = effectiveGrammar.origin === 'custom';
-    if (entry.sizeBytes > CODE_GRAPH_MAX_FILE_BYTES) {
-      // Check size BEFORE reading: never pull an oversized (or >512MB, which
-      // throws ERR_STRING_TOO_LONG) file into a string just to discard it or
-      // misclassify the throw as "vanished".
+    const { repoId, entry, planned, prior, forceFullReparse } = input;
+    if (planned.kind === 'oversized') {
+      // Never read an oversized (or >512MB, which throws ERR_STRING_TOO_LONG)
+      // file into a string just to discard it or misclassify the throw.
       if (
         !forceFullReparse &&
         prior?.parseStatus === 'skipped_too_large' &&
@@ -472,7 +505,7 @@ export class CodeGraphEngine {
           repoId,
           relativePath: entry.relativePath,
           absolutePath: entry.absolutePath,
-          grammarId: grammarDefinition.id,
+          grammarId: planned.extractorId,
           sizeBytes: entry.sizeBytes,
           mtimeNs: entry.mtimeNs,
         }),
@@ -487,20 +520,15 @@ export class CodeGraphEngine {
         contentReadFailed: false,
       };
     }
-    const readStartedAt = this.now();
-    let source: string;
-    try {
-      source = await fs.readFile(entry.absolutePath, 'utf8');
-    } catch (error) {
-      return failedReadOutcome(error);
+    if (input.prepared === undefined) {
+      throw new Error('Planned file work was not prepared.');
     }
-    const contentHash = computeContentHash(source);
-    this.activeTimer?.add('hash', this.now() - readStartedAt);
-    if (
-      prior !== undefined &&
-      prior.contentHash === contentHash &&
-      !forceFullReparse
-    ) {
+    const readWaitStartedAt = input.timer.now();
+    const prepared = await input.prepared;
+    input.timer.add('hash', input.timer.now() - readWaitStartedAt);
+    if (prepared.kind === 'read-failed')
+      return failedReadOutcome(prepared.error);
+    if (prepared.kind === 'unchanged') {
       this.store.touchFileStat(
         fileRowId(repoId, entry.relativePath),
         entry.absolutePath,
@@ -517,290 +545,72 @@ export class CodeGraphEngine {
         contentReadFailed: false,
       };
     }
-    // Custom grammars load by their definition's ABSOLUTE paths (never by id
-    // against the built-in registry); the runtime's custom cache includes the
-    // absolute asset paths and bytes, so this is a cache hit after validation
-    // unless a fingerprint-triggering in-place asset change occurred.
-    const grammar = isCustomGrammar
-      ? await this.runtime.getResolvedCustomGrammar(grammarDefinition)
-      : await this.runtime.getGrammar(grammarDefinition.id);
-    const isTestFile = isTestFilePath(entry.relativePath);
-    // fileId/fileSymbolId are pure hashes of (repoId, relativePath) — the
-    // same values extractFileFacts computes internally for its own file
-    // record/file symbol — so they can be precomputed here without waiting
-    // for `facts` to come back.
-    const fileId = fileRowId(repoId, entry.relativePath);
-    const fileSymbolId = symbolRowId(
-      repoId,
-      fileQualifiedName(entry.relativePath),
-    );
-    const skipRationale = isRationaleExcludedPath(
-      entry.relativePath,
-      isTestFile,
-    );
-    let capturedImports: ExtractedImport[] = [];
-    // Defaults to the empty/zero shape rather than `null` so reading it below
-    // never depends on TypeScript narrowing a `let` variable that's only ever
-    // reassigned inside a nested closure (that reassignment happens inside
-    // `onTree`, invisible to this function's own control-flow analysis) —
-    // this default is also exactly correct as-is when rationale extraction is
-    // skipped (test file, generated dir) or the parse failed (onTree never
-    // runs).
-    let capturedRationale: ExtractRationaleResult = {
-      symbols: [],
-      edges: [],
-      truncatedFacts: 0,
-    };
-    // Same default-shape reasoning as capturedRationale above, but this pass
-    // has no skip condition (see the onTree callback below) -- it always
-    // runs when the parse succeeds, so this default is only ever observed
-    // when the parse itself fails and onTree never runs.
-    let capturedCanopyPatterns: ExtractCanopyPatternsResult = {
-      symbols: [],
-      edges: [],
-      truncatedFacts: 0,
-    };
-    const facts = extractFileFacts({
-      grammar,
-      runtime: this.runtime,
-      repoId,
-      relativePath: entry.relativePath,
-      absolutePath: entry.absolutePath,
-      source,
-      sizeBytes: entry.sizeBytes,
-      mtimeNs: entry.mtimeNs,
-      contentHash,
-      isTestFile,
-      // One parse serves fact, import, and rationale-comment extraction (no
-      // reparse). Rationale binding needs both the tree AND the in-progress
-      // definitions list, which only exist together inside this callback
-      // (see the ExtractFileInput.onTree comment in tags-extractor.ts) — it
-      // cannot be deferred until after extractFileFacts returns because the
-      // tree is deleted once withTree's scope closes.
-      onTree: (tree, definitions) => {
-        if (isCustomGrammar) {
-          // Custom languages get the generic tags path ONLY: the import,
-          // rationale, and canopy-pattern walkers below all assume TS/JS
-          // node shapes. The captured* defaults above are already the
-          // correct empty shapes for this early return.
-          return;
-        }
-        capturedImports = extractImportsFromTree(tree);
-        if (!skipRationale) {
-          capturedRationale = extractRationale({
-            tree,
-            source,
-            repoId,
-            relativePath: entry.relativePath,
-            fileId,
-            fileSymbolId,
-            definitions,
-          });
-        }
-        // Unlike rationale, canopy-pattern extraction has no test-file /
-        // generated-dir skip -- a test file that legitimately references an
-        // IPC channel still produces a real invoker edge (see
-        // extract/canopy-patterns.ts's module comment and the contract it
-        // implements).
-        capturedCanopyPatterns = extractCanopyPatterns({
-          tree,
-          source,
-          repoId,
-          relativePath: entry.relativePath,
-          fileId,
-          fileSymbolId,
-          definitions,
-        });
-      },
-    });
-    const fileSymbol = facts.symbols.find((symbol) => symbol.kind === 'file');
-    const imports =
-      facts.file.parseStatus === 'parsed' && fileSymbol !== undefined
-        ? importsToEdges({
-            repoId,
-            relativePath: entry.relativePath,
-            fileSymbolId: fileSymbol.id,
-            fileId: facts.file.id,
-            imports: capturedImports,
-          })
-        : [];
-    // The file symbol is built inside extractFileFacts, so recording the
-    // rationale truncation count on its `extra` means mutating the already-
-    // built record in place before it goes to replaceFileFacts — `fileSymbol`
-    // here is the same object referenced from `facts.symbols`, so this
-    // mutation is visible in the spread below. This mirrors how
-    // manifest-extractors.ts / markdown-extractor.ts set `extra.truncatedFacts`
-    // on a freshly-built file symbol; the only difference is this one is
-    // built by a different module and handed back to us.
-    // Combined additively (not overwritten) because both passes can
-    // independently truncate on the SAME file: a code file can have both
-    // rationale comments over RATIONALE_MAX_PER_FILE and (in principle) an
-    // IPC_CHANNELS declaration over IPC_CHANNEL_MAX_PER_FILE.
-    const totalTruncatedFacts =
-      capturedRationale.truncatedFacts + capturedCanopyPatterns.truncatedFacts;
-    if (totalTruncatedFacts > 0 && fileSymbol !== undefined) {
-      fileSymbol.extra = {
-        ...fileSymbol.extra,
-        truncatedFacts: totalTruncatedFacts,
-      };
-    }
-    this.store.replaceFileFacts({
-      ...facts,
-      symbols: [
-        ...facts.symbols,
-        ...capturedRationale.symbols,
-        ...capturedCanopyPatterns.symbols,
-      ],
-      edges: [
-        ...facts.edges,
-        ...imports,
-        ...capturedRationale.edges,
-        ...capturedCanopyPatterns.edges,
-      ],
-    });
+    const result = await (prepared.extraction ??
+      (this.activeExtractor ?? this.inProcessExtractor).extract(prepared.job));
+    // Storage errors must reach the owned build transaction, not become
+    // extraction failures followed by a file-symbol-only replacement.
+    this.store.replaceFileFacts(result.facts);
     return {
       parsed: 1,
       skipped: 0,
       unchanged: 0,
-      failures: facts.file.parseStatus === 'failed' ? 1 : 0,
+      failures: result.failed ? 1 : 0,
       unreadable: 0,
       factsChanged: true,
       contentReadFailed: false,
     };
   }
 
-  // Non-code path: mirrors processGrammarFile's oversized check and hash
-  // fastpath exactly, then hands the already-read source to the matched
-  // extractor. Extraction failures never kill the build — a throwing
-  // extractor downgrades to a file-symbol-only `failed` record instead of
-  // aborting the whole repository scan.
-  private async processNonCodeFile(input: {
+  /**
+   * Starts reading and hashing one planned file. A worker pool also starts
+   * extracting it when its content changed; in process, extraction waits for
+   * the writer so it never competes with it. Nothing here writes to the
+   * store.
+   */
+  private prepareFileWork(input: {
     repoId: string;
     entry: ScannedSourceFile;
-    extractor: NonCodeExtractorDefinition;
+    target: FileExtractionTarget;
     prior: ExistingFileIndexEntry | undefined;
     forceFullReparse: boolean;
-  }): Promise<FileProcessOutcome> {
-    const { repoId, entry, extractor, prior, forceFullReparse } = input;
-    if (entry.sizeBytes > CODE_GRAPH_MAX_FILE_BYTES) {
-      if (
-        !forceFullReparse &&
-        prior?.parseStatus === 'skipped_too_large' &&
-        prior.sizeBytes === entry.sizeBytes
-      ) {
-        this.store.touchFileStat(
-          fileRowId(repoId, entry.relativePath),
-          entry.absolutePath,
-          entry.sizeBytes,
-          entry.mtimeNs,
-        );
-        return {
-          parsed: 0,
-          skipped: 1,
-          unchanged: 0,
-          failures: 0,
-          unreadable: 0,
-          factsChanged: false,
-          contentReadFailed: false,
-        };
-      }
-      this.store.replaceFileFacts(
-        buildOversizedFileFacts({
+    allowParseWorkers: boolean;
+  }): Promise<PreparedFileWork> {
+    const { repoId, entry, target, prior, forceFullReparse } = input;
+    const attempt = this.extractionAttempt;
+    return fs.readFile(entry.absolutePath, 'utf8').then(
+      (source): PreparedFileWork => {
+        // Nobody awaits a read whose attempt already ended.
+        if (attempt === undefined || attempt !== this.extractionAttempt)
+          return { kind: 'unchanged' };
+        const contentHash = computeContentHash(source);
+        if (
+          prior !== undefined &&
+          prior.contentHash === contentHash &&
+          !forceFullReparse
+        )
+          return { kind: 'unchanged' };
+        const base = {
           repoId,
           relativePath: entry.relativePath,
           absolutePath: entry.absolutePath,
-          grammarId: extractor.id,
-          sizeBytes: entry.sizeBytes,
-          mtimeNs: entry.mtimeNs,
-        }),
-      );
-      return {
-        parsed: 0,
-        skipped: 1,
-        unchanged: 0,
-        failures: 0,
-        unreadable: 0,
-        factsChanged: true,
-        contentReadFailed: false,
-      };
-    }
-    const readStartedAt = this.now();
-    let source: string;
-    try {
-      source = await fs.readFile(entry.absolutePath, 'utf8');
-    } catch (error) {
-      return failedReadOutcome(error);
-    }
-    const contentHash = computeContentHash(source);
-    this.activeTimer?.add('hash', this.now() - readStartedAt);
-    if (
-      prior !== undefined &&
-      prior.contentHash === contentHash &&
-      !forceFullReparse
-    ) {
-      this.store.touchFileStat(
-        fileRowId(repoId, entry.relativePath),
-        entry.absolutePath,
-        entry.sizeBytes,
-        entry.mtimeNs,
-      );
-      return {
-        parsed: 0,
-        skipped: 0,
-        unchanged: 1,
-        failures: 0,
-        unreadable: 0,
-        factsChanged: false,
-        contentReadFailed: false,
-      };
-    }
-    let facts: CodeGraphFileFacts;
-    try {
-      facts = await extractor.extract({
-        repoId,
-        relativePath: entry.relativePath,
-        absolutePath: entry.absolutePath,
-        source,
-        sizeBytes: entry.sizeBytes,
-        mtimeNs: entry.mtimeNs,
-        contentHash,
-        runtime: this.runtime,
-      });
-    } catch {
-      this.store.replaceFileFacts(
-        buildFailedNonCodeFileFacts({
-          repoId,
-          relativePath: entry.relativePath,
-          absolutePath: entry.absolutePath,
-          extractorId: extractor.id,
           source,
           sizeBytes: entry.sizeBytes,
           mtimeNs: entry.mtimeNs,
           contentHash,
-        }),
-      );
-      return {
-        parsed: 1,
-        skipped: 0,
-        unchanged: 0,
-        failures: 1,
-        unreadable: 0,
-        factsChanged: true,
-        contentReadFailed: false,
-      };
-    }
-    // Storage errors must reach the owned build transaction, not become
-    // extraction failures followed by a file-symbol-only replacement.
-    this.store.replaceFileFacts(facts);
-    return {
-      parsed: 1,
-      skipped: 0,
-      unchanged: 0,
-      failures: 0,
-      unreadable: 0,
-      factsChanged: true,
-      contentReadFailed: false,
-    };
+        };
+        const job: FileExtractionJob =
+          target.kind === 'grammar'
+            ? { ...base, kind: 'grammar', grammar: target.grammar }
+            : { ...base, kind: 'non-code', extractorId: target.extractorId };
+        const extractor = this.extractorForNextJob(input.allowParseWorkers);
+        const extraction =
+          extractor.parallelism > 1 ? extractor.extract(job) : undefined;
+        // An aborted build may never await later prepared files.
+        void extraction?.catch(() => undefined);
+        return { kind: 'extract', job, extraction };
+      },
+      (error: unknown): PreparedFileWork => ({ kind: 'read-failed', error }),
+    );
   }
 
   // Reads + validates the worktree's custom language config for ONE build
@@ -878,6 +688,8 @@ export class CodeGraphEngine {
     forcedFullRepositoryIds: readonly string[],
   ): Promise<CodeGraphBuildResult> {
     this.lastResolutionProjectionCounters = null;
+    this.filesNeedingExtraction = 0;
+    this.extractionAttempt = {};
     // Phase timings observe the build; they never change what it does.
     const timer = new CodeGraphBuildTimer({
       db: this.db,
@@ -888,6 +700,7 @@ export class CodeGraphEngine {
     let commitStartedAt: number | undefined;
     this.activeTimer = timer;
     let result: CodeGraphBuildResult;
+    let commitMs = 0;
     try {
       result = await withImmediateTransactionAsync(this.db, async () => {
         const mode = options?.resolutionMode ?? 'full-reset';
@@ -922,17 +735,28 @@ export class CodeGraphEngine {
           }
           commitStartedAt = timer.now();
           return built;
+        } catch (error) {
+          // End the attempt before the rollback, so reads still in flight
+          // can no longer start a pool.
+          this.extractionAttempt = undefined;
+          throw error;
         } finally {
           candidate?.close();
         }
       });
+      // Measured before the parse pool shuts down, so commit time is only
+      // the commit.
+      commitMs =
+        commitStartedAt === undefined ? 0 : timer.now() - commitStartedAt;
     } finally {
       this.activeTimer = undefined;
+      this.extractionAttempt = undefined;
+      this.store.endBulkSymbolFts();
+      const extractor = this.activeExtractor;
+      this.activeExtractor = undefined;
+      await extractor?.close();
     }
-    timer.persistAfterCommit(
-      commitStartedAt === undefined ? 0 : timer.now() - commitStartedAt,
-      Date.now(),
-    );
+    timer.persistAfterCommit(commitMs, Date.now());
     return { ...result, timings: timer.result() };
   }
 
@@ -1100,43 +924,101 @@ export class CodeGraphEngine {
       }
       timer.add('scan', timer.now() - scanStartedAt);
 
-      for (const entry of plan.toParse) {
-        const fileStartedAt = timer.now();
-        const hashBefore = timer.total('hash');
-        const ftsBefore = timer.total('fts');
+      const planned = plan.toParse.map((entry): PlannedFileWork => {
         const effectiveGrammar = effectiveGrammarForPath(
           effectiveGrammars,
           entry.relativePath,
         );
+        const nonCodeExtractor =
+          effectiveGrammar === undefined
+            ? nonCodeExtractorForPath(entry.relativePath)
+            : undefined;
+        const extractorId =
+          effectiveGrammar?.definition.id ?? nonCodeExtractor?.id;
+        if (extractorId === undefined) return { kind: 'skip' };
+        if (entry.sizeBytes > CODE_GRAPH_MAX_FILE_BYTES)
+          return { kind: 'oversized', extractorId };
+        return {
+          kind: 'extract',
+          target:
+            effectiveGrammar !== undefined
+              ? { kind: 'grammar', grammar: effectiveGrammar }
+              : { kind: 'non-code', extractorId },
+        };
+      });
+      // Files whose facts this repository's batch actually replaced or
+      // removed. Once they are most of the repository (a cold build, a forced
+      // or extractor-version reparse), the symbol search indexes are rebuilt
+      // once at the end instead of maintained per file. Counting only real
+      // replacements keeps stat-only changes (a branch switch and back) on
+      // the per-file path.
+      let factsReplaced = 0;
+      const deferSymbolFtsOnceLarge = (pendingRemovals: number): void => {
+        if (
+          deferSymbolFtsForBatch(
+            factsReplaced + pendingRemovals,
+            existing.length,
+          )
+        )
+          this.store.beginBulkSymbolFts();
+      };
+      const fileForceFullReparse = (
+        prior: ExistingFileIndexEntry | undefined,
+      ): boolean =>
+        forceFullReparse ||
+        (options?.verifyContent === true && prior?.parseStatus === 'failed');
+      // Reads, hashes and extraction run ahead of the writer in a bounded
+      // window; outcomes are applied strictly in plan order below.
+      const prepared = new Map<number, Promise<PreparedFileWork>>();
+      let nextToPrepare = 0;
+      for (const [index, entry] of plan.toParse.entries()) {
+        // The window widens once a worker pool has started.
+        const window = Math.max(
+          PREPARE_WINDOW_MIN_FILES,
+          (this.activeExtractor?.parallelism ?? 1) * PREPARE_WINDOW_PER_WORKER,
+        );
+        while (
+          nextToPrepare < plan.toParse.length &&
+          nextToPrepare < index + window
+        ) {
+          const work = planned[nextToPrepare];
+          if (work.kind === 'extract') {
+            const pending = plan.toParse[nextToPrepare];
+            const prior = existingByPath.get(pending.relativePath);
+            prepared.set(
+              nextToPrepare,
+              this.prepareFileWork({
+                repoId: repository.repoId,
+                entry: pending,
+                target: work.target,
+                prior,
+                forceFullReparse: fileForceFullReparse(prior),
+                allowParseWorkers: customLanguages.customGrammars.length === 0,
+              }),
+            );
+          }
+          nextToPrepare++;
+        }
+        const work = planned[index];
+        const fileStartedAt = timer.now();
+        const hashBefore = timer.total('hash');
+        const ftsBefore = timer.total('fts');
         const prior = existingByPath.get(entry.relativePath);
         candidate?.preserve(fileRowId(repository.repoId, entry.relativePath));
-        let outcome: FileProcessOutcome;
-        if (effectiveGrammar !== undefined) {
-          outcome = await this.processGrammarFile({
-            repoId: repository.repoId,
-            entry,
-            effectiveGrammar,
-            prior,
-            forceFullReparse:
-              forceFullReparse ||
-              (options?.verifyContent === true &&
-                prior?.parseStatus === 'failed'),
-          });
-        } else {
-          const nonCodeExtractor = nonCodeExtractorForPath(entry.relativePath);
-          if (nonCodeExtractor === undefined) {
-            continue;
-          }
-          outcome = await this.processNonCodeFile({
-            repoId: repository.repoId,
-            entry,
-            extractor: nonCodeExtractor,
-            prior,
-            forceFullReparse:
-              forceFullReparse ||
-              (options?.verifyContent === true &&
-                prior?.parseStatus === 'failed'),
-          });
+        if (work.kind === 'skip') continue;
+        const outcome = await this.applyPlannedFile({
+          repoId: repository.repoId,
+          entry,
+          planned: work,
+          prior,
+          forceFullReparse: fileForceFullReparse(prior),
+          prepared: prepared.get(index),
+          timer,
+        });
+        prepared.delete(index);
+        if (outcome.factsChanged) {
+          factsReplaced++;
+          deferSymbolFtsOnceLarge(0);
         }
         filesParsed += outcome.parsed;
         filesSkipped += outcome.skipped;
@@ -1156,7 +1038,8 @@ export class CodeGraphEngine {
         if (outcome.contentReadFailed)
           candidate?.markGlobal(repository.repoId, 'content-read-failed');
         contentVerificationIncomplete ||= outcome.contentReadFailed;
-        // File processing excluding its separately measured hashing and FTS work.
+        // File processing excluding the time it waited for its read and hash
+        // and its separately measured FTS work.
         timer.add(
           'parse',
           timer.now() -
@@ -1168,6 +1051,7 @@ export class CodeGraphEngine {
 
       for (const relativePath of toRemove)
         candidate?.preserve(fileRowId(repository.repoId, relativePath));
+      deferSymbolFtsOnceLarge(toRemove.length);
       const removalFtsBefore = timer.total('fts');
       timer.measure('scan', () =>
         this.store.removeFiles(repository.repoId, toRemove),
@@ -1182,6 +1066,7 @@ export class CodeGraphEngine {
       filesRemoved += toRemove.length;
       factsChanged ||= toRemove.length > 0;
     }
+    this.store.endBulkSymbolFts();
     timer.persist('scan', 'hash', 'parse');
 
     const computeDerived = options?.computeDerived ?? true;

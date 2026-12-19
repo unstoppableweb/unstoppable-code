@@ -1,4 +1,5 @@
 import { CodeGraphEngine } from '../engine';
+import type { CodeGraphParseWorkerOptions } from '../parse/extraction-pool';
 import {
   cloneCompletedCodeGraphDatabase,
   finalizeCodeGraphBaseStaging,
@@ -63,6 +64,13 @@ export interface CodeGraphBuildHostFacts {
   readonly cpuProfileDirectory?: string;
   /** The Git executable for the end-of-build worktree fingerprint. */
   readonly gitExecutable: string;
+  /**
+   * A script that serves parse workers when loaded on a worker thread (see
+   * `serveCodeGraphParseWorkerIfWorkerThread`), normally the host entry
+   * itself. Large builds then extract files in parallel; without it every
+   * file is extracted on the host thread.
+   */
+  readonly parseWorkerScript?: string;
 }
 
 const CPU_SAMPLING_INTERVAL_US = 1_000;
@@ -215,6 +223,8 @@ export interface CodeGraphBuildExecutionOptions {
   openFilesBlockReplacement?: boolean;
   /** See {@link CodeGraphBuildHostFacts.flushRequiresWriteHandle}. */
   flushRequiresWriteHandle?: boolean;
+  /** See {@link CodeGraphBuildHostFacts.parseWorkerScript}. */
+  parseWorkers?: CodeGraphParseWorkerOptions;
 }
 
 /** A failure's closed class and errno; the message stays in process. */
@@ -325,6 +335,9 @@ export async function executeCodeGraphBuild(
       resourcesDir: request.resourcesDir,
       worktreeRootPath: request.worktreeRootPath,
       customLanguagesRootPath: request.customLanguagesRootPath,
+      ...(execution?.parseWorkers === undefined
+        ? {}
+        : { parseWorkers: execution.parseWorkers }),
     });
     // The prelude main measured (queue wait, fingerprint, seed copy) and
     // this worker's fusion are persisted with the build's own phase timings.
@@ -743,6 +756,9 @@ async function respondOnce(
         allowDeferredDerived: true,
         openFilesBlockReplacement: facts.openFilesBlockReplacement,
         flushRequiresWriteHandle: facts.flushRequiresWriteHandle,
+        ...(facts.parseWorkerScript === undefined
+          ? {}
+          : { parseWorkers: { scriptPath: facts.parseWorkerScript } }),
       });
       if (
         response.ok &&

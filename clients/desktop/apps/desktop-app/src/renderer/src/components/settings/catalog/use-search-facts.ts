@@ -3,7 +3,6 @@ import { useOptionalCanopyClient } from '@canopy/app-state/CanopyClientProvider'
 import { isVoiceDictationPlatform } from '@canopy/desktop-shared/platform-capabilities';
 import type { PreferencesData } from '@canopy/desktop-shared/types';
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
-import { STEER_BY_DEFAULT_EXPERIMENT } from '@canopy/protocol/experiments';
 import {
   CLIENT_FEATURE_FLAGS,
   type ClientFeatureFlagKey,
@@ -21,7 +20,6 @@ import { localPlatform } from '@/lib/local-platform';
 import { useFeatureFlagsStore } from '@/stores/featureFlagsStore';
 import {
   ensureLabsExperimentsSubscription,
-  useLabsExperimentEnabled,
   useLabsExperimentsStore,
 } from '@/stores/labsExperimentsStore';
 import { useRemoteControlStore } from '@/stores/remoteControlStore';
@@ -125,9 +123,6 @@ export function useSettingsSearchFacts(): SettingsSearchFacts {
   const openInApps = useRead(readOpenInAppIds);
   const memorySync = useRead(readMemorySyncSwitchShown);
   const snapshot = useLabsExperimentsStore((state) => state.snapshot);
-  const steerByDefault = useLabsExperimentEnabled(
-    STEER_BY_DEFAULT_EXPERIMENT.id,
-  );
   const bots = useBotAlwaysAllowSettingShown();
   useEffect(() => {
     ensureLabsExperimentsSubscription();
@@ -173,7 +168,6 @@ export function useSettingsSearchFacts(): SettingsSearchFacts {
     creditsModel:
       prefs !== null && creditsModelRowShown(prefs, credits.eligible),
     memorySync: memorySync === true,
-    steerByDefault,
     bots,
     labs,
     openInApps: openInApps ?? NO_IDS,

@@ -30,6 +30,11 @@
  *   Telegram link sends messages, with at most one button (Open
  *   Connections, or Turn on for this computer), then the Answer Telegram
  *   messages toggle. Links are managed only in Settings → Connections.
+ * - Gmail (CAN-10507), last, where the host passes `gmail`: Turn on, then
+ *   the computer's Gmail status, the New email toggle and the filter
+ *   (`GmailTriggerSection`). A computer that doesn't say whether Gmail is
+ *   set up (web, older or newer than this browser) shows that, never "not
+ *   set up".
  */
 import {
   Fragment,
@@ -48,7 +53,7 @@ import {
   defaultBotTriggerLabel,
   type BotTriggerChange,
   type BotTriggerEventKind,
-  type BotTriggerSettings,
+  type BotTriggersShown,
 } from '@canopy/protocol/bots/bot-triggers';
 import {
   botTemplateTriggerSuggestion,
@@ -72,12 +77,10 @@ import {
   Notice,
   NoticeButton,
   SegmentedControl,
-  SettingsRowsRow,
   SettingsRowsSection,
   Skeleton,
   Stack,
   Surface,
-  ToggleSwitch,
   Tooltip,
   useAnnouncedCopy,
 } from '@canopy/ui-shared/components';
@@ -87,6 +90,7 @@ import {
   HookIcon,
   LabelIcon,
   LinearIcon,
+  MailIcon,
   MoreHorizontalIcon,
   RefreshIcon,
   SlackIcon,
@@ -116,6 +120,9 @@ import {
   telegramOfflineText,
 } from '../../settings/telegram/telegram-link-copy';
 import type { BotTelegramTrigger } from './telegram-link';
+import { EventToggleRow } from './EventToggleRow';
+import type { BotGmailTrigger } from './gmail-trigger';
+import { GmailTriggerSection } from './GmailTriggerSection';
 import {
   thisComputerSetupFailedText,
   useThisComputerSetup,
@@ -137,7 +144,7 @@ export interface BotTriggersPanelProps {
   readonly botId: string;
   readonly botName: string;
   /** The stored triggers; `null` while they are read or after a failed read. */
-  readonly triggers: BotTriggerSettings | null;
+  readonly triggers: BotTriggersShown | null;
   readonly loadFailed: boolean;
   /** Why the last change wasn't saved; the host reads the stored value again. */
   readonly failure: BotsWriteFailureReason | null;
@@ -181,6 +188,11 @@ export interface BotTriggersPanelProps {
    */
   readonly telegram?: BotTelegramTrigger;
   /**
+   * The Gmail tab (CAN-10507): the computer's Gmail status and what the host
+   * can do about it. Absent where the host doesn't show Gmail.
+   */
+  readonly gmail?: BotGmailTrigger;
+  /**
    * Shown but not changed here (CAN-10466): nothing calls `onChange`, and the
    * host passes no `linear`, `webhook` or `thisComputer`.
    */
@@ -222,6 +234,7 @@ const SOURCE_GLYPHS = {
   linear: LinearIcon,
   github: GitHubIcon,
   webhook: HookIcon,
+  gmail: MailIcon,
 } as const;
 
 function sourceGlyph(source: TriggersSubTab): JSX.Element {
@@ -252,9 +265,10 @@ export function BotTriggersPanel(props: BotTriggersPanelProps): JSX.Element {
   const tabs = TRIGGERS_SUB_TABS.filter(
     (option) =>
       (option !== 'slack' || slack !== null) &&
-      (option !== 'telegram' || telegramShown),
+      (option !== 'telegram' || telegramShown) &&
+      (option !== 'gmail' || props.gmail !== undefined),
   );
-  // A tab chosen but not shown (Slack or Telegram off here): Linear, without
+  // A tab chosen but not shown (Slack, Telegram or Gmail off here): Linear, without
   // forgetting the choice.
   const tab: TriggersSubTab = tabs.includes(chosen) ? chosen : 'linear';
   const [removing, setRemoving] = useState<TriggersTabSource | null>(null);
@@ -276,7 +290,8 @@ export function BotTriggersPanel(props: BotTriggersPanelProps): JSX.Element {
     tab !== 'slack' &&
     tab !== 'telegram' &&
     triggers !== null &&
-    triggers[tab] !== null;
+    triggers[tab] !== null &&
+    triggers[tab] !== undefined;
   useEnsureDefaultLinearLabel(
     props.linear,
     triggers?.linear ?? null,
@@ -316,6 +331,8 @@ export function BotTriggersPanel(props: BotTriggersPanelProps): JSX.Element {
         </Skeleton>
       </DelayedLoadingPlaceholder>
     );
+  } else if (tab === 'gmail') {
+    body = <GmailTab {...props} settings={triggers.gmail} prefix={prefix} />;
   } else if (triggers[tab] === null) {
     body =
       !readOnly &&
@@ -791,6 +808,43 @@ function SetUpSource(
 }
 
 /**
+ * The Gmail tab: unknown when the computer doesn't say, Turn on when Gmail
+ * isn't set up, or its section.
+ */
+function GmailTab(
+  props: BotTriggersPanelProps & {
+    readonly settings: BotTriggersShown['gmail'];
+    readonly prefix: string;
+  },
+): JSX.Element | null {
+  const { settings, gmail, prefix } = props;
+  if (gmail === undefined) return null;
+  if (settings === undefined)
+    return (
+      <div className="flex min-h-64 flex-col items-center justify-center">
+        <EmptyState
+          testId={`${prefix}-gmail-unknown`}
+          art={MailIcon}
+          title={COPY.sources.gmail}
+          subtitle={COPY.readOnly.gmailUnknown}
+          inset="none"
+        />
+      </div>
+    );
+  if (settings === null)
+    return <SetUpSource {...props} source="gmail" prefix={prefix} />;
+  return (
+    <GmailTriggerSection
+      settings={settings}
+      gmail={gmail}
+      readOnly={props.readOnly !== undefined}
+      onChange={props.onChange}
+      id={`${prefix}-gmail`}
+    />
+  );
+}
+
+/**
  * Text the person types or applies elsewhere (a mention, a label, a user, a
  * repository). Clicking copies exactly that text.
  */
@@ -840,8 +894,11 @@ function RepositoryNames({
   );
 }
 
+/** A source whose tab is a toggle row per event: all but Gmail. */
+type EventsTabSource = Exclude<TriggersTabSource, 'gmail'>;
+
 function eventLine(
-  kind: BotTriggerEventKind<TriggersTabSource>,
+  kind: BotTriggerEventKind<EventsTabSource>,
   { botName, repositories }: BotTriggersPanelProps,
   label: string,
   id: string,
@@ -917,8 +974,8 @@ function eventLine(
 /** One set-up source: a toggle row per event. */
 function SourceSection(
   props: BotTriggersPanelProps & {
-    readonly source: TriggersTabSource;
-    readonly triggers: BotTriggerSettings;
+    readonly source: EventsTabSource;
+    readonly triggers: BotTriggersShown;
     readonly prefix: string;
     readonly computerSetup: ThisComputerSetup;
   },
@@ -928,7 +985,7 @@ function SourceSection(
   const label = triggers.linear?.label ?? defaultBotTriggerLabel(botName);
   const events: Readonly<Record<string, boolean>> =
     triggers[source]?.events ?? {};
-  const kinds: readonly BotTriggerEventKind<TriggersTabSource>[] =
+  const kinds: readonly BotTriggerEventKind<EventsTabSource>[] =
     BOT_TRIGGER_EVENT_KINDS[source];
   const linear = source === 'linear' ? props.linear : undefined;
   const section = (
@@ -1367,46 +1424,6 @@ function WebhookUrl({
         />
       ) : null}
     </div>
-  );
-}
-
-/** A toggle row for one event, as "Always allow Bot changes" draws it. */
-function EventToggleRow({
-  name,
-  line,
-  checked,
-  disabled,
-  onChange,
-  testId,
-  children,
-}: {
-  readonly name: string;
-  readonly line: ReactNode;
-  readonly checked: boolean;
-  readonly disabled: boolean;
-  readonly onChange: (on: boolean) => void;
-  readonly testId: string;
-  readonly children?: ReactNode;
-}): JSX.Element {
-  const lineId = useId();
-  return (
-    <SettingsRowsRow
-      label={name}
-      description={<span id={lineId}>{line}</span>}
-      control={
-        <ToggleSwitch
-          label={name}
-          describedBy={lineId}
-          checked={checked}
-          disabled={disabled}
-          onChange={onChange}
-          dataTestId={testId}
-        />
-      }
-      dataTestId={`${testId}-row`}
-    >
-      {children}
-    </SettingsRowsRow>
   );
 }
 

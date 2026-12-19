@@ -25,6 +25,7 @@ import { useBotShareRead } from '@/components/bots/useBotShareRead';
 import { PageContent } from '../shared/PageContent';
 import { PageTitlebar } from '../shared/PageTitlebar';
 import { generateDesktopBotAvatar } from '@/lib/bots/desktop-bots-client';
+import { useDesktopNewBotTemplates } from '@/lib/bots/new-bot-template-telemetry';
 
 /** Clears a sidebar row's Archive request once the list has read it. */
 const clearArchiveRequest = (): void =>
@@ -104,6 +105,7 @@ export function BotsPage(): JSX.Element {
       .setLibraryFilters({ ...EMPTY_WORKFLOW_LIBRARY_FILTERS, bot: botId });
     useNavigationStore.getState().navigate('workflows-library');
   }, []);
+  const templates = useDesktopNewBotTemplates();
   // The new Bot opens at once, before this window's snapshot lists it.
   const newBot = useNewBotDialog(
     client?.capabilities.bots === true ? client.bots : undefined,
@@ -111,6 +113,7 @@ export function BotsPage(): JSX.Element {
     {
       onCreated: (bot) =>
         useAppAdvisorStore.getState().openBot(bot.botId, { docked: true }),
+      onCreatedFromTemplate: templates.onCreatedFromTemplate,
     },
   );
   return (
@@ -136,6 +139,7 @@ export function BotsPage(): JSX.Element {
           dialog={newBot}
           projects={projects}
           generateAvatar={generateDesktopBotAvatar}
+          showSuggestedTriggers={templates.showSuggestedTriggers}
         />
       </PageContent>
     </section>

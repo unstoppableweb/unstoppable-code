@@ -12,7 +12,12 @@ import {
   canonicalInitializeResult,
   serveCanonicalCore,
 } from './fixtures/canonical-core';
-import { createInMemoryFramedPair } from '@canopy/core-transport';
+import { Buffer } from 'node:buffer';
+import { randomBytes } from 'node:crypto';
+import {
+  createCanopyDaemonServerProof,
+  createInMemoryFramedPair,
+} from '@canopy/core-transport';
 import {
   CORE_CHAT_TRANSCRIPT_SEARCH_CANCEL,
   CORE_CHAT_TRANSCRIPT_SEARCH_SCHEMA_REVISION,
@@ -23,7 +28,7 @@ import {
   WORKER_GIT_QUERY_DEFINITIONS,
 } from '@canopy/protocol/canopy-core';
 import { createCanopyClient } from '../index';
-import type { CanopyClient } from '../types';
+import type { CanopyClient, CanopyServerIdentity } from '../types';
 import { FakeLeaseCore } from './fixtures/lease-core';
 
 const accept = { protocolVersions: [1], connectionId: 'conn-1' } as const;
@@ -387,6 +392,232 @@ describe('failure references a connection asked for (CAN-8606)', () => {
       message: REFUSAL.message,
       retry: REFUSAL.retry,
     });
+  });
+});
+
+describe('server proof a launcher asked for (CAN-5865 L10)', () => {
+  const SPAWN_SECRET = Buffer.alloc(32, 9);
+  const DATA_ROOT_HASH = 'a'.repeat(64);
+
+  /** A launcher-side identity over the spawn secret, recording its calls. */
+  function identity(overrides: Partial<CanopyServerIdentity> = {}): {
+    readonly serverIdentity: CanopyServerIdentity;
+    readonly sealed: unknown[][];
+  } {
+    const sealed: unknown[][] = [];
+    return {
+      sealed,
+      serverIdentity: {
+        challenge: () => randomBytes(32).toString('base64url'),
+        verify: (connectionId, challenge, proof) =>
+          proof ===
+          createCanopyDaemonServerProof(
+            SPAWN_SECRET,
+            connectionId,
+            DATA_ROOT_HASH,
+            challenge,
+          ),
+        seal: (...args) => {
+          sealed.push(args);
+          return Promise.resolve('cvs1.sealed');
+        },
+        ...overrides,
+      },
+    };
+  }
+
+  /** A core that answers each challenge with `answer`'s proof, or none. */
+  async function connect(
+    serverIdentity: CanopyServerIdentity | undefined,
+    answer: (connectionId: string, challenge: unknown) => unknown = (
+      connectionId,
+      challenge,
+    ) =>
+      typeof challenge === 'string'
+        ? createCanopyDaemonServerProof(
+            SPAWN_SECRET,
+            connectionId,
+            DATA_ROOT_HASH,
+            challenge,
+          )
+        : undefined,
+  ): Promise<{
+    readonly client: CanopyClient;
+    readonly sentClient: Record<string, unknown>;
+  }> {
+    const { client: connection, server } = await createInMemoryFramedPair();
+    let sentClient: Record<string, unknown> = {};
+    serveCanonicalCore(server, {
+      'core.runtime.initialize': (params) => {
+        const sent = params.client;
+        sentClient =
+          typeof sent === 'object' && sent !== null ? { ...sent } : {};
+        const proof = answer(server.connectionId, sentClient.serverChallenge);
+        const base = canonicalInitializeResult();
+        return {
+          ...base,
+          authentication: {
+            ...base.authentication,
+            ...(proof !== undefined && { serverProof: proof }),
+          },
+        };
+      },
+    });
+    const client = await createCanopyClient({
+      connection,
+      clientName: 'server-proof-test',
+      clientVersion: '1.0.0',
+      definitions: { queries: {}, instructions: {}, streams: {} },
+      ...(serverIdentity && { serverIdentity }),
+    });
+    return { client, sentClient };
+  }
+
+  it('sends a challenge only with a server identity, and reads the proof as sent', () => {
+    const base = {
+      clientName: 'desktop',
+      clientVersion: '1',
+      protocolVersions: [1],
+      clientCapabilities: [],
+    };
+    const challenge = 'c'.repeat(43);
+    expect(
+      buildCanopyInitializeParams({ ...base, serverChallenge: challenge })
+        .client.serverChallenge,
+    ).toBe(challenge);
+    expect(buildCanopyInitializeParams(base).client).not.toHaveProperty(
+      'serverChallenge',
+    );
+    const authentication = (serverProof: unknown): Record<string, unknown> =>
+      canonicalResult({
+        authentication: { required: true, methods: [], serverProof },
+      });
+    expect(
+      acceptCanopyInitializeResult(authentication('proof-1'), accept)
+        .serverProof,
+    ).toBe('proof-1');
+    expect(
+      acceptCanopyInitializeResult(authentication(7), accept).serverProof,
+    ).toBeNull();
+    expect(
+      acceptCanopyInitializeResult(canonicalResult(), accept).serverProof,
+    ).toBeNull();
+  });
+
+  it('is proven only when the daemon answers this connection’s challenge with the spawn secret', async () => {
+    const asked = identity();
+    const { client, sentClient } = await connect(asked.serverIdentity);
+    try {
+      expect(sentClient.serverChallenge).toMatch(/^[A-Za-z0-9_-]{43}$/);
+      expect(client.serverProven).toBe(true);
+      const material = new Uint8Array([1, 2, 3]);
+      await expect(
+        client.sealForProvenServer?.('family.mirror', 'f'.repeat(64), material),
+      ).resolves.toBe('cvs1.sealed');
+      expect(asked.sealed).toEqual([
+        ['family.mirror', 'f'.repeat(64), material],
+      ]);
+    } finally {
+      await client.close();
+    }
+  });
+
+  it('stays unproven, and never seals, without an identity or a valid proof', async () => {
+    const plain = await connect(undefined);
+    expect(plain.sentClient).not.toHaveProperty('serverChallenge');
+    expect(plain.client.serverProven).toBe(false);
+    await expect(
+      plain.client.sealForProvenServer?.(
+        'family',
+        'f'.repeat(64),
+        Buffer.from('k'),
+      ),
+    ).rejects.toThrow('The daemon did not prove its spawn secret.');
+    await plain.client.close();
+    const answers: ((connectionId: string, challenge: unknown) => unknown)[] = [
+      () => undefined,
+      () => 42,
+      (connectionId, challenge) =>
+        createCanopyDaemonServerProof(
+          Buffer.alloc(32, 1),
+          connectionId,
+          DATA_ROOT_HASH,
+          String(challenge),
+        ),
+      (_connectionId, challenge) =>
+        createCanopyDaemonServerProof(
+          SPAWN_SECRET,
+          'another-connection',
+          DATA_ROOT_HASH,
+          String(challenge),
+        ),
+      (connectionId) =>
+        createCanopyDaemonServerProof(
+          SPAWN_SECRET,
+          connectionId,
+          DATA_ROOT_HASH,
+          randomBytes(32).toString('base64url'),
+        ),
+    ];
+    for (const answer of answers) {
+      const asked = identity();
+      const { client } = await connect(asked.serverIdentity, answer);
+      expect(client.serverProven).toBe(false);
+      await expect(
+        client.sealForProvenServer?.(
+          'family',
+          'f'.repeat(64),
+          Buffer.from('k'),
+        ),
+      ).rejects.toThrow('The daemon did not prove its spawn secret.');
+      expect(asked.sealed).toEqual([]);
+      await client.close();
+    }
+  });
+
+  it('leaves the connection ordinary and unproven when the identity fails', async () => {
+    // Without a challenge sent, a proof the daemon offers anyway is never
+    // checked, even by a verify that would accept it.
+    const answersAnyway = (connectionId: string): string =>
+      createCanopyDaemonServerProof(
+        SPAWN_SECRET,
+        connectionId,
+        DATA_ROOT_HASH,
+        'unsent',
+      );
+    const failing: Partial<CanopyServerIdentity>[] = [
+      {
+        challenge: () => {
+          throw new Error('rotated');
+        },
+        verify: () => true,
+      },
+      { challenge: () => 'too-short', verify: () => true },
+      {
+        verify: () => {
+          throw new Error('rotated');
+        },
+      },
+    ];
+    for (const overrides of failing) {
+      const asked = identity(overrides);
+      const { client, sentClient } = await connect(
+        asked.serverIdentity,
+        overrides.challenge ? answersAnyway : undefined,
+      );
+      expect(client.serverProven).toBe(false);
+      if (overrides.challenge)
+        expect(sentClient).not.toHaveProperty('serverChallenge');
+      await expect(
+        client.sealForProvenServer?.(
+          'family',
+          'f'.repeat(64),
+          Buffer.from('k'),
+        ),
+      ).rejects.toThrow('The daemon did not prove its spawn secret.');
+      expect(asked.sealed).toEqual([]);
+      await client.close();
+    }
   });
 });
 

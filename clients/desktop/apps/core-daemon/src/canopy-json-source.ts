@@ -3,6 +3,7 @@ import { basename } from 'node:path';
 import type { CanopyJsonSourcePort } from '@canopy/core-runtime/node/script/canopy-json-port';
 import type { W5CanopyJsonWritePort } from '@canopy/core-runtime/node/w5/workspace-metadata/type-convert';
 import {
+  RepairFileRefusedError,
   readRegularFileIfPresent,
   writeRegularFile,
 } from '@canopy/core-runtime/node/workspace/regular-file-io';
@@ -37,7 +38,7 @@ function isLinkLoop(error: unknown): boolean {
     typeof error === 'object' &&
     error !== null &&
     'code' in error &&
-    error.code === 'ELOOP'
+    (error.code === 'ELOOP' || error.code === 'EMLINK')
   );
 }
 
@@ -72,6 +73,63 @@ export const desktopSharedCanopyJsonSource: CanopyJsonSourcePort = {
       if (isMissingFile(error)) return { kind: 'missing' };
       throw error;
     }
+    const parsed: unknown = JSON.parse(raw);
+    return { kind: 'present', file: validateCanopyJson(parsed, filePath) };
+  },
+  repoEntry: (rootFile, repoId) =>
+    rootFile.repos?.find((repo) => repo.id === repoId),
+};
+
+/**
+ * CAN-9910: bounded, nonblocking, no-symlink canopy.json reader for
+ * `core.initiatedWork.source.{get,list}` so repository-controlled config files
+ * (symlinks, FIFOs, devices, or oversized files) cannot stall or exhaust the
+ * shared daemon. Refused entries are marked `unsafe: true` so the daemon
+ * returns a typed refusal and desktop does not repeat the unsafe read.
+ */
+export const daemonHookCanopyJsonSource: CanopyJsonSourcePort = {
+  candidates: (dirPath) => getProjectConfigFileCandidates(dirPath),
+  async read(dirPath) {
+    if (dirPath === '') return { kind: 'missing' };
+    for (const candidate of getProjectConfigFileCandidates(dirPath)) {
+      let raw: string | null;
+      try {
+        raw = await readRegularFileIfPresent(candidate, { noFollow: true });
+      } catch (error) {
+        if (error instanceof RepairFileRefusedError || isLinkLoop(error)) {
+          return {
+            kind: 'invalid',
+            path: candidate,
+            message: 'The repository canopy.json cannot be read safely.',
+            unsafe: true,
+          };
+        }
+        return {
+          kind: 'invalid',
+          path: candidate,
+          message: error instanceof Error ? error.message : String(error),
+        };
+      }
+      if (raw === null) continue;
+      try {
+        return {
+          kind: 'valid',
+          path: candidate,
+          file: parseCanopyJson(raw, candidate),
+        };
+      } catch (error) {
+        return {
+          kind: 'invalid',
+          path: candidate,
+          message: error instanceof Error ? error.message : String(error),
+        };
+      }
+    }
+    return { kind: 'missing' };
+  },
+  async readCandidate(filePath) {
+    const raw = await readRegularFileIfPresent(filePath, { noFollow: true });
+    if (raw === null) return { kind: 'missing' };
     const parsed: unknown = JSON.parse(raw);
     return { kind: 'present', file: validateCanopyJson(parsed, filePath) };
   },

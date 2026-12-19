@@ -27,7 +27,9 @@ export type RemoteControlDeviceKeyRead =
 /**
  * The daemon host's in-process read of the Remote Control device key. Trusted
  * composition only: no core.vault operation returns it, and core-runtime's
- * barrels don't export it (CAN-8407).
+ * barrels don't export it (CAN-8407). It reads the macOS copy slot only; the
+ * win32 copy lives under `remote-control-device-key.mirror` (CAN-5865 q-11),
+ * so the future consumer (CAN-8407/CAN-8398) must read both names.
  */
 export async function readRemoteControlDeviceKey(
   repository: Pick<VaultRepository, 'list' | 'get'>,

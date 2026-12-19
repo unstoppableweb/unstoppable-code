@@ -77,6 +77,8 @@ export interface GitHubBrokerAttemptView {
   readonly signal: AbortSignal;
   readonly conditional: boolean;
   readonly conditionalEtag?: string;
+  /** The caller's check for this request; the transport makes it last. */
+  readonly stands?: () => boolean;
   /** False once the credentials have been reset since the attempt started. */
   isCurrent(): boolean;
 }
@@ -130,6 +132,17 @@ export interface GitHubBrokerRequestOptions<T = unknown> {
   resource?: GitHubRateLimitResource;
   /** Spend-summary label; unlabeled callers share one bucket. */
   caller?: string;
+  /**
+   * The caller's own check, handed to the transport with each attempt so it
+   * is made right before the request is sent (after any credential wait).
+   */
+  requestStands?: () => boolean;
+  /**
+   * `false`: never share this read with another caller's in-flight one (the
+   * conditional cache still serves it). A guarded read must run its own
+   * request under its own check.
+   */
+  coalesce?: false;
 }
 
 export interface GitHubQuotaDiagnostics {
@@ -201,6 +214,7 @@ interface GitHubRequestAttempt {
   resource: GitHubRateLimitResource;
   conditional: boolean;
   conditionalEtag?: string;
+  stands?: () => boolean;
   observedResponses: number;
 }
 
@@ -395,6 +409,7 @@ export function createGitHubBroker<TClient extends GitHubBrokerClient>({
             options.operation === 'read' &&
             options.idempotency === 'safe' &&
             options.conditional === true &&
+            options.coalesce !== false &&
             options.resourceKey
               ? await this.executeShared(
                   request,
@@ -732,6 +747,7 @@ export function createGitHubBroker<TClient extends GitHubBrokerClient>({
                 resource,
                 conditional: options.conditional === true,
                 ...(sentEtag !== undefined ? { conditionalEtag: sentEtag } : {}),
+                ...(options.requestStands ? { stands: options.requestStands } : {}),
                 observedResponses: 0,
               };
               attempt = current;
@@ -1042,6 +1058,7 @@ export function createGitHubBroker<TClient extends GitHubBrokerClient>({
             ...(attempt.conditionalEtag !== undefined
               ? { conditionalEtag: attempt.conditionalEtag }
               : {}),
+            ...(attempt.stands ? { stands: attempt.stands } : {}),
             isCurrent: () => attempt.generation === this.credentialGeneration,
           };
         },

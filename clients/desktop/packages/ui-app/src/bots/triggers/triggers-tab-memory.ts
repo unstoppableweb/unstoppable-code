@@ -8,14 +8,10 @@ import type { BotTriggerSource } from '@canopy/protocol/bots/bot-triggers';
 
 /**
  * A Triggers tab: Slack and Telegram, shown only in this tab (CAN-10305,
- * CAN-10499), then each saved trigger source with a tab. Neither messaging
- * app is a saved source. Gmail is saved but gets its tab with its Turn on
- * (CAN-10507), so it is listed here only then.
+ * CAN-10499), then each saved trigger source, Gmail last (CAN-10507).
+ * Neither messaging app is a saved source.
  */
-export type TriggersSubTab =
-  | 'slack'
-  | 'telegram'
-  | Exclude<BotTriggerSource, 'gmail'>;
+export type TriggersSubTab = 'slack' | 'telegram' | BotTriggerSource;
 
 /** A saved source that has a Triggers tab. */
 export type TriggersTabSource = Exclude<TriggersSubTab, 'slack' | 'telegram'>;
@@ -26,6 +22,7 @@ export const TRIGGERS_SUB_TABS: readonly TriggersSubTab[] = [
   'linear',
   'github',
   'webhook',
+  'gmail',
 ];
 
 const STORAGE_PREFIX = 'canopy.botTriggers.lastTab.';

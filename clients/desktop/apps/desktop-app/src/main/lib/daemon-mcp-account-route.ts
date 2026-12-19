@@ -41,7 +41,7 @@ import { peekCanopyCloudAccountId } from './canopy-cloud-account-store';
 import { logMainProcessWarn } from './main-process-logging';
 import { MCP_ACCOUNT_UNCERTAIN_WRITE } from '../ipc/app-error-rejection';
 import { daemonUnavailableError } from './daemon-mcp-curated-route';
-import { getDataDir } from './paths';
+import { getDataDir, isSameDataRoot } from './paths';
 import type { AccountMcpConnectionPoll } from '../canopy-cloud/mcp-account-poll-route';
 import { awaitAccountMcpConnection } from '../canopy-cloud/mcp-connections';
 
@@ -218,7 +218,7 @@ async function askDaemon<T>(
   } catch (error) {
     throw markUnreachable(error, 'host_unavailable');
   }
-  if (context.canonicalDataRoot !== getDataDir()) {
+  if (!(await isSameDataRoot(context.canonicalDataRoot, getDataDir()))) {
     return IN_PROCESS;
   }
   const caller: CanopyCallerDescriptor = {

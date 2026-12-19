@@ -58,7 +58,11 @@ import {
   type dispatchActionSchema,
 } from './definitions';
 import { dispatchAppAdvisorPipelineList } from './pipeline-list-makers';
-import { presentAppAdvisorAction } from './presentation-tools';
+import {
+  heldBackForBackgroundTurn,
+  presentAppAdvisorAction,
+} from './presentation-tools';
+import { presentationDeferredResponse } from './presentation-held-back';
 import type { AppAdvisorToolRuntime } from './runtime';
 import {
   appAdvisorPipelineRunDispatch,
@@ -511,6 +515,15 @@ export async function routeAppAdvisorAction(
     });
 
   const presentation = isPresentationDispatch(disposition, action);
+
+  // CAN-10533: the host's own window actions (Settings, dialogs) follow the
+  // same rule as presentation actions: a turn the person didn't start never
+  // changes their window.
+  if (
+    disposition.kind === 'host_presentation' &&
+    heldBackForBackgroundTurn(action.type, runtime.watcherDestination)
+  )
+    return respond(presentationDeferredResponse(requestId));
 
   // D11: renderer-only and window-opening actions need the main window's
   // lease (or a remote route); without one they answer before any receipt.

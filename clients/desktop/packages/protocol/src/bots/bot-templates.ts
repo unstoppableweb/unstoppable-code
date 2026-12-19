@@ -13,8 +13,11 @@
 import { z } from 'zod';
 import type { BotIconName } from '../bot-glyph';
 import type { SidebarItemGroupColor } from '../sidebar/sidebar-item-groups';
+import { BOT_NAME_MAX_LENGTH } from '../canopy-core/core/bots/record';
+import { isCuratedCatalogKey } from '../plugin-catalog';
 import {
   BOT_TRIGGER_EVENT_KINDS,
+  BOT_TRIGGER_SOURCES,
   type BotTriggerChange,
   type BotTriggerEventKind,
   type BotTriggerSource,
@@ -315,11 +318,35 @@ export function botTemplate(id: string): BotTemplate | undefined {
 }
 
 /**
- * CAN-10491: a template as the New Bot dialog names it. Only the id and
- * version cross from the window; everything else comes from the list.
+ * CAN-10567: a template key as the catalog writes it (lowercase slug, at
+ * most 64 characters, no reserved device name). Open: a key outside the
+ * bundled list is well formed, and is resolved only by main (`resolveBotTemplate`).
+ */
+export const BotTemplateKeySchema = z
+  .string()
+  .min(1)
+  .max(64)
+  .regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/)
+  .refine(isCuratedCatalogKey);
+
+/**
+ * CAN-10567: a template's name as a Bot records it: the catalog's name rule
+ * (letters, digits and spaces, no space at either end).
+ */
+const TEMPLATE_NAME_TEXT = /^[A-Za-z0-9](?:[A-Za-z0-9 ]*[A-Za-z0-9])?$/;
+const BotTemplateNameSchema = z
+  .string()
+  .min(1)
+  .max(BOT_NAME_MAX_LENGTH)
+  .regex(TEMPLATE_NAME_TEXT);
+
+/**
+ * CAN-10491: a template as the New Bot dialog names it: its key and the
+ * content version the person saw (CAN-10567). Only these cross from the
+ * window; main resolves everything else.
  */
 export const BotTemplateRefSchema = z.strictObject({
-  id: z.enum(BOT_TEMPLATE_IDS),
+  id: BotTemplateKeySchema,
   version: z.number().int().min(1).max(1_000_000),
 });
 
@@ -327,16 +354,31 @@ export type BotTemplateRef = z.output<typeof BotTemplateRefSchema>;
 
 /**
  * CAN-10491: what a Bot records about the template it was created from: the
- * id, the version, and a copy of the triggers it suggested then. A copy,
- * never a link, so a later template change leaves existing Bots as they are.
+ * key, the content version, the name (CAN-10567; older Bots have none) and
+ * a copy of the triggers it suggested then. A copy, never a link, so a
+ * later template change leaves existing Bots as they are. Main resolves it
+ * and `core.bots.settings.save` writes it once, as given.
  */
 export const BotTemplateProvenanceSchema = z.strictObject({
-  id: z.enum(BOT_TEMPLATE_IDS),
-  version: z.number().int().min(1),
+  id: BotTemplateKeySchema,
+  version: z.number().int().min(1).max(1_000_000),
+  name: BotTemplateNameSchema.optional(),
   suggestedTriggers: z.strictObject({
-    linear: z.array(z.enum(BOT_TRIGGER_EVENT_KINDS.linear)).optional(),
-    github: z.array(z.enum(BOT_TRIGGER_EVENT_KINDS.github)).optional(),
-    webhook: z.array(z.enum(BOT_TRIGGER_EVENT_KINDS.webhook)).optional(),
+    linear: z
+      .array(z.enum(BOT_TRIGGER_EVENT_KINDS.linear))
+      .min(1)
+      .max(3)
+      .optional(),
+    github: z
+      .array(z.enum(BOT_TRIGGER_EVENT_KINDS.github))
+      .min(1)
+      .max(3)
+      .optional(),
+    webhook: z
+      .array(z.enum(BOT_TRIGGER_EVENT_KINDS.webhook))
+      .min(1)
+      .max(1)
+      .optional(),
   }),
 });
 
@@ -345,27 +387,68 @@ export type BotTemplateProvenance = z.output<
 >;
 
 /**
- * The provenance a Bot made from `ref` records, or `undefined` when `ref`
- * isn't a template in this list at its current version. The one check on a
- * template a Create names; main and core both call it.
+ * CAN-10567: the template `ref` names at the version the person saw, from
+ * the one source main has (the bundled list until the catalog reader lands),
+ * or `undefined`. Main calls it before anything is written; core never does.
  */
-export function botTemplateProvenance(ref: {
+export function resolveBotTemplate(ref: {
   readonly id: string;
   readonly version: number;
-}): BotTemplateProvenance | undefined {
+}): BotTemplate | undefined {
   const template = botTemplate(ref.id);
-  if (template === undefined || template.version !== ref.version)
-    return undefined;
+  return template?.version === ref.version ? template : undefined;
+}
+
+/** CAN-10567: the provenance a Bot made from a resolved `template` records. */
+export function botTemplateSnapshot(
+  template: BotTemplate,
+): BotTemplateProvenance {
   const { linear, github, webhook } = template.suggestedTriggers;
   return {
     id: template.id,
     version: template.version,
+    name: template.name,
     suggestedTriggers: {
       ...(linear === undefined ? {} : { linear: [...linear] }),
       ...(github === undefined ? {} : { github: [...github] }),
       ...(webhook === undefined ? {} : { webhook: [...webhook] }),
     },
   };
+}
+
+/**
+ * The provenance a Bot made from `ref` records, or `undefined` when `ref`
+ * doesn't resolve (`resolveBotTemplate`).
+ */
+export function botTemplateProvenance(ref: {
+  readonly id: string;
+  readonly version: number;
+}): BotTemplateProvenance | undefined {
+  const template = resolveBotTemplate(ref);
+  return template === undefined ? undefined : botTemplateSnapshot(template);
+}
+
+/**
+ * CAN-10567: a snapshot as core receives it, checked: the closed shape, and
+ * each source's events once, in the Triggers tab order. `undefined` when it
+ * doesn't pass; the caller refuses with a fixed reason, never the value.
+ */
+export function checkBotTemplateSnapshot(
+  value: unknown,
+): BotTemplateProvenance | undefined {
+  const parsed = BotTemplateProvenanceSchema.safeParse(value);
+  if (!parsed.success) return undefined;
+  const suggested: Partial<Record<BotTriggerSource, readonly string[]>> =
+    parsed.data.suggestedTriggers;
+  const ordered = BOT_TRIGGER_SOURCES.every((source) => {
+    const kinds = suggested[source];
+    const known: readonly string[] = BOT_TRIGGER_EVENT_KINDS[source];
+    return (
+      kinds === undefined ||
+      known.filter((kind) => kinds.includes(kind)).join() === kinds.join()
+    );
+  });
+  return ordered ? parsed.data : undefined;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -387,22 +470,25 @@ function storedKinds<K extends string>(
 }
 
 /**
- * A Bot's stored provenance, read: an id that isn't in this list, a version
- * that isn't a positive integer, or suggestions that aren't lists read as
- * `null`. Sources and kinds this app doesn't know (a newer app's) are left
- * out. The stored value itself is never rewritten.
+ * A Bot's stored provenance, read: an id that isn't a template key, a
+ * version that isn't a positive integer, or suggestions that aren't lists
+ * read as `null`. Any well-formed key reads (CAN-10567), bundled or not. A
+ * name that isn't one is left out, as are sources and kinds this app
+ * doesn't know (a newer app's). The stored value itself is never rewritten.
  */
 export function parseBotTemplateProvenance(
   value: unknown,
 ): BotTemplateProvenance | null {
   if (!isRecord(value)) return null;
-  const id = BOT_TEMPLATE_IDS.find((candidate) => candidate === value.id);
+  const id = BotTemplateKeySchema.safeParse(value.id);
+  const name = BotTemplateNameSchema.safeParse(value.name);
   const { version, suggestedTriggers } = value;
   if (
-    id === undefined ||
+    !id.success ||
     typeof version !== 'number' ||
     !Number.isSafeInteger(version) ||
     version < 1 ||
+    version > 1_000_000 ||
     !isRecord(suggestedTriggers)
   )
     return null;
@@ -420,8 +506,9 @@ export function parseBotTemplateProvenance(
   );
   if (linear === null || github === null || webhook === null) return null;
   return {
-    id,
+    id: id.data,
     version,
+    ...(name.success ? { name: name.data } : {}),
     suggestedTriggers: {
       ...(linear === undefined ? {} : { linear }),
       ...(github === undefined ? {} : { github }),
@@ -432,7 +519,10 @@ export function parseBotTemplateProvenance(
 
 /** CAN-10493: what a Bot's Triggers tab suggests for one source. */
 export interface BotTemplateTriggerSuggestion<S extends BotTriggerSource> {
-  /** The template's name in this build's list. */
+  /**
+   * The name the Bot recorded; for a Bot made before names were recorded
+   * (CAN-10567), the bundled template's name for its key.
+   */
   readonly templateName: string;
   /** The suggested events, in the source's order. */
   readonly events: readonly BotTriggerEventKind<S>[];
@@ -448,15 +538,15 @@ export function botTemplateTriggerSuggestion<S extends BotTriggerSource>(
   source: S,
 ): BotTemplateTriggerSuggestion<S> | null {
   if (provenance === null) return null;
-  const template = botTemplate(provenance.id);
+  const templateName = provenance.name ?? botTemplate(provenance.id)?.name;
   const suggested: Partial<Record<BotTriggerSource, readonly string[]>> =
     provenance.suggestedTriggers;
   const stored = suggested[source];
-  if (template === undefined || stored === undefined) return null;
+  if (templateName === undefined || stored === undefined) return null;
   const events = BOT_TRIGGER_EVENT_KINDS[source].filter(
     (kind): kind is BotTriggerEventKind<S> => stored.includes(kind),
   );
-  return events.length === 0 ? null : { templateName: template.name, events };
+  return events.length === 0 ? null : { templateName, events };
 }
 
 /**

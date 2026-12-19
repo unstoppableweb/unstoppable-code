@@ -137,7 +137,16 @@ export function markWorkEntryRegistryRetired(
 export type RetiredMarkerRemoveOptions = Pick<
   RenameReplacingOptions,
   'platform' | 'sleep'
-> & { readonly remove?: (path: string) => Promise<void> };
+> & {
+  readonly remove?: (path: string) => Promise<void>;
+  /** Aborted when teardown's drain bound expires: fences lock/unlink writes. */
+  readonly signal?: AbortSignal;
+  /**
+   * When true, refuse silently resolving if the directory disappeared or a
+   * foreign/malformed retired fence remains in place.
+   */
+  readonly strict?: boolean;
+};
 
 /**
  * Removes this process's (or a dead process's) retired marker under the lock:
@@ -148,22 +157,42 @@ export function clearWorkEntryRegistryRetired(
   registryPath: string,
   options: RetiredMarkerRemoveOptions,
 ): Promise<void> {
+  if (options.signal?.aborted)
+    return Promise.reject(new Error('App is closing'));
   const remove =
     options.remove ??
     ((path: string): Promise<void> => rm(path, { force: true }));
-  return withWorkEntryRegistryLock(registryPath, async (held) => {
-    if (!held || (await isWorkEntryRegistryRetired(registryPath))) return;
-    const target = workEntryRegistryRetiredPath(registryPath);
-    for (let attempt = 1; ; attempt += 1) {
-      try {
-        await remove(target);
+  return withWorkEntryRegistryLock(
+    registryPath,
+    async (held) => {
+      if (options.signal?.aborted) throw new Error('App is closing');
+      if (!held) {
+        if (options.strict === true)
+          throw new Error('Work Entry registry directory is unavailable');
         return;
-      } catch (error) {
-        if (!(await waitForWindowsRenameRetry(error, attempt, options)))
-          throw error;
       }
-    }
-  });
+      if (await isWorkEntryRegistryRetired(registryPath)) {
+        if (options.strict === true)
+          throw new Error(
+            'Work Entry registry remains retired by another process',
+          );
+        return;
+      }
+      const target = workEntryRegistryRetiredPath(registryPath);
+      for (let attempt = 1; ; attempt += 1) {
+        if (options.signal?.aborted) throw new Error('App is closing');
+        try {
+          await remove(target);
+          return;
+        } catch (error) {
+          if (options.signal?.aborted) throw new Error('App is closing');
+          if (!(await waitForWindowsRenameRetry(error, attempt, options)))
+            throw error;
+        }
+      }
+    },
+    options.signal,
+  );
 }
 
 /**

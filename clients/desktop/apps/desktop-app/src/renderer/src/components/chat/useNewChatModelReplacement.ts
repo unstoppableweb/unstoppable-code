@@ -14,7 +14,7 @@ export interface NewChatModelReplacement {
  * Whether a new chat starts on a replacement for the saved default
  * (CAN-8111), or null. `startingModel` is undefined where the warning does
  * not apply: a chat with messages, a model someone picked, a cloud chat. An
- * Orchestrator chat starts on its own default, a Bot chat with Labs › Bots
+ * Orchestrator chat starts on its own default, a Bot chat with Bots
  * on on the Default Bot model. Closing the warning hides it
  * until another saved model is replaced.
  */

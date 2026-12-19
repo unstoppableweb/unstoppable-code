@@ -351,7 +351,7 @@ export function SendWhileRunningSheet(): JSX.Element {
   return (
     <SpecimenPanel title="SendWhileRunningControl">
       <SpecimenGrid min={280}>
-        <SpecimenCell label="Nothing saved: shows the default (Steer while Labs → Steer by default is on)">
+        <SpecimenCell label="Nothing saved: shows the default (Steer)">
           <SendWhileRunningPicker initial={null} />
         </SpecimenCell>
         <SpecimenCell label="Steer saved">

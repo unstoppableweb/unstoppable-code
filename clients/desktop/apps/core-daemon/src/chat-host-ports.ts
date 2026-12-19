@@ -104,6 +104,7 @@ export { retiredChatScopeReason } from '@canopy/core-runtime/node/chat/storage/r
 // CAN-9909 8-C D2: the launch module's attempt ledger reaches the moved
 // store the same way.
 export {
+  isChatTurnAgentSend,
   ChatTurnLaunchAttemptsSaturatedError,
   ChatTurnLaunchAttemptsView,
   type ChatTurnLaunchAttemptRecord,
@@ -606,3 +607,10 @@ export {
   renameWithRetry,
   WINDOWS_RENAME_ATTEMPTS,
 } from '@canopy/core-runtime/node/chat/delegation/private-storage';
+
+/**
+ * CAN-9909 SO-1: peer-only grant allowing `core.chat.message.send` to carry
+ * `agentSend` facts. Composed into `DAEMON_CHAT_EVENTS_PEER_GRANTS` so only
+ * the launching desktop's proven peer (`peer && window === null`) holds it.
+ */
+export const DAEMON_CHAT_AGENT_SEND_GRANT = 'core.chat.agentSend';

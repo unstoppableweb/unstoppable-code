@@ -5,6 +5,7 @@ import {
   loadPipelineModelAliasPreferences,
   PipelinePreferencesWriteRefusedError,
   savePipelineModelAliasPreferences,
+  savePipelinePluginCollectionPreferences,
 } from '@canopy/execution-engine/node/pipelines/plugin-collection-store';
 import {
   CanopyOperationError,
@@ -20,15 +21,18 @@ import {
   PIPELINE_PREFERENCE_QUERY_DEFINITIONS,
   type PipelineModelAliasesGetResult,
   type PipelineModelAliasesSetParams,
+  type PipelinePluginCollectionsSetParams,
+  type PipelinePluginCollectionsSetResult,
 } from '@canopy/protocol/canopy-core';
 
 /*
- * Pipeline model alias choices on core-daemon (CAN-9910 P1a). The daemon
- * writes `pipeline_plugin_preferences` through its one admitted store module,
- * as an opted-in legacy writer beside Electron main and the CLI: the store's
- * cross-process lock serializes all three. Only the launching desktop's
- * proven peer reads or writes; Electron main's model alias IPC sends them
- * on every desktop platform (daemon-pipeline-preferences-route.ts).
+ * Pipeline model alias choices and plugin collection preferences on
+ * core-daemon (CAN-9910 P1a). The daemon writes `pipeline_plugin_preferences`
+ * through its one admitted store module, as an opted-in legacy writer beside
+ * Electron main and the CLI: the store's cross-process lock serializes all
+ * three. Only the launching desktop's proven peer reads or writes; Electron
+ * main's model alias IPC and its plugin collection save IPC send them on
+ * every desktop platform (daemon-pipeline-preferences-route.ts).
  */
 
 const NEVER = { kind: 'never' } as const;
@@ -70,6 +74,41 @@ function stored(
   return preferences;
 }
 
+/** A refused write as its typed failure; anything else rethrown. */
+function refused(error: unknown): never {
+  if (!(error instanceof PipelinePreferencesWriteRefusedError)) throw error;
+  throw new CanopyOperationError(
+    {
+      kind: 'failed_precondition',
+      code: 'core.pipeline.preferences.writeRefused',
+      message: error.message,
+      retry: NEVER,
+    },
+    error,
+  );
+}
+
+/** Saves the plugin collections as the daemon writer. */
+async function savePluginCollections(
+  locator: NonNullable<PipelinePluginCollectionsSetParams['locator']>,
+  params: PipelinePluginCollectionsSetParams,
+): Promise<Extract<PipelinePluginCollectionsSetResult, { ok: true }>> {
+  try {
+    // `merged` is computed under the store's writer lock, against the same
+    // locked field the save replaces.
+    const { preferences, merged } =
+      await savePipelinePluginCollectionPreferences(
+        locator,
+        params.preferences,
+        'daemon',
+        params.base ? { base: params.base } : {},
+      );
+    return { ok: true, preferences, merged };
+  } catch (error) {
+    return refused(error);
+  }
+}
+
 /** Saves as the daemon writer; a refused write is a typed failure. */
 async function save(
   locator: NonNullable<PipelineModelAliasesSetParams['locator']>,
@@ -94,29 +133,20 @@ async function save(
     );
     return { ok: true, preferences: stored(preferences), merged };
   } catch (error) {
-    if (!(error instanceof PipelinePreferencesWriteRefusedError)) throw error;
-    throw new CanopyOperationError(
-      {
-        kind: 'failed_precondition',
-        code: 'core.pipeline.preferences.writeRefused',
-        message: error.message,
-        retry: NEVER,
-      },
-      error,
-    );
+    return refused(error);
   }
 }
 
 /** A keyed save remembered for replay: its request digest and outcome. */
 interface Replay {
   readonly digest: string;
-  readonly outcome: ReturnType<typeof save>;
+  readonly outcome: Promise<unknown>;
   bytes: number;
 }
 
 /** The request as canonical JSON: object keys sorted, arrays kept in order. */
-function digestOf(params: PipelineModelAliasesSetParams): string {
-  const json = JSON.stringify(params, (_key, value: unknown) =>
+function digestOf(operation: string, params: object): string {
+  const json = JSON.stringify([operation, params], (_key, value: unknown) =>
     value !== null && typeof value === 'object' && !Array.isArray(value)
       ? Object.fromEntries(
           Object.entries(value).sort(([a], [b]) => (a < b ? -1 : 1)),
@@ -141,6 +171,55 @@ export function createDaemonPipelinePreferencesModule(options: {
       replays.delete(key);
       replayBytes -= entry.bytes;
     }
+  };
+  /**
+   * Runs one keyed save at most once per peer-scoped idempotency key. A save
+   * fenced by its lease or a dropped connection may still commit, so a
+   * same-key retry answers the first outcome instead of saving again. The
+   * dispatcher refuses a keyed instruction without a key.
+   */
+  const keyed = <T>(
+    operation: string,
+    params: object,
+    context: CanopyHandlerContext,
+    run: () => Promise<T>,
+  ): Promise<T> => {
+    const scoped = `${operation}\0${peerScopedIdempotencyKey(
+      context.caller,
+      context.metadata.idempotencyKey ?? '',
+    )}`;
+    const digest = digestOf(operation, params);
+    const replay = replays.get(scoped);
+    if (replay && replay.digest !== digest)
+      throw new CanopyOperationError({
+        kind: 'invalid_argument',
+        message: 'This idempotency key was used for a different save.',
+        retry: NEVER,
+      });
+    // A joined save may still be queued: a late abort is outcome unknown.
+    context.markDispatched?.();
+    if (replay) return replay.outcome as Promise<T>;
+    const outcome = run();
+    const entry: Replay = { digest, outcome, bytes: 0 };
+    replays.set(scoped, entry);
+    evict();
+    void outcome.then(
+      (result) => {
+        if (replays.get(scoped) !== entry) return;
+        entry.bytes = JSON.stringify(result).length;
+        replayBytes += entry.bytes;
+        evict();
+      },
+      (error: unknown) => {
+        // Only a refused write is final; a same-key retry saves again.
+        if (
+          replays.get(scoped) === entry &&
+          !(error instanceof CanopyOperationError)
+        )
+          replays.delete(scoped);
+      },
+    );
+    return outcome;
   };
   return defineRuntimeModule({
     name: 'core.pipeline.preferences',
@@ -168,46 +247,28 @@ export function createDaemonPipelinePreferencesModule(options: {
           admit(context, PIPELINE_PREFERENCE_GRANTS.write, options.dataRoot);
           if (!params.locator)
             return { ok: false, reason: 'missing-locator' } as const;
-          // A save fenced by its lease or a dropped connection may still
-          // commit, so a same-key retry answers the first outcome instead of
-          // saving again. The dispatcher refuses a keyed instruction without
-          // a key.
-          const scoped = peerScopedIdempotencyKey(
-            context.caller,
-            context.metadata.idempotencyKey ?? '',
+          const { locator } = params;
+          return keyed(
+            'core.pipeline.preferences.modelAliases.set',
+            params,
+            context,
+            () => save(locator, params),
           );
-          const digest = digestOf(params);
-          const replay = replays.get(scoped);
-          if (replay && replay.digest !== digest)
-            throw new CanopyOperationError({
-              kind: 'invalid_argument',
-              message: 'This idempotency key was used for a different save.',
-              retry: NEVER,
-            });
-          // A joined save may still be queued: a late abort is outcome unknown.
-          context.markDispatched?.();
-          if (replay) return replay.outcome;
-          const outcome = save(params.locator, params);
-          const entry: Replay = { digest, outcome, bytes: 0 };
-          replays.set(scoped, entry);
-          evict();
-          void outcome.then(
-            (result) => {
-              if (replays.get(scoped) !== entry) return;
-              entry.bytes = JSON.stringify(result).length;
-              replayBytes += entry.bytes;
-              evict();
-            },
-            (error: unknown) => {
-              // Only a refused write is final; a same-key retry saves again.
-              if (
-                replays.get(scoped) === entry &&
-                !(error instanceof CanopyOperationError)
-              )
-                replays.delete(scoped);
-            },
+        },
+        'core.pipeline.preferences.pluginCollections.set': (
+          params,
+          context,
+        ) => {
+          admit(context, PIPELINE_PREFERENCE_GRANTS.write, options.dataRoot);
+          if (!params.locator)
+            return { ok: false, reason: 'missing-locator' } as const;
+          const { locator } = params;
+          return keyed(
+            'core.pipeline.preferences.pluginCollections.set',
+            params,
+            context,
+            () => savePluginCollections(locator, params),
           );
-          return outcome;
         },
       },
       streams: {},

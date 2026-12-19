@@ -30,6 +30,7 @@ import { createDurableVaultSubject } from './durable-subject';
 import {
   GITHUB_PAT_OWNED_FAMILY_ROW,
   LINEAR_TOKEN_FAMILY_ROW,
+  REMOTE_CONTROL_DEVICE_KEY_MIRROR_FAMILY_ROW,
   USER_ENVIRONMENT_SECRETS_FAMILY_ROW,
   type DaemonVaultFamilyRow,
 } from '../../families';
@@ -1515,6 +1516,84 @@ describe('family custody journal (CF-0b)', () => {
         committed,
       );
       expect((await target.stored())?.length).toBe(900_000);
+    } finally {
+      target.dispose();
+    }
+  });
+
+  // CAN-5865 q-11 route B: the production Windows device-key row, a journaled
+  // secret mirror that no purpose resolves and nothing clears.
+  it('converges the Windows device-key mirror on its journal: pinned to its generation, unchanged when fenced, never cleared or resolved, replaced when the key file moves', async () => {
+    const row = REMOTE_CONTROL_DEVICE_KEY_MIRROR_FAMILY_ROW;
+    const denied = { kind: 'blocked', reason: 'denied' } as const;
+    const target = await subject(row);
+    const stored = async (): Promise<string | null> => {
+      const [entry, ...more] = await target.reader.repository.list();
+      if (!entry || more.length > 0) return null;
+      const read = await target.reader.repository.get(entry.ref);
+      if (read.kind !== 'available') return null;
+      try {
+        return Buffer.from(read.material).toString('utf8');
+      } finally {
+        read.material.fill(0);
+      }
+    };
+    try {
+      await expect(write(target, 'pkcs8 one', true)).resolves.toEqual(
+        committed,
+      );
+      const [entry] = await target.reader.repository.list();
+      expect(entry).toMatchObject({
+        family: 'remote-control-device-key.mirror',
+        label: 'Remote Control device key',
+        revision: 0,
+      });
+      expect(target.journal.read()).toMatchObject({
+        kind: 'read',
+        record: {
+          family: 'remote-control-device-key.mirror',
+          custody: 'mirror',
+          by: 'seed',
+          fence: {
+            source: identity,
+            pin: { ref: entry?.ref, revision: 0 },
+            legacyGeneration: generation('ciphertext one'),
+          },
+        },
+      });
+      // Fenced to the same generation: a repeat seed changes nothing.
+      await expect(write(target, 'pkcs8 other', true)).resolves.toEqual(
+        unchanged,
+      );
+      expect(await stored()).toBe('pkcs8 one');
+      // No purpose reads it in-daemon, and no clear removes it.
+      for (const purpose of ['execution-secret', 'git-push', ''])
+        await expect(target.authority.resolve(purpose)).resolves.toEqual(
+          denied,
+        );
+      await expect(target.authority.clear()).resolves.toEqual(denied);
+      expect(await target.reader.repository.list()).toEqual([entry]);
+      // The key file moved: a seed fenced to the old generation is refused,
+      // and the new key's seed replaces the copy under a new record.
+      target.legacy.current = 'ciphertext two';
+      await expect(
+        target.authority.importIfAbsent({
+          source: identity,
+          legacyGeneration: generation('ciphertext one'),
+          material: Buffer.from('pkcs8 one'),
+        }),
+      ).resolves.toEqual(stale);
+      await expect(write(target, 'pkcs8 two', true)).resolves.toEqual(
+        committed,
+      );
+      expect(await stored()).toBe('pkcs8 two');
+      expect(target.journal.read()).toMatchObject({
+        kind: 'read',
+        record: {
+          family: 'remote-control-device-key.mirror',
+          fence: { legacyGeneration: generation('ciphertext two') },
+        },
+      });
     } finally {
       target.dispose();
     }

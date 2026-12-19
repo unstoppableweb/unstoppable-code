@@ -21,9 +21,12 @@
 import { createHash } from 'node:crypto';
 import {
   appendFileSync,
+  closeSync,
   existsSync,
   mkdirSync,
+  openSync,
   readFileSync,
+  readSync,
   statSync,
   writeFileSync,
 } from 'node:fs';
@@ -1060,13 +1063,36 @@ function summaryDocument(lines, { used = 0 } = {}) {
   if (summary !== '') return summary + SUMMARY_NOTICE;
   return texts.length && Buffer.byteLength(texts[0]) <= budget ? texts[0] : '';
 }
-/** Bytes already in the summary file; none when it is missing or unreadable. */
-function summaryBytesUsed(summaryPath) {
+/**
+ * What the summary file already holds: its size, and the newline the append
+ * must start with so the verdict heading begins its own line (counted in the
+ * budget). A missing file holds nothing; a file whose size or last byte
+ * cannot be read is `null`, since the bytes it holds are unknown.
+ */
+function summaryFileState(summaryPath) {
+  let size;
   try {
-    return statSync(summaryPath).size;
-  } catch {
-    return 0;
+    size = statSync(summaryPath).size;
+  } catch (error) {
+    if (error?.code === 'ENOENT') return { used: 0, separator: '' };
+    return null;
   }
+  if (size === 0) return { used: 0, separator: '' };
+  const last = Buffer.alloc(1);
+  let fd;
+  try {
+    try {
+      fd = openSync(summaryPath, 'r');
+      if (readSync(fd, last, 0, 1, size - 1) !== 1) return null;
+    } finally {
+      if (fd !== undefined) closeSync(fd);
+    }
+  } catch {
+    return null;
+  }
+  return last[0] === 0x0a
+    ? { used: size, separator: '' }
+    : { used: size + 1, separator: '\n' };
 }
 const printSummary = (summary) => {
   for (const line of summary.replace(/\n$/, '').split('\n')) logSink.out(line);
@@ -1084,22 +1110,28 @@ const summaryWarning = (message) =>
  * The only writer of the step summary: appended to the summary file, or
  * printed to the log as plain log lines when there is none. `render` builds
  * the document for the bytes the file already holds. A file with no room
- * for even the verdict is left as it is, and a failed append is a warning:
- * either way the summary goes to the log instead, and the verdict, report
- * and exit code never depend on it.
+ * for even the verdict, or whose size cannot be read, is left as it is, and
+ * a failed append is a warning: either way the summary goes to the log
+ * instead, and the verdict, report and exit code never depend on it.
+ *
+ * The size check and the append are not atomic: this assumes the gate is
+ * the only writer of the step summary file while this step runs, as
+ * GITHUB_STEP_SUMMARY is per step and nothing else in the step writes it.
  */
 function writeSummary(summaryPath, render) {
   if (!summaryPath) return printSummary(render({ used: 0 }));
-  const used = summaryBytesUsed(summaryPath);
-  const summary = render({ used });
+  const state = summaryFileState(summaryPath);
+  const summary = state ? render({ used: state.used }) : '';
   if (summary === '') {
     summaryWarning(
-      `The step summary ${summaryPath} is full (${used} bytes); the verdict is in the log instead`,
+      state
+        ? `The step summary ${summaryPath} is full (${state.used - state.separator.length} bytes); the verdict is in the log instead`
+        : `Could not read the step summary ${summaryPath} to size the append; the verdict is in the log instead`,
     );
     return printSummary(render({ used: 0 }).split('\n', 1)[0]);
   }
   try {
-    appendFileSync(summaryPath, summary);
+    appendFileSync(summaryPath, state.separator + summary);
   } catch (error) {
     summaryWarning(
       `Could not append the step summary to ${summaryPath}: ${error instanceof Error ? error.message : String(error)}`,

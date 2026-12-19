@@ -69,16 +69,54 @@ export function hasExpectedRelativeSymlinkOrCopy(
   return hasExpectedRelativeAlias(linkPath, targetPath, aliasPort);
 }
 
+function fencedAliasPort(signal?: AbortSignal): InstructionAliasPort {
+  if (!signal) return aliasPort;
+  const check = (): void => {
+    if (signal.aborted) throw new Error('App is closing');
+  };
+  return {
+    lstat: async (path) => {
+      check();
+      return aliasPort.lstat(path);
+    },
+    readlink: async (path) => {
+      check();
+      return aliasPort.readlink(path);
+    },
+    readText: async (path) => {
+      check();
+      return aliasPort.readText(path);
+    },
+    remove: async (path) => {
+      check();
+      return aliasPort.remove(path);
+    },
+    symlink: async (target, path) => {
+      check();
+      return aliasPort.symlink(target, path);
+    },
+    hardLink: async (existingPath, path) => {
+      check();
+      return aliasPort.hardLink(existingPath, path);
+    },
+    copyFile: async (source, destination) => {
+      check();
+      return aliasPort.copyFile(source, destination);
+    },
+  };
+}
+
 /** Windows hard links or copies; POSIX symlinks with no permission fallback. */
 export function ensureAgentsMdSymlink(
   dir: string,
   platform: NodeJS.Platform = process.platform,
+  signal?: AbortSignal,
 ): Promise<void> {
   return ensureRelativeAlias(
     join(dir, 'AGENTS.md'),
     'CLAUDE.md',
     { platform, posixPermissionFallback: false },
-    aliasPort,
+    fencedAliasPort(signal),
   );
 }
 

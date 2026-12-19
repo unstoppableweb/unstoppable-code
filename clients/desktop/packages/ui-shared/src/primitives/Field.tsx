@@ -766,9 +766,19 @@ export const Select = forwardRef<HTMLButtonElement, SelectProps>(
     const describedBy = useFormFieldDescribedBy(id, ariaDescribedBy);
     const labelledBy = useFormFieldLabelledBy(id, ariaLabel, ariaLabelledBy);
     const chosen = options.find((option) => option.value === value);
+    // Click autocapture records an element's own text and masks it only
+    // beneath a mask class, so a user-authored label is masked from the row
+    // (and, while chosen, from the field) down, not only on its span.
+    const chosenMasked =
+      chosen !== undefined && (blockLabelsInReplay || chosen.maskInReplay);
 
     return (
-      <span className={withPlacement('relative flex w-full', className)}>
+      <span
+        className={withPlacement(
+          `relative flex w-full${chosenMasked ? ` ${REPLAY_MASK_CLASS}` : ''}`,
+          className,
+        )}
+      >
         <FieldPickerTrigger
           ref={(element) => {
             triggerRef.current = element;
@@ -826,6 +836,9 @@ export const Select = forwardRef<HTMLButtonElement, SelectProps>(
                 aria-selected={selected}
                 selected={selected}
                 disabled={option.disabled}
+                {...(blockLabelsInReplay || option.maskInReplay
+                  ? { className: REPLAY_MASK_CLASS }
+                  : {})}
                 onClick={() => onValueChange(option.value)}
               >
                 <PickerOptionContent>

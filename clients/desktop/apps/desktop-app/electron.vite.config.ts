@@ -1466,7 +1466,11 @@ export default defineConfig(({ mode }) => {
         rendererStartupBoundaryPlugin([
           {
             entryModule: '/src/renderer/src/main-window-entry.tsx',
-            forbiddenModules: ['/src/renderer/src/AppAdvisorWindowApp.tsx'],
+            forbiddenModules: [
+              '/src/renderer/src/AppAdvisorWindowApp.tsx',
+              '/src/renderer/src/components/command-palette/CommandPalette.tsx',
+              '/src/renderer/src/components/file-search-palette/FileSearchPalette.tsx',
+            ],
           },
           {
             entryModule: '/src/renderer/src/app-advisor-entry.tsx',

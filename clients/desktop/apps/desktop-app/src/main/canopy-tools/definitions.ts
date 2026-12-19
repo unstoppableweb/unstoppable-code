@@ -204,8 +204,7 @@ export const RESPOND_TO_REVIEW_COMMENT_DESCRIPTION =
 export const GET_REVIEW_COMMENTS_DESCRIPTION =
   "Read code-review comment threads. Provide a threadId to read that thread's anchored diff excerpt and full comment history (author, body, time, status). Omit threadId to get a summary of all OPEN threads (id, anchor, comment count, status). Read-only.";
 
-export const REPORT_STRUCTURED_RESULT_DESCRIPTION =
-  'Report the final structured result for this worker task. Call this exactly once with arguments that match the provided JSON Schema, then stop.';
+export { REPORT_STRUCTURED_RESULT_DESCRIPTION } from '@canopy/execution-engine/lib/canopy-injected-tool-surfaces';
 
 export const SETUP_WATCHERS_DESCRIPTION =
   setupWatchersDescription(AGENT_ACTION_BRAND);

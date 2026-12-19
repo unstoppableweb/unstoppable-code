@@ -77,8 +77,7 @@ export function createBotAvatarGenerationHandlers(
     admit(event);
     const parsed = BotAvatarGenerateRequestSchema.safeParse(request);
     if (!parsed.success) throw new Error('Invalid Bot avatar request.');
-    if (!dependencies.isEnabled())
-      throw new Error('Bots are turned off in Labs.');
+    if (!dependencies.isEnabled()) throw new Error("Bots aren't available.");
     const outcome = await runWindowHelper(
       runs,
       event,

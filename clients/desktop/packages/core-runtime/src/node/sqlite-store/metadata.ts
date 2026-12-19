@@ -14,7 +14,7 @@ export const OWNERSHIP_MARK_SQL = `CREATE TABLE ${META_TABLE} (key TEXT PRIMARY 
 
 type MetadataReader = Pick<SqliteStoreStatements, 'get'>;
 
-type ExistingStoreMetadata =
+export type ExistingStoreMetadata =
   | { readonly kind: 'supported'; readonly schemaVersion: number }
   | { readonly kind: 'newer_schema'; readonly schemaVersion: number }
   | { readonly kind: 'newer_foundation'; readonly foundationVersion: number };
@@ -69,10 +69,15 @@ function holdsOnlyOwnershipMark(sql: MetadataReader): boolean {
   );
 }
 
-export function classifyExistingStoreMetadata(
+type StoreOwnership =
+  | { readonly kind: 'owned' }
+  | { readonly kind: 'newer_foundation'; readonly foundationVersion: number };
+
+/** Checks the ownership mark and foundation version, but not the schema. */
+export function classifyStoreOwnership(
   sql: MetadataReader,
-  definition: Pick<SqliteStoreDefinition, 'id' | 'schemaVersion'>,
-): ExistingStoreMetadata {
+  definition: Pick<SqliteStoreDefinition, 'id'>,
+): StoreOwnership {
   if (!hasMetaTable(sql) || readMeta(sql, STORE_ID) !== definition.id) {
     throw new SqliteStoreError('STORE_MISMATCH');
   }
@@ -89,6 +94,15 @@ export function classifyExistingStoreMetadata(
       step: FOUNDATION_VERSION,
     });
   }
+  return { kind: 'owned' };
+}
+
+export function classifyExistingStoreMetadata(
+  sql: MetadataReader,
+  definition: Pick<SqliteStoreDefinition, 'id' | 'schemaVersion'>,
+): ExistingStoreMetadata {
+  const ownership = classifyStoreOwnership(sql, definition);
+  if (ownership.kind === 'newer_foundation') return ownership;
 
   const storedSchema = readMeta(sql, SCHEMA_VERSION);
   if (storedSchema === undefined && holdsOnlyOwnershipMark(sql)) {

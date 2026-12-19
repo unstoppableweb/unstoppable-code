@@ -753,7 +753,10 @@ export interface ChatQueueServiceDependencies {
     /** Runs once the input-delivery ledger durably owns the input. */
     claimed?: () => void,
   ): Promise<GeneratedSteeringResult>;
-  /** The steer-by-default Labs flag; unavailable reads as off (CAN-8967). */
+  /**
+   * The host steers typed sends (CAN-8967): desktop main always does since
+   * CAN-10532 retired the Labs flag; a host without it queues them.
+   */
   typedSteeringEnabled?(): boolean;
   /** Why the chat's live session can't steer now, when it can say (CAN-7356). */
   readSteerBlockedReason?(
@@ -2007,9 +2010,9 @@ export class ChatQueueService {
 
   /**
    * Writes the session's reason to the runtime unless the runtime already
-   * acknowledged it. Labs "Steer by default" off writes nothing new and
-   * forgets the acknowledgement, because turn boundaries keep replacing the
-   * runtime's capabilities meanwhile.
+   * acknowledged it. A host that doesn't steer typed sends writes nothing
+   * new and forgets the acknowledgement, because turn boundaries keep
+   * replacing the runtime's capabilities meanwhile.
    */
   private publishSessionSteerBlockedReason(entry: ChatQueueEntry): void {
     if (this.#dependencies.typedSteeringEnabled?.() !== true) {
@@ -2027,7 +2030,8 @@ export class ChatQueueService {
       .then(() => this.#dependencies.publishSteerBlockedReason?.(entry.target))
       .then(() => {
         // A newer reason is written by the notification that brought it,
-        // and Labs switched off meanwhile leaves nothing acknowledged.
+        // and a host that stopped steering meanwhile leaves nothing
+        // acknowledged.
         if (
           entry.sessionSteerBlockedReason === reason &&
           this.#dependencies.typedSteeringEnabled?.() === true

@@ -17,7 +17,7 @@
     "app-advisor:settings-changed": "a6acea2f56761e521c52e486926c4ddf",
     "app-advisor:settings-patch": "7271db55f1f50774aff0aadb032ae7e4",
     "app-advisor:settings-view": "9abc4bb946286695c65cb22e2b6cc816",
-    "app-advisor:tool-request": "05ff7a1b52b28f394e215710bb3cb7b8",
+    "app-advisor:tool-request": "9455320fba796f40a46b587be0635a11",
     "app-advisor:tool-request-cancelled": "eb6d99c177f13dd318ab7d48daf81ee3",
     "app-advisor:tool-response": "1a26185f96c1ecb34d71d74b6f1a736a",
     "app-advisor:watcher-delete": "0bd4c99f5b87e1d0543266030099b9d9",
@@ -36,7 +36,8 @@
     "bots:archive-progress": "f85386abc8478db54e0f696d0c65697a",
     "bots:changed": "4f0b1632fe3733bd93916641c6db23fc",
     "bots:list": "148897ee72eb8de57f565400440435aa",
-    "bots:triggers:read": "cf4e2f69ab43d7e121505b2191b2245f",
+    "bots:schedules:read": "3f302a256ea7947020f7b3c93c108f92",
+    "bots:triggers:read": "5d608713d65275c89fb7b0852ea64827",
     "bots:unarchive": "b5ea58d5d73a07161b85efe5a8061b9c",
     "chat-project:list": "278f428577f2aa7d115d41effccd1a02",
     "chat-search:catalog": "fc4dfd40a4ad7ab8ee3ff2bea830891e",
@@ -1033,11 +1034,5 @@
       }
     ]
   },
-  "reviews": [
-    {
-      "channel": "preferences:load",
-      "fingerprint": "4eb877d41b61654773bb609c145d6faf",
-      "reason": "PreferencesData gains the optional client-local sidebarSectionLayout (the sidebar's section order and hidden sections). Deployed controllers ignore the new optional field, and a computer without it reads as the default layout."
-    }
-  ]
+  "reviews": []
 }

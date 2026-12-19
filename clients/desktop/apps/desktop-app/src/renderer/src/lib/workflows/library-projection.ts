@@ -940,6 +940,17 @@ export function workflowDeletePlan(
 }
 
 /**
+ * What a Library automation row's Delete sends (CAN-5782): a workflow
+ * page's schedule, an owned chat routine's included, takes its whole page in
+ * one write. A Bot's Schedules tab sends the same (CAN-10513).
+ */
+export function automationRowDeleteOptions(
+  activity: Pick<ScheduledActivity, 'workflowSchedule'>,
+): { readonly workflow: true } | undefined {
+  return activity.workflowSchedule ? { workflow: true } : undefined;
+}
+
+/**
  * CAN-6035: how many workflow pages call the user pipeline `pipelineId`
  * through `builtin/run-pipeline`, so its Delete can warn that they will fail.
  * Main counts only the refs a workflow page's YAML fixes (`workflowCallers`).

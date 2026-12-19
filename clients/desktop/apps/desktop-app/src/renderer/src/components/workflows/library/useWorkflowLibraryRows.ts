@@ -62,6 +62,20 @@ function sharerOf(
 const NO_WORKFLOW_TARGETS: ReadonlyMap<string, WorkflowTarget> = new Map();
 
 /**
+ * Where each automation runs, and whether that is known yet: `loading` until
+ * the first reply, `failed` while the latest read failed, else `ok`.
+ */
+export interface WorkflowTargetsRead {
+  readonly targets: ReadonlyMap<string, WorkflowTarget>;
+  readonly status: 'loading' | 'ok' | 'failed';
+}
+
+const TARGETS_LOADING: WorkflowTargetsRead = {
+  targets: NO_WORKFLOW_TARGETS,
+  status: 'loading',
+};
+
+/**
  * Where each automation runs (CAN-8107), by activity id, as main derives it
  * from the automation's steps. The automations store lists without targets
  * (its change broadcast carries none), so the Library reads them once per
@@ -69,13 +83,15 @@ const NO_WORKFLOW_TARGETS: ReadonlyMap<string, WorkflowTarget> = new Map();
  * while the read for a changed list is in flight; a read that fails leaves
  * that list's rows a dash rather than an earlier list's targets, and a
  * response for a list no longer shown is dropped. Not `enabled`, nothing
- * is read.
+ * is read. CAN-10513: with its status, so a Bot's Schedules tab tells "not
+ * read yet" and "couldn't read" from "none"; `attempt` reads again.
  */
-export function useWorkflowTargets(
+export function useWorkflowTargetsRead(
   activities: readonly ScheduledActivity[],
   enabled = true,
-): ReadonlyMap<string, WorkflowTarget> {
-  const [targets, setTargets] = useState(NO_WORKFLOW_TARGETS);
+  attempt = 0,
+): WorkflowTargetsRead {
+  const [read, setRead] = useState(TARGETS_LOADING);
   useEffect(() => {
     const api =
       typeof window !== 'undefined' ? window.api?.automations : undefined;
@@ -89,17 +105,26 @@ export function useWorkflowTargets(
           if (activity.target !== undefined)
             next.set(activity.id, activity.target);
         }
-        setTargets(next);
+        setRead({ targets: next, status: 'ok' });
       },
       () => {
         // This list's targets are unknown: show dashes, not stale labels.
-        if (live) setTargets(NO_WORKFLOW_TARGETS);
+        if (live) setRead({ targets: NO_WORKFLOW_TARGETS, status: 'failed' });
       },
     );
     return (): void => {
       live = false;
     };
-  }, [activities, enabled]);
+  }, [activities, enabled, attempt]);
+  return enabled ? read : TARGETS_LOADING;
+}
+
+/** {@link useWorkflowTargetsRead}'s map alone. */
+export function useWorkflowTargets(
+  activities: readonly ScheduledActivity[],
+  enabled = true,
+): ReadonlyMap<string, WorkflowTarget> {
+  const { targets } = useWorkflowTargetsRead(activities, enabled);
   return enabled ? targets : NO_WORKFLOW_TARGETS;
 }
 

@@ -19,6 +19,7 @@ import {
   type CanopyClient,
 } from '@canopy/core-client';
 import {
+  createCanopyDaemonServerProof,
   createCanopyDesktopPeerProof,
   createCanopyFramedConnection,
   createCanopyOwnerProof,
@@ -5013,6 +5014,177 @@ describe('desktop peer proof (CAN-7201)', () => {
     expect(() =>
       createDaemonOwnerCredential().provePeer('connection-1', DATA_ROOT_HASH),
     ).toThrow('No daemon owner secret was created.');
+  });
+});
+
+posix('server proof for the launching desktop’s peer (CAN-5865 L10)', () => {
+  const SPAWN_SECRET = randomBytes(32);
+  const WINDOW = { windowInstanceId: 'window-1', issuerLeaseId: 'lease-1' };
+  const challenge = (): string => randomBytes(32).toString('base64url');
+
+  async function daemon(
+    serverProof?: CanopyDaemonControlPlaneOptions['serverProof'],
+  ): Promise<{
+    readonly path: string;
+    readonly asked: (readonly [string, string])[];
+  }> {
+    const asked: (readonly [string, string])[] = [];
+    const verifier = createCanopyOwnerProofVerifier({
+      secret: SPAWN_SECRET,
+      dataRootHash: AUTH.dataRootHash,
+    });
+    const tickets = new Set(['ticket-1']);
+    const { path } = await controlPlane({
+      ownerProof: verifier,
+      windowTickets: {
+        redeem: (ticket) =>
+          typeof ticket === 'object' &&
+          ticket !== null &&
+          tickets.delete(String(Reflect.get(ticket, 'ticketId')))
+            ? WINDOW
+            : null,
+        onWindowEnded: (): (() => void) => () => undefined,
+      },
+      ...(serverProof && {
+        serverProof: (connectionId: string, sent: string): string | null => {
+          asked.push([connectionId, sent]);
+          return serverProof(connectionId, sent);
+        },
+      }),
+    });
+    return { path, asked };
+  }
+
+  const proving = (connectionId: string, sent: string): string =>
+    createCanopyDaemonServerProof(
+      SPAWN_SECRET,
+      connectionId,
+      AUTH.dataRootHash,
+      sent,
+    );
+
+  /** Initializes one raw connection with `fields` beside the client basics. */
+  async function initialize(
+    path: string,
+    fields: (connectionId: string) => Record<string, unknown>,
+  ): Promise<{
+    readonly connectionId: string;
+    readonly authentication: unknown;
+  }> {
+    const { client } = await connect(path);
+    const reply = await call(client, {
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'core.runtime.initialize',
+      params: {
+        client: {
+          name: 'server-proof',
+          version: '0',
+          protocolVersions: [1],
+          capabilities: [],
+          ...fields(client.connectionId),
+        },
+      },
+    });
+    expect(reply.error).toBeUndefined();
+    const { connectionId } = client;
+    client.close();
+    return {
+      connectionId,
+      authentication: Reflect.get(Object(reply.result), 'authentication'),
+    };
+  }
+
+  const peer = (connectionId: string): string =>
+    createCanopyDesktopPeerProof(SPAWN_SECRET, connectionId, AUTH.dataRootHash);
+
+  it('answers a proven peer’s well-formed challenge with the callback’s proof', async () => {
+    const { path, asked } = await daemon(proving);
+    const sent = challenge();
+    const { connectionId, authentication } = await initialize(path, (id) => ({
+      desktopPeerProof: peer(id),
+      serverChallenge: sent,
+    }));
+    expect(authentication).toEqual({
+      required: true,
+      methods: [],
+      serverProof: proving(connectionId, sent),
+    });
+    expect(asked).toEqual([[connectionId, sent]]);
+  });
+
+  it('never asks for or sends a proof to an owner, ordinary, refused-peer or window connection', async () => {
+    const { path, asked } = await daemon(proving);
+    const unproven: ((connectionId: string) => Record<string, unknown>)[] = [
+      // An owner that also proves the peer, as the launcher could send both.
+      (id) => ({
+        ownerProof: createCanopyOwnerProof(SPAWN_SECRET, id, AUTH.dataRootHash),
+        desktopPeerProof: peer(id),
+        serverChallenge: challenge(),
+      }),
+      () => ({ serverChallenge: challenge() }),
+      (id) => ({
+        desktopPeerProof: createCanopyDesktopPeerProof(
+          randomBytes(32),
+          id,
+          AUTH.dataRootHash,
+        ),
+        serverChallenge: challenge(),
+      }),
+      (id) => ({
+        desktopPeerProof: peer(id),
+        serverChallenge: challenge(),
+        windowTicket: { ticketId: 'ticket-1', secret: 'secret' },
+      }),
+    ];
+    for (const fields of unproven) {
+      const { authentication } = await initialize(path, fields);
+      expect(authentication).toEqual({ required: true, methods: [] });
+    }
+    expect(asked).toEqual([]);
+  });
+
+  it('sends none for a missing or malformed challenge', async () => {
+    const { path, asked } = await daemon(proving);
+    const malformed: unknown[] = [
+      undefined,
+      'c'.repeat(42),
+      'c'.repeat(44),
+      `${'c'.repeat(42)}+`,
+      `${'c'.repeat(42)}=`,
+      42,
+      null,
+      { challenge: challenge() },
+    ];
+    for (const serverChallenge of malformed) {
+      const { authentication } = await initialize(path, (id) => ({
+        desktopPeerProof: peer(id),
+        ...(serverChallenge !== undefined && { serverChallenge }),
+      }));
+      expect(authentication).toEqual({ required: true, methods: [] });
+    }
+    expect(asked).toEqual([]);
+  });
+
+  it('sends none when the host withholds, fails or offers none, and still initializes', async () => {
+    const hosts: (
+      | CanopyDaemonControlPlaneOptions['serverProof']
+      | undefined
+    )[] = [
+      () => null,
+      () => {
+        throw new Error('epoch closed');
+      },
+      undefined,
+    ];
+    for (const host of hosts) {
+      const { path } = await daemon(host);
+      const { authentication } = await initialize(path, (id) => ({
+        desktopPeerProof: peer(id),
+        serverChallenge: challenge(),
+      }));
+      expect(authentication).toEqual({ required: true, methods: [] });
+    }
   });
 });
 

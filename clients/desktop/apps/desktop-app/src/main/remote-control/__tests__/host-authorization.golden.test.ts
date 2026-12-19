@@ -246,6 +246,11 @@ import {
   type BotTriggersBrowserSettings,
 } from '../../ipc/bot-triggers-browser-read';
 import type { BotTriggerSettings } from '@canopy/protocol/bots/bot-triggers';
+import { RemoteBotTriggersReadReplySchema } from '@canopy/protocol/remote-control/bot-triggers-read';
+import {
+  createBotSchedulesBrowserRead,
+  type TargetedBotScheduleSource,
+} from '../../ipc/bot-schedules-browser-read';
 import { ownerFor } from '../../ipc/voice-call';
 import { interceptWebContentsSends } from '../../lib/web-contents-send';
 import {
@@ -7498,12 +7503,26 @@ describe('browser controller channels', () => {
     expect(host.bridge.invokes).toEqual([]);
     expect(await invokeCodeWith(fromBrowser.rpc, read, [request])).toBe('ok');
     expect(host.bridge.invokes).toEqual([read]);
+    // CAN-10506: Gmail's status and check now never cross: the browser only
+    // reads, through the triggers read.
+    for (const channel of [
+      IPC_CHANNELS.botsGmailStatusRead,
+      IPC_CHANNELS.botsGmailStatusCheck,
+    ]) {
+      expect(BROWSER_CONTROLLER_CHANNELS).not.toContain(channel);
+      expect(await invokeCodeWith(fromBrowser.rpc, channel, [])).toBe(
+        'remote_channel_unavailable',
+      );
+    }
+    expect(host.bridge.invokes).toEqual([read]);
   });
 
   it("answers a Bot's triggers without its webhook's id or URL, and never an error (CAN-10466)", async () => {
     const BOT = 'bot_01jbz3m4q5r6s7t8v9w0x1y2z3';
     let bots = true;
     let triggersOn = true;
+    let newMail = true;
+    const gmailReads: string[] = [];
     const storedTriggers = (): Promise<BotTriggerSettings> =>
       Promise.resolve({
         linear: {
@@ -7512,10 +7531,9 @@ describe('browser controller channels', () => {
         },
         github: null,
         webhook: { events: { call: true }, webhookId: 'hook-secret-id' },
-        // CAN-10501: Gmail stays on the computer until its tab reaches the
-        // browser.
+        // CAN-10506: Gmail's events and filter cross; its `since` doesn't.
         gmail: {
-          events: { new_mail: true },
+          events: { new_mail: newMail },
           from: ['boss@example.com'],
           subject: ['invoice'],
           label: 'Work',
@@ -7536,6 +7554,19 @@ describe('browser controller channels', () => {
         asked.push(botId);
         return stored();
       },
+      readGmailStatus: () => {
+        gmailReads.push('read');
+        return Promise.resolve({
+          state: 'checked',
+          outcome: { kind: 'not_connected', reason: 'gmail_not_linked' },
+          checkedAt: '2026-12-18T01:00:00.000Z',
+          stale: false,
+          failing: false,
+          skipped: false,
+          labelsOverLimit: false,
+          searchFailed: false,
+        });
+      },
     });
     const ask = (request: unknown, id = 7): Promise<unknown> =>
       handler({ sender: { id } }, request);
@@ -7549,19 +7580,72 @@ describe('browser controller channels', () => {
         },
         github: null,
         webhook: { events: { call: true }, urlSet: true },
+        gmail: {
+          events: { new_mail: true },
+          from: ['boss@example.com'],
+          subject: ['invoice'],
+          label: 'Work',
+        },
       },
       answersTelegram: true,
+      gmailStatus: {
+        state: 'checked',
+        outcome: { kind: 'not_connected', reason: 'gmail_not_linked' },
+        checkedAt: '2026-12-18T01:00:00.000Z',
+        stale: false,
+        failing: false,
+        skipped: false,
+        labelsOverLimit: false,
+        searchFailed: false,
+      },
     });
+    expect(RemoteBotTriggersReadReplySchema.parse(reply)).toEqual(reply);
+    // A newer computer's Gmail status or entry this browser can't read is
+    // unknown; the other sources still read.
+    const ok = RemoteBotTriggersReadReplySchema.parse(reply);
+    if (ok.status !== 'ok') throw new Error('Expected an ok reply.');
+    const newer = RemoteBotTriggersReadReplySchema.parse({
+      ...ok,
+      gmailStatus: {
+        state: 'checked',
+        outcome: { kind: 'error', reason: 'quota' },
+      },
+      triggers: {
+        ...ok.triggers,
+        gmail: { events: { new_mail: true }, from: ['not an address'] },
+      },
+    });
+    if (newer.status !== 'ok') throw new Error('Expected an ok reply.');
+    expect(newer.triggers.webhook).toEqual({
+      events: { call: true },
+      urlSet: true,
+    });
+    expect(newer.answersTelegram).toBe(true);
+    expect(newer.gmailStatus).toBeUndefined();
+    expect(newer.triggers.gmail).toBeUndefined();
     expect(JSON.stringify(reply)).not.toContain('hook-secret-id');
-    expect(JSON.stringify(reply)).not.toMatch(/gmail|boss@example\.com/);
+    expect(JSON.stringify(reply)).not.toMatch(/since|2026-12-18T00:00/);
     expect(asked).toEqual([BOT]);
+    expect(gmailReads).toHaveLength(1);
+    // A Bot with New email off doesn't listen: the poller's status is about
+    // other Bots, so it isn't sent.
+    newMail = false;
+    const quiet = await ask({ botId: BOT });
+    expect(quiet).toMatchObject({
+      status: 'ok',
+      triggers: { gmail: { events: { new_mail: false } } },
+    });
+    expect(quiet).not.toHaveProperty('gmailStatus');
+    expect(gmailReads).toHaveLength(1);
+    newMail = true;
     // This computer's own windows, the Orchestrator and a bad request read
     // nothing.
     const unreadable = { status: 'unreadable' };
     expect(await ask({ botId: BOT }, 1)).toEqual(unreadable);
     expect(await ask({ botId: APP_ADVISOR_BOT_ID })).toEqual(unreadable);
     expect(await ask({ botId: BOT, extra: true })).toEqual(unreadable);
-    expect(asked).toHaveLength(1);
+    expect(asked).toHaveLength(2);
+    expect(gmailReads).toHaveLength(1);
     // Off on this computer reads nothing either.
     bots = false;
     expect(await ask({ botId: BOT })).toEqual({ status: 'off' });
@@ -7569,10 +7653,231 @@ describe('browser controller channels', () => {
     triggersOn = false;
     expect(await ask({ botId: BOT })).toEqual({ status: 'off' });
     triggersOn = true;
-    expect(asked).toHaveLength(1);
+    expect(asked).toHaveLength(2);
+    expect(gmailReads).toHaveLength(1);
     // A failed read (a deleted Bot) answers with no text.
     stored = (): Promise<BotTriggersBrowserSettings> =>
       Promise.reject(new Error('token abc refused at /internal'));
+    expect(await ask({ botId: BOT })).toEqual(unreadable);
+  });
+
+  it("serves a custom Bot's schedules to browsers only, by the Bot's id, refusing other input without echoing it (CAN-10512)", async () => {
+    const read = IPC_CHANNELS.botsSchedulesRead;
+    expect(BROWSER_CONTROLLER_CHANNELS).toContain(read);
+    expect(MOBILE_CONTROLLER_CHANNELS).not.toContain(read);
+    expect(HOSTED_CONTROLLER_CHANNELS).not.toContain(read);
+    expect(ONE_WINDOW_CONTROLLER_CHANNELS).not.toContain(read);
+    const hub = new Hub();
+    const browser = addController(hub, 'browser');
+    const phone = addController(hub, 'mobile');
+    const desktop = addController(hub, 'desktop');
+    const host = await createHost(hub, {
+      settings: {
+        pairedControllers: [
+          pinned(browser, 'browser'),
+          pinned(phone, 'mobile'),
+          pinned(desktop),
+        ],
+      },
+    });
+    const request = { botId: 'bot_01jbz3m4q5r6s7t8v9w0x1y2z3' };
+    const fromPhone = await control(host, phone);
+    const phoneHello = await hello(fromPhone.rpc, {
+      version: VERSION,
+      controller: { kind: 'mobile', minVersion: REMOTE_PROTOCOL_VERSION },
+    });
+    const fromDesktop = await control(host, desktop);
+    for (const [features, rpc] of [
+      [phoneHello.features, fromPhone.rpc],
+      [(await hello(fromDesktop.rpc)).features, fromDesktop.rpc],
+    ] as const) {
+      expect(features).not.toHaveProperty('botSchedules');
+      expect(await invokeCodeWith(rpc, read, [request])).toBe(
+        'remote_channel_unavailable',
+      );
+    }
+    const fromBrowser = await control(host, browser);
+    const browserHello = await hello(fromBrowser.rpc, {
+      version: VERSION,
+      controller: { kind: 'browser', minVersion: REMOTE_PROTOCOL_VERSION },
+    });
+    expect(browserHello.features).toMatchObject({ botSchedules: true });
+    // Exactly the Bot's id, or it never reaches the host, and the refusal
+    // carries none of what was sent.
+    const marker = 'echo-marker-7f3a';
+    for (const args of [
+      [],
+      [{ botId: marker }],
+      [{ ...request, scope: marker }],
+      [request, request],
+      [marker],
+    ]) {
+      expect(await invokeCodeWith(fromBrowser.rpc, read, args)).toBe(
+        'remote_arguments_refused',
+      );
+      const refusal: unknown = await fromBrowser.rpc
+        .request(REMOTE_METHODS.invoke, { channel: read, args })
+        .then(
+          () => null,
+          (error: unknown) => error,
+        );
+      expect(refusal).toBeInstanceOf(RpcRemoteError);
+      expect(JSON.stringify(refusal)).not.toContain(marker);
+      expect(String(refusal)).not.toContain(marker);
+    }
+    expect(host.bridge.invokes).toEqual([]);
+    expect(await invokeCodeWith(fromBrowser.rpc, read, [request])).toBe('ok');
+    expect(host.bridge.invokes).toEqual([read]);
+  });
+
+  it("answers a Bot's schedules without prompts, messages or inputs, and never an error (CAN-10512)", async () => {
+    const BOT = 'bot_01jbz3m4q5r6s7t8v9w0x1y2z3';
+    const OTHER = 'bot_01jbz3m4q5r6s7t8v9w0x1y2z4';
+    const NOW = new Date('2026-12-18T08:00:00.000Z');
+    let bots = true;
+    let afterRead = (): void => undefined;
+    const schedule = (
+      id: string,
+      fields: Partial<TargetedBotScheduleSource> & Record<string, unknown>,
+    ): TargetedBotScheduleSource => ({
+      id,
+      name: `Schedule ${id}`,
+      enabled: true,
+      schedule: { kind: 'cron', expression: '0 9 * * 1-5', timezone: 'local' },
+      action: { type: 'app_advisor_prompt' },
+      target: { kind: 'bot', botId: BOT },
+      ...fields,
+    });
+    // Stored records as main lists them, with every private field a row
+    // must not carry.
+    const chatAction = {
+      type: 'app_advisor_prompt',
+      prompt: 'SECRET-PROMPT summarize yesterday',
+      botId: BOT,
+    };
+    const failedRun = {
+      status: 'failure',
+      completedAt: '2026-12-17T09:00:05.000Z',
+      message: 'SECRET-MESSAGE token refused at /Users/me',
+    };
+    const workflowAction = {
+      type: 'worktree_pipeline',
+      pipelineId: 'pipe-1',
+      inputs: { token: 'SECRET-INPUT' },
+    };
+    let stored: () => Promise<readonly TargetedBotScheduleSource[]> = () =>
+      Promise.resolve([
+        schedule('chat-1', {
+          name: 'Morning summary',
+          action: chatAction,
+          nextRunAt: '2026-12-18T09:00:00.000Z',
+          lastResult: failedRun,
+          executionContext: 'SECRET-CONTEXT',
+        }),
+        schedule('flow-1', {
+          name: 'Weekly report',
+          action: workflowAction,
+          enabled: false,
+          disabledReason: 'Turned off because the Bot Desk was deleted.',
+        }),
+        // Another Bot's schedule, an untargeted one and a chat's own
+        // scheduled message stay out.
+        schedule('foreign-1', {
+          name: 'SECRET-FOREIGN',
+          target: { kind: 'bot', botId: OTHER },
+        }),
+        schedule('none-1', { name: 'SECRET-UNTARGETED', target: undefined }),
+        schedule('send-1', {
+          name: 'SECRET-SEND',
+          action: { type: 'app_advisor_prompt', purpose: 'scheduled_send' },
+        }),
+      ]);
+    let reads = 0;
+    const handler = createBotSchedulesBrowserRead({
+      isBrowserBridge: (event) => event.sender.id === 7,
+      isBotsEnabled: () => bots,
+      listSchedules: async () => {
+        reads += 1;
+        const listed = await stored();
+        afterRead();
+        return listed;
+      },
+      timeZone: () => 'Europe/Kyiv',
+      now: () => NOW,
+    });
+    const ask = (request: unknown, id = 7): Promise<unknown> =>
+      handler({ sender: { id } }, request);
+    const reply = await ask({ botId: BOT });
+    expect(reply).toEqual({
+      status: 'ok',
+      timeZone: 'Europe/Kyiv',
+      rows: [
+        {
+          id: 'chat-1',
+          name: 'Morning summary',
+          kind: 'chat',
+          schedule: { kind: 'cron', expression: '0 9 * * 1-5' },
+          status: { kind: 'on' },
+          nextRunAt: '2026-12-18T09:00:00.000Z',
+          lastResult: {
+            status: 'failure',
+            completedAt: '2026-12-17T09:00:05.000Z',
+          },
+          local: true,
+          switchable: true,
+        },
+        {
+          id: 'flow-1',
+          name: 'Weekly report',
+          kind: 'workflow',
+          schedule: { kind: 'cron', expression: '0 9 * * 1-5' },
+          status: {
+            kind: 'off',
+            reason: 'Turned off because the Bot Desk was deleted.',
+          },
+          local: true,
+          switchable: true,
+        },
+      ],
+    });
+    expect(JSON.stringify(reply)).not.toContain('SECRET');
+    // An unknown Bot has no schedules.
+    expect(await ask({ botId: 'bot_01jbz3m4q5r6s7t8v9w0x1y2z9' })).toEqual({
+      status: 'ok',
+      timeZone: 'Europe/Kyiv',
+      rows: [],
+    });
+    // This computer's own windows, the Orchestrator and a bad request read
+    // nothing, and the answer never repeats the request.
+    const unreadable = { status: 'unreadable' };
+    const marker = 'echo-marker-7f3a';
+    reads = 0;
+    expect(await ask({ botId: BOT }, 1)).toEqual(unreadable);
+    expect(await ask({ botId: APP_ADVISOR_BOT_ID })).toEqual(unreadable);
+    for (const bad of [
+      { botId: BOT, extra: marker },
+      { botId: marker },
+      marker,
+      undefined,
+    ])
+      expect(await ask(bad)).toEqual(unreadable);
+    expect(reads).toBe(0);
+    // Off on this computer reads nothing; turned off during the read, nothing
+    // read leaves.
+    bots = false;
+    expect(await ask({ botId: BOT })).toEqual({ status: 'off' });
+    expect(reads).toBe(0);
+    bots = true;
+    afterRead = (): void => {
+      bots = false;
+    };
+    expect(await ask({ botId: BOT })).toEqual({ status: 'off' });
+    bots = true;
+    afterRead = (): void => undefined;
+    // A failed read (the selected context changed, a deleted Bot's store)
+    // answers with no text.
+    stored = (): Promise<readonly TargetedBotScheduleSource[]> =>
+      Promise.reject(new Error('context-mismatch at /Users/me/secret'));
     expect(await ask({ botId: BOT })).toEqual(unreadable);
   });
 

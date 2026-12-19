@@ -3,6 +3,7 @@ import {
   type CodeGraphSearchResult,
 } from '../types/code-graph';
 import {
+  cachedStatement,
   deleteMetadataValue,
   getMetadataValue,
   requireNumber,
@@ -99,6 +100,14 @@ export function deleteSymbolFtsForRepository(
       repositoryRowId,
     );
   });
+}
+
+/**
+ * Marks the mapping untrusted, inside the caller's transaction, so the next
+ * writer or the engine's post-writer repair rebuilds both indexes once.
+ */
+export function invalidateSymbolFtsMapping(db: CodeGraphDatabase): void {
+  deleteMetadataValue(db, SYMBOL_FTS_MAPPING_VERSION_KEY);
 }
 
 function ensureSymbolFtsMapping(db: CodeGraphDatabase): void {
@@ -205,7 +214,8 @@ function deleteSymbolFtsRowsForFiles(
   db: CodeGraphDatabase,
   fileIds: readonly string[],
 ): void {
-  const selectMapping = db.prepare(
+  const selectMapping = cachedStatement(
+    db,
     `SELECT symbol_id, symbol_fts_rowid, fragment_fts_rowid
      FROM symbol_fts_rows WHERE file_id = ?`,
   );
@@ -218,11 +228,17 @@ function deleteMappedSymbolFtsRows(
   db: CodeGraphDatabase,
   rows: readonly unknown[],
 ): void {
-  const deleteSymbol = db.prepare('DELETE FROM symbol_fts WHERE rowid = ?');
-  const deleteFragment = db.prepare(
+  if (rows.length === 0) return;
+  const deleteSymbol = cachedStatement(
+    db,
+    'DELETE FROM symbol_fts WHERE rowid = ?',
+  );
+  const deleteFragment = cachedStatement(
+    db,
     'DELETE FROM symbol_fragment_fts WHERE rowid = ?',
   );
-  const deleteMapping = db.prepare(
+  const deleteMapping = cachedStatement(
+    db,
     'DELETE FROM symbol_fts_rows WHERE symbol_id = ?',
   );
   for (const value of rows) {
@@ -240,12 +256,11 @@ function nextMappedRowid(
   // Both rowid columns have UNIQUE indexes, so MAX is an index-edge lookup,
   // not a table or FTS scan on the trusted selective path.
   const row = requireRow(
-    db
-      .prepare(
-        `SELECT COALESCE(MAX(${column}), 0) + 1 AS next_rowid
-         FROM symbol_fts_rows`,
-      )
-      .get(),
+    cachedStatement(
+      db,
+      `SELECT COALESCE(MAX(${column}), 0) + 1 AS next_rowid
+       FROM symbol_fts_rows`,
+    ).get(),
   );
   const nextRowid = requireNumber(row, 'next_rowid');
   if (!Number.isSafeInteger(nextRowid) || nextRowid <= 0) {
@@ -258,7 +273,8 @@ function insertSymbolFtsRowsForFiles(
   db: CodeGraphDatabase,
   fileIds: readonly string[],
 ): void {
-  const selectSymbols = db.prepare(
+  const selectSymbols = cachedStatement(
+    db,
     `SELECT s.id AS symbol_id, s.file_id AS file_id,
        s.repository_id AS repository_id, s.name AS name,
        s.qualified_name AS qualified_name,
@@ -267,17 +283,20 @@ function insertSymbolFtsRowsForFiles(
      FROM symbols s JOIN files f ON f.id = s.file_id
      WHERE s.file_id = ? ORDER BY s.id`,
   );
-  const insertSymbol = db.prepare(
+  const insertSymbol = cachedStatement(
+    db,
     `INSERT INTO symbol_fts
        (rowid, symbol_id, name, qualified_name, signature, file_path)
      VALUES (?, ?, ?, ?, ?, ?)`,
   );
-  const insertFragment = db.prepare(
+  const insertFragment = cachedStatement(
+    db,
     `INSERT INTO symbol_fragment_fts
        (rowid, symbol_id, name_folded, qualified_name_folded)
      VALUES (?, ?, ?, ?)`,
   );
-  const insertMapping = db.prepare(
+  const insertMapping = cachedStatement(
+    db,
     `INSERT INTO symbol_fts_rows
        (symbol_id, file_id, repository_id, symbol_fts_rowid, fragment_fts_rowid)
      VALUES (?, ?, ?, ?, ?)`,

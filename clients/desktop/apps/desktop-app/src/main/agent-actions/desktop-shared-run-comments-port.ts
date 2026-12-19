@@ -13,6 +13,7 @@ import type { CanopyInjectedToolRuntime } from '../canopy-tools/core';
 import {
   sendPublicationCommentWrite,
   type PublicationCommentWrite,
+  type PublicationCommentWriteRequest,
 } from '../lib/daemon-publication-comment-route';
 import type { DesktopCanopyDispatcher } from '../canopy-runtime/desktop-runtime';
 import { getDesktopCanopyRuntime } from '../canopy-runtime/desktop-runtime-access';
@@ -27,12 +28,8 @@ import {
 
 type Call = AgentActionCall<CanopyInjectedToolRuntime>;
 
-// The grants the runs:comments channels present (ipc/runs.ts).
+// The grants the runs:comments list channel presents (ipc/runs.ts).
 const READ_GRANTS = [PUBLICATION_GRANTS.read, 'core.workspace.read'] as const;
-const WRITE_GRANTS = [
-  PUBLICATION_GRANTS.write,
-  'core.workspace.write',
-] as const;
 
 const PROMPTS: Record<
   SharedRunCommentWrite['type'],
@@ -140,51 +137,22 @@ function commentWrite(
 }
 
 /**
- * One write under the tool call's key: through core-daemon while signed in,
- * where a write the daemon declines is a typed, retryable failure, and in
- * process only when no account id is available (CAN-10301).
- */
-function send(
-  dispatcher: DesktopCanopyDispatcher,
-  chat: SharedRunCommentChat,
-  request: SharedRunCommentWrite,
-  options: Parameters<DesktopCanopyDispatcher['instruction']>[2] & {
-    metadata: { idempotencyKey: string };
-  },
-): Promise<PublicationCommentMutationResult> {
-  const write = commentWrite(chat, request);
-  return sendPublicationCommentWrite(
-    write,
-    {
-      idempotencyKey: options.metadata.idempotencyKey,
-      ...(options.signal ? { signal: options.signal } : {}),
-    },
-    () => {
-      switch (write.name) {
-        case 'core.publication.comment.create':
-          return dispatcher.instruction(write.name, write.params, options);
-        case 'core.publication.comment.reply':
-          return dispatcher.instruction(write.name, write.params, options);
-        case 'core.publication.comment.update':
-          return dispatcher.instruction(write.name, write.params, options);
-      }
-    },
-  );
-}
-
-/**
- * `shared_run.comment.*` on desktop: the calling chat's shared run through
- * the dispatcher, as the runs:comments channels reach it. Reads are free;
- * each write passes the chat's approval check, then sends under the tool
- * call's key.
+ * `shared_run.comment.*` on desktop: reads go through the dispatcher to
+ * core-daemon, and each write passes the chat's approval check before going
+ * straight to core-daemon under the tool call's key (CAN-10301 / CAN-9907).
  */
 export function createDesktopSharedRunCommentsPort(
   deps: {
     runtime?: () => DesktopCanopyDispatcher;
     terminal?: () => TerminalTurns | Promise<TerminalTurns>;
+    sendWrite?: (
+      write: PublicationCommentWrite,
+      request: PublicationCommentWriteRequest,
+    ) => Promise<PublicationCommentMutationResult>;
   } = {},
 ): AgentSharedRunCommentsPort<CanopyInjectedToolRuntime> {
   const runtime = deps.runtime ?? getDesktopCanopyRuntime;
+  const sendWrite = deps.sendWrite ?? sendPublicationCommentWrite;
   // With no known turn the write is refused and nothing stops.
   const stopCallingTurn = createCallingTurnStopper(
     { runtime, ...(deps.terminal ? { terminal: deps.terminal } : {}) },
@@ -204,9 +172,8 @@ export function createDesktopSharedRunCommentsPort(
     write: async (chat, request, idempotencyKey, call) => {
       await approveWrite(request, call, () => stopCallingTurn(call));
       try {
-        return await send(runtime(), chat, request, {
-          caller: agentActionCaller(call, [...WRITE_GRANTS]),
-          metadata: { idempotencyKey },
+        return await sendWrite(commentWrite(chat, request), {
+          idempotencyKey,
           // A Stop after approval still cancels before the hosted request.
           ...(call.signal ? { signal: call.signal } : {}),
         });

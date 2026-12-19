@@ -19,7 +19,12 @@ import {
   W5RevisionConflictError,
 } from '../w5/commit-log-file-store';
 import { WorkspaceIndexUnreadableError } from '../w5/workspace-index-repository';
+import { WorktreeRegistryUnreadableError } from '../w5/worktree-list-repository';
 import { w5PathFreeMessage } from '../w5/workspace-metadata/wire-errors';
+import type {
+  WorktreeCreationRefusal,
+  WorktreeCreationRefusedError,
+} from '../worktree/create-orchestration';
 
 /*
  * The A7 mapping of the lifecycle commands: the creates #1, #2 and #21
@@ -88,6 +93,58 @@ export class CoreLifecycleRefusedError extends Error {
     super(message);
     this.name = 'CoreLifecycleRefusedError';
   }
+}
+
+const INVALID_REQUEST: CoreLifecycleRefusalShape = {
+  kind: 'invalid_argument',
+  retry: 'never',
+};
+const INVALID_STATE: CoreLifecycleRefusalShape = {
+  kind: 'failed_precondition',
+  retry: 'never',
+  code: 'invalidState',
+};
+const INVALID_STATE_REFRESH: CoreLifecycleRefusalShape = {
+  ...INVALID_STATE,
+  retry: 'refresh',
+};
+
+/**
+ * A worktree create refusal's wire row (CAN-10304), one table for every
+ * host that answers `core.worktree.create`, so the desktop and the daemon
+ * answer each reason alike.
+ */
+const WORKTREE_CREATION_REFUSALS: Readonly<
+  Record<WorktreeCreationRefusal, CoreLifecycleRefusalShape>
+> = {
+  'invalid-branch-name': INVALID_REQUEST,
+  'invalid-selection': INVALID_REQUEST,
+  'invalid-repository-selection': INVALID_REQUEST,
+  'branch-not-found': { kind: 'not_found', retry: 'never' },
+  'base-not-found': { kind: 'not_found', retry: 'never' },
+  'branch-reserved': INVALID_STATE_REFRESH,
+  'checkout-reserved': INVALID_STATE_REFRESH,
+  'branch-checked-out': INVALID_STATE_REFRESH,
+  'base-task-detached': INVALID_STATE,
+  'read-only-scope': INVALID_STATE,
+  'unsupported-workspace': INVALID_STATE,
+  'configuration-unavailable': INVALID_STATE_REFRESH,
+  // CAN-10092: retry once one of the Bot's tasks finishes.
+  'bot-work-limit': INVALID_STATE_REFRESH,
+  // CAN-10101: the key was released; the same request may run again.
+  'bot-work-limit-unreadable': { kind: 'unavailable', retry: 'same-key' },
+};
+
+/** A worktree create refusal, typed for the wire. */
+export function worktreeCreationWireRefusal(
+  error: WorktreeCreationRefusedError,
+): CoreLifecycleRefusedError {
+  return new CoreLifecycleRefusedError(
+    error.reason,
+    error.message,
+    WORKTREE_CREATION_REFUSALS[error.reason],
+    error,
+  );
 }
 
 const PRECONDITION: CoreLifecycleRefusalShape = {
@@ -230,6 +287,14 @@ function classifyHost(error: Error): Classified | undefined {
       shape: { ...PRECONDITION, retry: 'refresh', code: 'invalidState' },
       message: error.message,
       details: { reason: 'index-unavailable' },
+    };
+  // CAN-10304: the worktree list, as the index above, so a create refused on
+  // it answers the same typed row on the desktop and the daemon.
+  if (error instanceof WorktreeRegistryUnreadableError)
+    return {
+      shape: { ...PRECONDITION, retry: 'refresh', code: 'invalidState' },
+      message: error.message,
+      details: { reason: 'worktrees-unavailable' },
     };
   if (error instanceof W5CommitLogError)
     return {

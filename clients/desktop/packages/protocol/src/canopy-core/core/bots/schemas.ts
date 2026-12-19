@@ -2,10 +2,7 @@ import { z } from 'zod';
 
 import { MAX_ARCHIVE_RETENTION_DAYS } from '../../../archive-retention';
 import { BotModeSchema } from '../../../bots/bot-mode';
-import {
-  BotTemplateProvenanceSchema,
-  BotTemplateRefSchema,
-} from '../../../bots/bot-templates';
+import { BotTemplateProvenanceSchema } from '../../../bots/bot-templates';
 import {
   BotTriggerChangeSchema,
   BotTriggerSettingsSchema,
@@ -947,14 +944,14 @@ export const BotSettingsSaveParamsSchema = z.discriminatedUnion('kind', [
     change: BotTriggerChangeSchema,
   }),
   /**
-   * CAN-10491: records the template a new Bot was created from. The writer
-   * takes the snapshot from the closed list; a Bot that already records one
-   * keeps it as stored.
+   * CAN-10491: records the template a new Bot was created from. CAN-10567:
+   * the snapshot main resolved, written as given once its shape checks; a
+   * Bot that already records one keeps it as stored.
    */
   z.strictObject({
     botId: BotIdSchema,
     kind: z.literal('templateProvenance'),
-    template: BotTemplateRefSchema,
+    template: BotTemplateProvenanceSchema,
   }),
 ]);
 

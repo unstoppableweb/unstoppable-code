@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { join } from 'node:path';
 import type {
   CoreIntegrationCredentialSetParams,
   CoreIntegrationCredentialClearParams,
@@ -13,6 +14,19 @@ import {
   readUserEnvironmentSeed,
   type UserEnvironmentSeedRead,
 } from '../lib/user-environment-persisted';
+import { getDataDir } from '../lib/paths';
+import { getSecretStoragePolicy } from '../lib/secure-storage-policy';
+import {
+  REMOTE_CONTROL_DEVICE_ID_FILE,
+  REMOTE_CONTROL_DEVICE_KEY_FILE,
+  REMOTE_CONTROL_DEVICE_KEY_MIRROR_FAMILY_ROW,
+} from '@canopy/core-runtime/node/vault';
+import {
+  createDeviceKeySeedSource,
+  REMOTE_CONTROL_DEVICE_ID_RECORD,
+  WINDOWS_DEVICE_KEY_SEED,
+  type DeviceKeySeedRead,
+} from '../remote-control/remote-access-store';
 
 /** A stored credential and the generation of the exact ciphertext it was decrypted from. */
 interface DaemonCredentialSeed {
@@ -39,26 +53,69 @@ const DESKTOP_CREDENTIAL_SEEDS: DesktopCredentialSeeds = Object.freeze([
   }),
 ]);
 
-export type DesktopVaultFamilySeeds = readonly {
-  readonly family: string;
-  /** Read-only; sends only a `seed`, so a refusal keeps the legacy file authoritative. */
-  readonly read: () => Promise<UserEnvironmentSeedRead>;
-}[];
+export type DesktopVaultFamilySeeds = readonly (
+  | {
+      readonly family: string;
+      readonly sealed?: false;
+      /** Read-only; sends only a `seed`, so a refusal keeps the legacy file authoritative. */
+      readonly read: () => Promise<UserEnvironmentSeedRead>;
+    }
+  | {
+      readonly family: string;
+      /**
+       * CAN-5865: sent only to a daemon that proved the spawn secret, and
+       * only sealed to it; the plaintext key never reaches the wire.
+       */
+      readonly sealed: true;
+      /** Read-only; the route zeroes `key`. */
+      readonly read: () => Promise<DeviceKeySeedRead>;
+    }
+)[];
+
+/** CAN-5865 q-11 route B: the Windows device key, read from Remote Control's files. */
+function readDeviceKeySeed(): Promise<DeviceKeySeedRead> {
+  const dataDir = getDataDir();
+  return createDeviceKeySeedSource({
+    identityPath: join(dataDir, REMOTE_CONTROL_DEVICE_KEY_FILE),
+    secretStorage: getSecretStoragePolicy(),
+    deviceIdRecord: {
+      enabled: REMOTE_CONTROL_DEVICE_ID_RECORD.enabled,
+      path: join(dataDir, REMOTE_CONTROL_DEVICE_ID_FILE),
+    },
+  }).read();
+}
 
 /**
  * CAN-10295: main's readers for families `core.vault.family.seed` serves,
- * one entry per active `wire.op: 'family'` row.
+ * one entry per active `wire.op: 'family'` row. The device key's mirror
+ * joins only on Windows builds whose sender is on (CAN-5865).
  */
 const DESKTOP_VAULT_FAMILY_SEEDS: DesktopVaultFamilySeeds = Object.freeze([
   Object.freeze({
     family: 'user-environment-secrets',
     read: readUserEnvironmentSeed,
   }),
+  ...(WINDOWS_DEVICE_KEY_SEED.enabled
+    ? [
+        Object.freeze({
+          family: REMOTE_CONTROL_DEVICE_KEY_MIRROR_FAMILY_ROW.family,
+          sealed: true as const,
+          read: readDeviceKeySeed,
+        }),
+      ]
+    : []),
 ]);
 
 export interface DaemonCredentialClient {
   readonly signal: AbortSignal;
   readonly manifest: { has(kind: 'operations', name: string): boolean };
+  /** CAN-5865: the daemon proved this launch's spawn secret; read as `=== true`. */
+  readonly serverProven?: boolean;
+  sealForProvenServer?(
+    family: string,
+    generation: string,
+    material: Uint8Array,
+  ): Promise<string>;
   instruction(
     name: 'core.integration.credential.set',
     params: CoreIntegrationCredentialSetParams,
@@ -116,9 +173,13 @@ export function createDaemonCredentialRoute(
   /**
    * The first live session's client, or with `operation`, the first one
    * offered it: the family seed is the proven peer's only, and an ordinary
-   * session stays active beside that peer after a handover.
+   * session stays active beside that peer after a handover. With `proven`,
+   * only a client whose daemon proved the spawn secret (CAN-5865).
    */
-  function activeClient(operation?: string): DaemonCredentialClient | null {
+  function activeClient(
+    operation?: string,
+    proven = false,
+  ): DaemonCredentialClient | null {
     for (const session of sessions) {
       const state = session.lease.state;
       if (
@@ -136,6 +197,7 @@ export function createDaemonCredentialRoute(
         // A lease replaces its client in place; its getter can refuse during recovery.
         client = session.client;
         if (operation) offered = client.manifest.has('operations', operation);
+        if (proven) offered &&= client.serverProven === true;
       } catch {
         continue;
       }
@@ -173,9 +235,42 @@ export function createDaemonCredentialRoute(
       // Best effort, like write-through; the next attach or reconnect retries.
     }
   }
+  /**
+   * CAN-5865: the client is re-read after the key is, and the key goes only
+   * sealed to a daemon that proved the spawn secret. A relay can pass that
+   * proof through, but it only ever carries the seal.
+   */
+  async function sendSealedFamily(
+    family: string,
+    read: () => Promise<DeviceKeySeedRead>,
+  ): Promise<void> {
+    let key: Uint8Array | null = null;
+    try {
+      if (!activeClient(FAMILY_SEED, true)) return;
+      const seed = await read();
+      if (seed.kind !== 'seed') return;
+      key = seed.key;
+      const client = activeClient(FAMILY_SEED, true);
+      if (!client?.sealForProvenServer) return;
+      const material = await client.sealForProvenServer(
+        family,
+        seed.generation,
+        key,
+      );
+      await client.instruction(
+        FAMILY_SEED,
+        { family, generation: seed.generation, material, ifAbsent: true },
+        { signal: AbortSignal.timeout(2000) },
+      );
+    } catch {
+      // Best effort; nothing is sent unsealed. The next attach retries.
+    } finally {
+      key?.fill(0);
+    }
+  }
   async function sendFamily(
     family: string,
-    read: DesktopVaultFamilySeeds[number]['read'],
+    read: () => Promise<UserEnvironmentSeedRead>,
   ): Promise<void> {
     try {
       if (!activeClient(FAMILY_SEED)) return;
@@ -211,7 +306,9 @@ export function createDaemonCredentialRoute(
     state.run = (async (): Promise<void> => {
       do {
         state.again = false;
-        await sendFamily(entry.family, entry.read);
+        if (entry.sealed === true)
+          await sendSealedFamily(entry.family, entry.read);
+        else await sendFamily(entry.family, entry.read);
       } while (state.again);
     })().finally(() => {
       familyRuns.delete(family);

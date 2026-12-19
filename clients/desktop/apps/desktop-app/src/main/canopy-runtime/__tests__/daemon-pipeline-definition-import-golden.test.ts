@@ -60,6 +60,7 @@ import type { CoreWorkspaceHooksUpdateParams } from '@canopy/protocol/canopy-cor
 import {
   IPC_CHANNELS,
   SHARED_CONTAINER_VIEWER_PROJECT_ID,
+  type ResourceMetadata,
   type StandaloneProjectPreset,
 } from '@canopy/desktop-shared/types';
 import {
@@ -10762,7 +10763,10 @@ import {
 } from 'node:fs/promises';
 import { createServer as createCloudServer } from 'node:http';
 import { connectCanopyClient } from '@canopy/core-client/node';
-import { CANOPY_RUNTIME_QUERY_DEFINITIONS } from '@canopy/core-runtime';
+import {
+  CANOPY_RUNTIME_QUERY_DEFINITIONS,
+  type PlatformProcessTable,
+} from '@canopy/core-runtime';
 import { createFakeSecretProtection } from '@canopy/core-runtime/platform/testing';
 import { createCanopyDesktopPeerProof } from '@canopy/core-transport';
 import {
@@ -10771,6 +10775,9 @@ import {
   CORE_TRANSPORT_INSTRUCTION_DEFINITIONS,
   CoreRuntimeManifestGetResultSchema,
   cloudAccountEndpointAuthority,
+  type CoreExecutionStatus,
+  type CoreExecutionStatusEventsItem,
+  type CoreExecutionStatusGetResult,
 } from '@canopy/protocol/canopy-core';
 import type * as CuratedCatalog from '../../pipelines/curated-pipeline-catalog';
 import type * as CuratedCloudClient from '../../canopy-cloud/client';
@@ -12122,5 +12129,1031 @@ describe('shared workflow pins are read through the daemon (CAN-9910)', () => {
       'Shared workflow package does not match its workflow YAML',
     );
     expect(cloudGet).not.toHaveBeenCalled();
+  });
+});
+
+/*
+ * CAN-9907 R208: core.execution.status.get routes to core-daemon on macOS,
+ * Linux and Windows over main's observed live daemon session, answering
+ * resource-monitor:get-snapshot and core.execution.status.get with a fresh
+ * daemon read while keeping no-session, older-daemon, and timeout fallbacks
+ * non-throwing and non-spawning.
+ */
+describe('daemon execution status get route (CAN-9907 R208)', () => {
+  const makeDaemonStatus = (
+    overrides: Partial<CoreExecutionStatus> = {},
+  ): CoreExecutionStatus => ({
+    sampledAt: new Date().toISOString(),
+    cpuPercent: 4.5,
+    memoryRssBytes: 64 * 1024 * 1024,
+    processCount: 1,
+    pressure: {
+      level: 'ok',
+      reasons: [],
+      warningMemoryBytes: 2 * 1024 * 1024 * 1024,
+      criticalMemoryBytes: 4 * 1024 * 1024 * 1024,
+    },
+    groups: [
+      {
+        id: 'terminal',
+        label: 'Terminals',
+        cpuPercent: 4.5,
+        memoryRssBytes: 64 * 1024 * 1024,
+        processCount: 1,
+        items: [
+          {
+            id: 'terminal-host:1',
+            kind: 'terminal',
+            groupId: 'terminal',
+            label: 'Terminal host',
+            pid: 99_401,
+            cpuPercent: 4.5,
+            memoryRssBytes: 64 * 1024 * 1024,
+            processCount: 1,
+            status: 'running',
+            metadataType: 'generic',
+          },
+        ],
+      },
+    ],
+    families: {
+      pipeline: { active: 0, pending: 0, maxActive: null, blocked: false },
+      script: { active: 0, pending: 0, maxActive: null, blocked: false },
+      terminal: { active: 1, pending: 0, maxActive: null, blocked: false },
+      codeGraph: { active: 0, pending: 0, maxActive: null, blocked: false },
+    },
+    memoryGuardBlocked: false,
+    ...overrides,
+  });
+
+  type StatusQueryImpl = (
+    name: 'core.execution.status.get',
+    params: Record<string, never>,
+    callOptions?: {
+      readonly metadata?: { readonly deadlineAt?: string };
+      readonly signal?: AbortSignal;
+    },
+  ) => Promise<CoreExecutionStatusGetResult>;
+
+  interface MockStatusSessionFixture {
+    readonly session: {
+      readonly client: {
+        readonly signal: AbortSignal;
+        readonly manifest: {
+          readonly has: jest.Mock<boolean, ['operations' | 'streams', string]>;
+        };
+        readonly openStream: jest.Mock<
+          Promise<{
+            close: () => void;
+            onFrame: () => () => void;
+            done: Promise<void>;
+          }>,
+          []
+        >;
+        readonly query: jest.Mock<
+          Promise<CoreExecutionStatusGetResult>,
+          Parameters<StatusQueryImpl>
+        >;
+      };
+      readonly lease: {
+        state: 'active' | 'reconnecting' | 'failed' | 'released';
+      };
+    };
+    readonly controller: AbortController;
+    readonly query: jest.Mock<
+      Promise<CoreExecutionStatusGetResult>,
+      Parameters<StatusQueryImpl>
+    >;
+    readonly openStream: jest.Mock<
+      Promise<{
+        close: () => void;
+        onFrame: () => () => void;
+        done: Promise<void>;
+      }>,
+      []
+    >;
+    readonly has: jest.Mock<boolean, ['operations' | 'streams', string]>;
+  }
+
+  const makeMockSession = (options: {
+    queryImpl?: StatusQueryImpl;
+    hasStatusGet?: boolean;
+    leaseState?: 'active' | 'reconnecting' | 'failed' | 'released';
+  }): MockStatusSessionFixture => {
+    const controller = new AbortController();
+    const defaultQuery: StatusQueryImpl =
+      (): Promise<CoreExecutionStatusGetResult> =>
+        Promise.resolve({ status: makeDaemonStatus() });
+    const query = jest.fn<
+      Promise<CoreExecutionStatusGetResult>,
+      Parameters<StatusQueryImpl>
+    >(options.queryImpl ?? defaultQuery);
+    const openStream = jest.fn<
+      Promise<{
+        close: () => void;
+        onFrame: () => () => void;
+        done: Promise<void>;
+      }>,
+      []
+    >(() =>
+      Promise.resolve({
+        close: (): void => undefined,
+        onFrame: (): (() => void) => (): void => undefined,
+        done: Promise.resolve(),
+      }),
+    );
+    const has = jest.fn<boolean, ['operations' | 'streams', string]>(
+      (section, name): boolean => {
+        if (section === 'operations' && name === 'core.execution.status.get') {
+          return options.hasStatusGet ?? true;
+        }
+        return true;
+      },
+    );
+    const session = {
+      client: {
+        signal: controller.signal,
+        manifest: { has },
+        openStream,
+        query,
+      },
+      lease: { state: options.leaseState ?? 'active' },
+    };
+    return { session, controller, query, openStream, has };
+  };
+
+  it('defines core.execution.status.get on ELECTRON_DAEMON_DEFINITIONS and selects darwin, linux, and win32', async () => {
+    expect(
+      Object.prototype.hasOwnProperty.call(
+        ELECTRON_DAEMON_DEFINITIONS.queries,
+        'core.execution.status.get',
+      ),
+    ).toBe(true);
+    const mod = await import('../daemon-execution-status');
+    expect(mod.DAEMON_EXECUTION_STATUS_READ_PLATFORMS).toEqual({
+      darwin: true,
+      linux: true,
+      win32: true,
+    });
+  });
+
+  it.each(['darwin', 'linux', 'win32'] as const)(
+    'reads core.execution.status.get over the observed daemon session on %s and skips when disabled',
+    async (platform) => {
+      const mod = await import('../daemon-execution-status');
+      const fresh = makeDaemonStatus({ cpuPercent: 12.5 });
+      const { session, query } = makeMockSession({
+        queryImpl: (): Promise<CoreExecutionStatusGetResult> =>
+          Promise.resolve({ status: fresh }),
+      });
+      const source = mod.createDaemonExecutionStatusSource({
+        platform,
+        platforms: mod.DAEMON_EXECUTION_STATUS_READ_PLATFORMS,
+      });
+      const received: Array<CoreExecutionStatus | null> = [];
+      source.subscribe((s) => received.push(s));
+      source.observe(session);
+
+      const result = await source.read();
+      expect(result).toEqual(fresh);
+      expect(source.current()).toEqual(fresh);
+      expect(received).toContainEqual(fresh);
+      expect(query).toHaveBeenCalledTimes(1);
+      expect(query.mock.calls[0]?.[0]).toBe('core.execution.status.get');
+      expect(query.mock.calls[0]?.[1]).toEqual({});
+      expect(query.mock.calls[0]?.[2]?.signal).toBeInstanceOf(AbortSignal);
+      const deadlineAt = query.mock.calls[0]?.[2]?.metadata?.deadlineAt;
+      expect(typeof deadlineAt).toBe('string');
+      expect(Number.isFinite(Date.parse(deadlineAt ?? ''))).toBe(true);
+      source.close();
+
+      const disabled = mod.createDaemonExecutionStatusSource({
+        platform,
+        platforms: {
+          ...mod.DAEMON_EXECUTION_STATUS_READ_PLATFORMS,
+          [platform]: false,
+        },
+      });
+      const disabledMock = makeMockSession({});
+      disabled.observe(disabledMock.session);
+      expect(await disabled.read()).toBeNull();
+      expect(disabledMock.query).not.toHaveBeenCalled();
+      disabled.close();
+    },
+  );
+
+  it('never starts a session when none is observed, memoizes older-daemon refusals, and bounds hung reads', async () => {
+    const mod = await import('../daemon-execution-status');
+
+    // No session observed: returns null without throwing.
+    const empty = mod.createDaemonExecutionStatusSource({ platform: 'win32' });
+    await expect(empty.read()).resolves.toBeNull();
+    empty.close();
+
+    // Older daemon without core.execution.status.get in manifest: never queried.
+    const older = mod.createDaemonExecutionStatusSource({ platform: 'darwin' });
+    const olderMock = makeMockSession({ hasStatusGet: false });
+    older.observe(olderMock.session);
+    await expect(older.read()).resolves.toBeNull();
+    await expect(older.read()).resolves.toBeNull();
+    expect(olderMock.query).not.toHaveBeenCalled();
+    older.close();
+
+    // Daemon that refuses capability_unavailable: memoized per connection.
+    const refusing = mod.createDaemonExecutionStatusSource({
+      platform: 'linux',
+    });
+    const refusingMock = makeMockSession({
+      queryImpl: (): Promise<CoreExecutionStatusGetResult> =>
+        Promise.reject(
+          new CanopyClientError({
+            kind: 'capability_unavailable',
+            message: 'Not served.',
+            retry: { kind: 'never' },
+          }),
+        ),
+    });
+    refusing.observe(refusingMock.session);
+    await expect(refusing.read()).resolves.toBeNull();
+    await expect(refusing.read()).resolves.toBeNull();
+    expect(refusingMock.query).toHaveBeenCalledTimes(1);
+    refusing.close();
+
+    // Hung daemon read: sends wire deadlineAt, returns within readTimeoutMs
+    // without throwing, and reuses the unresolved in-flight query instead of
+    // stacking a second request on repeated reads.
+    const hung = mod.createDaemonExecutionStatusSource({
+      platform: 'darwin',
+      readTimeoutMs: 40,
+    });
+    let resolveHung:
+      | ((value: CoreExecutionStatusGetResult) => void)
+      | undefined;
+    const hungMock = makeMockSession({
+      queryImpl: (): Promise<CoreExecutionStatusGetResult> =>
+        new Promise((resolve) => {
+          resolveHung = resolve;
+        }),
+    });
+    hung.observe(hungMock.session);
+    await expect(hung.read()).resolves.toBeNull();
+    // Repeated read while the earlier daemon query is still unresolved must not
+    // send another request on the shared connection.
+    await expect(hung.read()).resolves.toBeNull();
+    expect(hungMock.query).toHaveBeenCalledTimes(1);
+    const hungDeadline =
+      hungMock.query.mock.calls[0]?.[2]?.metadata?.deadlineAt;
+    expect(typeof hungDeadline).toBe('string');
+    expect(Number.isFinite(Date.parse(hungDeadline ?? ''))).toBe(true);
+    // Once the earlier query settles, a subsequent read may issue a new query.
+    const recovered = makeDaemonStatus({ cpuPercent: 9.5 });
+    resolveHung?.({ status: recovered });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(hung.current()).toEqual(recovered);
+    hung.close();
+  });
+
+  it('skips non-active leases on the stream fast path and drops replies after lease eviction', async () => {
+    const mod = await import('../daemon-execution-status');
+    const source = mod.createDaemonExecutionStatusSource({
+      platform: 'darwin',
+      readTimeoutMs: 2_000,
+    });
+    let resolveQuery:
+      | ((value: CoreExecutionStatusGetResult) => void)
+      | undefined;
+    const { session, query } = makeMockSession({
+      queryImpl: (): Promise<CoreExecutionStatusGetResult> =>
+        new Promise((resolve) => {
+          resolveQuery = resolve;
+        }),
+    });
+    source.observe(session);
+    // Let openStream attach so the stream fast path is populated.
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // Evicted lease must not send on the stream fast path.
+    session.lease.state = 'reconnecting';
+    await expect(source.read()).resolves.toBeNull();
+    expect(query).not.toHaveBeenCalled();
+
+    // Active lease starts a read; if evicted before reply arrives, reply is not published.
+    session.lease.state = 'active';
+    const pending = source.read();
+    expect(query).toHaveBeenCalledTimes(1);
+    session.lease.state = 'reconnecting';
+    resolveQuery?.({ status: makeDaemonStatus({ cpuPercent: 22 }) });
+    await expect(pending).resolves.toBeNull();
+    expect(source.current()).toBeNull();
+    source.close();
+  });
+
+  it('coalesces concurrent reads while isolating a single aborted caller', async () => {
+    const mod = await import('../daemon-execution-status');
+    const fresh = makeDaemonStatus({ cpuPercent: 18 });
+    let resolveQuery:
+      | ((value: CoreExecutionStatusGetResult) => void)
+      | undefined;
+    const { session, query } = makeMockSession({
+      queryImpl: (): Promise<CoreExecutionStatusGetResult> =>
+        new Promise((resolve) => {
+          resolveQuery = resolve;
+        }),
+    });
+    const source = mod.createDaemonExecutionStatusSource({
+      platform: 'darwin',
+      readTimeoutMs: 2_000,
+    });
+    source.observe(session);
+
+    const callerAbort = new AbortController();
+    const first = source.read({ signal: callerAbort.signal });
+    const second = source.read();
+    expect(query).toHaveBeenCalledTimes(1);
+
+    callerAbort.abort();
+    await expect(first).resolves.toBeNull();
+    resolveQuery?.({ status: fresh });
+    await expect(second).resolves.toEqual(fresh);
+    source.close();
+  });
+
+  it('switches to a lease replacement client and drops late replies from the replaced client', async () => {
+    const mod = await import('../daemon-execution-status');
+    let resolveOld: ((value: CoreExecutionStatusGetResult) => void) | undefined;
+    const oldStatus = makeDaemonStatus({ cpuPercent: 11 });
+    const newStatus = makeDaemonStatus({ cpuPercent: 33 });
+    const oldMock = makeMockSession({
+      queryImpl: (): Promise<CoreExecutionStatusGetResult> =>
+        new Promise((resolve) => {
+          resolveOld = resolve;
+        }),
+    });
+    const newMock = makeMockSession({
+      queryImpl: (): Promise<CoreExecutionStatusGetResult> =>
+        Promise.resolve({ status: newStatus }),
+    });
+
+    let currentClient = oldMock.session.client;
+    const lease: { state: 'active' | 'reconnecting' | 'released' | 'failed' } =
+      { state: 'active' };
+    const replaceableSession = {
+      get client(): typeof currentClient {
+        return currentClient;
+      },
+      lease,
+    };
+
+    const source = mod.createDaemonExecutionStatusSource({
+      platform: 'darwin',
+      readTimeoutMs: 2_000,
+    });
+    source.observe(replaceableSession);
+    // Let openStream attach to the original client on the fast path.
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // Start an in-flight read on the original client.
+    const oldPending = source.read();
+    expect(oldMock.query).toHaveBeenCalledTimes(1);
+
+    // Lease adopts a replacement client before the original client replies.
+    currentClient = newMock.session.client;
+    const freshRead = await source.read();
+    expect(newMock.query).toHaveBeenCalledTimes(1);
+    expect(freshRead).toEqual(newStatus);
+    expect(source.current()).toEqual(newStatus);
+    await expect(oldPending).resolves.toBeNull();
+
+    // A late reply from the replaced client must not overwrite current status.
+    resolveOld?.({ status: oldStatus });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(source.current()).toEqual(newStatus);
+    source.close();
+  });
+
+  it('unblocks stalled read waiters immediately on source.close()', async () => {
+    const mod = await import('../daemon-execution-status');
+    const { session } = makeMockSession({
+      queryImpl: (): Promise<CoreExecutionStatusGetResult> =>
+        new Promise(() => {}),
+    });
+    const source = mod.createDaemonExecutionStatusSource({
+      platform: 'darwin',
+      readTimeoutMs: 60_000,
+    });
+    source.observe(session);
+
+    const stalled = source.read();
+    source.close();
+    await expect(stalled).resolves.toBeNull();
+  });
+
+  type StatusStreamFrame = CanopyClientStreamFrame<
+    CoreExecutionStatusEventsItem,
+    unknown
+  >;
+
+  const flushStatusMicrotasks = async (): Promise<void> => {
+    for (let i = 0; i < 5; i += 1) await Promise.resolve();
+  };
+
+  const makeStreamingStatusSession = (): {
+    readonly session: {
+      readonly client: {
+        readonly signal: AbortSignal;
+        readonly openStream: jest.Mock<
+          Promise<{
+            close: () => void;
+            onFrame: (
+              listener: (frame: StatusStreamFrame) => void,
+            ) => () => void;
+          }>,
+          []
+        >;
+        readonly query: jest.Mock<Promise<CoreExecutionStatusGetResult>, []>;
+      };
+      readonly lease: {
+        state: 'active' | 'reconnecting' | 'failed' | 'released';
+      };
+    };
+    readonly frameListeners: Set<(frame: StatusStreamFrame) => void>;
+    readonly handleClose: jest.Mock<void, []>;
+    readonly liveAbortListeners: () => number;
+  } => {
+    const controller = new AbortController();
+    const addSpy = jest.spyOn(controller.signal, 'addEventListener');
+    const removeSpy = jest.spyOn(controller.signal, 'removeEventListener');
+    const frameListeners = new Set<(frame: StatusStreamFrame) => void>();
+    const handleClose = jest.fn<void, []>();
+    const openStream = jest.fn(() =>
+      Promise.resolve({
+        close: handleClose,
+        onFrame: (listener: (frame: StatusStreamFrame) => void) => {
+          frameListeners.add(listener);
+          return (): void => {
+            frameListeners.delete(listener);
+          };
+        },
+      }),
+    );
+    const query = jest.fn(
+      (): Promise<CoreExecutionStatusGetResult> => new Promise(() => {}),
+    );
+    const liveAbortListeners = (): number => {
+      const removed = new Set(
+        removeSpy.mock.calls
+          .filter(([type]) => type === 'abort')
+          .map(([, listener]) => listener),
+      );
+      return addSpy.mock.calls.filter(
+        ([type, listener]) => type === 'abort' && !removed.has(listener),
+      ).length;
+    };
+    return {
+      session: {
+        client: { signal: controller.signal, openStream, query },
+        lease: { state: 'active' },
+      },
+      frameListeners,
+      handleClose,
+      liveAbortListeners,
+    };
+  };
+
+  it('delivers the stream end frame to subscribers exactly once while the lease is reconnecting', async () => {
+    const mod = await import('../daemon-execution-status');
+    const source = mod.createDaemonExecutionStatusSource({
+      platform: 'darwin',
+    });
+    const mock = makeStreamingStatusSession();
+    source.observe(mock.session);
+    await flushStatusMicrotasks();
+    expect(mock.session.client.openStream).toHaveBeenCalledTimes(1);
+    const [deliver] = Array.from(mock.frameListeners);
+    expect(deliver).toBeDefined();
+
+    const seen: (CoreExecutionStatus | null)[] = [];
+    source.subscribe((next) => seen.push(next));
+    const live = makeDaemonStatus({ cpuPercent: 12 });
+    const cursor = { daemonEpoch: 'epoch-r208', sequence: 1 };
+    deliver?.({ kind: 'item', cursor, item: { status: live } });
+    expect(seen).toEqual([live]);
+
+    // The lease starts reacquiring: items are not published, the end is.
+    mock.session.lease.state = 'reconnecting';
+    deliver?.({
+      kind: 'item',
+      cursor: { ...cursor, sequence: 2 },
+      item: { status: makeDaemonStatus({ cpuPercent: 99 }) },
+    });
+    expect(seen).toEqual([live]);
+    const end: StatusStreamFrame = {
+      kind: 'end',
+      cursor: { ...cursor, sequence: 3 },
+      outcome: 'completed',
+      error: null,
+    };
+    deliver?.(end);
+    expect(seen).toEqual([live, null]);
+    expect(source.current()).toBeNull();
+    expect(mock.handleClose).toHaveBeenCalledTimes(1);
+    expect(mock.frameListeners.size).toBe(0);
+    expect(mock.liveAbortListeners()).toBe(0);
+
+    // A repeated end frame is not delivered again, and the ended connection
+    // is not reopened once the lease is active again.
+    deliver?.(end);
+    expect(seen).toEqual([live, null]);
+    mock.session.lease.state = 'active';
+    source.reattach();
+    await flushStatusMicrotasks();
+    expect(mock.session.client.openStream).toHaveBeenCalledTimes(1);
+    source.close();
+  });
+
+  it('detaching a stale stream opens one replacement and close() reopens nothing and leaves no listeners', async () => {
+    const mod = await import('../daemon-execution-status');
+    const source = mod.createDaemonExecutionStatusSource({
+      platform: 'darwin',
+    });
+    const first = makeStreamingStatusSession();
+    const second = makeStreamingStatusSession();
+    source.observe(first.session);
+    source.observe(second.session);
+    await flushStatusMicrotasks();
+    expect(first.session.client.openStream).toHaveBeenCalledTimes(1);
+    expect(second.session.client.openStream).not.toHaveBeenCalled();
+
+    // The attached lease goes stale without its connection aborting; the
+    // detach must not reopen a stream behind the caller's own reattach.
+    first.session.lease.state = 'reconnecting';
+    source.reattach();
+    await flushStatusMicrotasks();
+    expect(first.handleClose).toHaveBeenCalledTimes(1);
+    expect(first.frameListeners.size).toBe(0);
+    expect(first.liveAbortListeners()).toBe(0);
+    expect(second.session.client.openStream).toHaveBeenCalledTimes(1);
+    expect(second.frameListeners.size).toBe(1);
+    expect(second.liveAbortListeners()).toBe(1);
+
+    source.close();
+    first.session.lease.state = 'active';
+    source.reattach();
+    source.observe(first.session);
+    await flushStatusMicrotasks();
+    expect(first.session.client.openStream).toHaveBeenCalledTimes(1);
+    expect(second.session.client.openStream).toHaveBeenCalledTimes(1);
+    expect(second.handleClose).toHaveBeenCalledTimes(1);
+    expect(first.frameListeners.size + second.frameListeners.size).toBe(0);
+    expect(first.liveAbortListeners() + second.liveAbortListeners()).toBe(0);
+  });
+
+  it('merges a fresh daemon core.execution.status.get read through createCoreExecutionAdapter', async () => {
+    const { ExecutionAccounting } =
+      await import('@canopy/core-runtime/execution/accounting');
+    const { createCoreExecutionAdapter } =
+      await import('../core-execution-adapter');
+    const mod = await import('../daemon-execution-status');
+
+    const accounting = new ExecutionAccounting<ResourceMetadata>({
+      rootPid: process.pid,
+      readProcessTable: (): Promise<PlatformProcessTable> =>
+        Promise.resolve({
+          kind: 'sampled',
+          rows: new Map([
+            [
+              process.pid,
+              {
+                pid: process.pid,
+                ppid: process.ppid,
+                pgid: process.pid,
+                cpuPercent: 1.5,
+                memoryRssBytes: 50 * 1024 * 1024,
+                command: 'electron-main',
+              },
+            ],
+          ]),
+        }),
+      limits: (): {
+        maxActive: Record<string, never>;
+        memoryGuardEnabled: boolean;
+        warningMemoryBytes: number;
+        criticalMemoryBytes: number;
+      } => ({
+        maxActive: {},
+        memoryGuardEnabled: false,
+        warningMemoryBytes: 2 * 1024 * 1024 * 1024,
+        criticalMemoryBytes: 4 * 1024 * 1024 * 1024,
+      }),
+      productName: 'Canopy',
+      groupLabel: (id): string => id,
+      executionIdOf: (): undefined => undefined,
+    });
+    await accounting.sample();
+
+    const daemonStatus = makeDaemonStatus();
+    const { session, query } = makeMockSession({
+      queryImpl: (): Promise<CoreExecutionStatusGetResult> =>
+        Promise.resolve({ status: daemonStatus }),
+    });
+    const source = mod.createDaemonExecutionStatusSource({
+      platform: 'darwin',
+    });
+    source.observe(session);
+
+    const adapter = createCoreExecutionAdapter(
+      () => Promise.resolve(accounting),
+      () => source,
+    );
+    const result = await adapter.queries['core.execution.status.get'](
+      {},
+      {
+        requestId: 'r208-test-req-1',
+        caller: {
+          principalId: 'local-desktop-user',
+          clientInstanceId: 'test-window',
+          authorityId: 'local-desktop',
+          interfaceKind: 'desktop',
+          grants: ['core.execution.read'],
+        },
+        metadata: {},
+        signal: new AbortController().signal,
+      },
+    );
+
+    expect(query).toHaveBeenCalledTimes(1);
+    const terminalGroup = result.status.groups.find((g) => g.id === 'terminal');
+    expect(terminalGroup?.items).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          id: 'daemon:terminal-host:1',
+          pid: 99_401,
+          label: 'Terminal host',
+        }),
+      ]),
+    );
+    source.close();
+    accounting.dispose();
+  });
+
+  it('updates ResourceMonitorService.snapshotFor memory-guard blocked flags immediately from fresh daemon status', async () => {
+    const daemonStatusMod = await import('../daemon-execution-status');
+    const perfLimits = await import('../../lib/performance-limits');
+    const accountingMod = await import('../../execution-accounting');
+    const monitorMod = await import('../../resource-monitor');
+
+    const localSource = daemonStatusMod.createDaemonExecutionStatusSource({
+      platform: 'darwin',
+    });
+    const highMemBytes = 5 * 1024 * 1024 * 1024;
+    const highMemDaemon = makeDaemonStatus({
+      memoryRssBytes: highMemBytes,
+      groups: [
+        {
+          id: 'terminal',
+          label: 'Terminals',
+          cpuPercent: 4.5,
+          memoryRssBytes: highMemBytes,
+          processCount: 1,
+          items: [
+            {
+              id: 'terminal-host:critical',
+              kind: 'terminal',
+              groupId: 'terminal',
+              label: 'Terminal host',
+              pid: 99_402,
+              cpuPercent: 4.5,
+              memoryRssBytes: highMemBytes,
+              processCount: 1,
+              status: 'running',
+              metadataType: 'generic',
+            },
+          ],
+        },
+      ],
+    });
+    const { session } = makeMockSession({
+      queryImpl: (): Promise<CoreExecutionStatusGetResult> =>
+        Promise.resolve({ status: highMemDaemon }),
+    });
+    localSource.observe(session);
+
+    const statusSpy = jest
+      .spyOn(daemonStatusMod, 'getDaemonExecutionStatus')
+      .mockReturnValue(localSource);
+    try {
+      perfLimits.updatePerformanceLimits({
+        maxActiveChatTurns: 4,
+        maxActivePipelineExecutions: 2,
+        memoryPressureGuardEnabled: true,
+        bypassCodexAppServerIdleTimeoutUnderCriticalPressure: false,
+        memoryPressureWarningThresholdBytes: 2 * 1024 * 1024 * 1024,
+        memoryPressureCriticalThresholdBytes: 4 * 1024 * 1024 * 1024,
+      });
+      monitorMod.disposeResourceMonitorService();
+      const accounting = accountingMod.getExecutionAccounting();
+      const monitor = monitorMod.getResourceMonitorService();
+      monitor.start(() => null);
+      const baseline = await accounting.sample();
+      const before = monitor.snapshotFor(baseline);
+      expect(before.guards.chatTurns.blocked).toBe(false);
+      expect(before.guards.pipelines.blocked).toBe(false);
+
+      // Fresh on-demand daemon read pushes combined memory above critical.
+      await localSource.read();
+      // Immediately project without waiting for the async reproject chain.
+      const immediate = monitor.snapshotFor(baseline);
+      expect(immediate.pressure.level).toBe('critical');
+      expect(immediate.guards.chatTurns.blocked).toBe(true);
+      expect(immediate.guards.pipelines.blocked).toBe(true);
+    } finally {
+      statusSpy.mockRestore();
+      monitorMod.disposeResourceMonitorService();
+      perfLimits.resetPerformanceLimitsForTests();
+      localSource.close();
+    }
+  });
+
+  it('recomputes memory-guard blocked flags when fresh daemon status arrives during applyCoreSample overlay await', async () => {
+    const daemonStatusMod = await import('../daemon-execution-status');
+    const perfLimits = await import('../../lib/performance-limits');
+    const accountingMod = await import('../../execution-accounting');
+    const { ResourceMonitorService } =
+      await import('../../resource-monitor/service');
+
+    const localSource = daemonStatusMod.createDaemonExecutionStatusSource({
+      platform: 'darwin',
+    });
+    const highMemBytes = 5 * 1024 * 1024 * 1024;
+    const highMemDaemon = makeDaemonStatus({
+      memoryRssBytes: highMemBytes,
+      groups: [
+        {
+          id: 'terminal',
+          label: 'Terminals',
+          cpuPercent: 4.5,
+          memoryRssBytes: highMemBytes,
+          processCount: 1,
+          items: [
+            {
+              id: 'terminal-host:interleaved-critical',
+              kind: 'terminal',
+              groupId: 'terminal',
+              label: 'Terminal host',
+              pid: 99_403,
+              cpuPercent: 4.5,
+              memoryRssBytes: highMemBytes,
+              processCount: 1,
+              status: 'running',
+              metadataType: 'generic',
+            },
+          ],
+        },
+      ],
+    });
+    const { session } = makeMockSession({
+      queryImpl: (): Promise<CoreExecutionStatusGetResult> =>
+        Promise.resolve({ status: highMemDaemon }),
+    });
+    localSource.observe(session);
+
+    let signalOverlayStarted: (() => void) | undefined;
+    const overlayStarted = new Promise<void>((resolve) => {
+      signalOverlayStarted = resolve;
+    });
+    let resolveOverlay:
+      | ((pools: {
+          activeConnections: number;
+          liveProcesses: number;
+          activeTurns: number;
+        }) => void)
+      | undefined;
+    const overlayGate = new Promise<{
+      activeConnections: number;
+      liveProcesses: number;
+      activeTurns: number;
+    }>((resolve) => {
+      resolveOverlay = resolve;
+    });
+
+    const statusSpy = jest
+      .spyOn(daemonStatusMod, 'getDaemonExecutionStatus')
+      .mockReturnValue(localSource);
+    const monitor = new ResourceMonitorService({
+      readCodexPoolSummary: (): Promise<{
+        activeConnections: number;
+        liveProcesses: number;
+        activeTurns: number;
+      }> => {
+        signalOverlayStarted?.();
+        return overlayGate;
+      },
+    });
+    try {
+      perfLimits.updatePerformanceLimits({
+        maxActiveChatTurns: 4,
+        maxActivePipelineExecutions: 2,
+        memoryPressureGuardEnabled: true,
+        bypassCodexAppServerIdleTimeoutUnderCriticalPressure: false,
+        memoryPressureWarningThresholdBytes: 2 * 1024 * 1024 * 1024,
+        memoryPressureCriticalThresholdBytes: 4 * 1024 * 1024 * 1024,
+      });
+      monitor.start(() => null);
+      // 1. Start a periodic sample while daemonStatus is still null; it pauses
+      //    inside applyCoreSample on the desktop overlay await.
+      const samplePromise = monitor.sampleNow();
+      await overlayStarted;
+
+      // 2. While applyCoreSample is suspended on the overlay await, an on-demand
+      //    daemon.read() arrives with critical memory pressure.
+      await localSource.read();
+
+      // 3. Resume applyCoreSample so it commits its projected snapshot.
+      resolveOverlay?.({
+        activeConnections: 0,
+        liveProcesses: 0,
+        activeTurns: 0,
+      });
+      const committed = await samplePromise;
+      expect(committed.pressure.level).toBe('critical');
+      expect(committed.guards.chatTurns.blocked).toBe(true);
+      expect(committed.guards.pipelines.blocked).toBe(true);
+
+      // 4. Cached snapshotFor must also agree with live critical pressure.
+      const cached = monitor.snapshotFor(
+        accountingMod.getExecutionAccounting().getSnapshot(),
+      );
+      expect(cached.pressure.level).toBe('critical');
+      expect(cached.guards.chatTurns.blocked).toBe(true);
+      expect(cached.guards.pipelines.blocked).toBe(true);
+    } finally {
+      statusSpy.mockRestore();
+      monitor.dispose();
+      perfLimits.resetPerformanceLimitsForTests();
+      localSource.close();
+    }
+  });
+
+  describe('real core-daemon socket round-trip', () => {
+    let tornDown = false;
+    let activeClient: { close(): Promise<unknown> } | null = null;
+    let activeClientPromise: Promise<{ close(): Promise<unknown> }> | null =
+      null;
+    let activeDaemon: Awaited<ReturnType<typeof startCanopyDaemon>> | null =
+      null;
+    let activeDaemonPromise: ReturnType<typeof startCanopyDaemon> | null = null;
+    let activeRoot: string | null = null;
+
+    beforeEach(() => {
+      tornDown = false;
+    });
+
+    afterEach(async () => {
+      tornDown = true;
+      const client = activeClient;
+      const clientPromise = activeClientPromise;
+      const daemon = activeDaemon;
+      const daemonPromise = activeDaemonPromise;
+      const root = activeRoot;
+      activeClient = null;
+      activeClientPromise = null;
+      activeDaemon = null;
+      activeDaemonPromise = null;
+      activeRoot = null;
+      if (client) {
+        await client.close().catch(() => undefined);
+      } else if (clientPromise) {
+        void clientPromise
+          .then((lateClient) => lateClient.close().catch(() => undefined))
+          .catch(() => undefined);
+      }
+      if (daemon) {
+        await daemon.stop('test').catch(() => undefined);
+      } else if (daemonPromise) {
+        void daemonPromise
+          .then(async (lateDaemon) => {
+            await lateDaemon.stop('test').catch(() => undefined);
+            if (root) {
+              await rmAsync(root, { recursive: true, force: true }).catch(
+                () => undefined,
+              );
+            }
+          })
+          .catch(() => undefined);
+      }
+      if (root) {
+        await rmAsync(root, { recursive: true, force: true }).catch(
+          () => undefined,
+        );
+      }
+    });
+
+    it('round-trips core.execution.status.get against a real core-daemon using ELECTRON_DAEMON_DEFINITIONS', async () => {
+      const root = await realpathAsync(
+        await mkdtempAsync(join(tmpdir(), 'canopy-r208-exec-status-')),
+      );
+      activeRoot = root;
+      const ownerSecret = randomBytes(32);
+      const daemonPromise = startCanopyDaemon({
+        dataRoot: root,
+        runtimeMode: 'dev',
+        buildVersion: 'test',
+        brandId: 'canopy',
+        secureDataRoot: join(root, 'secure'),
+        coworkManagedDirName: '.canopy',
+        environment: process.env,
+        ownerSecret,
+        scripts: true,
+      });
+      activeDaemonPromise = daemonPromise;
+      const daemon = await daemonPromise;
+      if (tornDown) {
+        await daemon.stop('test').catch(() => undefined);
+        return;
+      }
+      activeDaemon = daemon;
+      activeDaemonPromise = null;
+      const dataRootHash = createHash('sha256').update(root).digest('hex');
+      const secret = await readFileAsync(daemon.descriptor.tokenRef, 'utf8');
+      const clientPromise = connectCanopyClient({
+        endpoint: {
+          kind: 'socket',
+          path: daemon.descriptor.endpoint.path,
+          auth: { secret, dataRootHash },
+        },
+        clientName: 'r208-execution-status-test',
+        clientVersion: '0',
+        definitions: ELECTRON_DAEMON_DEFINITIONS,
+      });
+      activeClientPromise = clientPromise;
+      const client = await clientPromise;
+      if (tornDown) {
+        await client.close().catch(() => undefined);
+        return;
+      }
+      activeClient = client;
+      activeClientPromise = null;
+      await client.instruction('core.client.lease.acquire', {
+        clientInstanceId: 'r208-peer',
+        interfaceKind: 'desktop',
+        label: 'R208 Execution Status',
+        interactive: false,
+        foreground: false,
+        renewalIntervalMs: 1_000,
+        _meta: { idempotencyKey: 'r208-lease-1' },
+      });
+      expect(
+        client.manifest.has('operations', 'core.execution.status.get'),
+      ).toBe(true);
+      // Isolate the socket query from the events stream so a stream frame
+      // cannot satisfy the read assertion.
+      const querySpy = jest.spyOn(client, 'query');
+      const silentStreamClient = {
+        signal: client.signal,
+        manifest: client.manifest,
+        query: (
+          name: 'core.execution.status.get',
+          params: Record<string, never>,
+          options?: {
+            readonly metadata?: { readonly deadlineAt?: string };
+            readonly signal?: AbortSignal;
+          },
+        ): Promise<CoreExecutionStatusGetResult> =>
+          client.query(name, params, options),
+        openStream: (): Promise<{
+          close: () => void;
+          onFrame: () => () => void;
+          done: Promise<void>;
+        }> =>
+          Promise.resolve({
+            close: (): void => undefined,
+            onFrame: (): (() => void) => (): void => undefined,
+            done: Promise.resolve(),
+          }),
+      };
+      const mod = await import('../daemon-execution-status');
+      const source = mod.createDaemonExecutionStatusSource({
+        platform: 'darwin',
+      });
+      source.observe({
+        client: silentStreamClient,
+        lease: { state: 'active' },
+      });
+      expect(source.current()).toBeNull();
+      const status = await source.read();
+      expect(querySpy).toHaveBeenCalledTimes(1);
+      expect(querySpy.mock.calls[0]?.[0]).toBe('core.execution.status.get');
+      const sentDeadline = querySpy.mock.calls[0]?.[2]?.metadata?.deadlineAt;
+      expect(typeof sentDeadline).toBe('string');
+      expect(status).not.toBeNull();
+      expect(typeof status?.sampledAt).toBe('string');
+      expect(status?.families.script.active).toBe(0);
+      expect(source.current()).toEqual(status);
+      source.close();
+    }, 30_000);
   });
 });

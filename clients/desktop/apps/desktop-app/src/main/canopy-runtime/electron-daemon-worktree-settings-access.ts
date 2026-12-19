@@ -1,5 +1,6 @@
 import type { CanopyCallerDescriptor } from '@canopy/protocol/canopy-core';
 import {
+  closeDaemonCoworkCreates,
   createDaemonWorktreeSettingsRoute,
   registerDaemonWorktreeSettingsRoute,
   type DaemonWorktreeSettingsClient,
@@ -13,10 +14,12 @@ import {
 } from './electron-daemon-access';
 import {
   daemonUnreachableReason,
+  isElectronDaemonPreForwardRefusal,
   isElectronDaemonRefusal,
   markUnreachable,
 } from './electron-daemon-connection';
 import { getElectronDaemonHealth } from './electron-daemon-health';
+import { onDaemonOwnerQuit } from './electron-daemon-owner';
 import { markDesktopW5ReadCacheDirty } from './w5-read-cache-server';
 import { markDaemonPluginDefaultsUnsettled } from '../lib/workspace-plugin-defaults';
 import { publishSidebarItemGroupsChangedElsewhere } from '../lib/sidebar-item-groups';
@@ -85,6 +88,12 @@ export function afterSave({
   workspaceId,
   mayChangePluginDefaults,
 }: DaemonWorktreeSettingsSave): Promise<void> {
+  // A Cowork create (CAN-9912 L6 S2): the index re-capture finds its manifest.
+  if (operation === 'core.workspace.create') {
+    markDesktopW5ReadCacheDirty([{ kind: 'index' }]);
+    scheduleDesktopStructureChanged('structural.cowork-workspace');
+    return Promise.resolve();
+  }
   markDesktopW5ReadCacheDirty(
     operation === 'core.workspace.retention.update'
       ? [
@@ -133,13 +142,14 @@ export function afterSave({
 export function registerDesktopDaemonWorktreeSettingsRoute(
   track: (pending: Promise<unknown>) => void,
 ): () => void {
-  return registerDaemonWorktreeSettingsRoute(
+  const unregister = registerDaemonWorktreeSettingsRoute(
     createDaemonWorktreeSettingsRoute({
       reachable: () => !getElectronDaemonHealth().isLatched(),
       session,
       pluginsSession,
       unreachableReason: daemonUnreachableReason,
       refused: isElectronDaemonRefusal,
+      preForwardRefused: isElectronDaemonPreForwardRefusal,
       onFallback: (reason) =>
         getElectronDaemonHealth().noteFallback('worktree_settings', reason),
       readWorktreeRevision: async (workspaceId, worktreeId) =>
@@ -150,4 +160,14 @@ export function registerDesktopDaemonWorktreeSettingsRoute(
       track,
     }),
   );
+  // CAN-9912 L6 S2: refuse new chat project creates synchronously as soon as
+  // app quit begins (`beginDaemonOwnerQuit` in cleanupRuntimeResources).
+  let activeRegistration = true;
+  onDaemonOwnerQuit(() => {
+    if (activeRegistration) closeDaemonCoworkCreates();
+  });
+  return (): void => {
+    activeRegistration = false;
+    unregister();
+  };
 }

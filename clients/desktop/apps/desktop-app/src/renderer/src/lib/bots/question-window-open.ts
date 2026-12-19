@@ -15,6 +15,11 @@ export interface QuestionOpenContext {
    * Orchestrator.
    */
   readonly onScreen: boolean;
+  /**
+   * CAN-10533: main marked the asking turn as one the person didn't start
+   * (a watcher, a schedule or another chat), so its card never moves them.
+   */
+  readonly background?: boolean;
 }
 
 /**
@@ -33,10 +38,13 @@ export type QuestionCardPresentation = AppAdvisorWindowOpenRequest | 'waits';
  * sees it there when they look. A custom Bot's question opens that Bot on
  * the chat that asked (BOTS-09, CAN-9867); main puts a custom Bot on the
  * docked page (`botWindowLayout`) and opens nothing when it can't show it.
+ * A question from a turn the person didn't start always waits (CAN-10533):
+ * its chat row and the Bot's badge show it, and a click opens it.
  */
 export function questionWindowOpen(
   context: QuestionOpenContext,
 ): QuestionCardPresentation {
+  if (context.background === true) return 'waits';
   if (context.askingBotId !== APP_ADVISOR_BOT_ID) {
     // Main takes OS focus only when this app is frontmost (CAN-1993).
     // For a Bot already on screen the open names nothing, so the chat stays

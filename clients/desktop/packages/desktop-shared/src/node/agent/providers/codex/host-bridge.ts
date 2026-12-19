@@ -354,6 +354,12 @@ export interface DelegationNativePolicy {
     signal?: AbortSignal,
   ): Promise<boolean>;
   codexSandboxWritesRevoked(): Promise<boolean>;
+  /**
+   * Whether the parent's policy denies network access to every host, as it
+   * would a parent's own search. Hosted search runs outside app approvals, so
+   * a Codex child then opens its thread with `web_search` off.
+   */
+  codexWebSearchDenied(): Promise<boolean>;
   policyContextKey(): string | undefined;
   codexSandboxWritesNarrowing(): boolean;
   prepareCodexSandboxWrites(): Promise<string[]>;

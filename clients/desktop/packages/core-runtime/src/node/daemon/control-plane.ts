@@ -188,6 +188,16 @@ export interface CanopyDaemonControlPlaneOptions {
   readonly ownerProof?: CanopyOwnerProofVerifier;
   /** Lets a same-user reopened desktop take over from a dead owner (CAN-6986). */
   readonly ownerHandover?: CanopyOwnerHandover;
+  /**
+   * CAN-5865 L10: the daemon's proof of its spawn secret for a proven
+   * desktop peer's `client.serverChallenge`, sent as
+   * `authentication.serverProof`; null withholds it. Never asked for owner,
+   * ordinary or window connections.
+   */
+  readonly serverProof?: (
+    connectionId: string,
+    challenge: string,
+  ) => string | null;
   /** Reads an accepted local socket's kernel peer credentials (CAN-6986). */
   readonly socketPeer?: (fd: number) => CanopyConnectionPeer | null;
   /**
@@ -328,6 +338,7 @@ type CanopyControlServingOptions = Pick<
   | 'callerFor'
   | 'ownerProof'
   | 'ownerHandover'
+  | 'serverProof'
   | 'dispatchTagPrincipalFor'
   | 'windowTickets'
   | 'operationsFor'
@@ -345,7 +356,7 @@ type CanopyControlServingOptions = Pick<
 
 export interface CanopyControlStreamOptions extends Omit<
   CanopyControlServingOptions,
-  'callerFor' | 'windowTickets' | 'operationsFor'
+  'callerFor' | 'windowTickets' | 'operationsFor' | 'serverProof'
 > {
   /** One stream the host admitted before serving; it still runs the D3 handshake. */
   readonly stream: PlatformByteStream;
@@ -626,6 +637,19 @@ function desktopPeerProofOf(params: Record<string, unknown>): unknown {
     ? Reflect.get(client, 'desktopPeerProof')
     : undefined;
 }
+
+/** `client.serverChallenge` as sent, of any type; undefined when absent (CAN-5865 L10). */
+function serverChallengeOf(params: Record<string, unknown>): unknown {
+  const client = params.client;
+  if (typeof client !== 'object' || client === null || Array.isArray(client))
+    return undefined;
+  return Object.prototype.hasOwnProperty.call(client, 'serverChallenge')
+    ? Reflect.get(client, 'serverChallenge')
+    : undefined;
+}
+
+/** 32 random bytes as unpadded base64url. */
+const SERVER_CHALLENGE = /^[A-Za-z0-9_-]{43}$/;
 
 function withDispatchTagPrincipal(
   caller: CanopyCallerDescriptor,
@@ -945,8 +969,35 @@ function serveControlConnection(
           maxBufferedBytes: channelLimits.maxBufferedBytes,
         },
       },
-      authentication: { required: true, methods: [] },
+      authentication: {
+        required: true,
+        methods: [],
+        ...withServerProof(request.params),
+      },
     };
+  };
+
+  /** Only a proven desktop peer, not a window, with a well-formed challenge. */
+  const withServerProof = (
+    params: Record<string, unknown>,
+  ): { readonly serverProof?: string } => {
+    const challenge = serverChallengeOf(params);
+    if (
+      !options.serverProof ||
+      !peer ||
+      owner ||
+      windowIdentity !== null ||
+      typeof challenge !== 'string' ||
+      !SERVER_CHALLENGE.test(challenge)
+    )
+      return {};
+    let serverProof: unknown;
+    try {
+      serverProof = options.serverProof(connection.connectionId, challenge);
+    } catch {
+      return {};
+    }
+    return typeof serverProof === 'string' ? { serverProof } : {};
   };
 
   const lease = (

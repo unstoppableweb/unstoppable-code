@@ -99,6 +99,7 @@ export function tools(
     writable: () => true,
     prepareCodexSandboxWrites: () => Promise.resolve([]),
     codexSandboxWritesRevoked: () => Promise.resolve(false),
+    codexWebSearchDenied: () => Promise.resolve(false),
     codexSandboxWritesNarrowing: () => false,
     policyContextKey: () => 'policy-1',
     setCodexTurnWrites: jest.fn(),

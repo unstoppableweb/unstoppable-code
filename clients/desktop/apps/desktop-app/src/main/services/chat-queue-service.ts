@@ -89,7 +89,6 @@ import * as turnSessionReuse from '../lib/turn-session-reuse';
 import { getObservabilityService } from '../observability';
 import { startChatWaitOperation } from '../observability/chat-wait-diagnostics';
 import { checkWatcherDeliveryIngress } from './active-chat-input';
-import { readSteerByDefaultEnabledInMain } from './labs-experiments-runtime';
 import { randomUUID } from 'node:crypto';
 import { getChatTurnOwnership } from './chat-turn-ownership';
 import { registerDesktopAuthPauseBridge } from '../lib/auth-pause-bridge';
@@ -546,7 +545,9 @@ const DEFAULT_DEPENDENCIES: ChatQueueServiceDependencies = {
       await chatStateService()
     ).inputDelivery.retryHeldSteerRestores(target);
   },
-  typedSteeringEnabled: () => readSteerByDefaultEnabledInMain() === true,
+  // Steering is always on in main's chat host (CAN-10532); core-daemon's
+  // host passes nothing and queues.
+  typedSteeringEnabled: () => true,
   readSteerBlockedReason: (target) =>
     getSession(
       target.projectId,

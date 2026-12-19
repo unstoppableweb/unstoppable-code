@@ -52,7 +52,7 @@ const noop = (): void => undefined;
 /**
  * The chat detail row: its label and the level picker, in the same row
  * and box desktop's Settings → Appearance draws. Below it, "When a turn is
- * running" while Labs "Steer by default" is on.
+ * running" once its read answers.
  */
 function ChatsCard({
   value,
@@ -92,8 +92,8 @@ function ChatsCard({
 /**
  * `/account/appearance`: how chats look and behave, saved on the account.
  * It holds "Chat detail", the same picker desktop shows under
- * Settings → Appearance, and, while Labs "Steer by default" is on, "When a
- * turn is running" (CAN-7352), which loads on its own. The chat detail
+ * Settings → Appearance, and "When a turn is running" (CAN-7352), which
+ * loads on its own. The chat detail
  * level shows its requested value while the save runs and goes back if the
  * save fails. Chats read it when they load. Saves stay with the account the
  * page loaded and keep their order when the page is left and opened again

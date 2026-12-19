@@ -277,6 +277,13 @@ export class HookFiring {
     worktreeId: string;
     head: { source: string; subject: string; value: string };
     firings: readonly HookFiringAdmission[];
+    /**
+     * Called synchronously after the pause, owner and admission-slot waits,
+     * and again by the engine right before its ledger admission. A throw
+     * submits nothing and rejects with it: the source's observation no
+     * longer stands (CAN-9912).
+     */
+    beforeSubmit?: () => void;
   }): Promise<InitiatedWorkAcceptance[]> {
     const targetKeys = new Set(
       input.firings.map((firing) =>
@@ -307,10 +314,12 @@ export class HookFiring {
             }),
         ),
       );
+      input.beforeSubmit?.();
       // The engine takes the accepted runs' places on their targets as it
       // is called, so the targets can move on at once.
       accepted = this.engine.acceptOccurrence({
         head: input.head,
+        ...(input.beforeSubmit && { beforeSubmit: input.beforeSubmit }),
         runs: input.firings.map((firing) => {
           const verdict = this.pauseVerdict(paused, firing.hook.hookKey);
           return {

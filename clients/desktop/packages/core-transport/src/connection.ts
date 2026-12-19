@@ -272,6 +272,30 @@ export function createCanopyDesktopPeerProof(
     .digest('base64url');
 }
 
+/** Keeps a server proof from ever matching an owner, peer or auth proof (CAN-5865). */
+export const CANOPY_DAEMON_SERVER_PROOF_LABEL = 'canopy-daemon-server-v1';
+
+/**
+ * Base64url HMAC-SHA256, keyed by a daemon's spawn owner secret, over this
+ * connection's server-issued id, the data root hash and the client's
+ * challenge: proves to the launching desktop that the daemon answering holds
+ * the secret it spawned with (CAN-5865 L10). A relay can pass it through, so
+ * it is never confidentiality on its own.
+ */
+export function createCanopyDaemonServerProof(
+  secret: Uint8Array,
+  connectionId: string,
+  dataRootHash: string,
+  challenge: string,
+): string {
+  return createHmac('sha256', secret)
+    .update(
+      `${CANOPY_DAEMON_SERVER_PROOF_LABEL}\n${connectionId}\n${dataRootHash}\n${challenge}`,
+      'utf8',
+    )
+    .digest('base64url');
+}
+
 interface Waiter<T> {
   resolve(value: T): void;
   reject(error: CanopyTransportError): void;

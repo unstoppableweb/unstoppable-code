@@ -5249,6 +5249,13 @@ describe('shared skills through core-daemon (CAN-9911 S2)', () => {
   const sk = {
     platform: 'darwin' as PlatformOperatingSystem,
     down: false,
+    // One session's connection lost ('read' or 'write'); '' for none.
+    downFor: '',
+    // That loss also closes every session already open.
+    closesOpen: false,
+    // The precheck's read answers, then every other open session ends:
+    // 'lost' (a tagged connection loss) or 'hold' (a W5 recovery hold).
+    endOnRead: '',
     advertised: true,
     lanes: false,
     capable: true,
@@ -5302,22 +5309,47 @@ describe('shared skills through core-daemon (CAN-9911 S2)', () => {
     [
       '../canopy-runtime/electron-daemon-access',
       () => {
-        const { markUnreachable } = actual<{
+        const { markUnreachable, electronDaemonRefusal } = actual<{
           markUnreachable: (error: unknown, reason: string) => Error;
+          electronDaemonRefusal: () => Error;
         }>('../canopy-runtime/electron-daemon-connection');
         const { getDataDir } = actual<{ getDataDir: () => string }>(
           '../lib/paths',
         );
-        const { signal } = new AbortController();
-        const call = (op: string, params: unknown): Promise<unknown> => {
-          sent.push([op, params]);
-          return sk.send(op);
-        };
-        const client = {
-          signal,
-          manifest: { has: (): boolean => sk.advertised },
-          query: call,
-          instruction: call,
+        // Why a session ends: a lost connection is tagged unreachable; a W5
+        // recovery hold is the connection service's untagged refusal.
+        const ended = (why: string): Error =>
+          why === 'hold'
+            ? electronDaemonRefusal()
+            : markUnreachable(new Error('closed'), 'connection_lost');
+        // One session per connection: a closed one dispatches nothing.
+        const open: AbortController[] = [];
+        const session = (): { signal: AbortSignal; client: object } => {
+          const controller = new AbortController();
+          open.push(controller);
+          const call = (op: string, params: unknown): Promise<unknown> => {
+            if (controller.signal.aborted) {
+              const reason: unknown = controller.signal.reason;
+              return Promise.reject(
+                reason instanceof Error ? reason : new Error('closed'),
+              );
+            }
+            sent.push([op, params]);
+            // The precheck's read answers, then the other sessions end.
+            if (sk.endOnRead !== '' && op.endsWith('.get'))
+              for (const other of open)
+                if (other !== controller) other.abort(ended(sk.endOnRead));
+            return sk.send(op);
+          };
+          return {
+            signal: controller.signal,
+            client: {
+              signal: controller.signal,
+              manifest: { has: (): boolean => sk.advertised },
+              query: call,
+              instruction: call,
+            },
+          };
         };
         return {
           getElectronDaemonFilesContext: () =>
@@ -5327,12 +5359,22 @@ describe('shared skills through core-daemon (CAN-9911 S2)', () => {
             }),
           getElectronDaemonConnections: () => ({
             get: (caller: unknown) => {
-              if (sk.down)
+              const lost =
+                sk.downFor !== '' &&
+                typeof caller === 'object' &&
+                caller !== null &&
+                'clientInstanceId' in caller &&
+                caller.clientInstanceId ===
+                  `electron-main:skill-shared-${sk.downFor}`;
+              if (lost && sk.closesOpen)
+                for (const controller of open.splice(0))
+                  controller.abort(ended('lost'));
+              if (sk.down || lost)
                 return Promise.reject(
                   markUnreachable(new Error('closed'), 'connection_lost'),
                 );
               callers.push(caller);
-              return Promise.resolve({ signal, client });
+              return Promise.resolve(session());
             },
           }),
         };
@@ -5407,6 +5449,8 @@ describe('shared skills through core-daemon (CAN-9911 S2)', () => {
       { publicShare: PUBLIC },
     ],
     ['revokePublic', 'revokeSkillPublicShareViaDaemon', 'sk-1', null],
+    // CAN-10540: the hosted delete.
+    ['delete', 'deleteSharedSkillViaDaemon', 'sk-1', null],
   ];
   /** Main's in-process cloud client answers what the cloud sent the daemon. */
   const mainAnswers = (answer: unknown): void => {
@@ -5497,6 +5541,102 @@ describe('shared skills through core-daemon (CAN-9911 S2)', () => {
     );
   });
 
+  // CAN-10540: develop deleted in process, so a Remote Control unshare must
+  // survive a daemon that drops mid-call. The precheck read keeps the outer
+  // caller's kind.
+  it("delete: a Remote Control unshare whose precheck read loses the daemon deletes in process; a window's refuses", async () => {
+    const lost = (): void => {
+      sk.lanes = true;
+      // The precheck's read session drops, and the write session's lease
+      // lapsed before the send.
+      sk.downFor = 'read';
+      sk.send = (): Promise<never> =>
+        Promise.reject(
+          new ClientError({
+            kind: 'not_found',
+            message: DAEMON_LEASE_REQUIRED_MESSAGE,
+            retry: { kind: 'never' },
+          }),
+        );
+      cloud.json.mockResolvedValue(DETAIL);
+      cloud.noContent.mockResolvedValue(undefined);
+    };
+    lost();
+    await expect(
+      route['deleteSharedSkillViaDaemon'](REMOTE, 'sk-1'),
+    ).resolves.toBeUndefined();
+    expect(cloud.noContent).toHaveBeenCalledTimes(1);
+    expect(cloud.noContent).toHaveBeenCalledWith(
+      expect.stringMatching(/\/skills\/sk-1$/),
+      expect.objectContaining({ method: 'DELETE' }),
+    );
+    expect(sent.map(([op]) => op)).toEqual([
+      'core.catalog.skill.shared.delete',
+    ]);
+    reset();
+    lost();
+    await expect(
+      route['deleteSharedSkillViaDaemon'](WINDOW, 'sk-1'),
+    ).rejects.toThrow(
+      "The app's background service is unavailable. Try again in a moment.",
+    );
+    expect(cloud.noContent).not.toHaveBeenCalled();
+    expect(sent).toEqual([]);
+  });
+
+  it("delete: a Remote Control unshare whose daemon disconnects during the precheck, its write lease still valid, deletes in process; a window's refuses", async () => {
+    const dropped = (): void => {
+      sk.lanes = true;
+      // The daemon disconnects while the precheck reads: the read session
+      // can't connect and the write session already open closes.
+      sk.downFor = 'read';
+      sk.closesOpen = true;
+      sk.send = (): Promise<unknown> => Promise.resolve(null);
+      cloud.json.mockResolvedValue(DETAIL);
+      cloud.noContent.mockResolvedValue(undefined);
+    };
+    dropped();
+    await expect(
+      route['deleteSharedSkillViaDaemon'](REMOTE, 'sk-1'),
+    ).resolves.toBeUndefined();
+    expect(cloud.noContent).toHaveBeenCalledTimes(1);
+    expect(cloud.noContent).toHaveBeenCalledWith(
+      expect.stringMatching(/\/skills\/sk-1$/),
+      expect.objectContaining({ method: 'DELETE' }),
+    );
+    expect(sent).toEqual([]);
+    reset();
+    dropped();
+    await expect(
+      route['deleteSharedSkillViaDaemon'](WINDOW, 'sk-1'),
+    ).rejects.toThrow(
+      "The app's background service is unavailable. Try again in a moment.",
+    );
+    expect(cloud.noContent).not.toHaveBeenCalled();
+    expect(sent).toEqual([]);
+  });
+
+  it('delete: a W5 recovery hold that ends the session during the precheck is passed on: nothing sent, nothing deleted in process', async () => {
+    const held = (): void => {
+      sk.lanes = true;
+      sk.endOnRead = 'hold';
+      sk.send = (op): Promise<unknown> =>
+        Promise.resolve(op.endsWith('.get') ? DETAIL : null);
+      cloud.json.mockResolvedValue(DETAIL);
+      cloud.noContent.mockResolvedValue(undefined);
+    };
+    for (const caller of [REMOTE, WINDOW]) {
+      reset();
+      held();
+      await expect(
+        route['deleteSharedSkillViaDaemon'](caller, 'sk-1'),
+      ).rejects.toThrow('Desktop daemon is not accepting this call now.');
+      // Only the precheck's read went out; no daemon or in-process DELETE.
+      expect(sent.map(([op]) => op)).toEqual(['core.catalog.skill.shared.get']);
+      expect(cloud.noContent).not.toHaveBeenCalled();
+    }
+  });
+
   it('keeps lanes, owner checks and installed copies in main; serves the IPC channels', async () => {
     sk.lanes = true;
     sk.send = (op): Promise<unknown> =>
@@ -5523,6 +5663,9 @@ describe('shared skills through core-daemon (CAN-9911 S2)', () => {
         ipc(SKILLS_CHANNELS.SHARED_PUBLISH_PUBLIC, 'sk-1'),
       ).resolves.toEqual(PUBLIC);
       await ipc(SKILLS_CHANNELS.SHARED_REVOKE_PUBLIC, 'sk-1');
+      // CAN-10540: skills:shared-delete sends core.catalog.skill.shared.delete
+      // after the same check, then clears main's own links.
+      await ipc(SKILLS_CHANNELS.SHARED_DELETE, { skillId: 'sk-1' });
     });
     expect(sent.map(([op]) => op.split('.').pop())).toEqual([
       'list',
@@ -5531,6 +5674,8 @@ describe('shared skills through core-daemon (CAN-9911 S2)', () => {
       'publishToPublic',
       'get',
       'revokePublic',
+      'get',
+      'delete',
     ]);
     expect(sent[0]?.[1]).toEqual({
       createdBy: 'me',

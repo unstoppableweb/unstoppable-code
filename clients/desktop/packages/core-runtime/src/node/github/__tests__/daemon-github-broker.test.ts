@@ -3,6 +3,7 @@
 // transport with an audience naming the dispatch's operation and key.
 import type { GitHubCredentialAudience } from '../../git/github-credential-lease';
 import type { GitHubBrokerResult } from '../broker/broker';
+import { GitHubBrokerError } from '../broker/errors';
 import {
   createDaemonGitHubBroker,
   isGitHubQueryDocument,
@@ -81,6 +82,7 @@ import {
   type OpenPrGraphQlState,
 } from '../pr-tracking-graphql';
 import {
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -104,6 +106,7 @@ import type * as StoreModule from '../pr-state-store';
 import type { GitHubRequestHandle } from '../request-handle';
 import { createDaemonWorkspaceContextStore } from '../../workspace/daemon-workspace-context';
 import { registerPrPollerRefreshSuite } from './pr-poller-refresh-suite';
+import { registerPrPollerAdvanceSuite } from './pr-poller-advance-suite';
 import {
   RepoRulesStateStore,
   repoRulesStoreErrorCode,
@@ -906,6 +909,45 @@ describe('PR state store path containment (CAN-4176)', () => {
       `rename ${join(stateDir, 'current.json')}`,
       `rm ${join(stateDir, 'current.json')}`,
     ]);
+  });
+
+  it('refuses a guarded write once the poller guard falls during path validation, and lets settlement writes through (CAN-9912)', async () => {
+    const {
+      createGitHubPrStateWriter,
+      GitHubPrStateStaleWriteError,
+      withoutPrStateWriteGuard,
+      withPrStateWriteGuard,
+    } = await store();
+    const { stateDir, isStateDir } = root();
+    let validating = false;
+    let fallen = false;
+    const writer = createGitHubPrStateWriter({
+      // Runs while the gateway validates the path, before its awaited checks.
+      isStateDir: (dir) => {
+        if (validating) fallen = true;
+        return isStateDir(dir);
+      },
+    });
+    await writer.mkdir(stateDir, { recursive: true });
+    const target = join(stateDir, 'current.json');
+    validating = true;
+    await expect(
+      withPrStateWriteGuard(
+        () => !fallen,
+        () => writer.writeFile(target, '{}', 'utf8'),
+      ),
+    ).rejects.toBeInstanceOf(GitHubPrStateStaleWriteError);
+    expect(existsSync(target)).toBe(false);
+    // A committed advance settles whatever the guard says.
+    await withPrStateWriteGuard(
+      () => false,
+      () =>
+        withoutPrStateWriteGuard(() => writer.writeFile(target, '{}', 'utf8')),
+    );
+    expect(readFileSync(target, 'utf8')).toBe('{}');
+    // Outside any guard, writes are unaffected.
+    await writer.rm(target, { force: true });
+    expect(existsSync(target)).toBe(false);
   });
 
   it('refuses an absolute path outside every state directory', async () => {
@@ -4012,8 +4054,12 @@ describe('PR tracking reader over the daemon broker (CAN-9912 S2c)', () => {
     variables?: Record<string, unknown>;
   }[];
   let route: (path: string | undefined) => Response;
+  // Holds a request in the transport until the test releases it.
+  let hold: ((path: string | undefined) => Promise<void>) | undefined;
   let resolved: number;
   let own: DaemonGitHubBroker;
+  // Whether each request reached the transport with the caller's check.
+  let standsSeen: boolean[];
   const graphQlCalls = (): typeof calls => calls.filter((c) => !c.path);
   const reader = (
     scope: PrTrackingDispatchScope = { credentialScope: 'pat-scope' },
@@ -4040,6 +4086,8 @@ describe('PR tracking reader over the daemon broker (CAN-9912 S2c)', () => {
 
   beforeEach(() => {
     calls = [];
+    standsSeen = [];
+    hold = undefined;
     resolved = 0;
     route = (path): Response =>
       path === undefined
@@ -4052,7 +4100,8 @@ describe('PR tracking reader over the daemon broker (CAN-9912 S2c)', () => {
         'core.pullRequest.poller.poll': [OPEN_PR_GRAPHQL_STATE_QUERY],
       } as unknown as GitHubReadDocuments,
       log: () => undefined,
-      transport: (r) => {
+      transport: async (r) => {
+        standsSeen.push(r.stands !== undefined);
         const body: unknown = r.body ? JSON.parse(r.body) : undefined;
         calls.push({
           path: r.path,
@@ -4064,11 +4113,103 @@ describe('PR tracking reader over the daemon broker (CAN-9912 S2c)', () => {
             ? { variables: body.variables }
             : {}),
         });
-        return Promise.resolve(route(r.path));
+        if (hold) await hold(r.path);
+        const response = route(r.path);
+        // As the daemon transport: the caller's check is made last, right
+        // before the request would go out.
+        if (r.stands && !r.stands())
+          throw new GitHubBrokerError('cancelled', 'No longer stands.');
+        return response;
       },
     });
   });
   afterEach(() => own.shutdown());
+
+  it("hands the caller's check to the transport with every request, REST and GraphQL (CAN-9912)", async () => {
+    await reader().fetchRepoPrTrackingDataForRemote(remote, 'feature', {
+      requestStands: () => true,
+    });
+    expect(graphQlCalls()).toHaveLength(1);
+    expect(standsSeen.length).toBe(calls.length);
+    expect(standsSeen.every(Boolean)).toBe(true);
+  });
+
+  it('ends the read as cancelled once it no longer stands, so no optional collection swallows it and nothing more is queued (CAN-9912)', async () => {
+    let stands = true;
+    const base = route;
+    route = (path): Response => {
+      // The worktree is removed while the first comment page is read.
+      if (path === ISSUE_COMMENTS) stands = false;
+      return base(path);
+    };
+    const failure: unknown = await reader()
+      .fetchRepoPrTrackingDataForRemote(remote, 'feature', {
+        includeCommentCollections: true,
+        requestStands: () => stands,
+      })
+      .catch((error: unknown) => error);
+    expect(failure).toMatchObject({ code: 'cancelled' });
+    const fell = calls.findIndex((c) => c.path === ISSUE_COMMENTS);
+    expect(fell).toBeGreaterThanOrEqual(0);
+    // Nothing after the request that saw it fall: no review comments, no
+    // GraphQL, and no retry of the cancelled one.
+    expect(calls.slice(fell + 1)).toEqual([]);
+    expect(graphQlCalls()).toEqual([]);
+  });
+
+  it('never shares a guarded read with another caller: a sibling worktree on the same branch reads on when the first is removed (CAN-9912)', async () => {
+    let release: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    hold = async (path): Promise<void> => {
+      // An unrelated read holds the broker while both callers queue.
+      if (path?.includes('acme%3Aother')) await gate;
+    };
+    const blocker = reader()
+      .fetchRepoPrTrackingDataForRemote(remote, 'other')
+      .catch(() => undefined);
+    for (let tick = 0; tick < 100 && calls.length === 0; tick += 1)
+      await new Promise((resolve) => setImmediate(resolve));
+    let removedStands = true;
+    const removed = reader()
+      .fetchRepoPrTrackingDataForRemote(remote, 'feature', {
+        requestStands: () => removedStands,
+      })
+      .catch((error: unknown) => error);
+    const live = reader().fetchRepoPrTrackingDataForRemote(remote, 'feature', {
+      requestStands: () => true,
+    });
+    for (let tick = 0; tick < 20; tick += 1)
+      await new Promise((resolve) => setImmediate(resolve));
+    // The first caller's worktree is removed while both reads wait.
+    removedStands = false;
+    release();
+    await expect(live).resolves.toMatchObject({
+      status: { prNumber: 42 },
+    });
+    expect(await removed).toMatchObject({ code: 'cancelled' });
+    // Only the live caller's request went out.
+    expect(calls.filter((c) => c.path === OPEN_LIST)).toHaveLength(1);
+    await blocker;
+  });
+
+  it('sends no further request once the read no longer stands, with no notification from anyone (CAN-9912)', async () => {
+    let stands = true;
+    const sent = (): number => calls.length;
+    const route0 = route;
+    route = (path): Response => {
+      // The read falls once its first request is made.
+      stands = false;
+      return route0(path);
+    };
+    await expect(
+      reader().fetchRepoPrTrackingDataForRemote(remote, 'feature', {
+        requestStands: () => stands,
+      }),
+    ).rejects.toBeDefined();
+    expect(sent()).toBe(1);
+  });
 
   it('assembles REST and GraphQL like desktop readTrackedPullRequest, in one scoped poller dispatch', async () => {
     const data = await reader().fetchRepoPrTrackingDataForRemote(
@@ -4484,3 +4625,6 @@ registerPrPollerRefreshSuite();
 
 registerPrSweepDecodeSuite();
 registerPrPollerSweepSuite();
+
+// CAN-9912 S3f: the PR poller's prState advance.
+registerPrPollerAdvanceSuite();

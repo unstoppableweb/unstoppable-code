@@ -85,6 +85,12 @@ export interface DaemonChatTurnAttemptMint {
   readonly key: DaemonChatTurnAttemptKey;
   readonly intent?: CoreChatTurnLaunchIntent;
   readonly queueEntryId?: string;
+  /**
+   * CAN-9909 SO-1: an agent send's hidden sender context and provenance,
+   * durable on the attempt with its prompt. A launch refuses such an attempt
+   * from this record alone, before any claim, park or hand-off.
+   */
+  readonly agentSend?: ChatTurnLaunchAttemptRecord['agentSend'];
 }
 
 /** D5c-L: the run of one accepted attempt, exactly. */
@@ -120,6 +126,13 @@ export interface DaemonChatTurnAttempts {
     key: DaemonChatTurnAttemptKey,
     queueEntryId: string,
   ): Promise<DaemonChatTurnLaunchResult>;
+  /** Synchronous admission check, including reservations, live and waking turns. */
+  foregroundFree(key: DaemonChatTurnAttemptKey): boolean;
+  /**
+   * CAN-9909 SO-1: hydrates the chat's turn ownership; false when it is not
+   * known, which never certifies the chat free.
+   */
+  foregroundKnown(key: DaemonChatTurnAttemptKey): Promise<boolean>;
   /** Lookup-only replay; never claims, never executes on a miss. */
   lookup(
     key: DaemonChatTurnAttemptKey,
@@ -345,6 +358,14 @@ export interface DaemonChatTurnAttemptsOptions {
    * `harness_unavailable`, a parked row stays parked.
    */
   readonly ownershipKnown?: (key: DaemonChatTurnAttemptKey) => Promise<boolean>;
+  /**
+   * Read the current canonical admission verdict inside a transaction without
+   * starting hydration (covers knowledge, foreground, unacknowledged
+   * lifecycle, dispatch owners, and stop owners).
+   */
+  readonly ownershipAllowsAdmissionNow?: (
+    key: DaemonChatTurnAttemptKey,
+  ) => boolean;
   /**
    * D3: the queue row a park commits in its own transaction, first in line
    * ahead of later sends. Absent, or no row: the park refuses
@@ -988,6 +1009,7 @@ export function createDaemonChatTurnAttempts(
           state: 'admitted',
           ...(parked.intent && { intent: parked.intent }),
           ...(parked.queueEntryId && { queueEntryId: parked.queueEntryId }),
+          ...(parked.agentSend && { agentSend: parked.agentSend }),
         });
         return [];
       },
@@ -1065,6 +1087,10 @@ export function createDaemonChatTurnAttempts(
         record.attemptRef
     )
       throw chatTurnLaunchRefused('generation_superseded');
+    // CAN-9909 SO-1: an agent send's attempt, marked at mint, is never
+    // claimed, parked or handed off until a launch carries its sender context
+    // and main's recheck; decided from the record, before any chat read.
+    if (record.agentSend) throw chatTurnLaunchRefused('harness_unavailable');
     const digest = chatTurnLaunchIntentDigest(input.intent);
     if (record.claim) {
       if (record.claim.launchRequestId !== input.launchRequestId)
@@ -1128,6 +1154,7 @@ export function createDaemonChatTurnAttempts(
     const claimed = await transition(repository, input, (current) =>
       current.state === 'admitted' &&
       !current.claim &&
+      !current.agentSend &&
       !storedIntentMoved(current.intent, digest)
         ? {
             ...current,
@@ -1316,7 +1343,7 @@ export function createDaemonChatTurnAttempts(
   };
 
   const attempts: Omit<DaemonChatTurnAttempts, 'counts'> = {
-    mint: (transaction, { key, intent, queueEntryId }) => {
+    mint: (transaction, { key, intent, queueEntryId, agentSend }) => {
       const view = transaction.turnLaunchAttempts;
       if (!view)
         throw uncomposed('This chat repository keeps no launch attempts.');
@@ -1332,6 +1359,7 @@ export function createDaemonChatTurnAttempts(
         state: 'admitted',
         ...(intent && { intent }),
         ...(queueEntryId !== undefined && { queueEntryId }),
+        ...(agentSend && { agentSend }),
       });
       tally.minted += 1;
       return {
@@ -1358,6 +1386,12 @@ export function createDaemonChatTurnAttempts(
         markDispatched: context.markDispatched,
       });
     },
+    foregroundFree: (key) =>
+      options.ownershipAllowsAdmissionNow?.(key) === true &&
+      !options.foregroundBlocker?.(key) &&
+      !options.wakeBlocker?.(key),
+    foregroundKnown: (key) =>
+      options.ownershipKnown?.(key) ?? Promise.resolve(false),
     launchQueued: async (key, queueEntryId) => {
       // OQ-1: no peer; the attempt must have been minted by a peer's send.
       const repository = requireRepository();
@@ -1372,6 +1406,8 @@ export function createDaemonChatTurnAttempts(
         record.queueEntryId !== queueEntryId
       )
         throw chatTurnLaunchRefused('not_admitted');
+      // CAN-9909 SO-1: a drain never launches an agent send's attempt.
+      if (record.agentSend) throw chatTurnLaunchRefused('harness_unavailable');
       let precheckedModel: string | null | undefined;
       if (record.state === 'parked') {
         const read = (): Promise<ChatTurnLaunchAttemptRecord | undefined> =>

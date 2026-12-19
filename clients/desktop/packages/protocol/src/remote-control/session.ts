@@ -885,6 +885,11 @@ export const HelloResultSchema = z.object({
        */
       botTriggers: z.boolean().optional(),
       /**
+       * The host serves `bots:schedules:read` to this browser (CAN-10512).
+       * Absent means unsupported.
+       */
+      botSchedules: z.boolean().optional(),
+      /**
        * The host queues an imported plan's instruction for the chat named by
        * `tracked-plans:import`'s `originChatId`, and serves its
        * `alreadyTrackedPlanId` (CAN-9225). Absent means the controller sends

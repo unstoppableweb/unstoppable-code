@@ -5,7 +5,12 @@ import {
   validDelegationPath,
 } from '@canopy/desktop-shared/node/delegation/file-access';
 import { lstat, realpath } from 'node:fs/promises';
-import type { ApprovalMode } from '@canopy/desktop-shared/types';
+import type {
+  ApprovalCheck,
+  ApprovalMode,
+  ApprovalRequestDetails,
+  ApprovalRuleTarget,
+} from '@canopy/desktop-shared/types';
 import type { ApprovalSessionHandle } from '../../approvals/approval-service';
 import type { AgentDelegationEvent } from '@canopy/protocol/delegation';
 import {
@@ -21,10 +26,36 @@ export const DELEGATION_NATIVE_CLAUDE_TOOLS = [
   'Edit',
   'Write',
   'Bash',
+  // Native web research, approved like a parent chat's: as network access to
+  // the hosts it names (every host for a search that names none).
+  'WebSearch',
+  'WebFetch',
   // Stops this child's own `run_in_background` tasks. The pinned CLI has no
   // output tool: the child Reads the output file the Bash result reports.
   'TaskStop',
 ];
+
+/** The approval card title for a delegated Claude tool call. */
+function delegatedApprovalTitle(
+  name: string,
+  isGrant: boolean,
+  write: boolean,
+): string {
+  switch (name) {
+    case 'Bash':
+      return 'Delegated task wants to run a command';
+    case 'Skill':
+      return 'Delegated task wants to use a skill';
+    case 'WebSearch':
+      return 'Delegated task wants to search the web';
+    case 'WebFetch':
+      return 'Delegated task wants to open a web page';
+  }
+  if (isGrant) return 'Delegated task wants additional file access';
+  return write
+    ? 'Delegated task wants to modify a file'
+    : 'Delegated task wants to read files';
+}
 
 /** Model-facing reason for a delegated Claude tool call the policy refuses
  * for a fixed rule rather than an approval decision. */
@@ -39,6 +70,14 @@ export function delegatedToolDenialReason(
     containsUnmanagedShellDetachment(data.command)
   )
     return 'Shell backgrounding and detachment (&, nohup, setsid, disown, Start-Process) are unavailable to delegated tasks because those processes outlive the task. Run long commands with Bash run_in_background: true and Read the output file it reports.';
+  // A malformed domain bound is refused before any approval: say how to
+  // search again.
+  if (
+    name === 'WebSearch' &&
+    data &&
+    approvalCheckForClaudeTool(name, data).failClosedReason !== undefined
+  )
+    return 'WebSearch allowed_domains must list plain domains such as example.com. Leave allowed_domains out to search every domain.';
   return undefined;
 }
 
@@ -747,6 +786,11 @@ export class DelegationNativePolicy {
       return false;
     const shell = name === 'Bash';
     const skill = name === 'Skill';
+    const web = name === 'WebSearch' || name === 'WebFetch';
+    // Web research leaves the machine: the root chat's turn decides it under
+    // Bot mode, as the root's own call would be, so a turn that holds egress
+    // (one a mail event started) refuses it even for a child started earlier.
+    if (web && (await this.botModeRefuses(name, data))) return false;
     const shellCommand =
       shell && typeof data.command === 'string' ? data.command : undefined;
     if (shell && (!shellCommand || !shellCommand.trim())) return false;
@@ -755,7 +799,7 @@ export class DelegationNativePolicy {
     if (shellCommand && containsUnmanagedShellDetachment(shellCommand))
       return false;
     const commandApproval =
-      shell || skill
+      shell || skill || web
         ? approvalCheckForClaudeTool(name, data, this.options.cwd)
         : undefined;
     if (commandApproval?.failClosedReason) return false;
@@ -802,48 +846,54 @@ export class DelegationNativePolicy {
         write || shell,
       );
     }
-    let promptOpened = false;
-    let pendingPublication: Promise<void> | undefined;
     const approvedMode = this.mode;
-    let policyKey: string | undefined;
-    let approved = false;
-    try {
-      this.options.approval.setMode(approvedMode);
-      policyKey = this.options.approval.policyContextKey?.();
-      const outcome = await this.options.approval.check(
-        commandApproval?.check ??
-          (write
+    // Read once: the final check must prove the policy is unchanged since
+    // the first requirement was asked, not only since the last.
+    this.options.approval.setMode(approvedMode);
+    const policyKey = this.options.approval.policyContextKey?.();
+    // Every requirement must allow: a web search that names several domains
+    // asks for each, as a parent chat's does.
+    const requirements: {
+      check: ApprovalCheck;
+      details: ApprovalRequestDetails;
+      suggestedTarget?: ApprovalRuleTarget;
+    }[] = commandApproval
+      ? [commandApproval, ...(commandApproval.additionalRequirements ?? [])]
+      : [
+          write
             ? {
-                kind: 'file-write',
-                path: path.resolve(this.options.cwd, file),
-                ...(isGrant ? { isGrant: true } : {}),
-              }
-            : { kind: 'tool', toolName: name }),
-        {
-          title: shell
-            ? 'Delegated task wants to run a command'
-            : skill
-              ? 'Delegated task wants to use a skill'
-              : isGrant
-                ? 'Delegated task wants additional file access'
-                : write
-                  ? 'Delegated task wants to modify a file'
-                  : 'Delegated task wants to read files',
-          ...(commandApproval
-            ? { suggestedTarget: commandApproval.suggestedTarget }
-            : {}),
-          details:
-            commandApproval?.details ??
-            (write
-              ? {
+                check: {
                   kind: 'file-write',
                   path: path.resolve(this.options.cwd, file),
-                }
-              : {
+                  ...(isGrant ? { isGrant: true } : {}),
+                },
+                details: {
+                  kind: 'file-write',
+                  path: path.resolve(this.options.cwd, file),
+                },
+              }
+            : {
+                check: { kind: 'tool', toolName: name },
+                details: {
                   kind: 'tool',
                   toolName: name,
                   inputSummary: JSON.stringify(input),
-                }),
+                },
+              },
+        ];
+    const title = delegatedApprovalTitle(name, isGrant, write);
+    let approved = true;
+    for (const requirement of requirements) {
+      let promptOpened = false;
+      let pendingPublication: Promise<void> | undefined;
+      try {
+        this.options.approval.setMode(approvedMode);
+        const outcome = await this.options.approval.check(requirement.check, {
+          title,
+          ...(requirement.suggestedTarget
+            ? { suggestedTarget: requirement.suggestedTarget }
+            : {}),
+          details: requirement.details,
           toolUseId: callId,
           subagentId: this.options.delegationId,
           signal,
@@ -851,16 +901,31 @@ export class DelegationNativePolicy {
             promptOpened = true;
             pendingPublication = this.approvalPromptOpened();
           },
-        },
-      );
-      this.options.approval.setMode(this.mode);
-      approved = outcome.decision === 'allow' && !signal.aborted;
-    } catch (error) {
-      if (signal.aborted) return false;
-      throw error;
-    } finally {
-      if (promptOpened) {
-        await this.approvalPromptSettled(pendingPublication);
+        });
+        if (outcome.decision !== 'allow' || signal.aborted) approved = false;
+      } catch (error) {
+        if (signal.aborted) return false;
+        throw error;
+      } finally {
+        this.options.approval.setMode(this.mode);
+        if (promptOpened) {
+          await this.approvalPromptSettled(pendingPublication);
+        }
+      }
+      if (!approved) break;
+      // Ask nothing more once the mode, the rules or the parent's authority
+      // changed during this prompt: the final check would discard the answer.
+      if (
+        requirement !== requirements[requirements.length - 1] &&
+        (!this.approvalContextCurrent(
+          approvedMode,
+          policyKey,
+          write || shell,
+        ) ||
+          !(await this.options.allowed()))
+      ) {
+        approved = false;
+        break;
       }
     }
     // Publishing completion can await durable storage too. Check authority
@@ -1296,6 +1361,44 @@ export class DelegationNativePolicy {
     for (const root of roots)
       if (!(await this.pathAllowed(root, true, true))) return true;
     return this.sandboxWritesNotAllowed(roots);
+  }
+
+  /**
+   * Whether the parent's policy denies the all-hosts network grant a search
+   * asks for: a network deny rule blocks it in any mode. A Codex child's
+   * hosted search runs outside app approvals, so its thread then opens with
+   * `web_search` off. A prompt-required outcome keeps search, as the parent
+   * chat's own hosted search does. Evaluated without prompting; a handle that
+   * cannot evaluate admits nothing.
+   */
+  async codexWebSearchDenied(): Promise<boolean> {
+    const approval = this.options.approval;
+    if (!approval.evaluate) return true;
+    // The root chat's turn decides hosted search under Bot mode as it would
+    // the root's own search: a turn that holds egress turns it off.
+    if (await this.botModeRefuses('WebSearch', { query: '' })) return true;
+    approval.setMode(this.mode);
+    const outcome = await approval.evaluate({
+      kind: 'network',
+      host: '*',
+      isGrant: true,
+    });
+    return outcome === 'deny';
+  }
+
+  /**
+   * Whether Bot mode refuses this call for the root chat's turn. The handle
+   * is bound to the root chat, so its turn's Bots decide. A failed check
+   * refuses.
+   */
+  private async botModeRefuses(name: string, input: unknown): Promise<boolean> {
+    try {
+      return (
+        (await this.options.approval.botModeToolRefusal(name, input)) !== null
+      );
+    } catch {
+      return true;
+    }
   }
 
   /**

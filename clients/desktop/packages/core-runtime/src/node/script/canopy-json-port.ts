@@ -45,6 +45,8 @@ export type CanopyJsonReadVerdict =
       readonly kind: 'invalid';
       readonly path: string;
       readonly message: string;
+      /** True when the candidate was refused before parse (symlink, non-regular, or oversized). */
+      readonly unsafe?: boolean;
     };
 
 export type CanopyJsonCandidateRead =

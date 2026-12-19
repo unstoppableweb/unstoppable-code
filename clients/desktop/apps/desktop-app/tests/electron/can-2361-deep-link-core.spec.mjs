@@ -61,6 +61,9 @@ test('a share link opened during onboarding waits until onboarding closes', asyn
     env: {
       CANOPY_E2E_CLIENT_FEATURE_FLAGS: JSON.stringify({
         'canopy-desktop-split-step-onboarding': true,
+        // The E2E override snapshot hides Bots. This spec's account step
+        // says "Connect an account" only when the bot step follows it.
+        'canopy-desktop-labs-bots': 'on',
       }),
     },
   });

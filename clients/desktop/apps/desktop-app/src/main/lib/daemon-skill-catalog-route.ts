@@ -49,7 +49,7 @@ import { skillLinkGeneration } from '../skills/skill-link-log';
 import { skillMutationPending } from '../skills/skill-mutations';
 import { accountMcpConnectionsAvailable } from '../local-only/hosted-features';
 import { logMainProcessWarn } from './main-process-logging';
-import { getDataDir } from './paths';
+import { getDataDir, isSameDataRoot } from './paths';
 
 /**
  * Electron main's `core.catalog.skill.list` on the daemon (CAN-4483). On a
@@ -149,7 +149,7 @@ async function askDaemon<T>(query: Ask<T>): Promise<T | typeof IN_PROCESS> {
   } catch (error) {
     throw markUnreachable(error, 'host_unavailable');
   }
-  if (context.canonicalDataRoot !== getDataDir()) {
+  if (!(await isSameDataRoot(context.canonicalDataRoot, getDataDir()))) {
     noteFallback('data_root_mismatch', 'another data root spelling');
     return IN_PROCESS;
   }

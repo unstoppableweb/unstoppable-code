@@ -4,10 +4,13 @@ import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import { type PlatformOperatingSystem } from '@canopy/core-runtime';
 import type { CoreInitiatedWorkSourceHandlers } from '@canopy/core-runtime/node/initiated-work/hook-sources';
 import {
+  CORE_INITIATED_WORK_SOURCE_BINDING_PENDING,
   CORE_INITIATED_WORK_SOURCE_GRANTS,
   type CanopyCallerDescriptor,
   type CoreInitiatedWorkSourceGetParams,
   type CoreInitiatedWorkSourceGetResult,
+  type CoreInitiatedWorkSourceListParams,
+  type CoreInitiatedWorkSourceListResult,
 } from '@canopy/protocol/canopy-core';
 import {
   daemonUnreachableReason,
@@ -19,14 +22,16 @@ import {
 } from '../canopy-runtime/electron-daemon-access';
 import { getElectronDaemonHealth } from '../canopy-runtime/electron-daemon-health';
 import { isDaemonRoutableCaller } from '../canopy-runtime/daemon-routable-caller';
+import { organizationProjectsAvailable } from '../local-only/hosted-features';
 import { logMainProcessWarn } from './main-process-logging';
 import { isStoredHookAction } from './workspace-persistence';
 
 /**
- * Electron main's hook source get on the daemon (CAN-9076). On a selected
- * host main asks the daemon on its own hook source read session; the daemon
- * layers the same manifest and canopy.json files under the same data root.
- * Only main's own windows are routed: a remote device's bridge, an agent
+ * Electron main's hook source reads (`core.initiatedWork.source.get` and
+ * `core.initiatedWork.source.list`) on the daemon (CAN-9076, CAN-9910). On a
+ * selected host main asks the daemon on its own hook source read session; the
+ * daemon layers the same manifest and canopy.json files under the same data
+ * root. Only main's own windows are routed: a remote device's bridge, an agent
  * action and main's own readers read in process (CAN-8983), as does a host
  * that isn't selected. On a selected host a daemon latched or found
  * unreachable (its host setup included), a session that closes under the
@@ -35,9 +40,13 @@ import { isStoredHookAction } from './workspace-persistence';
  * without a typed refusal reads in process: main's read then answers with the
  * host's own error, as the legacy callers show it. An answer main can't read
  * back as stored hook actions means the daemon's and main's normalizers
- * disagree, a bug, and is read in process too. Every fallback is logged with
- * its reason and code only. A refused target is the answer. The list stays
- * in process.
+ * disagree, a bug, and is read in process too. For `source.list`, when an
+ * organization-owned workspace has unbound source hooks and the daemon refuses
+ * with `core.initiatedWork.source.bindingPending`, main binds once through its
+ * in-process W5 ownership boundary and asks the daemon once more with
+ * organization binding verification still enabled, failing closed as
+ * `unavailable` if binding is still pending. Every fallback is logged with its
+ * reason and code only. A refused target or unsafe config is the answer.
  */
 
 /** Which hosts read hook sources from the daemon. macOS, Linux and Windows. */
@@ -77,9 +86,11 @@ function hookSourceUnavailable(): CanopyOperationError {
 
 const owner = new AbortController();
 
-async function getOnSession(
-  params: CoreInitiatedWorkSourceGetParams,
-): Promise<CoreInitiatedWorkSourceGetResult> {
+async function openHookSourceSession(): Promise<
+  Awaited<
+    ReturnType<ReturnType<typeof getElectronDaemonConnections>['get']>
+  >['client']
+> {
   getElectronDaemonHealth().setConsumerEnabled('hook_source_reads', true);
   let authorityId: string;
   try {
@@ -95,11 +106,29 @@ async function getOnSession(
     interfaceKind: 'desktop',
     grants: [CORE_INITIATED_WORK_SOURCE_GRANTS.read],
   };
-  const session = (
-    await getElectronDaemonConnections().get(caller, owner.signal)
-  ).client;
+  return (await getElectronDaemonConnections().get(caller, owner.signal))
+    .client;
+}
+
+async function getOnSession(
+  params: CoreInitiatedWorkSourceGetParams,
+): Promise<CoreInitiatedWorkSourceGetResult> {
+  const session = await openHookSourceSession();
   try {
     return await session.query('core.initiatedWork.source.get', params);
+  } catch (error) {
+    throw session.signal.aborted && !owner.signal.aborted
+      ? markUnreachable(error, 'connection_lost')
+      : error;
+  }
+}
+
+async function listOnSession(
+  params: CoreInitiatedWorkSourceListParams,
+): Promise<CoreInitiatedWorkSourceListResult> {
+  const session = await openHookSourceSession();
+  try {
+    return await session.query('core.initiatedWork.source.list', params);
   } catch (error) {
     throw session.signal.aborted && !owner.signal.aborted
       ? markUnreachable(error, 'connection_lost')
@@ -112,6 +141,15 @@ function isHostReadable(result: CoreInitiatedWorkSourceGetResult): boolean {
   return result.layers.every(
     (layer) =>
       layer.actions === null || layer.actions.every(isStoredHookAction),
+  );
+}
+
+function isHostReadableList(
+  result: CoreInitiatedWorkSourceListResult,
+): boolean {
+  return result.sources.every(
+    (source) =>
+      source.actions === null || source.actions.every(isStoredHookAction),
   );
 }
 
@@ -189,11 +227,86 @@ export async function getHookSourceInDaemon(
   return inProcess();
 }
 
-/** The source handlers with a window's get routed to the daemon where selected. */
+/**
+ * The retry after a bind got no daemon-confirmed list: fail closed rather
+ * than answer with an in-process list whose organization binding the daemon
+ * never confirmed (the manifest may have changed between the reads).
+ */
+function organizationBindingUnconfirmed(cause?: unknown): CanopyOperationError {
+  return new CanopyOperationError(
+    {
+      kind: 'unavailable',
+      message:
+        "This project's organization hooks couldn't be bound. Try again in a moment.",
+      retry: { kind: 'same_request' },
+    },
+    cause,
+  );
+}
+
+/** A target's effective hook sources: the daemon's answer on a selected host, else `inProcess`. */
+export async function listHookSourcesInDaemon(
+  params: CoreInitiatedWorkSourceListParams,
+  inProcess: () => Promise<CoreInitiatedWorkSourceListResult>,
+): Promise<CoreInitiatedWorkSourceListResult> {
+  if (!selectDaemonHookSourceRead()) return inProcess();
+  for (let attempt = 0; ; attempt += 1) {
+    if (getElectronDaemonHealth().isLatched()) {
+      logUnavailable('latched');
+      throw hookSourceUnavailable();
+    }
+    // Keep organization binding verification enabled on the single retry too
+    // so a concurrent checkout change or non-durable bind cannot return
+    // unbound actions as effective; a second `bindingPending` fails closed.
+    const requestParams: CoreInitiatedWorkSourceListParams = {
+      sourceKind: params.sourceKind,
+      target: params.target,
+      bindOrganizationHooks: organizationProjectsAvailable(),
+    };
+    let result: CoreInitiatedWorkSourceListResult;
+    try {
+      result = await listOnSession(requestParams);
+    } catch (error) {
+      const reason = daemonUnreachableReason(error);
+      if (reason !== null) {
+        getElectronDaemonHealth().noteFallback('hook_source_reads', reason);
+        logUnavailable(reason);
+        throw hookSourceUnavailable();
+      }
+      const refusal = refusalOf(error);
+      if (refusal?.kind === 'not_found') {
+        logUnavailable('lease_lapsed', refusal.code);
+        throw hookSourceUnavailable();
+      }
+      if (refusal?.code === CORE_INITIATED_WORK_SOURCE_BINDING_PENDING) {
+        if (attempt > 0) throw organizationBindingUnconfirmed(error);
+        await inProcess();
+        continue;
+      }
+      if (refusal?.kind === 'internal') {
+        // After a bind, only the daemon's own answer confirms the binding:
+        // an in-process read here could return hooks it never checked.
+        if (attempt > 0) throw organizationBindingUnconfirmed(error);
+        logFallback('untyped_failure', refusal.code);
+        return inProcess();
+      }
+      throw error instanceof CanopyClientError
+        ? new CanopyOperationError(error.payload, error)
+        : error;
+    }
+    if (isHostReadableList(result)) return result;
+    logNormalizerMismatch();
+    if (attempt > 0) throw organizationBindingUnconfirmed();
+    return inProcess();
+  }
+}
+
+/** The source handlers with a window's get and list routed to the daemon where selected. */
 export function withDaemonHookSourceRead(
   handlers: CoreInitiatedWorkSourceHandlers,
 ): CoreInitiatedWorkSourceHandlers {
-  const inProcess = handlers.queries['core.initiatedWork.source.get'];
+  const inProcessGet = handlers.queries['core.initiatedWork.source.get'];
+  const inProcessList = handlers.queries['core.initiatedWork.source.list'];
   return {
     ...handlers,
     queries: {
@@ -201,9 +314,15 @@ export function withDaemonHookSourceRead(
       'core.initiatedWork.source.get': (params, context) =>
         isDaemonRoutableCaller(context?.caller)
           ? getHookSourceInDaemon(params, async () =>
-              inProcess(params, context),
+              inProcessGet(params, context),
             )
-          : inProcess(params, context),
+          : inProcessGet(params, context),
+      'core.initiatedWork.source.list': (params, context) =>
+        isDaemonRoutableCaller(context?.caller)
+          ? listHookSourcesInDaemon(params, async () =>
+              inProcessList(params, context),
+            )
+          : inProcessList(params, context),
     },
   };
 }

@@ -35,6 +35,7 @@ import type {
 import {
   PackageAnalysisBlockedError,
   ShareOperationError,
+  ShareStageError,
   SkillSecretDetectedError,
 } from '../sharing/share-operation-result';
 import type { CloudCopyAudience } from '@canopy/desktop-shared/types';
@@ -112,6 +113,11 @@ export interface PublishSkillDeps {
      * every request and retry; throwing stops it, so nothing more is sent.
      */
     stillInTime?: () => void,
+    /** Cloud-copy account and audience binding verified by core-daemon. */
+    cloudCopyBinding?: {
+      accountId: string;
+      audience: CloudCopyAudience;
+    },
   ) => Promise<{
     capabilityPackage: PipelinePackageRef;
     committedPackageUploadId: string;
@@ -220,18 +226,29 @@ const defaultDeps: PublishSkillDeps = {
       );
     return { accountId, context };
   },
-  commitPackage: async (pkg, context, stillInTime) => {
+  commitPackage: async (pkg, context, stillInTime, cloudCopyBinding) => {
     const { assertSharedSkillsSupported } =
       await import('./canopy-server-client');
     await assertSharedSkillsSupported(context);
-    return (
-      await import('../pipelines/pipeline-package-service')
-    ).createSubjectCapabilityPackage(
-      {
-        analysisId: pkg.analysisId,
-        selectedOptionalResourceIds: [...pkg.selectedOptionalResourceIds],
-      },
-      undefined,
+    const service = await import('../pipelines/pipeline-package-service');
+    const request = {
+      analysisId: pkg.analysisId,
+      selectedOptionalResourceIds: [...pkg.selectedOptionalResourceIds],
+    };
+    if (cloudCopyBinding === undefined)
+      return service.createSubjectCapabilityPackage(
+        request,
+        undefined,
+        context,
+        stillInTime,
+      );
+    // The account is derived from the pinned credentials; one that differs
+    // from the consented account never uploads.
+    if (context.account?.id.trim() !== cloudCopyBinding.accountId)
+      throw new CatalogHostRefusedError('publish-package-stale');
+    return service.createSkillCloudCopyCapabilityPackage(
+      request,
+      cloudCopyBinding.audience,
       context,
       stillInTime,
     );
@@ -304,8 +321,13 @@ const updateFrom = (
     ? copy.contentHash
     : link.contentHash;
 
-function cloudRefusal(error: unknown): CatalogHostRefusedError {
-  if (error instanceof CatalogHostRefusedError) return error;
+/** The failure a share stage wrapped, so a stage tag never hides its kind. */
+const unwrapShareStage = (error: unknown): unknown =>
+  error instanceof ShareStageError ? error.failureCause : error;
+
+function cloudRefusal(thrown: unknown): CatalogHostRefusedError {
+  if (thrown instanceof CatalogHostRefusedError) return thrown;
+  const error = unwrapShareStage(thrown);
   return new CatalogHostRefusedError(
     // The package commit and the share client refuse a skill that looks
     // like it holds a secret, naming it (CAN-7226), a blocked analysis, and
@@ -326,7 +348,7 @@ function cloudRefusal(error: unknown): CatalogHostRefusedError {
             : error instanceof CanopyCloudClientError && error.status === 409
               ? 'publish-revision-moved'
               : 'publish-remote-unavailable',
-    error,
+    thrown,
   );
 }
 
@@ -502,7 +524,12 @@ export async function publishSkillToCloud(
           : error;
       }
     }
-    const committed = await deps.commitPackage(pkg, credentials.context);
+    const committed = await deps.commitPackage(
+      pkg,
+      credentials.context,
+      undefined,
+      { accountId, audience: consentedAudience },
+    );
     // A new copy is always private, including one replacing a linked copy
     // deleted in the cloud. An identical skill the account already shares
     // more widely is refused, never returned or relinked, and said as such
@@ -898,6 +925,10 @@ async function republishOne(
     skillName: skill.name,
     rawSkill,
     cloudCopy: true,
+    cloudCopyBinding: {
+      accountId: consent.accountId,
+      audience: consentedAudience,
+    },
   });
   // Checked on the consented selection, a superset of what goes up, so a
   // stop here never depends on the copy and nothing is read for it.
@@ -945,6 +976,7 @@ async function republishOne(
       },
       context,
       stillInTime,
+      { accountId: consent.accountId, audience: consentedAudience },
     );
     stillInTime();
     detail = await deps.updateSharedSkill(
@@ -967,12 +999,13 @@ async function republishOne(
       context,
       stillInTime,
     );
-  } catch (error) {
+  } catch (thrown) {
     // A helper may wrap the stop in its own error.
-    if (error instanceof StaleCopyStop || !inTime())
+    if (thrown instanceof StaleCopyStop || !inTime())
       throw new StaleCopyStop(
-        error instanceof StaleCopyStop ? error.reason : 'timed_out',
+        thrown instanceof StaleCopyStop ? thrown.reason : 'timed_out',
       );
+    const error = unwrapShareStage(thrown);
     throw new StaleCopyStop(
       // Edited again since this check: the next send checks it afresh.
       (error instanceof ShareOperationError &&

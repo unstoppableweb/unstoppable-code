@@ -1030,9 +1030,9 @@ export function registerAutomationsHandlers(
   );
   registerIpcHandler<[string], void>(
     IPC_CHANNELS.automationsCapabilityPackageCancel,
-    (_event, analysisId) => {
+    async (_event, analysisId) => {
       validateId(analysisId, 'package analysis id');
-      cancelPackageAnalysis(analysisId);
+      await cancelPackageAnalysis(analysisId);
     },
   );
   registerIpcHandler<

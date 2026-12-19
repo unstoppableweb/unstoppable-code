@@ -206,29 +206,14 @@ function draftSendKey(options: unknown): string | undefined {
   return key;
 }
 
-// The runs:comments channels project core.publication.comment.* with only
-// the grants each operation needs.
+// The runs:comments list channel projects core.publication.comment.list with
+// only the grants it needs.
 const READ_GRANTS = [PUBLICATION_GRANTS.read, 'core.workspace.read'] as const;
-const WRITE_GRANTS = [
-  PUBLICATION_GRANTS.write,
-  'core.workspace.write',
-] as const;
 
 export function registerRunsHandlers(
   dispatcher: Pick<DesktopCanopyDispatcher, 'query' | 'instruction'>,
   resolveCaller: DesktopIpcCallerResolver,
 ): void {
-  const writeAs = (
-    event: Parameters<DesktopIpcCallerResolver>[0],
-    idempotencyKey: string = randomUUID(),
-  ): {
-    caller: CanopyCallerDescriptor;
-    metadata: { idempotencyKey: string };
-  } => ({
-    caller: { ...resolveCaller(event), grants: [...WRITE_GRANTS] },
-    metadata: { idempotencyKey },
-  });
-
   registerIpcHandler<[ShareRunRequest], ShareOperationResult<ShareRunResponse>>(
     IPC_CHANNELS.runsShare,
     (_event, request) => shareRunForWindow(request),
@@ -265,16 +250,10 @@ export function registerRunsHandlers(
     RunCommentMutationResponse
   >(IPC_CHANNELS.runsCommentsCreate, (event, request, sendOptions) => {
     validateSessionRef(request);
-    const options = writeAs(event, draftSendKey(sendOptions));
+    resolveCaller(event);
     return sendPublicationCommentWrite(
       { name: 'core.publication.comment.create', params: request },
-      { idempotencyKey: options.metadata.idempotencyKey },
-      () =>
-        dispatcher.instruction(
-          'core.publication.comment.create',
-          request,
-          options,
-        ),
+      { idempotencyKey: draftSendKey(sendOptions) ?? randomUUID() },
     );
   });
 
@@ -284,16 +263,10 @@ export function registerRunsHandlers(
   >(IPC_CHANNELS.runsCommentsReply, (event, request, sendOptions) => {
     validateSessionRef(request);
     validateCommentThreadId(request.threadId);
-    const options = writeAs(event, draftSendKey(sendOptions));
+    resolveCaller(event);
     return sendPublicationCommentWrite(
       { name: 'core.publication.comment.reply', params: request },
-      { idempotencyKey: options.metadata.idempotencyKey },
-      () =>
-        dispatcher.instruction(
-          'core.publication.comment.reply',
-          request,
-          options,
-        ),
+      { idempotencyKey: draftSendKey(sendOptions) ?? randomUUID() },
     );
   });
 
@@ -303,16 +276,10 @@ export function registerRunsHandlers(
   >(IPC_CHANNELS.runsCommentsSetStatus, (event, request) => {
     validateSessionRef(request);
     validateCommentThreadId(request.threadId);
-    const options = writeAs(event);
+    resolveCaller(event);
     return sendPublicationCommentWrite(
       { name: 'core.publication.comment.update', params: request },
-      { idempotencyKey: options.metadata.idempotencyKey },
-      () =>
-        dispatcher.instruction(
-          'core.publication.comment.update',
-          request,
-          options,
-        ),
+      { idempotencyKey: randomUUID() },
     );
   });
 

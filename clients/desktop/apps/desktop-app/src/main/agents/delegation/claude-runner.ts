@@ -506,7 +506,7 @@ export function createClaudeDelegationRunner(options: {
             includePartialMessages: true,
             systemPrompt: {
               type: 'custom',
-              prompt: `${prepared.tools.instructions()}${childDelegationGuidance(delegation)}${delegateAppToolGuidance(prepared.appTools, 'claude')}\nFor native file tools, the task path grants above apply. Bash uses the parent's command access and approval policy instead; do not assume it is confined by file-tool grants.${childLedgerGuidance(ledger)}`,
+              prompt: `${prepared.tools.instructions()}${childDelegationGuidance(delegation)}${delegateAppToolGuidance(prepared.appTools, 'claude')}\nFor native file tools, the task path grants above apply. Bash uses the parent's command access and approval policy instead; do not assume it is confined by file-tool grants. For current or public information, use WebSearch and WebFetch; if they are refused, say so and why.${childLedgerGuidance(ledger)}`,
               // A retained follow-up receives fresh staged capability paths.
               // Claude must render this system context again on resume.
               snapshot: false,

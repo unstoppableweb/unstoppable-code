@@ -182,6 +182,18 @@ export const OPERATION_CODE_PRESENTATIONS: ReadonlyMap<
       appErrorCode: 'external.project_change_maybe_saved',
     },
   ],
+  // A project creation whose unresolved attempt aged past its local TTL
+  // (CAN-9912 L6 S2): refresh before deciding again so a committed project
+  // is never duplicated.
+  [
+    'core.workspace.outcomeExpired',
+    {
+      status: 'failed_precondition',
+      effects: 'unknown',
+      retry: 'after_refresh',
+      appErrorCode: 'external.project_change_maybe_saved',
+    },
+  ],
   // A branch rename main sent to the daemon without a definite answer
   // (CAN-10399): the daemon may have renamed it, and the same key asks it
   // again, so check the branch first.

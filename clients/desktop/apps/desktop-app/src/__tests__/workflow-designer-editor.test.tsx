@@ -67,9 +67,31 @@ import {
 import {
   BotSchedulePresetPicker,
   BotSchedulesPanel,
+  BotTriggersPanel,
+  NewBotDialog,
   type BotScheduleActions,
   type BotSchedulesPanelProps,
+  type BotTriggersPanelProps,
 } from '@canopy/ui-app/bots';
+import type {
+  BotsClient,
+  BotsNewBotRequest,
+  BotsNewBotResult,
+  BotsSnapshot,
+} from '@canopy/app-core';
+import { renderBotTemplateInstructions } from '@canopy/app-core/bots';
+import { useNewBotDialog } from '@canopy/app-state/bots';
+import {
+  BOT_TEMPLATES,
+  botTemplate,
+  botTemplateProvenance,
+  type BotTemplateRef,
+} from '@canopy/protocol/bots/bot-templates';
+import {
+  EMPTY_BOT_TRIGGER_SETTINGS,
+  type BotTriggerChange,
+} from '@canopy/protocol/bots/bot-triggers';
+import type { BotRecord } from '@canopy/protocol/canopy-core/core';
 import { buildTimeSlotOptions } from '../renderer/src/lib/timeSlotOptions';
 import { scheduleTimeZoneNote } from '../renderer/src/lib/scheduleRunsIn';
 import { designerCardLines } from '../renderer/src/lib/designerCardLines';
@@ -1162,5 +1184,464 @@ describe('Bot schedule preset picker (CAN-10511)', () => {
     choose('pick-kind', 'weekdays');
     expect(expression).toBe('0 9 * * 1-5');
     expect(shown('pick-kind')).toBe('weekdays');
+  });
+});
+
+/**
+ * New Bot's template gallery (CAN-10494), the shared dialog over the real
+ * `useNewBotDialog`, the real catalog and the real instructions composer.
+ * The host's `newBot` answers as main does: the Bot, whether the edited
+ * instructions were saved, and, when a template was named, whether its
+ * setup (provenance and held routines) was saved.
+ */
+describe('New Bot template gallery (CAN-10494)', () => {
+  const at = '2026-12-18T00:00:00.000Z';
+  function record(name: string): BotRecord {
+    return {
+      botId: 'bot_01jabcdefghjkmnpqrstvwxyt3',
+      kind: 'custom',
+      name,
+      description: null,
+      glyph: { kind: 'default' },
+      pins: [],
+      showInSidebar: true,
+      pinnedToTop: false,
+      primaryChatId: 'chat-1',
+      primaryRevision: 1,
+      createdAt: at,
+      updatedAt: at,
+      revision: 0,
+      deletedAt: null,
+    };
+  }
+  const unavailable = { ok: false, reason: 'unavailable' } as const;
+  function client(
+    newBot: (request: BotsNewBotRequest) => Promise<BotsNewBotResult>,
+  ): BotsClient {
+    return {
+      list: () =>
+        Promise.resolve({ status: 'ready', bots: [], writable: true }),
+      create: () => Promise.resolve(unavailable),
+      newBot,
+      update: () => Promise.resolve(unavailable),
+      setPins: () => Promise.resolve(unavailable),
+      updatePlacement: () => Promise.resolve(unavailable),
+      setPlacementPins: () => Promise.resolve(unavailable),
+      delete: () => Promise.resolve(unavailable),
+      archive: () => Promise.resolve({ ...unavailable, message: null }),
+      unarchive: () => Promise.resolve({ ...unavailable, message: null }),
+      archiveProgress: () => Promise.resolve({ status: 'unavailable' }),
+      subscribe: () => (): void => undefined,
+    };
+  }
+
+  let root: Root;
+  let container: HTMLDivElement;
+  let requests: BotsNewBotRequest[];
+  let answers: BotsNewBotResult[];
+  let counted: BotTemplateRef[];
+  let created: BotRecord[];
+
+  function Harness({
+    bots,
+    showSuggestedTriggers,
+  }: {
+    readonly bots: readonly BotRecord[];
+    readonly showSuggestedTriggers: boolean;
+  }): JSX.Element {
+    const snapshot: BotsSnapshot = { status: 'ready', bots, writable: true };
+    let key = 0;
+    const dialog = useNewBotDialog(
+      client((request) => {
+        requests.push(request);
+        const answer = answers.shift();
+        return Promise.resolve(answer ?? { ok: false, reason: 'offline' });
+      }),
+      snapshot,
+      {
+        onCreated: (bot) => created.push(bot),
+        onCreatedFromTemplate: (template) => counted.push(template),
+        newKey: () => `key-${(key += 1)}`,
+      },
+    );
+    return (
+      <>
+        <button type="button" data-testid="open" onClick={dialog.open} />
+        <NewBotDialog
+          dialog={dialog}
+          projects={[]}
+          showSuggestedTriggers={showSuggestedTriggers}
+        />
+      </>
+    );
+  }
+
+  const byId = (id: string): HTMLElement | null =>
+    document.body.querySelector<HTMLElement>(`[data-testid="${id}"]`);
+  const text = (id: string): string => byId(id)?.textContent ?? '';
+  const value = (id: string): string => {
+    const field = byId(id);
+    return field instanceof HTMLInputElement ||
+      field instanceof HTMLTextAreaElement
+      ? field.value
+      : '';
+  };
+  const click = (id: string): void => {
+    const element = byId(id);
+    if (element === null) throw new Error(`no ${id}`);
+    act(() => element.click());
+  };
+  const type = (id: string, next: string): void => {
+    const field = byId(id);
+    if (
+      !(
+        field instanceof HTMLInputElement ||
+        field instanceof HTMLTextAreaElement
+      )
+    )
+      throw new Error(`no field ${id}`);
+    const proto =
+      field instanceof HTMLTextAreaElement
+        ? HTMLTextAreaElement.prototype
+        : HTMLInputElement.prototype;
+    act(() => {
+      Object.getOwnPropertyDescriptor(proto, 'value')?.set?.call(field, next);
+      field.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+  };
+  const settle = async (): Promise<void> => {
+    await act(async () => {
+      await Promise.resolve();
+    });
+  };
+  function render(
+    bots: readonly BotRecord[] = [],
+    showSuggestedTriggers = true,
+  ): void {
+    act(() =>
+      root.render(
+        <Harness bots={bots} showSuggestedTriggers={showSuggestedTriggers} />,
+      ),
+    );
+  }
+  function template(id: string): NonNullable<ReturnType<typeof botTemplate>> {
+    const found = botTemplate(id);
+    if (found === undefined) throw new Error(`no template ${id}`);
+    return found;
+  }
+
+  beforeEach(() => {
+    container = document.createElement('div');
+    document.body.append(container);
+    root = createRoot(container);
+    requests = [];
+    answers = [];
+    counted = [];
+    created = [];
+  });
+
+  afterEach(() => {
+    act(() => root.unmount());
+    container.remove();
+  });
+
+  it('opens on the gallery: Start from scratch first, then every template in list order', () => {
+    render();
+    click('open');
+    expect(byId('new-bot-form')).toBeNull();
+    const rows = [
+      ...document.body.querySelectorAll<HTMLElement>(
+        '[data-testid="new-bot-gallery-list"] [data-testid^="new-bot-template-"]',
+      ),
+    ].map((row) => row.dataset.testid);
+    expect(rows).toEqual([
+      'new-bot-template-scratch',
+      ...BOT_TEMPLATES.map((entry) => `new-bot-template-${entry.id}`),
+    ]);
+    for (const entry of BOT_TEMPLATES)
+      expect(text(`new-bot-template-${entry.id}`)).toContain(entry.name);
+  });
+
+  it('a pick fills a free name, the description and the job; the instructions follow the name until edited', () => {
+    const ci = template('ci-failures');
+    render([record(ci.name)]);
+    click('open');
+    click('new-bot-template-ci-failures');
+    expect(value('new-bot-name')).toBe(`${ci.name} 2`);
+    expect(value('new-bot-description')).toBe(ci.description);
+    expect(value('new-bot-instructions')).toBe(
+      renderBotTemplateInstructions(ci, {
+        name: `${ci.name} 2`,
+        description: ci.description,
+      }),
+    );
+    expect(text('new-bot-template-name')).toBe(`From the ${ci.name} template`);
+    expect(text('new-bot-comes-with')).toContain('GitHub: CI failed');
+    expect(text('new-bot-comes-with')).toContain(
+      'Each one stays off until you turn it on.',
+    );
+    type('new-bot-name', 'Build doctor');
+    expect(value('new-bot-instructions')).toBe(
+      renderBotTemplateInstructions(ci, {
+        name: 'Build doctor',
+        description: ci.description,
+      }),
+    );
+  });
+
+  it('lists suggested triggers only where the host shows the Triggers tab, and routines always', () => {
+    render([], false);
+    click('open');
+    click('new-bot-template-pr-reviewer');
+    expect(byId('new-bot-comes-with')).toBeNull();
+    click('new-bot-change-template');
+    click('new-bot-template-release-coordinator');
+    const comes = text('new-bot-comes-with');
+    expect(comes).not.toContain('GitHub');
+    expect(comes).toContain('Weekly release status: Every Thursday at 15:00');
+  });
+
+  it('Change template switches the fields, keeps edited instructions and says so', () => {
+    render();
+    click('open');
+    click('new-bot-template-ci-failures');
+    click('new-bot-change-template');
+    expect(byId('new-bot-gallery')).not.toBeNull();
+    // Back returns to the form unchanged.
+    click('new-bot-gallery-cancel');
+    expect(value('new-bot-name')).toBe('CI fixer');
+    click('new-bot-change-template');
+    click('new-bot-template-daily-standup');
+    const standup = template('daily-standup');
+    expect(value('new-bot-name')).toBe(standup.name);
+    expect(value('new-bot-description')).toBe(standup.description);
+    expect(value('new-bot-instructions')).toBe(
+      renderBotTemplateInstructions(standup, {
+        name: standup.name,
+        description: standup.description,
+      }),
+    );
+    expect(text('new-bot-comes-with')).toContain('Every weekday at 09:00');
+    expect(byId('new-bot-kept-instructions')).toBeNull();
+    type('new-bot-instructions', 'My own instructions');
+    click('new-bot-change-template');
+    click('new-bot-template-docs-keeper');
+    expect(value('new-bot-name')).toBe(template('docs-keeper').name);
+    expect(value('new-bot-instructions')).toBe('My own instructions');
+    expect(byId('new-bot-kept-instructions')).not.toBeNull();
+  });
+
+  it('Create names the template; an unfinished setup keeps the dialog, Try again replays the same key, and the count is sent once', async () => {
+    const standup = template('daily-standup');
+    render();
+    click('open');
+    click('new-bot-template-daily-standup');
+    const bot = record(standup.name);
+    answers.push({
+      ok: true,
+      bot,
+      instructionsSaved: true,
+      templateSetupSaved: false,
+    });
+    click('new-bot-create');
+    await settle();
+    expect(requests).toHaveLength(1);
+    const [first] = requests;
+    expect(first?.template).toEqual({
+      id: standup.id,
+      version: standup.version,
+    });
+    expect(first?.instructions).toBe(
+      renderBotTemplateInstructions(standup, {
+        name: standup.name,
+        description: standup.description,
+      }),
+    );
+    expect(byId('new-bot-template-not-saved')).not.toBeNull();
+    expect(text('new-bot-create')).toBe('Try again');
+    expect(created).toEqual([]);
+    expect(counted).toEqual([{ id: standup.id, version: standup.version }]);
+    answers.push({
+      ok: true,
+      bot,
+      instructionsSaved: true,
+      templateSetupSaved: true,
+    });
+    click('new-bot-create');
+    await settle();
+    expect(requests).toHaveLength(2);
+    expect(requests[1]).toEqual(first);
+    expect(byId('new-bot-dialog')).toBeNull();
+    expect(created).toEqual([bot]);
+    expect(counted).toHaveLength(1);
+  });
+
+  it('Start from scratch sends no template and no instructions, and counts nothing', async () => {
+    render();
+    click('open');
+    click('new-bot-template-scratch');
+    expect(text('new-bot-template-name')).toBe('From scratch');
+    expect(byId('new-bot-comes-with')).toBeNull();
+    type('new-bot-name', 'Helper');
+    answers.push({ ok: true, bot: record('Helper'), instructionsSaved: true });
+    click('new-bot-create');
+    await settle();
+    expect(requests).toHaveLength(1);
+    expect(requests[0]?.template).toBeUndefined();
+    expect(requests[0]?.instructions).toBeUndefined();
+    expect(counted).toEqual([]);
+  });
+
+  it('closing mid-form sends nothing, and New Bot opens on the gallery again', () => {
+    render();
+    click('open');
+    click('new-bot-template-pr-reviewer');
+    click('new-bot-cancel');
+    expect(byId('new-bot-dialog')).toBeNull();
+    click('open');
+    expect(byId('new-bot-gallery')).not.toBeNull();
+    expect(requests).toEqual([]);
+  });
+});
+
+/**
+ * The Triggers tab's template suggestion (CAN-10493), kept here by
+ * CAN-10494: a source not set up on a Bot made from a template names the
+ * template and its events, and Turn on sends exactly those events.
+ */
+describe('Triggers tab template suggestion (CAN-10493)', () => {
+  let root: Root;
+  let container: HTMLDivElement;
+  const pr = botTemplateProvenance({ id: 'pr-reviewer', version: 1 }) ?? null;
+  const triage =
+    botTemplateProvenance({ id: 'project-triage', version: 1 }) ?? null;
+  const deploy =
+    botTemplateProvenance({ id: 'deploy-watch', version: 1 }) ?? null;
+
+  function render(
+    over: Partial<BotTriggersPanelProps>,
+    changes: BotTriggerChange[] = [],
+  ): void {
+    const props: BotTriggersPanelProps = {
+      botId: 'bot_01jabcdefghjkmnpqrstvwxyt3',
+      botName: 'PR reviewer',
+      triggers: EMPTY_BOT_TRIGGER_SETTINGS,
+      loadFailed: false,
+      failure: null,
+      onRetry: () => undefined,
+      onChange: (change) => changes.push(change),
+      hasPinnedProjects: false,
+      repositories: [],
+      testIdPrefix: 't',
+      ...over,
+    };
+    act(() => root.render(<BotTriggersPanel {...props} />));
+  }
+  const byId = (id: string): HTMLElement | null =>
+    container.querySelector<HTMLElement>(`[data-testid="${id}"]`);
+  const click = (id: string): void => {
+    const element = byId(id);
+    if (element === null) throw new Error(`no ${id}`);
+    act(() => element.click());
+  };
+  const disabled = (id: string): boolean => {
+    const element = byId(id);
+    return element instanceof HTMLButtonElement && element.disabled;
+  };
+
+  beforeEach(() => {
+    container = document.createElement('div');
+    document.body.append(container);
+    root = createRoot(container);
+    localStorage.clear();
+  });
+
+  afterEach(() => {
+    act(() => root.unmount());
+    container.remove();
+  });
+
+  it('GitHub without a pin shows the suggestion and the pin line, and Turn on waits', () => {
+    expect(pr).not.toBeNull();
+    render({ createdFromTemplate: pr });
+    click('t-triggers-tab-github');
+    expect(byId('t-triggers-github-suggestion')?.textContent).toBe(
+      'Suggested by PR reviewer: Review requested',
+    );
+    expect(byId('t-triggers-github-empty')?.textContent).toContain(
+      'Pin a project to this Bot first.',
+    );
+    expect(disabled('t-triggers-github-setup')).toBe(true);
+  });
+
+  it('GitHub with a pin: Turn on sends exactly the suggested events', () => {
+    const changes: BotTriggerChange[] = [];
+    render({ createdFromTemplate: pr, hasPinnedProjects: true }, changes);
+    click('t-triggers-tab-github');
+    click('t-triggers-github-setup');
+    expect(changes).toEqual([
+      { op: 'setUpWith', source: 'github', events: ['review_requested'] },
+    ]);
+  });
+
+  it('a Bot made from scratch shows no suggestion and Turn on is the plain set up', () => {
+    const changes: BotTriggerChange[] = [];
+    render({ createdFromTemplate: null, hasPinnedProjects: true }, changes);
+    click('t-triggers-tab-github');
+    expect(byId('t-triggers-github-suggestion')).toBeNull();
+    click('t-triggers-github-setup');
+    expect(changes).toEqual([{ op: 'setUp', source: 'github' }]);
+  });
+
+  it('Linear lists both events and Turn on sends them with the default label', () => {
+    const changes: BotTriggerChange[] = [];
+    render({ createdFromTemplate: triage, botName: 'Issue triage' }, changes);
+    click('t-triggers-tab-linear');
+    expect(byId('t-triggers-linear-suggestion')?.textContent).toBe(
+      'Suggested by Issue triage: Assigned, Labelled',
+    );
+    click('t-triggers-linear-setup');
+    expect(changes).toEqual([
+      {
+        op: 'setUpWith',
+        source: 'linear',
+        events: ['assigned', 'labelled'],
+        label: 'bot:issue-triage',
+      },
+    ]);
+  });
+
+  it('the webhook shows its suggestion and keeps Create URL', () => {
+    const changes: BotTriggerChange[] = [];
+    render({ createdFromTemplate: deploy }, changes);
+    click('t-triggers-tab-webhook');
+    expect(byId('t-triggers-webhook-suggestion')?.textContent).toBe(
+      'Suggested by Deploy watch: Webhook call',
+    );
+    click('t-triggers-webhook-setup');
+    expect(changes).toEqual([{ op: 'setUp', source: 'webhook' }]);
+  });
+
+  it('read-only hosts and set-up sources show no suggestion', () => {
+    render({ createdFromTemplate: pr, readOnly: { webhookUrlSet: false } });
+    click('t-triggers-tab-github');
+    expect(byId('t-triggers-github-suggestion')).toBeNull();
+    render({
+      createdFromTemplate: pr,
+      readOnly: undefined,
+      hasPinnedProjects: true,
+      triggers: {
+        ...EMPTY_BOT_TRIGGER_SETTINGS,
+        github: {
+          events: {
+            ci_failed: false,
+            pr_merged: false,
+            review_requested: true,
+          },
+        },
+      },
+    });
+    expect(byId('t-triggers-github-suggestion')).toBeNull();
+    expect(byId('t-triggers-github-setup')).toBeNull();
   });
 });

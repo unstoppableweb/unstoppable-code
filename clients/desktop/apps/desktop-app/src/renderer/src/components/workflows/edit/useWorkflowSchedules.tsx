@@ -71,7 +71,7 @@ import { ScheduleDestinationFields } from './ScheduleDestinationFields';
 import {
   ScheduleInputFields,
   type ScheduleBotInput,
-  type ScheduleProjectInput,
+  type SchedulePickerInput,
 } from './ScheduleInputFields';
 import {
   inputDefaultText,
@@ -701,20 +701,59 @@ export function useWorkflowSchedules({
     [pipeline],
   );
   const declared = useMemo(() => Object.keys(definitions), [definitions]);
-  const projectInputs = useMemo(() => {
+  // The inputs that show a project or task picker in place of a text box.
+  const pickerInputs = useMemo(() => {
     const { inputDefs } = resolvePipelineTriggerInputs(
       pipeline,
       scheduleInputTrigger(pipeline),
     );
     const inferred = inferPipelineInputPickers(pipeline);
-    const inputs = new Map<string, ScheduleProjectInput>();
+    // A task's place is read from the definition Save writes with the
+    // schedule (a pending Raw YAML edit's), so the picker lists that place's
+    // tasks, not the ones the saved definition named.
+    const saving = sendAsPipeline ?? pipeline;
+    const savingPlaces = inferPipelineInputPickers(saving);
+    const savingDefs = resolvePipelineTriggerInputs(
+      saving,
+      scheduleInputTrigger(saving),
+    ).inputDefs;
+    const inputs = new Map<string, SchedulePickerInput>();
     for (const [name, definition] of Object.entries(inputDefs)) {
-      if (renderedInputPicker(definition) === 'project') {
-        inputs.set(name, { projectKind: inferred[name]?.projectKind });
+      const picker = renderedInputPicker(definition);
+      if (picker === 'project') {
+        inputs.set(name, {
+          picker,
+          projectKind: inferred[name]?.projectKind,
+        });
+      }
+      const place = savingPlaces[name]?.taskPlace;
+      const saved = Object.prototype.hasOwnProperty.call(savingDefs, name)
+        ? savingDefs[name]
+        : undefined;
+      // A task picker lists the tasks of the place its steps post to, while
+      // the definition Save writes still takes the input as a free task id.
+      if (
+        picker === 'task' &&
+        place !== undefined &&
+        saved !== undefined &&
+        renderedInputPicker(saved) === 'task'
+      ) {
+        inputs.set(name, {
+          picker,
+          place,
+          placeDefault:
+            'input' in place
+              ? (inputDefaultText(
+                  Object.prototype.hasOwnProperty.call(savingDefs, place.input)
+                    ? savingDefs[place.input]?.default
+                    : undefined,
+                ) ?? '')
+              : '',
+        });
       }
     }
     return inputs;
-  }, [pipeline]);
+  }, [pipeline, sendAsPipeline]);
   // A run resolves a missing input to its declared default.
   const defaults = useMemo(
     () =>
@@ -1301,7 +1340,7 @@ export function useWorkflowSchedules({
           declaredInputs={declared}
           requiredInputs={required}
           botInputs={botInputs}
-          projectInputs={runOnValue === 'cloud' ? undefined : projectInputs}
+          pickerInputs={runOnValue === 'cloud' ? undefined : pickerInputs}
           error={
             rowError?.key === draft.key
               ? rowError.message
@@ -1382,7 +1421,7 @@ export function useWorkflowSchedules({
       move,
       moves,
       onDeleteWorkflow,
-      projectInputs,
+      pickerInputs,
       projects,
       records.length,
       removeSchedule,
@@ -1679,7 +1718,7 @@ interface ScheduleBodyProps {
   readonly requiredInputs: ReadonlySet<string>;
   /** The inputs the workflow's steps take as their Bot (CAN-7401). */
   readonly botInputs: ReadonlyMap<string, ScheduleBotInput>;
-  readonly projectInputs: ReadonlyMap<string, ScheduleProjectInput> | undefined;
+  readonly pickerInputs: ReadonlyMap<string, SchedulePickerInput> | undefined;
   readonly error: string | null;
   /** Offered when a model alias choice blocks the save and has a default. */
   readonly onUseWorkflowDefault?: () => void;
@@ -1705,7 +1744,7 @@ function ScheduleBody({
   declaredInputs,
   requiredInputs,
   botInputs,
-  projectInputs,
+  pickerInputs,
   error,
   onUseWorkflowDefault,
   running,
@@ -1784,7 +1823,7 @@ function ScheduleBody({
         values={values}
         requiredInputs={requiredInputs}
         botInputs={botInputs}
-        projectInputs={projectInputs}
+        pickerInputs={pickerInputs}
         disabled={moving}
         onChange={setInput}
       />

@@ -4,6 +4,7 @@ import type {
 } from '@canopy/protocol/bot-avatar-generation';
 import type { BotGlyph } from '@canopy/protocol/bot-glyph';
 import type { BotMode } from '@canopy/protocol/bots/bot-mode';
+import type { GmailTriggerStatusReply } from '@canopy/protocol/bots/gmail-trigger-status';
 import type {
   BotTemplateProvenance,
   BotTemplateRef,
@@ -617,6 +618,16 @@ export interface BotsApi extends BotsEventsApi, BotShareApi {
   saveSettings(
     request: BotSettingsSaveRequest,
   ): Promise<BotSettingsSaveResponse>;
+  /**
+   * CAN-10506: the Gmail poller's last outcome, with this computer's
+   * switches as they are now. Never rejects; never remote.
+   */
+  gmailTriggerStatus(): Promise<GmailTriggerStatusReply>;
+  /**
+   * CAN-10506: check now: one poll at most (joined with any poll under way,
+   * none within 2 minutes of the last), then the status. Never remote.
+   */
+  checkGmailTriggers(): Promise<GmailTriggerStatusReply>;
   /**
    * CAN-9946: asks this computer's small-tasks model for an avatar SVG for
    * the description; the window's previous request is cancelled. Never

@@ -51,6 +51,7 @@ import type {
   CollectionStoredBytesState,
 } from '../collections/collection-store';
 import { loadCanopyCloudAccount } from '../lib/canopy-cloud-account-store';
+import { logMainProcessWarn } from '../lib/main-process-logging';
 
 /** The collection store calls the host makes; tests inject fakes. */
 export interface DesktopCollectionEntryStore {
@@ -487,14 +488,14 @@ const defaultStore: DesktopCollectionEntryStore = {
       await import('../pipelines/pipeline-package-service')
     ).analyzeSubjectCapabilityPackage(input),
   cancelAnalysis: async (analysisId) => {
-    (
+    await (
       await import('../pipelines/pipeline-package-service')
     ).cancelPackageAnalysis(analysisId);
   },
   analysisLive: async (analysisId) =>
-    (
+    (await (
       await import('../pipelines/pipeline-package-service')
-    ).packageAnalysisConsentFacts(analysisId, []) !== null,
+    ).packageAnalysisConsentFacts(analysisId, [])) !== null,
   signedInAccountId: async () =>
     (await loadCanopyCloudAccount())?.account?.id ?? null,
   commitAccount: async () =>
@@ -798,7 +799,16 @@ export function createDesktopCollectionEntryHost(
         }),
       );
     },
-    dropAnalysis: (analysisId) => store.cancelAnalysis(analysisId),
+    // Best effort: it runs only on failure paths, so a daemon refusal must not
+    // replace the cancellation or validation error the caller is about to
+    // return; the daemon expires an undropped analysis on its own.
+    dropAnalysis: async (analysisId) => {
+      try {
+        await store.cancelAnalysis(analysisId);
+      } catch {
+        logMainProcessWarn('[collections] analysis cleanup failed');
+      }
+    },
     signedInAccountId: () => store.signedInAccountId(),
     async commit({
       analysisId,

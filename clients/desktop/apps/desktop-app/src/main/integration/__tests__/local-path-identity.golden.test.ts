@@ -27,6 +27,7 @@ import { withDaemonSkillReads } from '../../lib/daemon-skill-catalog-route';
 import { getDataDir } from '../../lib/paths';
 import { getSkillDir } from '../../skills/paths';
 import { ensureClaudeWorkspaceTrust } from '../claude-workspace-trust';
+import type * as PathsModule from '../../lib/paths';
 import type * as SkillRouteModule from '../../lib/daemon-skill-catalog-route';
 import type * as ClientModule from '@canopy/core-client';
 import type * as ConnectionModule from '../../canopy-runtime/electron-daemon-connection';
@@ -57,7 +58,13 @@ jest.mock('../../canopy-runtime/electron-daemon-health', () => ({
     noteFallback: (): void => undefined,
   }),
 }));
-jest.mock('../../lib/paths', () => ({ getDataDir: jest.fn() }));
+// Main compares data roots with the real helper (CAN-10542): only the
+// folder main was given is faked.
+jest.mock('../../lib/paths', () => ({
+  getDataDir: jest.fn(),
+  isSameDataRoot:
+    jest.requireActual<typeof PathsModule>('../../lib/paths').isSameDataRoot,
+}));
 jest.mock('../../skills/skill-install-context', () => ({
   assertStoredSkillContext: jest.fn(async () => {}),
 }));

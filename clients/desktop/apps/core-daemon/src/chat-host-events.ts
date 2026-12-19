@@ -27,7 +27,10 @@ import {
   type CanopyStreamParams,
   type CanopyCallerDescriptor,
 } from '@canopy/protocol/canopy-core';
-import { daemonToArchivedChatSummary } from './chat-host-ports';
+import {
+  DAEMON_CHAT_AGENT_SEND_GRANT,
+  daemonToArchivedChatSummary,
+} from './chat-host-ports';
 import {
   isLegacyWorkflowArchiveScopeId,
   isWorkflowAssistantScopeId,
@@ -56,9 +59,18 @@ export const DAEMON_CHAT_EVENTS_OPERATIONS = ['core.chat.events'] as const;
 /** The marker only the launching desktop's proven peer holds: scope `all`. */
 export const DAEMON_CHAT_EVENTS_ALL_READ_GRANT = 'core.chat.events.all';
 
+/**
+ * Peer-only chat host grants the launching desktop's proven peer
+ * (`peer && window === null`) receives whenever the chat host is composed
+ * (never windows, the owner, the CLI or other peers):
+ * - `core.chat.events.all` (CAN-9199 S26): scope `all` chat events;
+ * - `core.chat.agentSend` (CAN-9909 SO-1): agent-sender facts on
+ *   `core.chat.message.send` (composed unconditionally alongside
+ *   `core.chat.events` in `chat-host.ts`).
+ */
 export const DAEMON_CHAT_EVENTS_PEER_GRANTS: Readonly<
   CanopyCallerDescriptor['grants']
-> = [DAEMON_CHAT_EVENTS_ALL_READ_GRANT];
+> = [DAEMON_CHAT_EVENTS_ALL_READ_GRANT, DAEMON_CHAT_AGENT_SEND_GRANT];
 
 /** The batch the shared builder makes; the daemon imports no transcript package. */
 type ChatStateChangedEvent = ReturnType<typeof chatStateChangedEventFromCommit>;

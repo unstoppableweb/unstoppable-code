@@ -17,11 +17,14 @@ import type {
 } from '@canopy/protocol/canopy-core/core';
 
 import type { BotGlyph } from '@canopy/protocol/bot-glyph';
+import type { BotTemplateRef } from '@canopy/protocol/bots/bot-templates';
 import type {
   RemoteSuggestedBotsReply,
   RemoteSuggestedBotsRequest,
 } from '@canopy/protocol/remote-control/suggested-bots';
 import type { RemoteBotTriggersReadReply } from '@canopy/protocol/remote-control/bot-triggers-read';
+import type { GmailTriggerStatusReply } from '@canopy/protocol/bots/gmail-trigger-status';
+import type { RemoteBotSchedulesReadReply } from '@canopy/protocol/remote-control/bot-schedules-read';
 
 import type { Unsubscribe } from '../events/domain-events';
 import type { OrchestratorSettingsDraftClient } from './orchestrator-settings';
@@ -100,17 +103,27 @@ export interface BotsNewBotRequest {
   /** Project ids to pin the new Bot to, in order. */
   readonly pins: readonly string[];
   readonly instructions?: string;
+  /**
+   * The built-in template the Bot starts from (CAN-10494), by id and version
+   * only: the host checks both against its own list and takes everything
+   * else from there.
+   */
+  readonly template?: BotTemplateRef;
 }
 
 /**
  * `instructionsSaved: false`: the Bot exists, but the person's instructions
  * were not written; replaying the same request saves them.
+ * `templateSetupSaved` (only when the request named a template): false when
+ * the Bot exists but doesn't yet record its template or hold all of its
+ * routines; replaying the same request finishes it.
  */
 export type BotsNewBotResult =
   | {
       readonly ok: true;
       readonly bot: BotRecord;
       readonly instructionsSaved: boolean;
+      readonly templateSetupSaved?: boolean;
     }
   | { readonly ok: false; readonly reason: BotsWriteFailureReason };
 
@@ -354,12 +367,39 @@ export interface BotsClient {
    */
   botTriggers?(botId: string): Promise<BotTriggersRead | null>;
   /**
+   * CAN-10506: this computer's Gmail poller status (one for every Bot), with
+   * its switches as they are now. `unavailable` when it can't be read here.
+   * Never rejects. Absent where the host has no Gmail poller; a paired
+   * computer's status comes with `botTriggers` instead.
+   */
+  gmailTriggerStatus?(): Promise<GmailTriggerStatusReply>;
+  /**
+   * CAN-10506: check now on this computer: one poll at most, joined with any
+   * poll under way and none within 2 minutes of the last, then the status.
+   * Never rejects. Absent where the host can't check (the web Portal).
+   */
+  checkGmailTriggers?(): Promise<GmailTriggerStatusReply>;
+  /**
+   * A custom Bot's schedules as the paired computer lists them (CAN-10512),
+   * for read-only Bot settings, with the computer's time zone: no prompt,
+   * run message or inputs. `unsupported` when the computer didn't announce
+   * the read (it is older); null when it can't say now (offline, or the read
+   * failed). Never rejects. Absent where the host reads schedules another
+   * way.
+   */
+  botSchedules?(botId: string): Promise<BotSchedulesRead | null>;
+  /**
    * Notify after the snapshot may have changed: a registry revision, the
    * `bots` experiment turning on or off, or the paired computer's
    * connection changing. Consumers re-read through `list()`.
    */
   subscribe(listener: () => void): Unsubscribe;
 }
+
+/** A paired computer's answer to a Bot's schedules read (CAN-10512). */
+export type BotSchedulesRead =
+  | RemoteBotSchedulesReadReply
+  | { readonly status: 'unsupported' };
 
 /** A paired computer's answer to a Bot's triggers read (CAN-10466). */
 export type BotTriggersRead =

@@ -37,7 +37,7 @@ import {
   peekCanopyCloudAccountId,
 } from './canopy-cloud-account-store';
 import { daemonUnavailableError } from './daemon-mcp-curated-route';
-import { getDataDir } from './paths';
+import { getDataDir, isSameDataRoot } from './paths';
 
 /** All platforms serve shared-plugin ops: HTTP cloud calls, not local reads. */
 export const DAEMON_PLUGIN_SHARED_PLATFORMS: Readonly<
@@ -269,7 +269,11 @@ export async function routeShared<TInProcess>(
   // Null when the call stays in process (another data root, or no daemon
   // operation): that fallback runs after the try, so its failure is never
   // classified as a daemon error.
-  let daemon: { client: ElectronDaemonClient; signal: AbortSignal } | null;
+  let daemon: {
+    session: { readonly client: ElectronDaemonClient };
+    client: ElectronDaemonClient;
+    signal: AbortSignal;
+  } | null;
   try {
     let context: Awaited<ReturnType<typeof getElectronDaemonFilesContext>>;
     try {
@@ -277,7 +281,7 @@ export async function routeShared<TInProcess>(
     } catch (error) {
       throw markUnreachable(error, 'host_unavailable');
     }
-    if (context.canonicalDataRoot !== getDataDir()) {
+    if (!(await isSameDataRoot(context.canonicalDataRoot, getDataDir()))) {
       daemon = null;
     } else {
       const caller: CanopyCallerDescriptor = {
@@ -297,7 +301,7 @@ export async function routeShared<TInProcess>(
         'operations',
         `${spec.prefix}${opSuffix}`,
       )
-        ? { client: conn.client, signal: conn.signal }
+        ? { session: conn, client: conn.client, signal: conn.signal }
         : null;
     }
   } catch (error) {
@@ -306,7 +310,7 @@ export async function routeShared<TInProcess>(
     throw wrapError(error);
   }
   if (daemon === null) return fallback();
-  const { client, signal } = daemon;
+  const { session, client, signal } = daemon;
   // CAN-6997 / CAN-9911: wait for any in-flight cloud-account custody
   // provisioning or account-switch reconciliation on this session before
   // binding the signed-in account and sending to the daemon.
@@ -330,6 +334,34 @@ export async function routeShared<TInProcess>(
   await beforeDaemonSend?.();
   if (!onInitiatingAccount(expectedCloudAccountId)) {
     throw changed();
+  }
+  // CAN-10540: the gate and the pre-send checks awaited, so ask the
+  // connection service again for the session's client before sending. Its
+  // getter refuses once the session ended, or while the lease replaces a lost
+  // connection, and a client it replaced is not the one this call was
+  // admitted on. Either way nothing was sent. The session lifetime's reason,
+  // else the getter's, tells why. A lost connection or lease is tagged
+  // unreachable: a pre-send outage, refused for a window and run in process
+  // for Remote Control. A deliberate end (a W5 recovery hold, quit, a close)
+  // is untagged and passed on, as the connection service's own refusals are:
+  // nothing runs in process.
+  let live: ElectronDaemonClient | undefined;
+  let ended: unknown;
+  try {
+    live = signal.aborted ? undefined : session.client;
+  } catch (error) {
+    ended = error;
+  }
+  if (live !== client) {
+    if (signal.aborted) ended = signal.reason;
+    if (ended !== undefined && daemonUnreachableReason(ended) === null)
+      throw wrapError(ended);
+    return outage(
+      daemonUnreachableReason(ended) ??
+        daemonUnreachableReason(
+          markUnreachable(new Error('session closed'), 'connection_lost'),
+        ),
+    );
   }
   try {
     const result = await send(client, signal, expectedCloudAccountId);

@@ -29,7 +29,6 @@ const WITHOUT_GENERATOR: FixedProps = {
   nameMaxLength: 40,
   error: null,
   suggestions: SUGGESTIONS,
-  onKeep: noop,
   tileSeeds: SEEDS,
   selectedTile: null,
   onSelectTile: noop,
@@ -60,7 +59,7 @@ function NoGenerator(): JSX.Element {
 
 /** Live: type, pick a suggestion or a tile, Shuffle. */
 function Live(): JSX.Element {
-  const [name, setName] = useState('');
+  const [name, setName] = useState<string>(SUGGESTIONS[0]);
   // The step opens with the first tile picked (CAN-10520).
   const [selected, setSelected] = useState<number | null>(0);
   const [round, setRound] = useState(0);
@@ -74,7 +73,6 @@ function Live(): JSX.Element {
       {...BASE}
       name={name}
       onNameChange={setName}
-      onKeep={(): void => setName('')}
       tileSeeds={seeds}
       selectedTile={selected}
       onSelectTile={setSelected}
@@ -88,7 +86,7 @@ function Live(): JSX.Element {
 
 /**
  * The first-run "Make it yours" fields (CAN-10443): the Orchestrator's name
- * with suggestions and Keep Orchestrator, then tile avatars with Shuffle and
+ * with suggestions (the first fills the field), then tile avatars with Shuffle and
  * Describe one.
  */
 export function OnboardingBotIdentitySpecimen(): JSX.Element {
@@ -96,13 +94,16 @@ export function OnboardingBotIdentitySpecimen(): JSX.Element {
     <div className="flex flex-col gap-6">
       <SpecimenPanel
         title="Live"
-        hint="The first tile is picked and follows the name as you type. A suggestion fills the field; Keep Orchestrator clears it. Shuffle draws new tiles."
+        hint="The first suggestion fills the field, and the first tile is picked and follows the name as you type. A suggestion fills the field; clearing it keeps Orchestrator. Shuffle draws new tiles. The step draws its suggestions at random; the lab's are fixed."
       >
         <Live />
       </SpecimenPanel>
       <SpecimenPanel title="States">
         <SpecimenGrid min={340}>
-          <SpecimenCell label="Empty: Orchestrator is the placeholder">
+          <SpecimenCell label="As it opens: the first suggestion fills the field">
+            <Fixed {...BASE} name={SUGGESTIONS[0]} />
+          </SpecimenCell>
+          <SpecimenCell label="Cleared: Orchestrator is the placeholder">
             <Fixed {...BASE} />
           </SpecimenCell>
           <SpecimenCell label="A suggestion and a tile picked">

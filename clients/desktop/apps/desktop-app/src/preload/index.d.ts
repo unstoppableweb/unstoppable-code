@@ -25,6 +25,18 @@ import type { RemoteIpcTransport } from '@canopy/protocol/remote-control';
  */
 export type { BrowserApi } from '@canopy/desktop-shared/types';
 
+declare module '@canopy/desktop-shared/types' {
+  interface CreateChatProjectRequest {
+    /**
+     * Per-submission retry identity from the local create flow (CAN-9912 L6 S2).
+     * Reused across retries of the same failed submission so a lost reply
+     * replays the daemon's receipt instead of creating a duplicate, while a
+     * new submission with the same name mints a fresh create.
+     */
+    submissionId?: string;
+  }
+}
+
 declare global {
   interface Window {
     electron: ElectronAPI;

@@ -72,6 +72,7 @@ export {
   type NewBotDialogControls,
   type NewBotDialogOptions,
   type NewBotDialogPhase,
+  type NewBotDialogStep,
   type NewBotDialogView,
 } from './use-new-bot-dialog';
 export {

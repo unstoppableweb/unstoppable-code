@@ -55,6 +55,8 @@ const ADMIN_PREFIXES: readonly string[] = [
   'core.agent.processPids.',
   // Electron main's own Codex reconstruction seed publishes (CAN-9909 P4a).
   'core.agent.codexReconstructionSeed.',
+  // Electron main's own Claude worker runtime folders (CAN-9909 W-a1').
+  'core.agent.claudeWorkerRuntime.',
   // Electron main's own PR watcher refresh ledger (CAN-9912).
   'core.pullRequest.watchLedger.',
   // Electron main's own plugin catalog and cache publication (CAN-9911 T03).

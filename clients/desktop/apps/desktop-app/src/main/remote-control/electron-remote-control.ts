@@ -210,11 +210,14 @@ import { getInternalReleaseIndicatorForDisplay } from '../lib/internal-release-v
 import {
   REMOTE_CONTROL_DEVICE_ID_FILE,
   REMOTE_CONTROL_DEVICE_KEY_FILE,
+  REMOTE_CONTROL_DEVICE_KEY_MIRROR_FAMILY_ROW,
 } from '@canopy/core-runtime/node/vault';
 import {
   REMOTE_CONTROL_DEVICE_ID_RECORD,
   RemoteAccessStore,
+  WINDOWS_DEVICE_KEY_SEED,
 } from './remote-access-store';
+import { daemonCredentialRoute } from '../canopy-runtime/daemon-credential-route';
 import {
   RemoteControlService,
   type RemoteInventorySyncChange,
@@ -527,6 +530,13 @@ export function initializeRemoteControl(options: {
       enabled: REMOTE_CONTROL_DEVICE_ID_RECORD.enabled,
       path: join(dataDir, REMOTE_CONTROL_DEVICE_ID_FILE),
     },
+    // CAN-5865: a key created after the daemon attached is seeded now.
+    ...(WINDOWS_DEVICE_KEY_SEED.enabled && {
+      onIdentityWritten: (): void =>
+        void daemonCredentialRoute.seedFamily(
+          REMOTE_CONTROL_DEVICE_KEY_MIRROR_FAMILY_ROW.family,
+        ),
+    }),
   });
   // Its own file, which builds before CAN-7712 never read or rewrite.
   const webPreviewStore = new RemoteWebPreviewStore(

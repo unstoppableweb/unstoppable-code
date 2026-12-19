@@ -61,7 +61,7 @@ import {
   runWithWorkspaceWriteBarrier,
   type WorkspaceApprovalsReadResult,
 } from '../lib/approvals-persistence';
-import { getDataDir } from '../lib/paths';
+import { getDataDir, isSameDataRoot } from '../lib/paths';
 import {
   confirmAuthorityAfterAdopt,
   flushPreferencesWrites,
@@ -230,7 +230,10 @@ async function openApprovalRulesSession(): Promise<DaemonApprovalRulesSessionCli
   } catch (error) {
     throw markUnreachable(error, 'host_unavailable');
   }
-  if (context.canonicalDataRoot !== getDataDir()) {
+  // The daemon reports the real path; main keeps the path it was given (on
+  // macOS /var is a symlink to /private/var). Only another folder is another
+  // authority (CAN-10542).
+  if (!(await isSameDataRoot(context.canonicalDataRoot, getDataDir()))) {
     return null;
   }
   const caller: CanopyCallerDescriptor = {

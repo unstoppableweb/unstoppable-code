@@ -420,14 +420,21 @@ export function AppAdvisorWorkspaceSurface({
   }, [floating, archiveViewRequested, appAdvisorOpen]);
 
   // A Bot this window does not show mounts no grid in any layout (BOTS-09),
-  // so its agent's browser would queue until it timed out. Load that Bot's
-  // entry layout for the activation bridge to land the browser in, and leave
-  // the window where it is. The shown Bot's grid loads its own layout.
+  // and the shown Bot's grid holds only its selected entry, so an agent's
+  // browser for any other entry would queue until it timed out. Load that
+  // entry's layout for the activation bridge to land the browser in, and
+  // leave the window where it is: a browser action selects nothing
+  // (CAN-10531). The selected entry's grid loads its own layout.
   useEffect(() => {
     initBrowserPanelActivation();
     return subscribeBrowserPanelActivation((target): void => {
       if (!isBotProjectId(target.projectId)) return;
-      if (target.projectId === botProjectId) return;
+      if (
+        target.projectId === botProjectId &&
+        target.worktreeId ===
+          useStandaloneChatStore.getState().activeWorkEntryId
+      )
+        return;
       void ensureWorktreePanelLayout(
         makeWorktreePanelKey(target.projectId, target.worktreeId),
       ).catch((error: unknown) => {

@@ -2747,7 +2747,7 @@ function namesInheritingAutomationAgent(
 
 /**
  * The model and level an Orchestrator prompt that names no concrete model
- * starts on, read as the run starts. With Labs › Bots on, the Default Bot
+ * starts on, read as the run starts. With Bots on, the Default Bot
  * model (BOTS-26), as any Bot chat that names none. Off, as before: the
  * Orchestrator's model, and for an Agent on the default model the model a
  * new Orchestrator chat starts on, which can differ from the stored one.

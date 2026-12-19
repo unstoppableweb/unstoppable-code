@@ -236,17 +236,6 @@ export function worktreeRowFor(
   }
 }
 
-/** The readable rows from the current cached list, for adjacent resolvers. */
-export function worktreeRowsForWorkspace(
-  workspaceId: string,
-): readonly WorktreeRow[] | undefined {
-  try {
-    return cachedWorktreeRowsFor(workspaceId)?.rows;
-  } catch {
-    return undefined;
-  }
-}
-
 function readDecodedWorktreeRows(
   workspaceId: string,
   missingAsEmpty: boolean,

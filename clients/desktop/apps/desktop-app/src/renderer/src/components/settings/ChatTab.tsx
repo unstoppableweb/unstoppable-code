@@ -44,10 +44,7 @@ import {
   resolveClientAppError,
 } from '@canopy/desktop-instrumentation/client';
 import { toAppError } from '@canopy/protocol/app-errors';
-import {
-  BOTS_EXPERIMENT_ID,
-  STEER_BY_DEFAULT_EXPERIMENT,
-} from '@canopy/protocol/experiments';
+import { BOTS_EXPERIMENT_ID } from '@canopy/protocol/experiments';
 import {
   ThinkingLevelControl,
   ThinkingLevelProviderHint,
@@ -602,14 +599,10 @@ export function ChatTab(): JSX.Element {
   const gitWritingPickerRef = useRef<HTMLButtonElement>(null);
   const orchestratorPickerRef = useRef<HTMLButtonElement>(null);
   const defaultBotPickerRef = useRef<HTMLButtonElement>(null);
-  // With Labs › Bots on, the Default Bot model replaces the Orchestrator row
+  // With Bots on, the Default Bot model replaces the Orchestrator row
   // (BOTS-26, decision N1): every Bot chat, the Orchestrator's included,
   // starts on it. Off, the page is as before.
   const botsEnabled = useLabsExperimentEnabled(BOTS_EXPERIMENT_ID);
-  // "When a turn is running" belongs to Labs › Steer by default (CAN-7351).
-  const steerByDefaultEnabled = useLabsExperimentEnabled(
-    STEER_BY_DEFAULT_EXPERIMENT.id,
-  );
   // A stand-in new Bot chats start on is shown in place of the saved model.
   const defaultBotRow = useDefaultBotModelRow(
     prefs && botsEnabled ? readDefaultBotModel(prefs) : undefined,
@@ -740,13 +733,13 @@ export function ChatTab(): JSX.Element {
 
   // "When a turn is running" reads its own value, so it stays shown, with its
   // own failure and Try again, when the model settings can't load (CAN-9825).
-  const composerSection = steerByDefaultEnabled ? (
+  const composerSection = (
     <SettingsSection title="Composer">
       <SettingsGroup>
         <SendWhileRunningSettingsRow />
       </SettingsGroup>
     </SettingsSection>
-  ) : null;
+  );
 
   if (loadFailure && !prefs) {
     return (

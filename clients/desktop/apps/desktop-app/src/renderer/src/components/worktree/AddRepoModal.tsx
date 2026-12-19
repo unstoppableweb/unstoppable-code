@@ -1148,6 +1148,13 @@ function AddRepoModalDraft({
     useState<string[]>([]);
   const [temporaryWorkspaceSearch, setTemporaryWorkspaceSearch] = useState('');
   const repoFetchRequestRef = useRef(0);
+  // Per-submission retry identity for an empty Cowork create (CAN-9912 L6 S2):
+  // kept across retries of the same failed submission with the same trimmed
+  // name, cleared on success, name change, mode/type change or modal close.
+  const coworkCreateSubmissionRef = useRef<{
+    name: string;
+    id: string;
+  } | null>(null);
   // Guards the one-time `initialRepoUrl` seed so it fires once per open and
   // never fights the user's later edits to the URL/source inputs.
   const seededInitialRepoUrlRef = useRef(false);
@@ -1171,6 +1178,7 @@ function AddRepoModalDraft({
   useEffect(() => {
     if (!isOpen) {
       repoFetchRequestRef.current += 1;
+      coworkCreateSubmissionRef.current = null;
       setMode('remote');
       setFolderDragActive(false);
       setWorkspaceType(null);
@@ -1231,6 +1239,11 @@ function AddRepoModalDraft({
   useEffect((): void => {
     setOrgOwnerNudge(null);
   }, [remoteUrl, destinationDir, selectedRepoFullName, remoteSource, mode]);
+
+  // Switching creation mode or project type starts a fresh Cowork submission.
+  useEffect((): void => {
+    coworkCreateSubmissionRef.current = null;
+  }, [mode, workspaceType]);
 
   // Continue an add the member handed over from another scope (the
   // create-time nudge's "Add to <organization>"), once.
@@ -2766,7 +2779,20 @@ function AddRepoModalDraft({
           : selectedBlueprint
             ? await createChatProjectFromBlueprint(selectedBlueprint, name)
             : null;
-        const project = seeded ? seeded.project : await createChatProject(name);
+        let coworkSubmissionId: string | undefined;
+        if (!seeded) {
+          if (coworkCreateSubmissionRef.current?.name !== name) {
+            coworkCreateSubmissionRef.current = {
+              name,
+              id: crypto.randomUUID(),
+            };
+          }
+          coworkSubmissionId = coworkCreateSubmissionRef.current.id;
+        }
+        const project = seeded
+          ? seeded.project
+          : await createChatProject(name, coworkSubmissionId);
+        coworkCreateSubmissionRef.current = null;
         projectCreated.current = true;
         if (!isCurrent(submission)) return;
         await loadProjects({ silent: true });
@@ -3441,9 +3467,17 @@ function AddRepoModalDraft({
                   data-testid="add-workspace-name-input"
                   value={workspaceName}
                   disabled={orgRetrying}
-                  // The organization project's server-side name limit.
-                  maxLength={inOrganization ? 256 : undefined}
+                  // The organization project's server-side name limit (256), or
+                  // the daemon wire's personal Cowork create name limit (512).
+                  maxLength={
+                    inOrganization
+                      ? 256
+                      : workspaceType === 'cowork'
+                        ? 512
+                        : undefined
+                  }
                   onChange={(event) => {
+                    coworkCreateSubmissionRef.current = null;
                     setWorkspaceName(event.target.value);
                     if (
                       orgError?.source === 'create' &&

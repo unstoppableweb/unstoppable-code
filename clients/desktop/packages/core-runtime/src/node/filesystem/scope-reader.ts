@@ -311,15 +311,37 @@ export async function resolveFilesystemScopeOwner(
 }
 
 /**
+ * The worktree list itself is unreadable or incomplete (CAN-10304): a
+ * worktree create answers it as its typed `worktrees-unavailable`.
+ */
+export const RECORDED_WORKTREE_LIST_UNREADABLE = Symbol(
+  'recorded worktree list unreadable',
+);
+
+/**
+ * The workspace has no worktree list (CAN-10304): a worktree create reads it
+ * as no worktrees; every other write stays fenced (heron).
+ */
+export const RECORDED_WORKTREE_LIST_ABSENT = Symbol(
+  'recorded worktree list absent',
+);
+
+/**
  * A code workspace's recorded worktree ids (CAN-4731), from the trusted
  * records the Files reads use, for the mutation fence's repository-scoped
- * admission. `null` when the workspace, its owner or its worktree list
- * can't be read in full, so the caller fails closed.
+ * admission. `RECORDED_WORKTREE_LIST_ABSENT` when the list is missing,
+ * `RECORDED_WORKTREE_LIST_UNREADABLE` when it can't be read in full, and
+ * `null` when anything else can't be, so the caller fails closed.
  */
 export async function readRecordedWorktreeIds(
   workspaceId: string,
   dependencies: FilesystemScopeDependencies,
-): Promise<readonly string[] | null> {
+): Promise<
+  | readonly string[]
+  | null
+  | typeof RECORDED_WORKTREE_LIST_ABSENT
+  | typeof RECORDED_WORKTREE_LIST_UNREADABLE
+> {
   const fail: ScopeFailure = (reason = 'invalidState') => {
     throw filesystemScopeError('roots', reason);
   };
@@ -342,10 +364,15 @@ export async function readRecordedWorktreeIds(
       )(dependencies.paths.join(base, 'worktrees.json')),
       workspaceId,
     );
+    if (list.authority === 'absent') return RECORDED_WORKTREE_LIST_ABSENT;
+    if (
+      list.authority === 'unreadable' ||
+      (list.authority === 'ok' &&
+        (!list.complete || list.unreadableRowIds.length > 0))
+    )
+      return RECORDED_WORKTREE_LIST_UNREADABLE;
     if (
       list.authority !== 'ok' ||
-      !list.complete ||
-      list.unreadableRowIds.length > 0 ||
       list.worktrees.some(
         (row) =>
           row.workspaceId !== undefined && row.workspaceId !== workspaceId,

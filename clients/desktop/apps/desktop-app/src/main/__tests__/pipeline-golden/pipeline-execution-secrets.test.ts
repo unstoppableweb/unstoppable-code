@@ -4,6 +4,7 @@ import {
   readdirSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { join } from 'node:path';
@@ -3540,6 +3541,33 @@ describe('a control of a run the daemon took as a worker (CAN-9909)', () => {
       expect(
         await daemonRoute.readDaemonRunMark(executionsDir, executionId),
       ).toBeNull();
+    });
+
+    it('keeps a run in the daemon when its launch kept a symlinked spelling of the same checkout', async () => {
+      paused ??= await run(`worker-strict-${os}`, true);
+      // As macOS /var and /private/var: two spellings of one checkout.
+      const current = paused.repo_path ?? world.worktreePath;
+      const linked = join(world.root, `linked-${os}`);
+      if (!existsSync(linked)) symlinkSync(current, linked, 'junction');
+      const { settled, launch, executionId } = await control(
+        [bash],
+        undefined,
+        undefined,
+        {
+          stored: {
+            repo_path: linked,
+            cwd: linked,
+            execution_checkout_root: linked,
+            target: { ...paused.target, path: linked },
+          },
+        },
+      );
+      await expect(settled).resolves.toMatchObject({ outcome: 'updated' });
+      expect(send).toHaveBeenCalledTimes(1);
+      expect(launch).not.toHaveBeenCalled();
+      expect(
+        await daemonRoute.readDaemonRunMark(executionsDir, executionId),
+      ).not.toBeNull();
     });
 
     /** The typed refusal a strict control settled with, mark kept. */

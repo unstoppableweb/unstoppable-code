@@ -1,6 +1,5 @@
 import { z } from 'zod';
 import {
-  STEER_BY_DEFAULT_EXPERIMENT,
   EARLY_ACCESS_EXPERIMENT_ID,
   LOCAL_SANDBOX_EXPERIMENT_ID,
   BOTS_EXPERIMENT_ID,
@@ -67,9 +66,10 @@ export const LABS_EXPERIMENTS: readonly LabsExperiment[] = [
   },
 
   {
-    // Listed on desktop only, so not in WEB_LABS_EXPERIMENTS. Portal follows
-    // the account's choice (WEB_FOLLOWED_LABS_EXPERIMENTS) for its Bots
-    // section and Bots list (CAN-8318).
+    // Never listed (CAN-10543): the entry stays so the flag is evaluated and
+    // readers find `enabled`, which `isBotsAvailable` takes from the flag
+    // alone. The Portal follows the same rule (WEB_FOLLOWED_LABS_EXPERIMENTS)
+    // for its Bots section and Bots list (CAN-8318).
     id: BOTS_EXPERIMENT_ID,
     name: 'Bots',
     description: `Create more Bots like the ${ORCHESTRATOR_LABEL}, each with its own instructions and chats, and pin them to projects.`,
@@ -97,17 +97,6 @@ export const LABS_EXPERIMENTS: readonly LabsExperiment[] = [
     pages: ['audit'],
     sidebarKeys: ['audit'],
     flagKey: CLIENT_FEATURE_FLAGS.canopyDesktopLabsAuditTrailPage.key,
-    requiresEarlyAccess: false,
-  },
-  {
-    // Portal follows the account's choice (WEB_FOLLOWED_LABS_EXPERIMENTS)
-    // without listing it in web Labs.
-    id: STEER_BY_DEFAULT_EXPERIMENT.id,
-    name: STEER_BY_DEFAULT_EXPERIMENT.name,
-    description: STEER_BY_DEFAULT_EXPERIMENT.description,
-    pages: [],
-    sidebarKeys: [],
-    flagKey: CLIENT_FEATURE_FLAGS.canopyDesktopLabsSteerByDefault.key,
     requiresEarlyAccess: false,
   },
 ];

@@ -24,6 +24,31 @@ function isUnknownArray(value: unknown): value is readonly unknown[] {
   return Array.isArray(value);
 }
 
+interface LocalSymbolIndex {
+  /** The symbol list this index was built from. */
+  locals: readonly CodeGraphSymbolRecord[];
+  /** First symbol per id, as `Array.prototype.find` would return. */
+  byId: Map<string, CodeGraphSymbolRecord>;
+  byQualifiedName: Map<string, CodeGraphSymbolRecord[]>;
+  /** Non-file symbols by declaring owner and name. */
+  byOwnerAndName: Map<string, CodeGraphSymbolRecord[]>;
+}
+
+function appendToGroup(
+  groups: Map<string, CodeGraphSymbolRecord[]>,
+  key: string,
+  symbol: CodeGraphSymbolRecord,
+): void {
+  const group = groups.get(key);
+  if (group === undefined) groups.set(key, [symbol]);
+  else group.push(symbol);
+}
+
+/** Owner ids are hashes and never contain NUL; a null owner gets its own key. */
+function ownerAndNameKey(owner: string | null, name: string): string {
+  return owner === null ? `\u0000${name}` : `${owner}\u0000${name}`;
+}
+
 export function resolveCallEdges(input: {
   store: ResolutionProjectionStore;
   repoId: string;
@@ -77,6 +102,35 @@ export function resolveCallEdges(input: {
   };
   const imports = (fileId: string): CodeGraphEdgeRecord[] =>
     importsByFile.get(fileId) ?? [];
+  // Per-file lookups replace linear scans of a file's symbols for every
+  // edge. Each group keeps the file's symbol order, so a lookup returns
+  // exactly what the equivalent `filter` over `symbols(fileId)` returns.
+  const localIndexes = new Map<string, LocalSymbolIndex>();
+  const localIndex = (
+    fileId: string,
+    locals: readonly CodeGraphSymbolRecord[],
+  ): LocalSymbolIndex => {
+    const cached = localIndexes.get(fileId);
+    if (cached !== undefined && cached.locals === locals) return cached;
+    const index: LocalSymbolIndex = {
+      locals,
+      byId: new Map(),
+      byQualifiedName: new Map(),
+      byOwnerAndName: new Map(),
+    };
+    for (const symbol of locals) {
+      if (!index.byId.has(symbol.id)) index.byId.set(symbol.id, symbol);
+      appendToGroup(index.byQualifiedName, symbol.qualifiedName, symbol);
+      if (symbol.kind !== 'file')
+        appendToGroup(
+          index.byOwnerAndName,
+          ownerAndNameKey(symbol.parentSymbolId, symbol.name),
+          symbol,
+        );
+    }
+    localIndexes.set(fileId, index);
+    return index;
+  };
   const names = (
     edge: CodeGraphEdgeRecord,
   ): Array<{ imported: string; local: string }> => {
@@ -141,8 +195,20 @@ export function resolveCallEdges(input: {
     }
     return found;
   };
-  const bindings = (fileId: string): ImportBinding[] =>
-    recordImports(fileId).flatMap((edge) => {
+  const bindingsByFile = new Map<string, ImportBinding[]>();
+  // Capture mode records the file's imports in every source scope that
+  // reads them; the derived binding list itself is the same each time.
+  const bindings = (fileId: string): ImportBinding[] => {
+    if (capture !== undefined) recordImports(fileId);
+    let found = bindingsByFile.get(fileId);
+    if (found === undefined) {
+      found = computeBindings(fileId);
+      bindingsByFile.set(fileId, found);
+    }
+    return found;
+  };
+  const computeBindings = (fileId: string): ImportBinding[] =>
+    imports(fileId).flatMap((edge) => {
       const resolvedPath = edge.evidence.resolvedPath;
       if (edge.evidence.isReExport === true || typeof resolvedPath !== 'string')
         return [];
@@ -336,7 +402,7 @@ export function resolveCallEdges(input: {
           resolutionDependencyKey.sourceLexical(edge.sourceFileId, edge.id),
           edge,
         );
-        recordImports(edge.sourceFileId);
+        if (capture !== undefined) recordImports(edge.sourceFileId);
         const locals = symbols(edge.sourceFileId);
         capture?.observeUnknown(
           resolutionDependencyKey.moduleSymbols(edge.sourceFileId),
@@ -361,11 +427,11 @@ export function resolveCallEdges(input: {
           );
           continue;
         }
-        if (typeof edge.evidence.lexicalTarget === 'string') {
-          targets = locals.filter(
-            (symbol) =>
-              symbol.qualifiedName === edge.evidence.lexicalTarget &&
-              eligible(symbol),
+        const index = localIndex(edge.sourceFileId, locals);
+        const lexicalTarget = edge.evidence.lexicalTarget;
+        if (typeof lexicalTarget === 'string') {
+          targets = (index.byQualifiedName.get(lexicalTarget) ?? []).filter(
+            eligible,
           );
         } else if (
           edge.evidence.lexicalScope !== true &&
@@ -373,21 +439,19 @@ export function resolveCallEdges(input: {
         ) {
           // Legacy/custom facts without lexical evidence: walk declaration owners,
           // never collapse all same-name symbols into a file-wide last-wins map.
-          let owner = locals.find(
-            (symbol) => symbol.id === edge.sourceSymbolId,
-          );
+          const targetRef = edge.targetRef;
+          let owner =
+            edge.sourceSymbolId === null
+              ? undefined
+              : index.byId.get(edge.sourceSymbolId);
           let parent: string | null = owner?.id ?? null;
           while (true) {
-            targets = locals.filter(
-              (symbol) =>
-                symbol.kind !== 'file' &&
-                symbol.name === edge.targetRef &&
-                symbol.parentSymbolId === parent &&
-                eligible(symbol),
-            );
+            targets = (
+              index.byOwnerAndName.get(ownerAndNameKey(parent, targetRef)) ?? []
+            ).filter(eligible);
             if (targets.length > 0 || parent === null) break;
             parent = owner?.parentSymbolId ?? null;
-            owner = locals.find((symbol) => symbol.id === parent);
+            owner = parent === null ? undefined : index.byId.get(parent);
           }
         }
         if (

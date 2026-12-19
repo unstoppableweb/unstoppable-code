@@ -233,7 +233,7 @@ import {
 } from '../lib/split-temporary-workspace-approval';
 import { addRepoCheckoutToWorktree } from '../lib/workspace-repo-mutators';
 import { createWorktreeFromSelection } from '../lib/worktree-creation';
-import { resolveWorktreeCreationSelection } from '../lib/worktree-creation-selection';
+import { resolveWorktreeCreationSelection } from '@canopy/core-runtime/node/worktree/worktree-creation-selection';
 import {
   cleanupLiveWorktreeState,
   purgeLiveWorktreeObservabilityData,

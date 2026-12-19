@@ -56,6 +56,37 @@ export function worktreeCheckoutRootOfManifest(document: unknown): string {
   );
 }
 
+/**
+ * A workspace's checkouts root, `<dataRoot>/workspaces/<id>/<recorded root>`:
+ * where a worktree add places its checkout and where a create records it
+ * (CAN-10304), so the two cannot drift.
+ */
+export function worktreeCheckoutsRootOf(
+  dataRoot: string,
+  workspaceId: string,
+  manifest: unknown,
+): string {
+  return join(
+    dataRoot,
+    'workspaces',
+    workspaceId,
+    worktreeCheckoutRootOfManifest(manifest),
+  );
+}
+
+/** A worktree's checkout folder, `<checkouts root>/<checkout name>`. */
+export function worktreeCheckoutPathOf(
+  dataRoot: string,
+  workspaceId: string,
+  manifest: unknown,
+  checkoutName: string,
+): string {
+  return join(
+    worktreeCheckoutsRootOf(dataRoot, workspaceId, manifest),
+    checkoutName,
+  );
+}
+
 /** The stored field value, when it is the one value this version knows. */
 export function recordedWorktreeCheckoutRoot(
   document: unknown,

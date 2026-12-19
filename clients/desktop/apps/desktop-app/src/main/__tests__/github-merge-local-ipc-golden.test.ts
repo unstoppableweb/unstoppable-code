@@ -12,6 +12,7 @@ import {
 // CAN-5884: unchanged-handler captures over real local Git worktrees.
 import { execFileSync } from 'node:child_process';
 import {
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -37,8 +38,13 @@ import {
   type WorkspaceType,
 } from '@canopy/desktop-shared/types';
 import type { MergeLocalBranchesResponse } from '@canopy/desktop-shared/types/github';
+import type { PersistedPrSnapshotFileV1 } from '@canopy/protocol/github-pr-state';
 import type * as CoreModule from '@canopy/core-runtime/node/github/pr-state/hook-state';
 import type * as HostModule from '@canopy/core-runtime/node/github/pr-state/host';
+import {
+  prPollerGuardFor,
+  withReadIdentity,
+} from '@canopy/core-runtime/node/github/pr-poller-guard';
 import type * as MainModule from '../lib/github-pr-hook-state';
 import type * as PullRequestRouteAdapterModule from '../canopy-runtime/core-pull-request-route-adapter';
 import type * as DaemonAccessModule from '../canopy-runtime/electron-daemon-access';
@@ -494,6 +500,10 @@ describe('the core PR state module runs only behind its host binding (CAN-4176 P
 
   const REPO_ROOT = resolve(__dirname, '../../../../..');
   const ADAPTER = 'apps/desktop-app/src/main/lib/github-pr-hook-state.ts';
+  // CAN-9912 S3f: the portable poller advance takes the advance's types and
+  // ledger source name; the store itself stays injected (never bound there).
+  const POLLER_ADVANCE =
+    'packages/core-runtime/src/node/github/pr-poller-advance.ts';
   const THIS_FILE =
     'apps/desktop-app/src/main/__tests__/github-merge-local-ipc-golden.test.ts';
   const CORE_DIR = 'packages/core-runtime/src/node/github/pr-state/';
@@ -560,7 +570,7 @@ describe('the core PR state module runs only behind its host binding (CAN-4176 P
     });
   });
 
-  it('lets only the main-process module import the core PR state module', () => {
+  it('lets only the main-process module and the poller advance import the core PR state module', () => {
     const importers = [
       ...sourceFiles(join(REPO_ROOT, 'apps'), []),
       ...sourceFiles(join(REPO_ROOT, 'packages'), []),
@@ -571,7 +581,7 @@ describe('the core PR state module runs only behind its host binding (CAN-4176 P
         CORE_SPECIFIER.test(readFileSync(join(REPO_ROOT, path), 'utf8')),
       )
       .sort();
-    expect(importers).toEqual([ADAPTER, THIS_FILE].sort());
+    expect(importers).toEqual([ADAPTER, POLLER_ADVANCE, THIS_FILE].sort());
   });
 
   it('retries staged PR advance promotion on win32 transient rename errors, surfaces final failure, avoids double-retry behind pr-state-store, and leaves POSIX unchanged (CAN-9912)', async () => {
@@ -653,6 +663,7 @@ describe('the core PR state module runs only behind its host binding (CAN-4176 P
             await fsRename(from, to);
           },
           rm: (path, options) => fsRm(path, options),
+          promote: () => Promise.reject(new Error('Not used by this case')),
           getGitHubPrStateDir: () => stateDir,
           getWorktreeDataDir: () => join(root, 'worktree-data'),
           getExecutionObservabilityIngest: () => ({
@@ -716,6 +727,7 @@ describe('the core PR state module runs only behind its host binding (CAN-4176 P
             return Promise.reject(errnoError('EPERM'));
           },
           rm: (path, options) => fsRm(path, options),
+          promote: () => Promise.reject(new Error('Not used by this case')),
           getGitHubPrStateDir: () => stateDir,
           getWorktreeDataDir: () => join(root, 'worktree-data'),
           getExecutionObservabilityIngest: () => ({
@@ -789,6 +801,7 @@ describe('the core PR state module runs only behind its host binding (CAN-4176 P
             writer.writeFile(path, data, encoding),
           rename: (from, to) => writer.rename(from, to),
           rm: (path, options) => writer.rm(path, options),
+          promote: (set) => writer.promote(set),
           getGitHubPrStateDir: () => stateDir,
           getWorktreeDataDir: () => join(root, 'worktree-data'),
           getExecutionObservabilityIngest: () => ({
@@ -850,6 +863,7 @@ describe('the core PR state module runs only behind its host binding (CAN-4176 P
             return Promise.reject(errnoError('EBUSY'));
           },
           rm: (path, options) => fsRm(path, options),
+          promote: () => Promise.reject(new Error('Not used by this case')),
           getGitHubPrStateDir: () => stateDir,
           getWorktreeDataDir: () => join(root, 'worktree-data'),
           getExecutionObservabilityIngest: () => ({
@@ -879,6 +893,510 @@ describe('the core PR state module runs only behind its host binding (CAN-4176 P
       } finally {
         rmSync(root, { recursive: true, force: true });
       }
+    });
+  });
+  /*
+   * CAN-9912 revive, finding C: the real PR state store: `stands` is
+   * checked inside its lock, after its awaits and before every write.
+   */
+  function storeSnapshot(
+    state: 'open' | 'closed' | 'merged',
+    capturedAt: string,
+  ): PersistedPrSnapshotFileV1 {
+    return {
+      version: 1,
+      provider: 'github',
+      capturedAt,
+      includesComments: false,
+      includesReviews: false,
+      includesReviewComments: false,
+      repository: { owner: 'acme', name: 'app', fullName: 'acme/app' },
+      branch: {
+        currentName: 'feature',
+        headRefName: 'feature',
+        baseRefName: 'main',
+        headSha: 'abc123',
+        baseSha: null,
+      },
+      pr: {
+        id: 70,
+        number: 7,
+        nodeId: null,
+        htmlUrl: 'https://github.com/acme/app/pull/7',
+        apiUrl: null,
+        state,
+        isDraft: false,
+        title: 'Seven',
+        body: '',
+        author: null,
+        createdAt: '2026-12-17T10:00:00.000Z',
+        updatedAt: capturedAt,
+        mergedAt: state === 'merged' ? capturedAt : null,
+        closedAt: state === 'closed' ? capturedAt : null,
+        mergeCommitSha: null,
+        mergedBy: null,
+        isCrossRepository: false,
+        labels: [],
+        assignees: [],
+        requestedReviewers: [],
+      },
+      issueComments: [],
+      reviews: [],
+      reviewComments: [],
+    };
+  }
+
+  async function withRealStore(
+    run: (args: {
+      core: typeof CoreModule;
+      stateDir: string;
+      onWrite: (observer: (path: string) => void) => void;
+      /** After the gateway made a write. */
+      onWritten: (observer: (path: string) => void) => void;
+      /** Each time the gateway validates a path. */
+      onValidate: (observer: () => void) => void;
+      /** When a staged set starts moving into place. */
+      onPromote: (observer: () => void) => void;
+      /** Before each filesystem rename; throwing fails that rename. */
+      onRename: (observer: (to: string) => void) => void;
+    }) => Promise<void>,
+  ): Promise<void> {
+    await jest.isolateModulesAsync(async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), 'pr-guard-')));
+      const stateDir = join(root, 'w1', 'github-pr', 'project-root');
+      const observers: Array<(path: string) => void> = [];
+      const written: Array<(path: string) => void> = [];
+      const validating: Array<() => void> = [];
+      const promoting: Array<() => void> = [];
+      const renaming: Array<(to: string) => void> = [];
+      try {
+        const host: typeof HostModule =
+          await import('@canopy/core-runtime/node/github/pr-state/host');
+        // The real write gateway, from this module registry, so its guard
+        // is the one the store sets.
+        const { createGitHubPrStateWriter } =
+          await import('@canopy/core-runtime/node/github/pr-state-store');
+        const writer = createGitHubPrStateWriter({
+          isStateDir: (dir) => {
+            for (const observer of validating) observer();
+            return dir === stateDir;
+          },
+          platform: process.platform,
+          onWrite: (write) => {
+            for (const observer of written) observer(write.path);
+          },
+          rename: async (from, to) => {
+            for (const observer of renaming) observer(to);
+            await fsRename(from, to);
+          },
+        });
+        host.bindPrStateHost({
+          mkdir: (path, options): Promise<void> => writer.mkdir(path, options),
+          writeFile: async (path, data, encoding): Promise<void> => {
+            for (const observer of observers) observer(path);
+            await writer.writeFile(path, data, encoding);
+          },
+          rename: async (from, to): Promise<void> => {
+            for (const observer of promoting) observer();
+            for (const observer of observers) observer(to);
+            await writer.rename(from, to);
+          },
+          rm: (path, options): Promise<void> => writer.rm(path, options),
+          promote: async (set): Promise<void> => {
+            for (const observer of promoting) observer();
+            await writer.promote(set);
+          },
+          getGitHubPrStateDir: (): string => stateDir,
+          getWorktreeDataDir: (): string => join(root, 'w1'),
+          getExecutionObservabilityIngest: () => ({
+            recordUsageMetricEvent: (): void => undefined,
+          }),
+          logMainProcessWarn: (): void => undefined,
+          interpretPrMergeQueueHookSample: () => ({
+            triggers: [],
+            mergeQueue: undefined,
+          }),
+          readPrMergeQueueSnapshot: (): undefined => undefined,
+          platform: process.platform,
+        });
+        const core: typeof CoreModule =
+          await import('@canopy/core-runtime/node/github/pr-state/hook-state');
+        await run({
+          core,
+          stateDir,
+          onWrite: (observer) => observers.push(observer),
+          onWritten: (observer) => written.push(observer),
+          onValidate: (observer) => validating.push(observer),
+          onPromote: (observer) => promoting.push(observer),
+          onRename: (observer) => renaming.push(observer),
+        });
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    });
+  }
+
+  const LOCATION = {
+    projectId: 'p1',
+    worktreeId: 'w1',
+    repoStorageKey: 'project-root',
+    branchName: 'feature',
+  };
+
+  it.each(['ledger', 'direct'])(
+    'recovers a %s merge superseded during promotion without repeating hooks or retargets',
+    async (path) => {
+      await withRealStore(async ({ core, onWritten }) => {
+        await core.advancePrTrackingState({
+          ...LOCATION,
+          currentSnapshot: storeSnapshot('open', '2026-12-17T11:00:00.000Z'),
+        });
+        let generation = 1;
+        const writes: string[] = [];
+        const accept = jest.fn(() => Promise.resolve());
+        const observe = (
+          sample: number,
+        ): ReturnType<typeof core.advancePrTrackingState> =>
+          core.advancePrTrackingState({
+            ...LOCATION,
+            currentSnapshot: storeSnapshot(
+              'merged',
+              '2026-12-17T11:30:00.000Z',
+            ),
+            stands: () => sample === generation,
+            commit:
+              path === 'ledger'
+                ? {
+                    accept,
+                    committedHead: (): Promise<null> => Promise.resolve(null),
+                  }
+                : undefined,
+            retarget: {
+              authenticationScope: 'account',
+              apply: (snapshot): Promise<void> => {
+                if (sample === generation)
+                  writes.push(snapshot.branch.baseRefName);
+                return Promise.resolve();
+              },
+            },
+          });
+        onWritten((file) => {
+          if (file.endsWith('current.json')) generation = 2;
+        });
+        expect((await observe(1)).triggers).toContain('pr:merged');
+        expect(writes).toEqual([]);
+        expect((await observe(2)).triggers).toEqual([]);
+        expect((await observe(2)).triggers).toEqual([]);
+        expect(writes).toEqual(['main']);
+        expect(accept).toHaveBeenCalledTimes(path === 'ledger' ? 1 : 0);
+      });
+    },
+  );
+
+  it('C: the store makes no state directory once the guard fell before its lock', async () => {
+    await withRealStore(async ({ core, stateDir }) => {
+      await expect(
+        core.advancePrTrackingState({
+          ...LOCATION,
+          currentSnapshot: storeSnapshot('open', '2026-12-17T11:00:00.000Z'),
+          stands: () => false,
+        }),
+      ).rejects.toThrow('The PR read no longer stands');
+      expect(existsSync(stateDir)).toBe(false);
+    });
+  });
+
+  it('C: the store writes no tracking file once the guard falls while the observer runs', async () => {
+    await withRealStore(async ({ core, stateDir }) => {
+      await core.advancePrTrackingState({
+        ...LOCATION,
+        currentSnapshot: storeSnapshot('open', '2026-12-17T11:00:00.000Z'),
+      });
+      const before = readFileSync(join(stateDir, 'current.json'), 'utf8');
+      let stands = true;
+      await expect(
+        core.advancePrTrackingState({
+          ...LOCATION,
+          currentSnapshot: storeSnapshot('closed', '2026-12-17T11:30:00.000Z'),
+          observe: () => {
+            stands = false;
+            return Promise.resolve();
+          },
+          stands: () => stands,
+        }),
+      ).rejects.toThrow('The PR read no longer stands');
+      expect(readFileSync(join(stateDir, 'current.json'), 'utf8')).toBe(before);
+    });
+  });
+
+  it('C: the store writes no staging marker once the guard falls while it stages, and leaves no staging', async () => {
+    await withRealStore(async ({ core, stateDir, onWrite }) => {
+      await core.advancePrTrackingState({
+        ...LOCATION,
+        currentSnapshot: storeSnapshot('open', '2026-12-17T11:00:00.000Z'),
+      });
+      const before = readFileSync(join(stateDir, 'current.json'), 'utf8');
+      let stands = true;
+      onWrite((path) => {
+        if (path.endsWith('.next.json')) stands = false;
+      });
+      const accepted: unknown[] = [];
+      await expect(
+        core.advancePrTrackingState({
+          ...LOCATION,
+          currentSnapshot: storeSnapshot('closed', '2026-12-17T11:30:00.000Z'),
+          commit: {
+            committedHead: () => Promise.resolve(null),
+            accept: (advance) => {
+              accepted.push(advance);
+              return Promise.resolve();
+            },
+          },
+          stands: () => stands,
+        }),
+      ).rejects.toThrow('The PR read no longer stands');
+      expect(accepted).toEqual([]);
+      // No marker: the staging is never promoted, and the gateway refused
+      // its removal under the fallen guard.
+      expect(readdirSync(stateDir)).not.toContain('advance.next.json');
+      expect(readFileSync(join(stateDir, 'current.json'), 'utf8')).toBe(before);
+      // The next advance's settlement discards it.
+      stands = true;
+      await core.advancePrTrackingState({
+        ...LOCATION,
+        currentSnapshot: storeSnapshot('open', '2026-12-17T11:00:00.000Z'),
+        committedHead: () => Promise.resolve(null),
+      });
+      expect(
+        readdirSync(stateDir).filter((name) => name.endsWith('.next.json')),
+      ).toEqual([]);
+    });
+  });
+
+  it('C: a switch while a canonical file set is validated and staged changes no canonical file and leaves nothing aside', async () => {
+    await withRealStore(async ({ core, stateDir, onWrite }) => {
+      await core.advancePrTrackingState({
+        ...LOCATION,
+        currentSnapshot: storeSnapshot('open', '2026-12-17T11:00:00.000Z'),
+      });
+      const before = readdirSync(stateDir)
+        .sort()
+        .map((name) => [name, readFileSync(join(stateDir, name), 'utf8')]);
+      let stands = true;
+      onWrite((path) => {
+        // The switch lands while the set's first file is written.
+        if (path.endsWith('state.direct.json') || path.endsWith('state.json'))
+          stands = false;
+      });
+      await expect(
+        core.advancePrTrackingState({
+          ...LOCATION,
+          currentSnapshot: storeSnapshot('closed', '2026-12-17T11:30:00.000Z'),
+          stands: () => stands,
+        }),
+      ).rejects.toThrow('The PR read no longer stands');
+      expect(
+        readdirSync(stateDir)
+          .sort()
+          .map((name) => [name, readFileSync(join(stateDir, name), 'utf8')]),
+      ).toEqual(before);
+    });
+  });
+
+  it('C: a canonical file set the guard let through completes as a whole', async () => {
+    await withRealStore(async ({ core, stateDir, onWritten }) => {
+      await core.advancePrTrackingState({
+        ...LOCATION,
+        currentSnapshot: storeSnapshot('open', '2026-12-17T11:00:00.000Z'),
+      });
+      let stands = true;
+      onWritten((path) => {
+        // The switch lands once the set was let through and starts moving.
+        if (path.endsWith('direct.next.json')) stands = false;
+      });
+      await core.advancePrTrackingState({
+        ...LOCATION,
+        currentSnapshot: storeSnapshot('closed', '2026-12-17T11:30:00.000Z'),
+        stands: () => stands,
+      });
+      expect(
+        JSON.parse(readFileSync(join(stateDir, 'current.json'), 'utf8')),
+      ).toMatchObject({ pr: { state: 'closed' } });
+      expect(
+        JSON.parse(readFileSync(join(stateDir, 'state.json'), 'utf8')),
+      ).toMatchObject({ branchName: 'feature' });
+      expect(
+        readdirSync(stateDir).filter((name) => name.includes('direct')),
+      ).toEqual([]);
+    });
+  });
+
+  // The real poller guard: an account switch fails the read's identity, a
+  // removal fails the worktree guard.
+  function realGuard(kind: 'switch' | 'remove'): {
+    guard: () => boolean;
+    fall: () => void;
+  } {
+    let identity = 'account-a';
+    let removalPending = false;
+    const entry = { createdAt: '2026-12-17T10:00:00.000Z' };
+    const worktree = prPollerGuardFor(
+      {
+        isStopped: () => false,
+        trackedEntry: () => entry,
+        isRemovalPending: () => removalPending,
+        removalGeneration: () => 0,
+      },
+      'p1',
+      'w1',
+      entry,
+      entry.createdAt,
+      0,
+    );
+    const guard = withReadIdentity(
+      worktree,
+      (read: { account: string }) => read.account === identity,
+      { account: 'account-a', remote: true },
+    );
+    return {
+      guard,
+      fall: () => {
+        if (kind === 'switch') identity = 'account-b';
+        else removalPending = true;
+      },
+    };
+  }
+
+  it.each(['switch', 'remove'] as const)(
+    'C: an account %s while the gateway validates a staged set before moving it changes no canonical file',
+    async (kind) => {
+      await withRealStore(async ({ core, stateDir, onPromote, onValidate }) => {
+        await core.advancePrTrackingState({
+          ...LOCATION,
+          currentSnapshot: storeSnapshot('open', '2026-12-17T11:00:00.000Z'),
+        });
+        const before = readdirSync(stateDir)
+          .sort()
+          .map((name) => [name, readFileSync(join(stateDir, name), 'utf8')]);
+        const { guard, fall } = realGuard(kind);
+        let promoting = false;
+        onPromote(() => {
+          promoting = true;
+        });
+        let validations = 0;
+        onValidate(() => {
+          // The marker and three source/destination pairs, through the last destination.
+          if (promoting && ++validations === 7) fall();
+        });
+        await expect(
+          core.advancePrTrackingState({
+            ...LOCATION,
+            currentSnapshot: storeSnapshot(
+              'closed',
+              '2026-12-17T11:30:00.000Z',
+            ),
+            stands: guard,
+          }),
+        ).rejects.toThrow('The PR read no longer stands');
+        expect(promoting).toBe(true);
+        expect(
+          readdirSync(stateDir)
+            .sort()
+            .map((name) => [name, readFileSync(join(stateDir, name), 'utf8')]),
+        ).toEqual(before);
+      });
+    },
+  );
+
+  it('keeps recovery pending if a required staged snapshot disappears before its move', async () => {
+    await withRealStore(async ({ core, stateDir, onRename }) => {
+      await core.advancePrTrackingState({
+        ...LOCATION,
+        currentSnapshot: storeSnapshot('open', '2026-12-17T11:00:00.000Z'),
+      });
+      onRename((to) => {
+        if (to.endsWith('current.json'))
+          rmSync(join(stateDir, 'current.direct.json'), { force: true });
+      });
+      await expect(
+        core.advancePrTrackingState({
+          ...LOCATION,
+          currentSnapshot: storeSnapshot('closed', '2026-12-17T11:30:00.000Z'),
+          stands: () => true,
+        }),
+      ).rejects.toMatchObject({ code: 'ENOENT' });
+      await expect(
+        core.settlePrTrackingState(LOCATION, () => Promise.resolve(null)),
+      ).rejects.toThrow();
+      expect(readdirSync(stateDir)).toContain('direct.next.json');
+    });
+  });
+
+  it('retains the promoted previous snapshot across two attempts to recover a torn direct marker', async () => {
+    await withRealStore(async ({ core, stateDir, onRename }) => {
+      mkdirSync(stateDir, { recursive: true });
+      writeFileSync(join(stateDir, 'direct.next.json'), '{');
+      for (const name of ['state', 'previous', 'current'])
+        writeFileSync(
+          join(stateDir, name + '.direct.json'),
+          JSON.stringify({ name }),
+        );
+      let fail = true;
+      onRename((to) => {
+        if (fail && to.endsWith('current.json')) {
+          fail = false;
+          throw Object.assign(new Error('EIO'), { code: 'EIO' });
+        }
+      });
+      const recover = (): Promise<void> =>
+        core.settlePrTrackingState(LOCATION, () => Promise.resolve(null));
+      await expect(recover()).rejects.toMatchObject({ code: 'EIO' });
+      await recover();
+      expect(
+        JSON.parse(readFileSync(join(stateDir, 'previous.json'), 'utf8')),
+      ).toEqual({ name: 'previous' });
+    });
+  });
+
+  it('C: a let-through set whose last move fails is finished before the next advance reads it', async () => {
+    await withRealStore(async ({ core, stateDir, onRename }) => {
+      await core.advancePrTrackingState({
+        ...LOCATION,
+        currentSnapshot: storeSnapshot('open', '2026-12-17T11:00:00.000Z'),
+      });
+      const opened = readFileSync(join(stateDir, 'current.json'), 'utf8');
+      let fail = true;
+      onRename((to) => {
+        if (fail && to.endsWith('current.json')) {
+          fail = false;
+          throw Object.assign(new Error('EIO'), { code: 'EIO' });
+        }
+      });
+      await expect(
+        core.advancePrTrackingState({
+          ...LOCATION,
+          currentSnapshot: storeSnapshot('closed', '2026-12-17T11:30:00.000Z'),
+          stands: () => true,
+        }),
+      ).rejects.toMatchObject({ code: 'EIO' });
+      // Mixed on disk, and recorded for settlement.
+      expect(readdirSync(stateDir)).toContain('direct.next.json');
+      // The next advance settles it first, so its baseline is the whole set.
+      const next = await core.advancePrTrackingState({
+        ...LOCATION,
+        currentSnapshot: storeSnapshot('closed', '2026-12-17T11:30:00.000Z'),
+        stands: () => true,
+      });
+      expect(next.triggers).toEqual([]);
+      expect(
+        JSON.parse(readFileSync(join(stateDir, 'previous.json'), 'utf8')),
+      ).toMatchObject({ pr: { state: 'closed' } });
+      expect(readFileSync(join(stateDir, 'previous.json'), 'utf8')).not.toBe(
+        opened,
+      );
+      expect(
+        readdirSync(stateDir).filter((name) => name.includes('direct')),
+      ).toEqual([]);
     });
   });
 });

@@ -910,13 +910,28 @@ export function retireWorkEntryWorkspaceDurably(
  */
 export async function activateWorkEntryWorkspace(
   workspaceId: string,
+  options?: {
+    readonly signal?: AbortSignal;
+    readonly propagateDurableError?: boolean;
+  },
 ): Promise<void> {
+  const signal = options?.signal;
+  if (signal?.aborted) throw new Error('App is closing');
+  if (options?.propagateDurableError === true) {
+    await activateWorkEntryRegistryDurably(workspaceId, signal, true);
+    if (signal?.aborted) throw new Error('App is closing');
+    workEntryRepository.activate(workspaceId);
+    return;
+  }
   workEntryRepository.activate(workspaceId);
-  await activateWorkEntryRegistryDurably(workspaceId).catch((error: unknown) =>
-    logMainProcessWarn('Failed to lift the Work Entry registry fence', {
-      workspaceId,
-      error: error instanceof Error ? error.message : String(error),
-    }),
+  await activateWorkEntryRegistryDurably(workspaceId, signal).catch(
+    (error: unknown) => {
+      if (signal?.aborted) throw error;
+      logMainProcessWarn('Failed to lift the Work Entry registry fence', {
+        workspaceId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    },
   );
 }
 

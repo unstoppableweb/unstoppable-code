@@ -9,6 +9,7 @@ import {
   listEdgesForSourceFiles,
   resolutionDependencyKey,
   type ResolutionDependencyCapture,
+  type ResolutionDependencyObservation,
 } from './resolution-dependency-capture';
 
 /** Storage timestamps are not inputs to test ownership or link resolution. */
@@ -32,6 +33,57 @@ function testFileDependency(
   };
 }
 
+type TestCallTarget = ReturnType<
+  ResolutionProjectionStore['listTestCallTargets']
+>[number];
+
+function appendTarget(
+  groups: Map<string, TestCallTarget[]>,
+  key: string,
+  target: TestCallTarget,
+): void {
+  const group = groups.get(key);
+  if (group === undefined) groups.set(key, [target]);
+  else group.push(target);
+}
+
+/** Ids are hashes and never contain NUL. */
+function sourceAndTargetKey(
+  sourceFileId: string,
+  targetSymbolId: string,
+): string {
+  return `${sourceFileId}\u0000${targetSymbolId}`;
+}
+
+interface ScopedRead<T> {
+  value: T;
+  observations: readonly ResolutionDependencyObservation[];
+}
+
+/**
+ * Reads once per key inside a source scope; later scopes replay the
+ * dependencies the first read recorded, as a fresh read would record them.
+ */
+function scopedRead<T>(
+  capture: ResolutionDependencyCapture,
+  cache: Map<string, ScopedRead<T>>,
+  key: string,
+  read: () => T,
+): T {
+  const cached = cache.get(key);
+  if (cached !== undefined) {
+    capture.replay(cached.observations);
+    return cached.value;
+  }
+  const checkpoint = capture.checkpoint();
+  const value = read();
+  cache.set(key, {
+    value,
+    observations: capture.observationsSince(checkpoint),
+  });
+  return value;
+}
+
 export function linkTests(input: {
   store: ResolutionProjectionStore;
   repoId: string;
@@ -49,7 +101,8 @@ export function linkTests(input: {
       : allTargets.filter((target): boolean =>
           selectedSources.has(target.sourceFileId),
         );
-  if (input.capture !== undefined) {
+  const capture = input.capture;
+  if (capture !== undefined) {
     const calls = listEdgesForSourceFiles(
       input.store,
       { kind: 'CALLS', repoId: input.repoId },
@@ -77,53 +130,96 @@ export function linkTests(input: {
         if (wantedTargetIds.size === 0) break;
       }
     }
+    // Groups of `allTargets` by source file and by (source file, target),
+    // each in `allTargets` order: exactly what the per-edge filters return.
+    const targetsBySource = new Map<string, TestCallTarget[]>();
+    const targetsBySourceAndTarget = new Map<string, TestCallTarget[]>();
+    for (const target of allTargets) {
+      appendTarget(targetsBySource, target.sourceFileId, target);
+      appendTarget(
+        targetsBySourceAndTarget,
+        sourceAndTargetKey(target.sourceFileId, target.targetSymbolId),
+        target,
+      );
+    }
+    // Facts do not change while this pass reads them, so each file is read
+    // once; later scopes replay the dependencies the first read recorded.
+    const symbolReads = new Map<
+      string,
+      ScopedRead<readonly CodeGraphSymbolRecord[]>
+    >();
+    const fileReads = new Map<string, ScopedRead<CodeGraphFileRecord | null>>();
+    const symbolsForFile = (fileId: string): readonly CodeGraphSymbolRecord[] =>
+      scopedRead(capture, symbolReads, fileId, () =>
+        input.store.listSymbolsForFile(fileId),
+      );
+    const fileById = (fileId: string): CodeGraphFileRecord | null =>
+      scopedRead(capture, fileReads, fileId, () =>
+        input.store.getFileById(fileId),
+      );
+    const symbolsById = new Map<
+      readonly CodeGraphSymbolRecord[],
+      Map<string, CodeGraphSymbolRecord>
+    >();
+    const findSymbol = (
+      symbols: readonly CodeGraphSymbolRecord[],
+      symbolId: string | null,
+    ): CodeGraphSymbolRecord | null => {
+      if (symbolId === null) return null;
+      let byId = symbolsById.get(symbols);
+      if (byId === undefined) {
+        byId = new Map();
+        for (const symbol of symbols)
+          if (!byId.has(symbol.id)) byId.set(symbol.id, symbol);
+        symbolsById.set(symbols, byId);
+      }
+      return byId.get(symbolId) ?? null;
+    };
     for (const edge of calls) {
-      const endSource = input.capture.beginSource({
+      const endSource = capture.beginSource({
         sourceFileId: edge.sourceFileId,
         sourceEdgeId: edge.id,
       });
       try {
-        input.capture.observeUnknown(
+        capture.observeUnknown(
           resolutionDependencyKey.sourceLexical(edge.sourceFileId, edge.id),
           edge,
         );
-        const sourceSymbols = input.store.listSymbolsForFile(edge.sourceFileId);
-        const source =
-          sourceSymbols.find(
-            (symbol): boolean => symbol.id === edge.sourceSymbolId,
-          ) ?? null;
+        const source = findSymbol(
+          symbolsForFile(edge.sourceFileId),
+          edge.sourceSymbolId,
+        );
         const target =
           edge.targetSymbolId === null
             ? null
             : (targetsById.get(edge.targetSymbolId) ?? null);
-        if (target !== null) input.store.listSymbolsForFile(target.fileId);
+        if (target !== null) symbolsForFile(target.fileId);
         if (edge.sourceSymbolId !== null && source === null)
-          input.capture.markIncompleteForCurrent(
+          capture.markIncompleteForCurrent(
             'test-source-symbol-not-localizable',
           );
         if (edge.targetSymbolId !== null && target === null)
-          input.capture.markIncompleteForCurrent(
+          capture.markIncompleteForCurrent(
             'test-target-symbol-not-localizable',
           );
-        input.capture.observeUnknown(
+        capture.observeUnknown(
           resolutionDependencyKey.testCallCandidate(edge.sourceFileId, edge.id),
           {
             sourceSymbolId: edge.sourceSymbolId,
             sourceIsTest: source?.isTest ?? null,
             targetSymbolId: edge.targetSymbolId,
             targetIsTest: target?.isTest ?? null,
-            sourcePath:
-              input.store.getFileById(edge.sourceFileId)?.relativePath ?? null,
+            sourcePath: fileById(edge.sourceFileId)?.relativePath ?? null,
             targetPath:
               target === null
                 ? null
-                : (input.store.getFileById(target.fileId)?.relativePath ??
-                  null),
-            matchedTargets: allTargets.filter(
-              (candidate): boolean =>
-                candidate.sourceFileId === edge.sourceFileId &&
-                candidate.targetSymbolId === edge.targetSymbolId,
-            ),
+                : (fileById(target.fileId)?.relativePath ?? null),
+            matchedTargets:
+              edge.targetSymbolId === null
+                ? []
+                : (targetsBySourceAndTarget.get(
+                    sourceAndTargetKey(edge.sourceFileId, edge.targetSymbolId),
+                  ) ?? []),
           },
         );
       } finally {
@@ -135,19 +231,19 @@ export function linkTests(input: {
       input.store.listFiles(input.repoId).map((file): string => file.id);
     for (const sourceFileId of sourceFileIds) {
       if (input.store.getFileById(sourceFileId) === null) continue;
-      const endSource = input.capture.beginSource({
+      const endSource = capture.beginSource({
         sourceFileId,
         sourceEdgeId: '',
       });
       try {
-        const symbols = input.store.listSymbolsForFile(sourceFileId);
-        input.capture.observeUnknown(
+        const symbols = symbolsForFile(sourceFileId);
+        capture.observeUnknown(
           resolutionDependencyKey.testCallCandidate(
             sourceFileId,
             'tested-by-projection',
           ),
           {
-            file: testFileDependency(input.store.getFileById(sourceFileId)),
+            file: testFileDependency(fileById(sourceFileId)),
             fileSymbols: symbols.filter(
               (symbol): boolean => symbol.kind === 'file',
             ),
@@ -157,9 +253,7 @@ export function linkTests(input: {
                 isTest: symbol.isTest,
               }),
             ),
-            targets: allTargets.filter(
-              (target): boolean => target.sourceFileId === sourceFileId,
-            ),
+            targets: targetsBySource.get(sourceFileId) ?? [],
           },
         );
       } finally {

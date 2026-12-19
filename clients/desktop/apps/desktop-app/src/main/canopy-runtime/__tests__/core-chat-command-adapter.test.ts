@@ -16,6 +16,7 @@ import type {
   ChatStateSnapshot,
 } from '@canopy/desktop-shared/types';
 import type { DispatchChatCommandOptions } from '../core-chat-command-adapter';
+import type { RendererRelayEvent } from '../renderer-relay/relay';
 import {
   CORE_INSTRUCTION_DEFINITIONS,
   CoreChatCreateParamsSchema,
@@ -6277,5 +6278,250 @@ describe('main chat send under the daemon route launches through core.chat.turn.
       );
       expect(ids).toEqual(['chat-stop:att-1', 'chat-stop:att-1']);
     });
+  });
+});
+
+describe("a caller's agent-sender facts never ride main's proven peer (CAN-9909 SO-1)", () => {
+  const key = 'so1-agent';
+  const ordinary = {
+    scope: { workspaceId: 'project-1', worktreeId: 'worktree-1' },
+    commandId: key,
+    chatId: 'chat-1',
+    messageId: 'msg-1',
+    text: 'From another agent',
+    _meta: { idempotencyKey: key },
+  };
+  const params = {
+    ...ordinary,
+    agentSend: {
+      version: 1,
+      agentSent: {
+        sender: { kind: 'bot', botId: 'b', taskId: 't', chatId: 'c' },
+        chatTitle: 'Bot chat',
+        projectLabel: '',
+      },
+      provenance: {
+        version: 1,
+        capturedAt: '2026-12-17T00:00:00.000Z',
+        acceptedInputId: 'msg-1',
+        sender: { kind: 'bot', botId: 'b', taskId: 't', chatId: 'c' },
+        owner: { kind: 'none' },
+      },
+      hiddenContext: { kind: 'agent-sender-context', text: 'ctx' },
+    },
+  };
+  const context = {
+    caller: {
+      principalId: 'local-desktop-user',
+      clientInstanceId: 'electron-web-contents:7',
+      authorityId: 'local-desktop',
+      interfaceKind: 'desktop',
+      grants: ['core.chat.read', 'core.chat.write'],
+    },
+    metadata: { idempotencyKey: key },
+    signal: new AbortController().signal,
+  } as never;
+  const refused = {
+    payload: {
+      kind: 'capability_unavailable',
+      details: { reason: 'agent_sender_unverifiable' },
+    },
+  };
+
+  it.each(['daemon', 'in_process'] as const)(
+    'the %s route refuses it before the daemon or the in-process port sees it',
+    async (route) => {
+      const messaging = await import('../daemon-chat-messaging-route');
+      const daemonSend = jest.fn();
+      const inProcess = jest.fn();
+      const send = messaging.routeChatMessagingInstructions(
+        { 'core.chat.message.send': inProcess },
+        (_scope, run) => run(),
+        {
+          route: () => route,
+          platform: () => 'win32',
+          daemon: { send: daemonSend },
+        },
+      );
+      await expect(
+        (async (): Promise<unknown> =>
+          send['core.chat.message.send'](params as never, context))(),
+      ).rejects.toMatchObject(refused);
+      expect(daemonSend).not.toHaveBeenCalled();
+      expect(inProcess).not.toHaveBeenCalled();
+    },
+  );
+
+  it('refuses caller sender facts before opening the cloud connection and keeps agent_sender_unverifiable on the renderer-facing relay reply', async () => {
+    const { webCoreRelayRefuseParams } =
+      await import('../renderer-relay/web-core-relay-definitions');
+    const { createWebCoreRendererRelay } =
+      await import('../../ipc/canopy-core-relay');
+    const { routeRendererRelayRequest } =
+      await import('../renderer-relay/relay-authority');
+    const { createCanopyCoreRelayApi } =
+      await import('../../../preload/api/canopy-core-relay-api');
+    const { relayableErrorDetails } =
+      await import('../../../shared/canopy-core-relay');
+    const { WEB_CORE_AUTHORITY_ID } =
+      await import('@canopy/protocol/authority-qualified-id');
+
+    await expect(
+      Promise.resolve().then(() =>
+        webCoreRelayRefuseParams('core.chat.message.send', params),
+      ),
+    ).rejects.toMatchObject(refused);
+    expect(
+      webCoreRelayRefuseParams('core.chat.message.send', ordinary),
+    ).toBeNull();
+
+    // Shared sanitizer allowlists only the exact fixed reason and strips extras,
+    // including an allowlisted secret-refusal field that must not piggyback on it.
+    expect(
+      relayableErrorDetails({
+        reason: 'agent_sender_unverifiable',
+        extra: 'dropped',
+      }),
+    ).toEqual({ reason: 'agent_sender_unverifiable' });
+    expect(
+      relayableErrorDetails({
+        field: 'values.API_KEY',
+        reason: 'agent_sender_unverifiable',
+        extra: 'dropped',
+      }),
+    ).toEqual({ reason: 'agent_sender_unverifiable' });
+    expect(relayableErrorDetails({ reason: 'other_reason' })).toBeUndefined();
+
+    // End-to-end renderer-facing reply through main's web-core relay + preload.
+    const bindingProvider = jest.fn();
+    const localRelay = {
+      invoke: jest.fn(),
+      follows: jest.fn(() => false),
+      dispose: jest.fn(),
+    };
+    const webCoreRelay = createWebCoreRendererRelay({
+      bindingProvider,
+      resolveSurface: () => ({
+        surface: 'main',
+        caller: {
+          principalId: 'local-desktop-user',
+          clientInstanceId: 'electron-web-contents:7',
+          authorityId: 'local-desktop',
+          interfaceKind: 'desktop',
+          grants: ['core.chat.read', 'core.chat.write'],
+        },
+      }),
+    });
+    const frame = {
+      url: 'canopy://app',
+      detached: false,
+      isDestroyed: (): boolean => false,
+    };
+    const fakeEvent: RendererRelayEvent = {
+      sender: {
+        id: 7,
+        mainFrame: frame,
+        getURL: (): string => frame.url,
+        isDestroyed: (): boolean => false,
+        on: jest.fn(),
+        removeListener: jest.fn(),
+      },
+      senderFrame: frame,
+    };
+    const preloadApi = createCanopyCoreRelayApi({
+      invoke: (_channel: string, request: unknown) =>
+        routeRendererRelayRequest(
+          { local: localRelay, webCore: webCoreRelay },
+          fakeEvent,
+          request,
+        ),
+    });
+    try {
+      const reply = await preloadApi.invoke({
+        authority: WEB_CORE_AUTHORITY_ID,
+        kind: 'request',
+        method: 'core.chat.message.send',
+        params,
+      });
+      expect(reply).toMatchObject({
+        ok: false,
+        error: {
+          kind: 'capability_unavailable',
+          details: { reason: 'agent_sender_unverifiable' },
+          retry: { kind: 'never' },
+        },
+      });
+      expect(bindingProvider).not.toHaveBeenCalled();
+      expect(localRelay.invoke).not.toHaveBeenCalled();
+    } finally {
+      webCoreRelay.dispose();
+    }
+  });
+
+  it('the cloud relay refuses caller facts before skill sync or forwarding', async () => {
+    const { withCloudChatSendHook } =
+      await import('../../canopy-cloud/cloud-chat-send-hook');
+    const send = jest.fn().mockResolvedValue(undefined);
+    const accountId = jest.fn().mockResolvedValue(null);
+    const connection = withCloudChatSendHook(
+      {
+        connectionId: 'cloud',
+        signal: new AbortController().signal,
+        send,
+        receive: jest.fn(),
+        openChannel: jest.fn(),
+        onChannel: jest.fn(),
+        close: jest.fn(),
+      },
+      {
+        accountId,
+        hasKeepInStepSkills: jest.fn(),
+        selectedItemIds: jest.fn(),
+        keepInStep: jest.fn(),
+        recordNotices: jest.fn(),
+        pruneNotices: jest.fn(),
+      },
+    );
+    const frame = {
+      jsonrpc: '2.0' as const,
+      method: 'core.chat.message.send' as const,
+      id: 1,
+      params,
+    };
+    await expect(connection.send(frame)).rejects.toMatchObject(refused);
+    expect(accountId).not.toHaveBeenCalled();
+    expect(send).not.toHaveBeenCalled();
+    await connection.send({ ...frame, params: ordinary });
+    expect(accountId).toHaveBeenCalledTimes(1);
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  it('the in-process adapter refuses it before any command reaches the chat port', async () => {
+    const { createCoreChatMessageAdapter } =
+      await import('../core-chat-message-command-adapter');
+    const command = jest.fn();
+    const adapter = createCoreChatMessageAdapter(
+      () => ({ command }) as never,
+    ) as {
+      instructions: Record<
+        string,
+        (params: never, context: never) => Promise<unknown>
+      >;
+    };
+    await expect(
+      (async (): Promise<unknown> =>
+        adapter.instructions['core.chat.message.send']?.(
+          params as never,
+          context,
+        ))(),
+    ).rejects.toMatchObject(refused);
+    await expect(
+      (async (): Promise<unknown> =>
+        adapter.instructions['core.chat.message.send']?.(
+          { ...params, revision: 1 } as never,
+          context,
+        ))(),
+    ).rejects.toMatchObject(refused);
+    expect(command).not.toHaveBeenCalled();
   });
 });

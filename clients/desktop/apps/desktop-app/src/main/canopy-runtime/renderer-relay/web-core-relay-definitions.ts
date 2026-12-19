@@ -50,6 +50,7 @@ import {
   parseHostPorts,
 } from '@canopy/protocol/canopy-core/core';
 import { CORE_INTEGRATION_MCP_SCOPE_ACCOUNT_INSTRUCTION_DEFINITIONS } from '@canopy/protocol/canopy-core/core/integration/mcp-scope-claims';
+import { agentSendFromCaller } from '../core-chat-message-command-adapter';
 import type { RelayDefinitions } from './definitions';
 import type { InterfaceRelayOperationKind } from './interface-allowlist.generated';
 import type { RendererRelaySurface } from './surface-allowlist';
@@ -625,6 +626,9 @@ export function webCoreRelayRefuseParams(
   method: string,
   params: Readonly<Record<string, unknown>>,
 ): string | null {
+  // Reject the renderer's assertion before even opening a web core connection.
+  if (method === 'core.chat.message.send' && 'agentSend' in params)
+    throw agentSendFromCaller();
   if (method === 'core.chat.delete') return refuseChatDelete(params);
   const delegationParams = WEB_CORE_MANAGED_DELEGATION_PARAMS.get(method);
   if (delegationParams !== undefined)

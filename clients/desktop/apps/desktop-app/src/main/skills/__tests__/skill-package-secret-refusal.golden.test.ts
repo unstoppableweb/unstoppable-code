@@ -17,6 +17,8 @@
 import type * as PipelinePackageService from '../../pipelines/pipeline-package-service';
 import type * as ResourceLanes from '../../pipelines/resource-lanes';
 import type * as InvocableInventoryDaemonHelper from '../../__tests__/helpers/invocable-inventory-daemon';
+import type * as PackageAnalysisDaemonHelper from '../../__tests__/helpers/package-analysis-daemon';
+import type * as PackageAnalysisRoute from '../../lib/daemon-package-analysis-route';
 import { createHash } from 'node:crypto';
 import {
   mkdirSync,
@@ -109,6 +111,15 @@ jest.mock('../../lib/daemon-invocable-inventory-route', () =>
     >('../../__tests__/helpers/invocable-inventory-daemon')
     .inProcessInvocableInventoryRoute(),
 );
+// Electron main routes the package analysis registry to core-daemon (CAN-9911);
+// jest has no daemon, so the daemon's own registry serves it in process.
+jest.mock('../../lib/daemon-package-analysis-route', () =>
+  jest
+    .requireActual<
+      typeof PackageAnalysisDaemonHelper
+    >('../../__tests__/helpers/package-analysis-daemon')
+    .inProcessPackageAnalysisRoute(),
+);
 jest.mock('../../canopy-cloud/client', () => ({
   ...jest.requireActual<object>('../../canopy-cloud/client'),
   assertCanopyCloudCapability: (): Promise<void> => Promise.resolve(),
@@ -116,7 +127,12 @@ jest.mock('../../canopy-cloud/client', () => ({
     Promise.resolve({
       baseUrl: 'https://cloud.example.test',
       apiKey: 'key-1',
-      account: { id: 'acct-1' },
+      account: {
+        id: 'acct-1',
+        name: 'Account',
+        email: 'acct@example.test',
+        role: 'DEVELOPER',
+      },
     }),
 }));
 
@@ -368,6 +384,43 @@ describe('committing a collection package refuses a custom skill whose SKILL.md 
     });
     expect(JSON.stringify(result)).not.toContain(`npm_${'x'.repeat(8)}`);
     expect(requests).toEqual([]);
+  });
+
+  it('a package reply lost after handoff leaves the collection not shared and retryable (CAN-9911)', async () => {
+    // The renderer creates or updates the collection only after this receipt,
+    // so a lost reply means that write never started. The route keeps the
+    // package upload's own uncertainty in its details.
+    const route = jest.requireMock<typeof PackageAnalysisRoute>(
+      '../../lib/daemon-package-analysis-route',
+    );
+    const lostReply = new CanopyOperationError({
+      kind: 'unavailable',
+      message:
+        "The app's background service disconnected while uploading the package. Check whether it already landed before trying again.",
+      details: { writeSent: true },
+      retry: { kind: 'never' },
+    });
+    const spy = jest
+      .spyOn(route, 'commitPackageAnalysisInDaemon')
+      .mockRejectedValueOnce(lostReply);
+    try {
+      const result = await invoke(COLLECTIONS_CHANNELS.PACKAGE_COMMIT, {
+        analysisId: 'analysis-lost-reply',
+      });
+      expect(spy).toHaveBeenCalledTimes(1);
+      expect(result).toMatchObject({
+        ok: false,
+        failure: {
+          kind: 'connection',
+          stage: 'commit',
+          commitState: 'not-committed',
+          retryable: true,
+        },
+      });
+      expect(lostReply.payload.details).toEqual({ writeSent: true });
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   it.each([
@@ -1787,7 +1840,7 @@ describe('keeping a cloud copy in step stops when a consented supporting file no
           { persistDismissals: false },
         )
       ).analysisId;
-    const consented = packageAnalysisConsentFacts(await analyse(), []);
+    const consented = await packageAnalysisConsentFacts(await analyse(), []);
     expect(consented?.ready).toBe(true);
     expect(consented?.files.some((file) => file.endsWith('/notes.md'))).toBe(
       true,
@@ -1866,6 +1919,413 @@ describe('keeping a cloud copy in step stops when a consented supporting file no
     ]);
     expect(commits).toEqual([]);
     expect(requests).toEqual([]);
+  });
+});
+
+describe('CAN-9911 daemon package analysis desktop guards', () => {
+  it('refuses cloud-copy binding failure instead of reporting ready', async () => {
+    const { bindCloudCopyAnalysis } =
+      await import('../../pipelines/pipeline-package-service');
+    const { PackageAnalysisMissingError } =
+      await import('../../sharing/share-operation-result');
+    await expect(
+      bindCloudCopyAnalysis('nonexistent-analysis-id', 'acct-1', 'private'),
+    ).rejects.toBeInstanceOf(PackageAnalysisMissingError);
+  });
+
+  it('never lets generic commit callers supply cloud-copy context, and pins skill cloud copies to the upload account', async () => {
+    const service = await import('../../pipelines/pipeline-package-service');
+    const route = await import('../../lib/daemon-package-analysis-route');
+    const { ShareOperationError } =
+      await import('../../sharing/share-operation-result');
+    const rawSkill = '---\nname: pinned\ndescription: x\n---\nBody\n';
+    const body = Buffer.from(rawSkill);
+    const sha = createHash('sha256').update(body).digest('hex');
+    const manifest: PipelinePackageManifestV1 = {
+      version: 1,
+      pipelineContentHash: sha,
+      resources: [
+        {
+          id: 'res-pinned',
+          kind: 'standalone_skill',
+          displayName: 'pinned',
+          sourceLabel: 'Custom',
+          sourceVisibility: 'local',
+          invocationKeys: ['/pinned'],
+          dependencyResourceIds: [],
+          trees: [
+            {
+              provider: 'claude',
+              runtimeKind: 'standalone_skill',
+              rootName: 'pinned',
+              entries: [
+                {
+                  path: 'SKILL.md',
+                  sha256: sha,
+                  size: body.byteLength,
+                  mode: 'read',
+                },
+              ],
+            },
+          ],
+        },
+      ],
+      bindings: [{ target: 'subject', resourceIds: ['res-pinned'] }],
+      environmentRequirements: [],
+      totalFiles: 1,
+      totalBytes: body.byteLength,
+    };
+    await route.registerPackageAnalysisInDaemon({
+      summary: {
+        analysisId: 'skill-cloud-copy-pinned',
+        state: 'ready',
+        pipelineContentHash: sha,
+        manifest,
+        blockers: [],
+        expiresAt: new Date(Date.now() + 60_000).toISOString(),
+      },
+      optionalBindings: [],
+      blobs: [{ sha256: sha, dataBase64: body.toString('base64') }],
+      sourceStats: [],
+      sourceDirectories: [],
+      skill: {
+        sourceId: 'custom:app',
+        skillName: 'pinned',
+        rawSkill,
+        cloudCopy: true,
+      },
+    });
+    await service.bindCloudCopyAnalysis(
+      'skill-cloud-copy-pinned',
+      'acct-1',
+      'private',
+    );
+    // A renderer request carrying the bound account and audience is projected
+    // to the generic fields only, so the daemon refuses the cloud-copy review.
+    const rendererRequest = {
+      analysisId: 'skill-cloud-copy-pinned',
+      selectedOptionalResourceIds: [],
+      cloudCopyAccountId: 'acct-1',
+      cloudCopyAudience: 'private',
+    };
+    const generic = await service
+      .createSubjectCapabilityPackage(rendererRequest)
+      .then(
+        () => undefined,
+        (caught: unknown) => caught,
+      );
+    expect(generic).toBeInstanceOf(ShareOperationError);
+    expect(generic).toMatchObject({
+      message:
+        'This review was not made for adding this item to the cloud. Review it again.',
+    });
+    // The dedicated entry derives the account from the upload credentials: a
+    // switched account or a signed-out context never reaches the upload.
+    for (const context of [
+      {
+        baseUrl: 'https://cloud.example.test',
+        apiKey: 'k',
+        account: {
+          id: 'acct-2',
+          name: 'Other',
+          email: 'other@example.test',
+          role: 'DEVELOPER' as const,
+        },
+      },
+      { baseUrl: 'https://cloud.example.test', apiKey: '' },
+    ]) {
+      await expect(
+        service.createSkillCloudCopyCapabilityPackage(
+          {
+            analysisId: 'skill-cloud-copy-pinned',
+            selectedOptionalResourceIds: [],
+          },
+          'private',
+          context,
+        ),
+      ).rejects.toMatchObject({
+        message:
+          'This review was not made for adding this item to the cloud. Review it again.',
+      });
+    }
+    await service.cancelPackageAnalysis('skill-cloud-copy-pinned');
+  });
+
+  it('maps missing daemon blob errors during readBlob to PackageAnalysisMissingError', async () => {
+    const { cancelPackageAnalysis, readAnalyzedCapabilityPackage } =
+      await import('../../pipelines/pipeline-package-service');
+    const route = await import('../../lib/daemon-package-analysis-route');
+    const { PackageAnalysisMissingError } =
+      await import('../../sharing/share-operation-result');
+    const body = Buffer.from('---\nname: evict\ndescription: x\n---\nBody\n');
+    const sha = createHash('sha256').update(body).digest('hex');
+    const manifest: PipelinePackageManifestV1 = {
+      version: 1,
+      pipelineContentHash: sha,
+      resources: [
+        {
+          id: 'res-evict',
+          kind: 'standalone_skill',
+          displayName: 'evict',
+          sourceLabel: 'Custom',
+          sourceVisibility: 'local',
+          invocationKeys: ['/evict'],
+          dependencyResourceIds: [],
+          trees: [
+            {
+              provider: 'claude',
+              runtimeKind: 'standalone_skill',
+              rootName: 'evict',
+              entries: [
+                {
+                  path: 'SKILL.md',
+                  sha256: sha,
+                  size: body.byteLength,
+                  mode: 'read',
+                },
+              ],
+            },
+          ],
+        },
+      ],
+      bindings: [{ target: 'subject', resourceIds: ['res-evict'] }],
+      environmentRequirements: [],
+      totalFiles: 1,
+      totalBytes: body.byteLength,
+    };
+    await route.registerPackageAnalysisInDaemon({
+      summary: {
+        analysisId: 'evicted-mid-upload',
+        state: 'ready',
+        pipelineContentHash: sha,
+        manifest,
+        blockers: [],
+        expiresAt: new Date(Date.now() + 60_000).toISOString(),
+      },
+      optionalBindings: [],
+      blobs: [{ sha256: sha, dataBase64: body.toString('base64') }],
+      sourceStats: [],
+      sourceDirectories: [],
+    });
+    const prepared = await readAnalyzedCapabilityPackage({
+      analysisId: 'evicted-mid-upload',
+      selectedOptionalResourceIds: [],
+    });
+    // Cancel between prepareCommit and readBlob to simulate mid-upload eviction.
+    await cancelPackageAnalysis('evicted-mid-upload');
+    await expect(prepared.readBlob(sha)).rejects.toBeInstanceOf(
+      PackageAnalysisMissingError,
+    );
+  });
+
+  it('deduplicates plugin blob reads with bounded concurrency and wraps manifest blob read failures', async () => {
+    const { publishPluginPackageToCloud } =
+      await import('../../plugins/publish-plugin-to-cloud');
+    const { CatalogHostRefusedError } =
+      await import('@canopy/core-runtime/node/catalog');
+    const { PackageAnalysisMissingError } =
+      await import('../../sharing/share-operation-result');
+
+    const blobs = new Map<string, Uint8Array>();
+    const entries: PipelinePackageManifestV1['resources'][number]['trees'][number]['entries'] =
+      [];
+    for (let i = 0; i < 32; i += 1) {
+      const bytes = Buffer.from(`skill-body-${i}\n`, 'utf8');
+      const digest = createHash('sha256').update(bytes).digest('hex');
+      blobs.set(digest, bytes);
+      for (let dup = 0; dup < 5; dup += 1) {
+        entries.push({
+          path: `skills/s-${i}-${dup}/SKILL.md`,
+          sha256: digest,
+          size: bytes.byteLength,
+          mode: 'read',
+        });
+      }
+    }
+    const manifest: PipelinePackageManifestV1 = {
+      version: 1,
+      pipelineContentHash: 'c'.repeat(64),
+      resources: [
+        {
+          installedItemRef: {
+            kind: 'plugin',
+            marketplaceId: 'mkt-1',
+            pluginName: 'plug-a',
+          },
+          id: 'res-plugin',
+          kind: 'plugin_skill',
+          displayName: 'plug-a',
+          sourceLabel: 'Local',
+          sourceVisibility: 'local',
+          invocationKeys: ['/plug-a'],
+          dependencyResourceIds: [],
+          trees: [
+            {
+              provider: 'claude',
+              runtimeKind: 'plugin_fragment',
+              rootName: 'plug-a',
+              entries,
+            },
+          ],
+        },
+      ],
+      bindings: [{ target: 'subject', resourceIds: ['res-plugin'] }],
+      environmentRequirements: [],
+      totalFiles: entries.length,
+      totalBytes: entries.reduce((sum, entry) => sum + entry.size, 0),
+    };
+    let inFlight = 0;
+    let peakInFlight = 0;
+    let readCount = 0;
+    await publishPluginPackageToCloud(
+      {
+        entryId: 'plugin:mkt-1/plug-a',
+        marketplaceId: 'mkt-1',
+        pluginName: 'plug-a',
+        install: 'none',
+      },
+      {
+        analysisId: 'a-plug',
+        selectedOptionalResourceIds: [],
+        keepInStep: false,
+      },
+      { id: 'mkt-1', label: 'Local' },
+      {
+        readPackage: () =>
+          Promise.resolve({
+            manifest,
+            readBlob: async (digest) => {
+              readCount += 1;
+              inFlight += 1;
+              if (inFlight > peakInFlight) peakInFlight = inFlight;
+              await new Promise((resolve) => setTimeout(resolve, 4));
+              inFlight -= 1;
+              const bytes = blobs.get(digest);
+              if (!bytes) throw new PackageAnalysisMissingError();
+              return bytes;
+            },
+          }),
+        credentials: () =>
+          Promise.resolve({
+            baseUrl: 'https://cloud.example.test',
+            apiKey: 'k',
+            account: {
+              id: 'acct-1',
+              name: 'Account',
+              email: 'acct@example.test',
+              role: 'DEVELOPER',
+            },
+          }),
+        missingBlobs: (hashes) => Promise.resolve([...hashes]),
+        upload: () =>
+          Promise.resolve({
+            marketplaceId: 'remote-mkt',
+            pluginKey: 'plug-a',
+            contentHash: 'h1',
+          }),
+      },
+      { expectedAccountId: 'acct-1' },
+    );
+    expect(readCount).toBe(32);
+    expect(peakInFlight).toBeLessThanOrEqual(8);
+
+    const manifestBlobDigest = 'd'.repeat(64);
+    const firstPluginResource = manifest.resources[0];
+    if (!firstPluginResource) throw new Error('expected plugin resource');
+    const manifestOnly: PipelinePackageManifestV1 = {
+      ...manifest,
+      resources: [
+        {
+          ...firstPluginResource,
+          trees: [
+            {
+              provider: 'claude',
+              runtimeKind: 'plugin_fragment',
+              rootName: 'plug-a',
+              entries: [
+                {
+                  path: '.claude-plugin/plugin.json',
+                  sha256: manifestBlobDigest,
+                  size: 16,
+                  mode: 'read',
+                },
+              ],
+            },
+          ],
+        },
+      ],
+      totalFiles: 1,
+      totalBytes: 16,
+    };
+    let manifestReadError: unknown;
+    try {
+      await publishPluginPackageToCloud(
+        {
+          entryId: 'plugin:mkt-1/plug-a',
+          marketplaceId: 'mkt-1',
+          pluginName: 'plug-a',
+          install: 'none',
+        },
+        {
+          analysisId: 'a-plug-missing-manifest',
+          selectedOptionalResourceIds: [],
+          keepInStep: false,
+        },
+        { id: 'mkt-1', label: 'Local' },
+        {
+          readPackage: () =>
+            Promise.resolve({
+              manifest: manifestOnly,
+              readBlob: () => Promise.reject(new PackageAnalysisMissingError()),
+            }),
+          credentials: () =>
+            Promise.resolve({
+              baseUrl: 'https://cloud.example.test',
+              apiKey: 'k',
+              account: {
+                id: 'acct-1',
+                name: 'Account',
+                email: 'acct@example.test',
+                role: 'DEVELOPER',
+              },
+            }),
+          missingBlobs: () => Promise.resolve([]),
+          upload: () => Promise.reject(new Error('should not upload')),
+        },
+        { expectedAccountId: 'acct-1' },
+      );
+    } catch (error) {
+      manifestReadError = error;
+    }
+    expect(manifestReadError).toBeInstanceOf(CatalogHostRefusedError);
+    expect(
+      manifestReadError instanceof CatalogHostRefusedError
+        ? manifestReadError.refusal
+        : undefined,
+    ).toBe('publish-package-stale');
+  });
+
+  it('prevents unhandled rejections from fire-and-forget cancelPackageAnalysis while preserving rejection for awaiting callers', async () => {
+    const { cancelPackageAnalysis } =
+      await import('../../pipelines/pipeline-package-service');
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown): void => {
+      unhandled.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      // Empty analysisId fails protocol schema validation in the real dispatcher.
+      // Fire-and-forget caller (e.g., skills:package-cancel-analysis):
+      void cancelPackageAnalysis('');
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      expect(unhandled).toEqual([]);
+      // Awaiting caller still observes the exact daemon error:
+      await expect(cancelPackageAnalysis('')).rejects.toMatchObject({
+        payload: { kind: 'invalid_argument' },
+      });
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
   });
 });
 

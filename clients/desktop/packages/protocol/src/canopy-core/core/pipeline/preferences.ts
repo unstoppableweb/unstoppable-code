@@ -9,6 +9,8 @@ import {
 import { CANOPY_OUTCOME_UNKNOWN_CODE } from '../../errors';
 import { boundedRecord } from '../../bounded-record';
 import { CanopyQueryRequestMetadataSchema } from '../../common';
+import { SelectionRefOwnerSchema } from '../../../plugins/selection-ref-owner';
+import type { ChatTabPluginSelections } from '../../../plugins/selections';
 import {
   inherentOperationErrorSchema,
   keyedOperationErrorSchema,
@@ -120,6 +122,128 @@ export const PipelineModelAliasesSetResultSchema = z.discriminatedUnion('ok', [
   }),
 ]);
 
+/*
+ * A pipeline's saved plugin collection preferences (CAN-9910), the
+ * `plugin_collections` field of the same file. Requests carry the shape the
+ * store's normalizer produces; answers carry whatever the store kept, with
+ * the same closed shape but no size bounds.
+ */
+
+/** The most collections one request map names. */
+export const PIPELINE_PLUGIN_COLLECTION_MAX = 1024;
+/** The most items one selection list in a request holds. */
+export const PIPELINE_PLUGIN_SELECTION_ITEMS_MAX = 1024;
+
+/** One collection's preference (`PipelinePluginCollectionPreference`). */
+export interface PipelinePluginCollectionPreferenceShape {
+  disabledDefaultKeys: string[];
+  extraSelections: ChatTabPluginSelections;
+}
+
+const pluginCollectionShapes = (
+  bounded: boolean,
+): z.ZodType<PipelinePluginCollectionPreferenceShape> => {
+  const text = bounded ? z.string().max(4096) : z.string();
+  const list = <T extends z.ZodType>(item: T): z.ZodArray<T> =>
+    bounded
+      ? z.array(item).max(PIPELINE_PLUGIN_SELECTION_ITEMS_MAX)
+      : z.array(item);
+  const selections = z.strictObject({
+    unresolvedCapabilities: list(
+      z.strictObject({
+        kind: z.enum(['plugin', 'mcp', 'skill']),
+        sourceId: text,
+        catalogId: text,
+        name: text,
+      }),
+    ).optional(),
+    collectionIds: list(text),
+    skillRefs: list(
+      z.strictObject({
+        sourceId: text,
+        skillName: text,
+        owner: SelectionRefOwnerSchema.optional(),
+      }),
+    ),
+    pluginRefs: list(
+      z.strictObject({
+        marketplaceId: text,
+        pluginName: text,
+        owner: SelectionRefOwnerSchema.optional(),
+      }),
+    ),
+    mcpServerRefs: list(
+      z.strictObject({
+        serverId: text,
+        configId: text,
+        owner: SelectionRefOwnerSchema.optional(),
+      }),
+    ).optional(),
+    mcpHttpAuthPreferences: list(
+      z.strictObject({
+        target: z.discriminatedUnion('kind', [
+          z.strictObject({
+            kind: z.literal('standalone'),
+            serverId: text,
+            configId: text,
+          }),
+          z.strictObject({
+            kind: z.literal('plugin'),
+            marketplaceId: text,
+            pluginName: text,
+            serverName: text,
+          }),
+        ]),
+        handler: z.enum(['canopy', 'provider', 'account']),
+      }),
+    ).optional(),
+  });
+  return z.strictObject({
+    disabledDefaultKeys: list(text),
+    extraSelections: selections,
+  });
+};
+
+/** A request's preference for one collection, as the store normalizes it. */
+export const PipelinePluginCollectionPreferenceSchema =
+  pluginCollectionShapes(true);
+/** A stored preference, unbounded: the answer carries what the store kept. */
+export const PipelineStoredPluginCollectionPreferenceSchema =
+  pluginCollectionShapes(false);
+
+const CollectionIdSchema = z.string().min(1).max(512).regex(/\S/);
+const PluginCollectionMapSchema = boundedRecord(
+  z.record(CollectionIdSchema, PipelinePluginCollectionPreferenceSchema),
+  PIPELINE_PLUGIN_COLLECTION_MAX,
+);
+const StoredPluginCollectionMapSchema = z.record(
+  z.string(),
+  PipelineStoredPluginCollectionPreferenceSchema,
+);
+
+export const PipelinePluginCollectionsSetParamsSchema = z.strictObject({
+  locator: PipelinePreferenceLocatorSchema.optional(),
+  preferences: PluginCollectionMapSchema,
+  /** The stored preferences the caller started from: a compare-and-set base. */
+  base: PluginCollectionMapSchema.optional(),
+});
+
+export const PipelinePluginCollectionsSetResultSchema = z.discriminatedUnion(
+  'ok',
+  [
+    z.strictObject({
+      ok: z.literal(true),
+      preferences: StoredPluginCollectionMapSchema,
+      /** Another writer changed the field since `base`; changes were merged. */
+      merged: z.boolean(),
+    }),
+    z.strictObject({
+      ok: z.literal(false),
+      reason: z.literal('missing-locator'),
+    }),
+  ],
+);
+
 export const PIPELINE_PREFERENCE_ERROR_CODES = [
   'core.pipeline.callerRefused',
   'core.pipeline.preferences.writeRefused',
@@ -158,6 +282,20 @@ export const PIPELINE_PREFERENCE_INSTRUCTION_DEFINITIONS =
       idempotency: 'keyed',
       requiredGrants: [PIPELINE_PREFERENCE_GRANTS.write],
     }),
+    'core.pipeline.preferences.pluginCollections.set': defineCanopyInstruction({
+      plane: 'core',
+      domain: 'pipeline',
+      version: 1,
+      placement: 'core-only',
+      params: PipelinePluginCollectionsSetParamsSchema,
+      result: PipelinePluginCollectionsSetResultSchema,
+      error: keyedOperationErrorSchema([
+        ...PIPELINE_PREFERENCE_ERROR_CODES,
+        CANOPY_OUTCOME_UNKNOWN_CODE,
+      ]),
+      idempotency: 'keyed',
+      requiredGrants: [PIPELINE_PREFERENCE_GRANTS.write],
+    }),
   });
 
 export type PipelineModelAliasesGetResult = z.output<
@@ -165,4 +303,10 @@ export type PipelineModelAliasesGetResult = z.output<
 >;
 export type PipelineModelAliasesSetParams = z.output<
   typeof PipelineModelAliasesSetParamsSchema
+>;
+export type PipelinePluginCollectionsSetParams = z.output<
+  typeof PipelinePluginCollectionsSetParamsSchema
+>;
+export type PipelinePluginCollectionsSetResult = z.output<
+  typeof PipelinePluginCollectionsSetResultSchema
 >;

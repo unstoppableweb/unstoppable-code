@@ -209,6 +209,11 @@ export {
   type BotTelegramTriggerHost,
 } from './triggers/telegram-link';
 export {
+  useBotGmailStatus,
+  type BotGmailStatusHost,
+  type BotGmailTrigger,
+} from './triggers/gmail-trigger';
+export {
   BotSchedulesPanel,
   type BotScheduleActions,
   type BotSchedulesPanelProps,

@@ -27,6 +27,10 @@ import {
   surfaceUnavailableResponse,
 } from '../ipc/app-advisor';
 import { getActiveSessionCapabilityProfile } from '@canopy/desktop-shared/node/agent/session/session-manager';
+import {
+  botTurnMayMovePerson,
+  presentationDeferredResponse,
+} from './presentation-held-back';
 
 const PRESENTATION_ONLY_MESSAGE =
   'Only navigation, panel and window actions run through this tool.';
@@ -71,6 +75,33 @@ export function boundAppAdvisorInterfaceTools(
         destination.worktreeId,
         destination.chatId,
       )?.interfaceTools ?? [],
+  );
+}
+
+/**
+ * CAN-10533: the actions that leave the window as it is (no Bot, entry,
+ * chat, tab or page change, no dialog, no focus), so a turn the person
+ * didn't start may run them. A closed list: anything else is held back for
+ * such a turn, including actions added later.
+ */
+const BACKGROUND_SAFE_ACTION_TYPES: ReadonlySet<string> = new Set<
+  AppAdvisorAction['type']
+>(['cloud_chats.list']);
+
+/**
+ * CAN-10533: whether an action that would change the window is held back
+ * because the Bot or Orchestrator chat's current turn may not move the
+ * person, from the presentation turn main recorded at its send (CAN-10531's
+ * one rule). Every presentation action and the host's own window actions
+ * (`host_presentation`) ask this. Other chats keep today's behaviour.
+ */
+export function heldBackForBackgroundTurn(
+  actionType: string,
+  destination: AppAdvisorWatcherDestination,
+): boolean {
+  return (
+    !BACKGROUND_SAFE_ACTION_TYPES.has(actionType) &&
+    !botTurnMayMovePerson(destination)
   );
 }
 
@@ -119,6 +150,9 @@ export async function presentAppAdvisorAction(input: {
       ok: false,
       error: { code: 'unsupported_action', message: PRESENTATION_ONLY_MESSAGE },
     };
+  // CAN-10533: before any window, lease or editor-save note is touched.
+  if (heldBackForBackgroundTurn(action.type, destination))
+    return presentationDeferredResponse(requestId);
   const request: AppAdvisorRendererToolRequest = {
     kind: 'dispatch_action',
     requestId,

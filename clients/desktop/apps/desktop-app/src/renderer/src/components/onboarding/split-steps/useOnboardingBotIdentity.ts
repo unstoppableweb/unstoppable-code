@@ -15,8 +15,9 @@ import type {
   BotGlyph as BotGlyphValue,
   BotImageGlyph,
 } from '@canopy/protocol/bot-glyph';
+import { APP_ADVISOR_BOT_ID } from '@canopy/protocol/chat-targets';
 import { BOTS_EXPERIMENT_ID } from '@canopy/protocol/experiments';
-import { ORCHESTRATOR_LABEL } from '@canopy/protocol/ui-labels';
+import { botNameTaken, ORCHESTRATOR_LABEL } from '@canopy/protocol/ui-labels';
 import {
   botSettingsFailureCopy,
   NEW_BOT_FIELD_ERRORS,
@@ -26,10 +27,18 @@ import {
   useBotColorTheme,
   type BotColorTheme,
 } from '@canopy/ui-shared/components/bots';
+import { pickBotNames } from '@/lib/onboarding/botNames';
 import { useLabsExperimentEnabled } from '@/stores/labsExperimentsStore';
 
-/** Names the step offers. None is taken by a built-in. */
-export const BOT_NAME_SUGGESTIONS = ['Juno', 'Otto', 'Pixel', 'Sage'] as const;
+/** How many name chips the step offers. */
+const SUGGESTION_COUNT = 4;
+
+/**
+ * How many names are drawn when the step's state is made: more than the
+ * chips show, so the chips stay full once names other Bots have are left
+ * out (the Bots list can arrive after the draw).
+ */
+const SUGGESTION_DRAW = 12;
 
 /** How many tile avatars the step offers at once. */
 const TILE_COUNT = 5;
@@ -79,6 +88,8 @@ export interface OnboardingBotIdentity {
   readonly editable: boolean;
   /** What the field holds: empty keeps "Orchestrator". */
   readonly field: string;
+  /** The names the chips offer, drawn at random for this person. */
+  readonly suggestions: readonly string[];
   /** The name the card shows: the field, else "Orchestrator". */
   readonly shownName: string;
   readonly glyph: BotGlyphValue;
@@ -91,7 +102,6 @@ export interface OnboardingBotIdentity {
   readonly theme: BotColorTheme | null;
   readonly rootRef: (element: HTMLDivElement | null) => void;
   readonly setName: (name: string) => void;
-  readonly keep: () => void;
   readonly selectTile: (index: number) => void;
   readonly shuffle: () => void;
   readonly applyGenerated: (glyph: BotImageGlyph) => void;
@@ -120,21 +130,42 @@ function nameErrorCopy(identity: DefaultBotIdentityControls): string | null {
  * through the existing Bot edit route. It is kept for the whole flow, so
  * Back to the step finds it as left.
  *
- * The first tile is drawn from the name and follows it; Shuffle draws new
- * tiles. A picked tile is drawn to an image glyph as soon as it changes, so
- * Next saves what the card shows. Until the person picks a tile, shuffles or
- * describes one, the first tile is picked for them (CAN-10520), so a name
- * alone saves a tile drawn from it.
+ * The name chips are drawn at random from a large local pool once per flow
+ * (CAN-10526), and the first one fills the field, so Next names the
+ * Orchestrator unless the person picks or types another (or clears it, which
+ * keeps "Orchestrator"). The first tile is drawn from the name and follows
+ * it; Shuffle draws new tiles. A picked tile is drawn to an image glyph as
+ * soon as it changes, so Next saves what the card shows. Until the person
+ * picks a tile, shuffles or describes one, the first tile is picked for them
+ * (CAN-10520), so a name alone saves a tile drawn from it.
+ *
+ * The name prefill happens once the name can be saved, not when the step
+ * opens, and only while the Orchestrator still has its default name: a saved
+ * "Orchestrator" can't be told from one never named, so a development
+ * replay offers a new name too.
  */
 export function useOnboardingBotIdentity(): OnboardingBotIdentity {
   const client = useOptionalCanopyClient();
   const botsEnabled = useLabsExperimentEnabled(BOTS_EXPERIMENT_ID);
+  const snapshot = useSharedBotsSnapshot();
   const identity = useDefaultBotIdentity(
     botsEnabled && client?.capabilities.bots === true ? client.bots : undefined,
-    useSharedBotsSnapshot(),
+    snapshot,
   );
-  // The field starts empty, with "Orchestrator" as its placeholder, or with
-  // a custom name saved before (a replay); null until the person types.
+  const [drawn] = useState(() => pickBotNames(SUGGESTION_DRAW));
+  const bots = snapshot.status === 'ready' ? snapshot.bots : null;
+  const suggestions = useMemo(
+    () =>
+      drawn
+        .filter(
+          (name) =>
+            bots === null || !botNameTaken(name, APP_ADVISOR_BOT_ID, bots),
+        )
+        .slice(0, SUGGESTION_COUNT),
+    [bots, drawn],
+  );
+  // The field starts with the first suggestion once the name can be saved,
+  // or with a custom name saved before (a replay); null until then.
   const [typed, setTyped] = useState<string | null>(null);
   const field = typed ?? (identity.canResetName ? identity.name : '');
   const [round, setRound] = useState(0);
@@ -169,6 +200,21 @@ export function useOnboardingBotIdentity(): OnboardingBotIdentity {
   preselected.current = choice === null;
   const setGlyph = useRef(identity.setGlyph);
   setGlyph.current = identity.setGlyph;
+  const setIdentityName = useRef(identity.setName);
+  setIdentityName.current = identity.setName;
+
+  const firstSuggestion = suggestions[0];
+  const prefill =
+    typed === null &&
+    identity.editable &&
+    !identity.saving &&
+    !identity.canResetName &&
+    firstSuggestion !== undefined;
+  useEffect(() => {
+    if (!prefill || firstSuggestion === undefined) return;
+    setTyped(firstSuggestion);
+    setIdentityName.current(firstSuggestion);
+  }, [firstSuggestion, prefill]);
 
   const trimmed = field.trim();
   const nameSeed = trimmed === '' ? ORCHESTRATOR_LABEL : trimmed;
@@ -232,6 +278,7 @@ export function useOnboardingBotIdentity(): OnboardingBotIdentity {
   return {
     editable,
     field,
+    suggestions,
     shownName: trimmed === '' ? ORCHESTRATOR_LABEL : trimmed,
     glyph: identity.glyph,
     error: nameErrorCopy(identity),
@@ -247,11 +294,6 @@ export function useOnboardingBotIdentity(): OnboardingBotIdentity {
       if (!identity.editable || identity.saving) return;
       setTyped(name);
       identity.setName(name);
-    },
-    keep: (): void => {
-      if (!identity.editable || identity.saving) return;
-      setTyped('');
-      identity.setName('');
     },
     selectTile: (index): void => {
       setChoice({ tile: index });

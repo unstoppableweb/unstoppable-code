@@ -48,15 +48,6 @@ export type SqliteStoreErrorDetails = Readonly<
   Record<string, string | number | boolean>
 >;
 
-/**
- * The detail `phase` of a `timeout` refusal: the step that ran out of time
- * (model 05 section 14). `journal_walk`: the walk of a pending journal used
- * 90% of the call's budget left at the open, and the files are unchanged.
- * `wal_walk`: the same for the walk of a copied `-wal` (shape W). A plain
- * `timeout` with no phase comes from the host's timer.
- */
-export type SqliteStoreErrorPhase = 'journal_walk' | 'wal_walk';
-
 /** The plain form of a `SqliteStoreError` for a message or the wire. */
 export interface PortableSqliteStoreError {
   readonly reason: SqliteStoreErrorReason;
@@ -223,12 +214,10 @@ const DETAIL_STEPS: ReadonlySet<string> = new Set([
   'copy_child_failed',
   'copy_disk_reserve',
   'copy_folder_changed',
-  'copy_image_mismatch',
   'copy_limit',
   'copy_route_refused',
   'copy_size_limit',
   'copy_source_changed',
-  'copy_write_failed',
   'create_check',
   'database',
   'directory_acl',
@@ -250,13 +239,18 @@ const DETAIL_STEPS: ReadonlySet<string> = new Set([
   'platform_unsupported',
   'receipt',
   'receipt_result',
-  'recovery_not_supported',
-  'recovery_shape_refused',
+  'recovery_journal_present',
+  'recovery_live_mismatch',
+  'recovery_main_missing',
+  'recovery_main_unreadable',
+  'recovery_newer_schema',
+  'recovery_result_damaged',
+  'recovery_shm_present',
+  'recovery_unmarked',
   'result_clone',
   'rollback',
   'schema_version',
   'shared_path',
-  'super_journal',
   'thenable',
   'timeout',
   'transaction_context',
@@ -271,8 +265,6 @@ const DETAIL_STEPS: ReadonlySet<string> = new Set([
 const DETAIL_RULES: Readonly<Record<string, (value: unknown) => boolean>> = {
   step: (value) => typeof value === 'string' && DETAIL_STEPS.has(value),
   readOnlyReason: (value) => value === 'newer_schema',
-  phase: (value): value is SqliteStoreErrorPhase =>
-    value === 'journal_walk' || value === 'wal_walk',
 };
 
 function allowedDetails(details: unknown): SqliteStoreErrorDetails | undefined {

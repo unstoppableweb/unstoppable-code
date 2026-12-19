@@ -108,6 +108,11 @@ export type GitHubReadTransport = (request: {
   readonly body?: string;
   readonly ifNoneMatch?: string;
   readonly signal: AbortSignal;
+  /**
+   * The caller's check for this request: made right before it is sent, after
+   * the credential is delivered. False sends nothing (`cancelled`).
+   */
+  readonly stands?: () => boolean;
 }) => Promise<Response>;
 
 export interface DaemonGitHubBroker {
@@ -439,6 +444,7 @@ export function createDaemonGitHubBroker(options: {
         variables: parameters.variables ?? {},
       }),
       signal: attempt.signal,
+      ...(attempt.stands ? { stands: attempt.stands } : {}),
     });
     const text = await response.text();
     const headers = headersOf(response);
@@ -511,6 +517,7 @@ export function createDaemonGitHubBroker(options: {
         ? {}
         : { body: JSON.stringify(request.body) }),
       signal: attempt.signal,
+      ...(attempt.stands ? { stands: attempt.stands } : {}),
     });
     const text = await response.text();
     const headers = headersOf(response);

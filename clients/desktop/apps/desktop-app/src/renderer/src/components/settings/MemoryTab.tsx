@@ -164,7 +164,7 @@ function YourMemoriesPage({
   onSyncViewChange,
 }: MemoriesPageProps): JSX.Element {
   const client = useDesktopLocalMemoryClient();
-  // With Bots on in Labs, a picker above the list shows one Bot's memories
+  // With Bots on, a picker above the list shows one Bot's memories
   // instead; a Bot that is deleted or turned off falls back to your own.
   // Which Bots comes from main's scope list (core.memory.scopes.list).
   const scopeBots = useMemoryScopeBots(client);

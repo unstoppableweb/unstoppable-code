@@ -637,3 +637,5 @@ export const CORE_INTEGRATION_INSTRUCTIONS = defineCanopyInstructionRegistry(
     }),
   },
 );
+
+export * from './linear-issues';

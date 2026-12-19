@@ -12,6 +12,7 @@ import {
   CoreChatModelConfigSchema,
 } from './commands-lifecycle';
 import { CoreChatTurnLaunchIntentSchema } from './turn-launch';
+import { boundedRecord } from '../../bounded-record';
 import {
   CanopyQueryRequestMetadataSchema,
   CanopyRequestMetadataSchema,
@@ -68,6 +69,73 @@ export const CoreChatCommandReceiptSchema = z
     messageId: IdentifierSchema.optional(),
   })
   .catchall(CanopyJsonValueSchema);
+
+/** A main-owned agent-send fact the daemon reparses; never more than 64 keys. */
+const AgentSendJsonObjectSchema = boundedRecord(
+  z.record(z.string(), CanopyJsonValueSchema),
+  64,
+);
+
+/** The longest agent-sender context text a send carries, as its message text. */
+export const CORE_CHAT_AGENT_SEND_CONTEXT_MAX_LENGTH = 512 * 1024;
+
+/**
+ * CAN-9909 SO-1: the facts of an agent-sent message (`projects.send_message`
+ * and the Bot and automation sends), as Electron main resolved and
+ * revalidated its sender against its own live sessions. Only the desktop's
+ * own core-daemon reads it, from its proven peer holding
+ * `core.chat.agentSend`; every other caller is refused
+ * `agent_sender_unverifiable`, and main keeps revalidating the sender. The
+ * daemon reparses each field and stores it; it never widens what it grants.
+ */
+export const CoreChatMessageSendAgentSendSchema = z.strictObject({
+  version: z.literal(1),
+  /** The display attribution (`ChatAgentSentInfo`); a cloud chat sender is refused. */
+  agentSent: AgentSendJsonObjectSchema,
+  /** Main's acceptance evidence (`AgentSenderProvenance`). */
+  provenance: z
+    .object({
+      version: z.literal(1),
+      capturedAt: z.iso.datetime({ offset: true }),
+      acceptedInputId: IdentifierSchema,
+      sender: AgentSendJsonObjectSchema,
+      owner: AgentSendJsonObjectSchema,
+    })
+    .catchall(CanopyJsonValueSchema),
+  hiddenContext: z.strictObject({
+    kind: z.literal('agent-sender-context'),
+    text: z.string().min(1).max(CORE_CHAT_AGENT_SEND_CONTEXT_MAX_LENGTH),
+  }),
+  /** `ChatSendTurnOverride`, the per-turn settings a pipeline send was accepted with. */
+  turnOverride: z
+    .object({ version: z.literal(1) })
+    .catchall(CanopyJsonValueSchema)
+    .optional(),
+  /** `ChatSendAutomationDispatch`; a pipeline sender only. */
+  automationDispatch: z
+    .object({
+      version: z.literal(1),
+      automationName: z.string().min(1).max(512),
+      presentation: z.enum(['foreground', 'background']),
+    })
+    .catchall(CanopyJsonValueSchema)
+    .optional(),
+  /** `agentSendSetup`: held until the sender's code task finishes setup. */
+  setup: z
+    .strictObject({
+      version: z.literal(1),
+      startedChat: z.literal(true).optional(),
+    })
+    .optional(),
+});
+
+/** What the core accepted an agent send as (`AgentSendAcceptanceFacts`). */
+export const CoreChatAgentSendAcceptanceSchema = z.strictObject({
+  acceptedInputId: IdentifierSchema,
+  disposition: z.enum(['started', 'queued']),
+  queuedMessageId: IdentifierSchema.optional(),
+  acceptedAt: z.iso.datetime({ offset: true }),
+});
 
 export const CoreChatMessageSendParamsSchema = ChatCommandBaseSchema.extend({
   trackedPlanImplementation: TrackedPlanImplementationInputSchema.optional(),
@@ -141,6 +209,8 @@ export const CoreChatMessageSendParamsSchema = ChatCommandBaseSchema.extend({
    * root realpath), never trusted as stored.
    */
   launchIntent: CoreChatTurnLaunchIntentSchema.optional(),
+  /** CAN-9909 SO-1: an agent send's facts. See {@link CoreChatMessageSendAgentSendSchema}. */
+  agentSend: CoreChatMessageSendAgentSendSchema.optional(),
   /** Revision 2, 3 or 4, sent only when the runtime advertises it. */
   revision: z
     .union([
@@ -162,6 +232,16 @@ export const CoreChatMessageSendParamsSchema = ChatCommandBaseSchema.extend({
         params.retryUncertain === undefined) ||
       params.revision === CORE_CHAT_MESSAGE_SEND_THINKING_RESET_REVISION,
     { message: 'A thinking reset or an uncertain retry needs revision 4.' },
+  )
+  .refine(
+    (params) =>
+      !params.agentSend ||
+      (params.origin === undefined &&
+        params.agentSend.provenance.acceptedInputId === params.messageId),
+    {
+      message:
+        'An agent send is a standard send of the message its provenance accepted.',
+    },
   )
   .refine(
     (params) =>
@@ -218,6 +298,8 @@ export const CoreChatMessageSendResultSchema =
      * never sets it.
      */
     launchReceipt: CoreChatTurnLaunchReceiptSchema.optional(),
+    /** CAN-9909 SO-1: an agent send's acceptance, durable with its receipt. */
+    agentSendAcceptance: CoreChatAgentSendAcceptanceSchema.optional(),
   });
 
 /** A queued entry's revision as the caller last read it (CAN-4112). */

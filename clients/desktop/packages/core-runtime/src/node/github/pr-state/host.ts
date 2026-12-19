@@ -13,6 +13,7 @@ export interface PrStateHost {
   writeFile: GitHubPrStateWriter['writeFile'];
   rename: GitHubPrStateWriter['rename'];
   rm: GitHubPrStateWriter['rm'];
+  promote: GitHubPrStateWriter['promote'];
   getGitHubPrStateDir: (
     workspaceId: string,
     worktreeId: string,
@@ -50,6 +51,7 @@ export let mkdir: PrStateHost['mkdir'] = unbound('mkdir');
 export let writeFile: PrStateHost['writeFile'] = unbound('writeFile');
 export let rename: PrStateHost['rename'] = unbound('rename');
 export let rm: PrStateHost['rm'] = unbound('rm');
+export let promote: PrStateHost['promote'] = unbound('promote');
 export let getGitHubPrStateDir: PrStateHost['getGitHubPrStateDir'] = unbound(
   'getGitHubPrStateDir',
 );
@@ -82,6 +84,7 @@ export function bindPrStateHost(host: PrStateHost): void {
     writeFile,
     rename,
     rm,
+    promote,
     getGitHubPrStateDir,
     getWorktreeDataDir,
     getExecutionObservabilityIngest,

@@ -157,6 +157,26 @@ export function applyReservedWorktreeRecordTo<R extends CreatedWorktreeRow>(
   return { worktrees, updated };
 }
 
+/**
+ * A setup record as one list write, to the reserved incarnation only: no
+ * write (`rows: null`) when the list has none. A row restored under the same
+ * id is another incarnation, left as a missing row is.
+ */
+export function applySetupToReservedRow<R extends CreatedWorktreeRow>(
+  rows: R[],
+  reserved: CreatedWorktreeIncarnation,
+  decision: SetupDecision,
+): { rows: R[] | null; result: boolean } {
+  let found = false;
+  const next = rows.map((row) => {
+    if (row.uuid !== reserved.uuid || row.createdAt !== reserved.createdAt)
+      return row;
+    found = true;
+    return applyWorktreeCreationSetupTo(row, decision);
+  });
+  return { rows: found ? next : null, result: found };
+}
+
 export function removesReservedWorktree(
   row: CreatedWorktreeIncarnation,
   reserved: CreatedWorktreeIncarnation,

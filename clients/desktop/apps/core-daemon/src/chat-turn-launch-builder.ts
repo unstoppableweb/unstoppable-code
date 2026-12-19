@@ -128,6 +128,9 @@ export async function buildDaemonTurnRunParams(
     message.cancelled === true
   )
     return refuse('message_missing');
+  // CAN-9909 SO-1: an agent-sent prompt needs its sender context and main's
+  // sender revalidation at launch, which no daemon launch carries yet.
+  if (message.agentSent !== undefined) return refuse('prompt_unsupported');
   if (!isDaemonWorktreeScope(scope)) return refuse('surface');
   const harness = harnessOf(tab);
   if (!harness) return refuse('harness');

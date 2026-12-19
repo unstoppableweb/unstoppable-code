@@ -2046,7 +2046,7 @@ export function customBotOfInput(
     : value;
 }
 
-/** The Bots a Bot picker offers: `null` while Bots are off in Labs. */
+/** The Bots a Bot picker offers: `null` while Bots aren't available. */
 export type BotPickerBots = ReturnType<typeof deriveWorkflowTargetBots>;
 
 /**

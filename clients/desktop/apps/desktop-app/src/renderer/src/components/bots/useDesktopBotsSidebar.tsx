@@ -82,6 +82,7 @@ import { useBotShareDialogStore } from '@/stores/botShareDialogStore';
 import { useBotUpdatesStore } from '@/stores/botUpdatesStore';
 import { BotShareDialogHost } from './share/BotShareDialogHost';
 import { generateDesktopBotAvatar } from '@/lib/bots/desktop-bots-client';
+import { useDesktopNewBotTemplates } from '@/lib/bots/new-bot-template-telemetry';
 
 const NO_STATUS: BotRowStatus = {};
 const WORKING = 1;
@@ -340,10 +341,14 @@ export function useDesktopBotsSidebar(
   const onShareBot = useCallback((botId: string): void => {
     useBotShareDialogStore.getState().open(botId);
   }, []);
+  const templates = useDesktopNewBotTemplates();
   const newBot = useNewBotDialog(
     client?.capabilities.bots === true ? client.bots : undefined,
     snapshot,
-    { onCreated: (bot) => onOpenBot(bot.botId) },
+    {
+      onCreated: (bot) => onOpenBot(bot.botId),
+      onCreatedFromTemplate: templates.onCreatedFromTemplate,
+    },
   );
   const migration = useLegacyTaskMigration(newBot.available, snapshot, {
     onMigrated: (botId) => onOpenBot(botId),
@@ -409,6 +414,7 @@ export function useDesktopBotsSidebar(
         dialog={newBot}
         projects={projects}
         generateAvatar={generateDesktopBotAvatar}
+        showSuggestedTriggers={templates.showSuggestedTriggers}
       />
       <BotShareDialogHost />
       <MigrateToBotDialog dialog={migration} projects={projects} />

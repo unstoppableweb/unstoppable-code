@@ -1,4 +1,3 @@
-import * as publication from '@canopy/core-runtime/node/w5/worktree-publication';
 import { projectSidebarItemGroups } from './sidebar-item-groups-service';
 import { isRetiredTemporaryWorkspace } from '@canopy/desktop-shared/lib/workspace-visibility';
 import { getPrMergeProgress } from './pr-merge-progress';
@@ -13,7 +12,6 @@ import {
 import { workspaceStorageUnavailable } from '../lib/workspace-storage-availability';
 import { isWorkspaceTargetRemovalPending } from '../lib/workspace-target-exclusion';
 import { readPreferencesFile } from '../lib/preferences-store';
-import { readWorkspaceWorktrees } from '../lib/workspace-persistence';
 import { notificationSpaceIdFor } from '../lib/space-notification-gate';
 import { getCachedWorktreeDiffStats } from './worktree-diff-stats-cache';
 import {
@@ -50,7 +48,6 @@ import type {
   WorktreeStatsRequestSource,
 } from '@canopy/desktop-shared/types';
 import type {
-  RemoteControlEntityEnvelope,
   RemoteControlSessionShellState,
   RemoteControlTarget,
   SidebarItem,
@@ -312,84 +309,10 @@ export function projectWorktreeSnapshot(input: {
   };
 }
 
-function worktreeToRemoteControlEntity(
-  input: Parameters<typeof projectWorktreeSnapshot>[0],
-  snapshot: RemoteControlSessionShellState['worktrees'][number],
-): RemoteControlEntityEnvelope {
-  const { localId, workspaceLocalId, branch, ...payload } = snapshot;
-  const publishedId = publication.worktreePublishedIdOfRow({
-    uuid: localId,
-    ...(input.worktree.storageKey === undefined
-      ? {}
-      : { storageKey: input.worktree.storageKey }),
-  });
-  return {
-    entityType: 'worktree',
-    localId: publishedId,
-    parentLocalId: workspaceLocalId,
-    payload: {
-      ...payload,
-      ...(payload.branchGroupingParentWorktreeId
-        ? {
-            branchGroupingParentWorktreeId: publication.worktreePublishedId(
-              workspaceLocalId,
-              payload.branchGroupingParentWorktreeId,
-            ),
-          }
-        : {}),
-      workspaceLocalId,
-      branch,
-      worktreeLocalId: publishedId,
-      branchName: branch,
-      // `payload` already carries the RESOLVED `trackedBaseBranch` from
-      // `projectWorktreeSnapshot` (which falls back to
-      // `trackedRepoBaseBranches` for multi-repo worktrees). Re-assigning the
-      // raw record field here overwrote that with `undefined` in exactly the
-      // fallback case, stripping the base branch back out of the entity and
-      // losing the breadcrumb for worktrees without a PR (CAN-2521).
-      trackedRepoBaseBranches: input.worktree.trackedRepoBaseBranches,
-    },
-  };
-}
-
 interface RemoteControlSidebarPreferences {
   branchDisplayMappings: BranchDisplayMapping[];
   hiddenWorkspaceIds: Set<string>;
   groupChildBranchesWithBase: boolean;
-}
-
-function workspaceToRemoteControlEntity(
-  workspace: RemoteControlSessionShellState['workspaces'][number],
-  worktreeIds: ReadonlySet<string>,
-): RemoteControlEntityEnvelope {
-  const { localId, ...payload } = workspace;
-  return {
-    entityType: 'workspace',
-    localId,
-    payload: {
-      ...payload,
-      ...(workspace.itemGroups
-        ? {
-            itemGroups: workspace.itemGroups.map((group) => ({
-              ...group,
-              memberIds: group.memberIds.map((memberId) =>
-                worktreeIds.has(memberId)
-                  ? publication.worktreePublishedId(localId, memberId)
-                  : memberId,
-              ),
-              ...(group.emptyAnchorId && worktreeIds.has(group.emptyAnchorId)
-                ? {
-                    emptyAnchorId: publication.worktreePublishedId(
-                      localId,
-                      group.emptyAnchorId,
-                    ),
-                  }
-                : {}),
-            })),
-          }
-        : {}),
-    },
-  };
 }
 
 /**
@@ -441,6 +364,7 @@ async function loadRemoteControlSidebarPreferences(): Promise<RemoteControlSideb
   }
 }
 
+/** Projects each workspace and worktree row through `onWorkspace`/`onWorktree`. */
 export async function listWorkspaceRemoteControlEntities(
   target?: RemoteControlTarget,
   options?: {
@@ -456,7 +380,7 @@ export async function listWorkspaceRemoteControlEntities(
       worktree: RemoteControlSessionShellState['worktrees'][number],
     ) => void;
   },
-): Promise<RemoteControlEntityEnvelope[]> {
+): Promise<void> {
   const workspaceListStartedAt = performance.now();
   const sidebarSnapshot =
     options?.sidebarSnapshot ??
@@ -473,7 +397,6 @@ export async function listWorkspaceRemoteControlEntities(
     persistedItems.filter(isRetiredTemporaryWorkspace).map((item) => item.id),
   );
   const requestedItems = withoutPendingRemovalRows(persistedItems);
-  const entities: RemoteControlEntityEnvelope[] = [];
   const {
     branchDisplayMappings,
     hiddenWorkspaceIds,
@@ -523,11 +446,6 @@ export async function listWorkspaceRemoteControlEntities(
     // including a worktree whose removal is still pending.
     const persistedItem = persistedItems.find(
       (candidate) => candidate.id === item.id,
-    );
-    const worktreeIds = new Set(
-      persistedItem && persistedItem.type !== 'cowork'
-        ? persistedItem.worktrees.map((worktree) => worktree.uuid)
-        : [],
     );
     const itemGroups = await projectSidebarItemGroups(
       { workspaceLocalId: item.id },
@@ -583,7 +501,6 @@ export async function listWorkspaceRemoteControlEntities(
           : {}),
       };
       options?.onWorkspace?.(workspace);
-      entities.push(workspaceToRemoteControlEntity(workspace, worktreeIds));
       continue;
     }
 
@@ -639,7 +556,6 @@ export async function listWorkspaceRemoteControlEntities(
           : {}),
       };
       options?.onWorkspace?.(workspace);
-      entities.push(workspaceToRemoteControlEntity(workspace, worktreeIds));
 
       for (let index = 0; index < item.worktrees.length; index += 1) {
         const worktree = item.worktrees[index];
@@ -663,11 +579,7 @@ export async function listWorkspaceRemoteControlEntities(
             runtimeStatusMapKey(item.id, worktree.uuid),
           ),
         };
-        const worktreeSnapshot = projectWorktreeSnapshot(worktreeInput);
-        options?.onWorktree?.(worktreeSnapshot);
-        entities.push(
-          worktreeToRemoteControlEntity(worktreeInput, worktreeSnapshot),
-        );
+        options?.onWorktree?.(projectWorktreeSnapshot(worktreeInput));
       }
       continue;
     }
@@ -727,7 +639,6 @@ export async function listWorkspaceRemoteControlEntities(
           : {}),
       };
       options?.onWorkspace?.(workspace);
-      entities.push(workspaceToRemoteControlEntity(workspace, worktreeIds));
 
       for (let index = 0; index < item.worktrees.length; index += 1) {
         const worktree = item.worktrees[index];
@@ -751,11 +662,7 @@ export async function listWorkspaceRemoteControlEntities(
             runtimeStatusMapKey(item.id, worktree.uuid),
           ),
         };
-        const worktreeSnapshot = projectWorktreeSnapshot(worktreeInput);
-        options?.onWorktree?.(worktreeSnapshot);
-        entities.push(
-          worktreeToRemoteControlEntity(worktreeInput, worktreeSnapshot),
-        );
+        options?.onWorktree?.(projectWorktreeSnapshot(worktreeInput));
       }
     }
   }
@@ -767,65 +674,4 @@ export async function listWorkspaceRemoteControlEntities(
     retainProjectRepositoryRepoPaths(repositoryIdentityRepoPaths);
   }
   options?.onTiming?.('worktrees', performance.now() - worktreesStartedAt);
-  return entities;
-}
-
-export async function getWorkspaceRemoteControlWorktreeEntity(
-  workspaceId: string,
-  worktreeId: string,
-  runtimeStatus: WorktreeRuntimeStatus,
-): Promise<RemoteControlEntityEnvelope | null> {
-  if (isWorkspaceTargetRemovalPending(workspaceId, worktreeId)) return null;
-  const [persistedWorktrees, preferences] = await Promise.all([
-    readWorkspaceWorktrees(workspaceId),
-    loadRemoteControlSidebarPreferences(),
-  ]);
-  // Re-checked after the read: a removal can start while it is in flight.
-  // Order and grouping come from the same filtered list the snapshot uses.
-  const worktrees = withoutPendingRemovals(workspaceId, persistedWorktrees);
-  const order = worktrees.findIndex((worktree) => worktree.uuid === worktreeId);
-  if (order < 0) return null;
-  const worktree = worktrees[order];
-  if (!worktree) return null;
-
-  const cachedDiffStats = getCachedWorktreeDiffStats(workspaceId, worktreeId);
-  const diffStats = cachedDiffStats
-    ? {
-        insertions: cachedDiffStats.insertions,
-        deletions: cachedDiffStats.deletions,
-      }
-    : undefined;
-
-  const worktreeInput: Parameters<typeof projectWorktreeSnapshot>[0] = {
-    workspaceLocalId: workspaceId,
-    worktree,
-    siblingWorktrees: worktrees,
-    projectType: worktrees.some(
-      (candidate) => candidate.trackedRepoBaseBranches,
-    )
-      ? 'multi-repo'
-      : 'single-repo',
-    order,
-    branchDisplayMappings: preferences.branchDisplayMappings,
-    diffStats,
-    runtimeStatus,
-  };
-  return worktreeToRemoteControlEntity(
-    worktreeInput,
-    projectWorktreeSnapshot(worktreeInput),
-  );
-}
-
-export async function getWorkspaceRemoteControlWorktreeRuntimeStatus(
-  workspaceId: string,
-  worktreeId: string,
-): Promise<WorktreeRuntimeStatus> {
-  const worktrees = await readWorkspaceWorktrees(workspaceId);
-  const worktree = worktrees.find((candidate) => candidate.uuid === worktreeId);
-  if (!worktree) return {};
-  const statuses = await getWorktreeRuntimeStatuses(
-    [{ workspaceId, worktree }],
-    { workspaceLocalId: workspaceId, worktreeLocalId: worktreeId },
-  );
-  return statuses.get(runtimeStatusMapKey(workspaceId, worktreeId)) ?? {};
 }

@@ -230,9 +230,21 @@ function readMaxConcurrentChatTurns(): number | null {
   return getPerformanceLimits().maxActiveChatTurns;
 }
 
+export interface ResourceMonitorServiceOptions {
+  /** Override for reading Codex pool overlay metrics. */
+  readonly readCodexPoolSummary?: () => Promise<{
+    activeConnections: number;
+    liveProcesses: number;
+    activeTurns: number;
+  }>;
+}
+
 export class ResourceMonitorService {
   private readonly accounting: DesktopExecutionAccounting =
     getExecutionAccounting();
+  private readonly codexPoolSummaryReader?: () => Promise<
+    DesktopOverlay['codexPools']
+  >;
   private readonly activeRegistrations = new Map<string, ActiveRegistration>();
   private timer: NodeJS.Timeout | null = null;
   private getWindow: (() => ResourceMonitorWindow | null) | null = null;
@@ -259,8 +271,11 @@ export class ResourceMonitorService {
   private unsubscribeDaemon: (() => void) | null = null;
   /** The daemon's last status, or null when no daemon reports one. */
   private daemonStatus: CoreExecutionStatus | null = null;
+  /** The daemon status that `this.snapshot` was last projected with. */
+  private lastProjectedDaemonStatus: CoreExecutionStatus | null = null;
 
-  constructor() {
+  constructor(options: ResourceMonitorServiceOptions = {}) {
+    this.codexPoolSummaryReader = options.readCodexPoolSummary;
     this.lastAccounted = this.accounting.getSnapshot();
     this.snapshot = this.project(this.lastAccounted, this.lastOverlay);
   }
@@ -339,6 +354,7 @@ export class ResourceMonitorService {
     this.unsubscribeDaemon?.();
     this.unsubscribeDaemon = null;
     this.daemonStatus = null;
+    this.lastProjectedDaemonStatus = null;
     if (this.timer !== null) {
       clearTimeout(this.timer);
       this.timer = null;
@@ -363,9 +379,11 @@ export class ResourceMonitorService {
   snapshotFor(
     accounted: ExecutionAccountingSnapshot<ResourceMetadata>,
   ): ResourceMonitorSnapshot {
-    return accounted === this.lastAccounted
+    const currentDaemon = getDaemonExecutionStatus().current();
+    const daemonChanged = currentDaemon !== this.lastProjectedDaemonStatus;
+    return accounted === this.lastAccounted && !daemonChanged
       ? this.snapshot
-      : this.project(accounted, this.lastOverlay);
+      : this.project(accounted, this.lastOverlay, daemonChanged, currentDaemon);
   }
 
   registerProcess(
@@ -459,6 +477,7 @@ export class ResourceMonitorService {
   ): Promise<ResourceMonitorSnapshot> {
     const existing = this.projections.get(accounted);
     if (existing) return existing;
+    const daemonAtStart = this.daemonStatus;
     const projected = this.projectionChain
       .catch(() => {})
       .then(async (): Promise<ResourceMonitorSnapshot> => {
@@ -466,9 +485,16 @@ export class ResourceMonitorService {
           chatTurns: this.readChatTurnConcurrencySnapshot(),
           codexPools: await this.readCodexPoolSummary(),
         };
-        const snapshot = this.project(accounted, overlay);
+        const projectedDaemon = this.daemonStatus;
+        const snapshot = this.project(
+          accounted,
+          overlay,
+          projectedDaemon !== daemonAtStart,
+          projectedDaemon,
+        );
         this.lastAccounted = accounted;
         this.lastOverlay = overlay;
+        this.lastProjectedDaemonStatus = projectedDaemon;
         this.snapshot = snapshot;
         this.broadcast(snapshot);
         await this.handlePressureTransition(snapshot);
@@ -484,11 +510,14 @@ export class ResourceMonitorService {
     const projected = this.projectionChain
       .catch(() => {})
       .then(async (): Promise<ResourceMonitorSnapshot> => {
+        const projectedDaemon = this.daemonStatus;
         const snapshot = this.project(
           this.lastAccounted,
           this.lastOverlay,
           true,
+          projectedDaemon,
         );
+        this.lastProjectedDaemonStatus = projectedDaemon;
         this.snapshot = snapshot;
         this.broadcast(snapshot);
         await this.handlePressureTransition(snapshot);
@@ -501,19 +530,61 @@ export class ResourceMonitorService {
   /**
    * `live` reads the guards now rather than at the sample: admission counts
    * the daemon's status (CAN-5695), which can change between samples.
+   * Memory-guard blocked flags are always derived from the committed merged
+   * memory so an interleaved daemon reply can never pair fresh pressure
+   * metrics with stale guard flags.
    */
   private project(
     accounted: ExecutionAccountingSnapshot<ResourceMetadata>,
     desktop: DesktopOverlay,
     live = false,
+    daemonStatus: CoreExecutionStatus | null = this.daemonStatus,
   ): ResourceMonitorSnapshot {
     const local = this.projectLocal(accounted, desktop, live);
-    return this.daemonStatus
-      ? mergeDaemonExecutionStatus(local, this.daemonStatus, {
+    const merged = daemonStatus
+      ? mergeDaemonExecutionStatus(local, daemonStatus, {
           productName: BRAND.displayName,
           now: Date.now(),
         })
       : local;
+    const memoryGuardBlocked =
+      getPerformanceLimits().memoryPressureGuardEnabled &&
+      merged.memoryRssBytes >= merged.pressure.criticalMemoryBytes;
+    const maxConcurrentTurns = readMaxConcurrentChatTurns();
+    const pipelines = live
+      ? this.accounting.familyStatus().pipeline
+      : accounted.families.pipeline;
+    const chatTurnsBlocked =
+      (maxConcurrentTurns !== null &&
+        desktop.chatTurns.activeTurns +
+          desktop.chatTurns.pendingMessages +
+          this.accounting.chatTurnPending() >=
+          maxConcurrentTurns) ||
+      memoryGuardBlocked;
+    const pipelinesBlocked =
+      (pipelines.maxActive !== null &&
+        pipelines.active + pipelines.pending >= pipelines.maxActive) ||
+      memoryGuardBlocked;
+    if (
+      merged.guards.chatTurns.blocked === chatTurnsBlocked &&
+      merged.guards.pipelines.blocked === pipelinesBlocked
+    ) {
+      return merged;
+    }
+    return {
+      ...merged,
+      guards: {
+        ...merged.guards,
+        chatTurns: {
+          ...merged.guards.chatTurns,
+          blocked: chatTurnsBlocked,
+        },
+        pipelines: {
+          ...merged.guards.pipelines,
+          blocked: pipelinesBlocked,
+        },
+      },
+    };
   }
 
   private projectLocal(
@@ -595,6 +666,9 @@ export class ResourceMonitorService {
     liveProcesses: number;
     activeTurns: number;
   }> {
+    if (this.codexPoolSummaryReader) {
+      return this.codexPoolSummaryReader();
+    }
     let snapshots: CodexPoolResourceSnapshotSummary[] = [];
     try {
       const { getCodexRuntimeService } =

@@ -12,6 +12,7 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import type * as FsPromises from 'node:fs/promises';
@@ -28,6 +29,7 @@ import {
   type WorkspaceReferenceRepoStatusEvent,
 } from '@canopy/desktop-shared/types';
 import { readErrorClassification } from '@canopy/protocol/app-errors';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 
 const mockHandlers = new Map<
   string,
@@ -74,7 +76,12 @@ import { retryDesktopDaemonFilesConnection } from '../canopy-runtime/electron-da
 import { waitForElectronDaemonRetryLease } from '../canopy-runtime/electron-daemon-retry-lease';
 import { leaseElectronW5RecordPort } from '../canopy-runtime/electron-w5-record-port';
 import type { ElectronDaemonClient } from '../canopy-runtime/electron-daemon-host';
-import { createDaemonGitWriteRoute } from '../canopy-runtime/daemon-git-write-route';
+import {
+  createDaemonGitWriteRoute,
+  type DaemonGitWriteClient,
+} from '../canopy-runtime/daemon-git-write-route';
+import { installDaemonCheckoutWriteRoute } from '../canopy-runtime/daemon-checkout-write-route';
+import { REMOTE_DEVICE_PRINCIPAL_PREFIX } from '../canopy-runtime/desktop-ipc-caller';
 import { createElectronDaemonCallerLifetime } from '../canopy-runtime/electron-daemon-caller-lifetime';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from '../canopy-runtime/desktop-runtime-identity';
 import type * as RecoveryDaemonOwner from '../canopy-runtime/electron-daemon-owner';
@@ -221,6 +228,9 @@ const MULTI_FILE_URL = 'multi-file-url-ws';
 const NETWORK_URL =
   'https://x-access-token:secret@example.invalid/org/network.git';
 const COWORK = 'cowork-ws';
+// Twin projects of one repository, one of them temporary (repo:link-remote).
+const LINK_KEPT = 'link-kept-ws';
+const LINK_TEMPORARY = 'link-temporary-ws';
 
 const repos: Record<string, string> = {};
 let configsBefore: Record<string, string> = {};
@@ -337,6 +347,8 @@ beforeAll(() => {
       ].map((id, order) => workspaceEntry(id, 'multi-repo', 20 + order)),
       workspaceEntry(COWORK, 'cowork', 40),
       workspaceEntry(MULTI_FILE_URL, 'multi-repo', 41),
+      workspaceEntry(LINK_KEPT, 'multi-repo', 42),
+      workspaceEntry(LINK_TEMPORARY, 'multi-repo', 43),
     ],
   });
   for (const [id, repo] of [
@@ -386,6 +398,16 @@ beforeAll(() => {
     sourceRepoPath: repos.fileUrl,
     repos: [{ id: 'network', name: 'network', repoPath: repos.network }],
   });
+  repos.linkTwin = localRepo('link-twin');
+  addWorkspace(LINK_KEPT, {
+    type: 'multi-repo',
+    sourceRepoPath: repos.linkTwin,
+  });
+  addWorkspace(LINK_TEMPORARY, {
+    type: 'multi-repo',
+    sourceRepoPath: repos.linkTwin,
+    temporary: true,
+  });
 
   configsBefore = repositoryConfigs();
   registerHandlers();
@@ -407,12 +429,15 @@ const desktopCaller: CanopyCallerDescriptor = {
 };
 
 let runtime: DesktopCanopyDispatcher;
+// A test's caller in place of this computer's window, such as a paired device.
+let callerOverride: CanopyCallerDescriptor | undefined;
 
 function registerHandlers(): void {
   runtime = createDesktopRuntime();
   registerRepoHandlers({
     dispatcher: runtime,
-    resolveCaller: (): CanopyCallerDescriptor => desktopCaller,
+    resolveCaller: (): CanopyCallerDescriptor =>
+      callerOverride ?? desktopCaller,
   });
 }
 
@@ -715,6 +740,294 @@ describe('repo:link-remote', () => {
       });
       expect(git(repoPath, ['config', 'remote.origin.url'])).toBe(remoteUrl);
     }
+  });
+
+  // CAN-9912: a window's link of a recorded project's reference repository
+  // runs as worker.git.remote.attach on core-daemon, named by workspace id
+  // only. Every other request links in process as before. The installed
+  // route stands in for the daemon route, whose own dispatch the
+  // addRemoteAndSync equivalence golden covers.
+  describe('daemon route', () => {
+    type CheckoutWriteRoute = Parameters<
+      typeof installDaemonCheckoutWriteRoute
+    >[0];
+    type AttachRemote = CheckoutWriteRoute['attachRemote'];
+    const REMOTE = 'https://example.invalid/acme/app.git';
+    // The window desktopCaller names (electron-web-contents:1).
+    const windowSender = {
+      sender: {
+        id: 1,
+        isDestroyed: (): boolean => false,
+        on: (): void => undefined,
+        removeListener: (): void => undefined,
+      },
+    };
+    let attachCalls: Parameters<AttachRemote>[];
+    let answer: () => Promise<void>;
+    let uninstall: () => void;
+    let readOrigin: jest.SpyInstance;
+    let linkInProcess: jest.SpyInstance;
+
+    beforeEach(() => {
+      attachCalls = [];
+      answer = (): Promise<void> => Promise.resolve();
+      const unexpected = (): Promise<never> =>
+        Promise.reject(new Error('unexpected checkout write'));
+      uninstall = installDaemonCheckoutWriteRoute({
+        revertCheckoutFile: unexpected,
+        cancelGitAction: unexpected,
+        restoreCheckoutSnapshot: unexpected,
+        persistCheckoutTurnRef: unexpected,
+        resetCheckout: unexpected,
+        cleanCheckout: unexpected,
+        restoreCheckoutPaths: unexpected,
+        removeCheckoutPaths: unexpected,
+        applyCheckoutPatch: unexpected,
+        attachRemote: (...args) => {
+          attachCalls.push(args);
+          return answer();
+        },
+      });
+      // The in-process path is observed, never run against the fixtures.
+      readOrigin = jest
+        .spyOn(repoSelectionInProcessGit, 'getRemoteUrl')
+        .mockResolvedValue(null);
+      linkInProcess = jest
+        .spyOn(repoSelectionInProcessGit, 'addRemoteAndSync')
+        .mockResolvedValue(undefined);
+    });
+
+    afterEach(() => {
+      uninstall();
+      readOrigin.mockRestore();
+      linkInProcess.mockRestore();
+      callerOverride = undefined;
+    });
+
+    function link(request: object): Promise<unknown> {
+      const handler = mockHandlers.get(IPC_CHANNELS.repoLinkRemote);
+      if (!handler) throw new Error('repo:link-remote was not registered');
+      return handler(windowSender, { remoteUrl: REMOTE, ...request });
+    }
+
+    function expectRouted(workspaceId: string): void {
+      expect(attachCalls).toHaveLength(1);
+      const [caller, request, params] = attachCalls[0];
+      expect(caller.principalId).toBe(desktopCaller.principalId);
+      expect(request).toEqual(windowSender);
+      // The daemon resolves the repository; no path crosses.
+      expect(params).toEqual({ scope: { workspaceId }, remoteUrl: REMOTE });
+      expect(readOrigin).not.toHaveBeenCalled();
+      expect(linkInProcess).not.toHaveBeenCalled();
+    }
+
+    function expectInProcess(repoPath: string): void {
+      expect(attachCalls).toHaveLength(0);
+      expect(linkInProcess).toHaveBeenCalledTimes(1);
+      expect(linkInProcess).toHaveBeenCalledWith(repoPath, REMOTE);
+    }
+
+    it("routes a single-repo project's repository by workspace id", async () => {
+      await link({
+        repoPath: ` ${repos.noOrigin} `,
+        workspaceId: SINGLE_NO_ORIGIN,
+      });
+      expectRouted(SINGLE_NO_ORIGIN);
+    });
+
+    it("routes a multi-repo project's source repository by workspace id", async () => {
+      await link({ repoPath: repos.local, workspaceId: MULTI_LOCAL });
+      expectRouted(MULTI_LOCAL);
+    });
+
+    it('routes the repository named through a symbolic link or junction', async () => {
+      const alias = join(dir, 'aliases', 'local-source');
+      mkdirSync(join(alias, '..'), { recursive: true });
+      // A junction needs no privilege on Windows; POSIX ignores the type.
+      symlinkSync(repos.local, alias, 'junction');
+      await link({ repoPath: alias, workspaceId: MULTI_LOCAL });
+      expectRouted(MULTI_LOCAL);
+    });
+
+    it('links a parent hop through a symbolic link by where it leads, in process', async () => {
+      // Lexically `<clones>/hop/../local-source` is the project's source
+      // repository; on disk it is another directory.
+      const elsewhere = join(dir, 'elsewhere', 'nested');
+      mkdirSync(elsewhere, { recursive: true });
+      mkdirSync(join(dir, 'elsewhere', 'local-source'));
+      symlinkSync(elsewhere, join(repos.local, '..', 'hop'), 'junction');
+      const hop = `${join(repos.local, '..', 'hop')}/../local-source`;
+      await link({ repoPath: hop, workspaceId: MULTI_LOCAL });
+      // Windows folds `hop\..` before it follows the junction, as the
+      // daemon's resolve does, so there the hop names the repository.
+      if (process.platform === 'win32') expectRouted(MULTI_LOCAL);
+      else expectInProcess(hop);
+    });
+
+    it('links a recorded repository that does not resolve in process', async () => {
+      // The same text on both sides matches nothing unless it exists.
+      await link({ repoPath: repos.missing, workspaceId: SINGLE_MISSING });
+      expectInProcess(repos.missing);
+    });
+
+    it('links the path a single-repo project does not write in process', async () => {
+      // This record also carries a source path; the daemon writes repoPath.
+      await link({ repoPath: repos.single, workspaceId: SINGLE_WITH_SOURCE });
+      expectRouted(SINGLE_WITH_SOURCE);
+      attachCalls = [];
+      await link({
+        repoPath: repos.sideSource,
+        workspaceId: SINGLE_WITH_SOURCE,
+      });
+      expectInProcess(repos.sideSource);
+    });
+
+    it('links a project recorded at a linked checkout in process', async () => {
+      for (const repoPath of [repos.linked, repos.worktreeMain]) {
+        attachCalls = [];
+        linkInProcess.mockClear();
+        await link({ repoPath, workspaceId: MULTI_WORKTREE });
+        expectInProcess(repoPath);
+      }
+    });
+
+    it("links a path that is not the project's repository in process", async () => {
+      await link({ repoPath: repos.untrackedLocal, workspaceId: MULTI_LOCAL });
+      expectInProcess(repos.untrackedLocal);
+    });
+
+    it('links in process without a recorded project', async () => {
+      for (const workspaceId of [
+        undefined,
+        'link-unknown-ws',
+        '../escape',
+        repos.local,
+      ]) {
+        attachCalls = [];
+        linkInProcess.mockClear();
+        await link({
+          repoPath: repos.local,
+          ...(workspaceId === undefined ? {} : { workspaceId }),
+        });
+        expectInProcess(repos.local);
+      }
+      // A project without a repository of its own.
+      linkInProcess.mockClear();
+      await link({ repoPath: repos.local, workspaceId: COWORK });
+      expectInProcess(repos.local);
+    });
+
+    it('links a temporary project in process', async () => {
+      // Its twin, recorded the same way, routes, so the temporary record
+      // is read and refused rather than missing.
+      await link({ repoPath: repos.linkTwin, workspaceId: LINK_KEPT });
+      expectRouted(LINK_KEPT);
+      attachCalls = [];
+      await link({ repoPath: repos.linkTwin, workspaceId: LINK_TEMPORARY });
+      expectInProcess(repos.linkTwin);
+    });
+
+    it("links a paired device's request in process, as before", async () => {
+      callerOverride = {
+        ...desktopCaller,
+        principalId: `${REMOTE_DEVICE_PRINCIPAL_PREFIX}controller-1`,
+      };
+      await link({ repoPath: repos.local, workspaceId: MULTI_LOCAL });
+      expectInProcess(repos.local);
+    });
+
+    it('surfaces a daemon refusal without linking in process', async () => {
+      const refusal = new CanopyOperationError({
+        kind: 'unavailable',
+        message: "Couldn't link this repository here.",
+        retry: { kind: 'never' },
+      });
+      answer = (): Promise<void> => Promise.reject(refusal);
+      await expect(
+        link({ repoPath: repos.local, workspaceId: MULTI_LOCAL }),
+      ).rejects.toBe(refusal);
+      expect(attachCalls).toHaveLength(1);
+      expect(readOrigin).not.toHaveBeenCalled();
+      expect(linkInProcess).not.toHaveBeenCalled();
+    });
+
+    it("words the daemon's existing-origin refusal as the in-process path does", async () => {
+      answer = (): Promise<void> =>
+        Promise.reject(
+          new CanopyOperationError({
+            kind: 'failed_precondition',
+            code: 'worker.git.checkoutWrite.remoteAlreadyExists',
+            message: 'Repository already has an origin remote.',
+            retry: { kind: 'never' },
+          }),
+        );
+      const refusal: unknown = await link({
+        repoPath: repos.local,
+        workspaceId: MULTI_LOCAL,
+      }).then(
+        () => undefined,
+        (error: unknown) => error,
+      );
+      expect(describeError(refusal)).toEqual({
+        name: 'Error',
+        message: 'Repository already has an origin remote',
+      });
+      expect(linkInProcess).not.toHaveBeenCalled();
+    });
+
+    it('sends the scope to the daemon on the real route, never the in-process lookup or link', async () => {
+      uninstall();
+      const send = jest.fn().mockResolvedValue({});
+      const client: DaemonGitWriteClient = {
+        signal: new AbortController().signal,
+        manifest: { has: () => true, schemaRevisions: new Map() },
+        instruction: send,
+      };
+      uninstall = installDaemonCheckoutWriteRoute(
+        createDaemonGitWriteRoute({
+          platform: 'darwin',
+          failClosed: true,
+          reachable: () => true,
+          lifetime: createElectronDaemonCallerLifetime(),
+          hostContext: () => Promise.resolve({ authorityId: 'daemon-auth' }),
+          connections: () => ({
+            get: (): Promise<{ client: DaemonGitWriteClient }> =>
+              Promise.resolve({ client }),
+          }),
+          workspaceType: () => 'single-repo',
+          resolveWorktreeTargetIds: (projectId, worktreeId) => ({
+            projectId,
+            worktreeId,
+          }),
+        }),
+      );
+      await link({ repoPath: repos.noOrigin, workspaceId: SINGLE_NO_ORIGIN });
+      expect(send).toHaveBeenCalledTimes(1);
+      expect(send).toHaveBeenCalledWith(
+        'worker.git.remote.attach',
+        {
+          scope: { workspaceId: SINGLE_NO_ORIGIN, authorityId: 'daemon-auth' },
+          remoteUrl: REMOTE,
+        },
+        expect.anything(),
+      );
+      expect(readOrigin).not.toHaveBeenCalled();
+      expect(linkInProcess).not.toHaveBeenCalled();
+    });
+
+    it('refuses an unsafe URL before routing', async () => {
+      const refusal: unknown = await link({
+        repoPath: repos.local,
+        workspaceId: MULTI_LOCAL,
+        remoteUrl: 'ext::sh -c id',
+      }).then(
+        () => undefined,
+        (error: unknown) => error,
+      );
+      expect(readErrorClassification(refusal)?.code).toBe('input.not_accepted');
+      expect(attachCalls).toHaveLength(0);
+      expect(linkInProcess).not.toHaveBeenCalled();
+    });
   });
 });
 

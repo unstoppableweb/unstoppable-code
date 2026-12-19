@@ -1271,7 +1271,7 @@ async function packageCustomSkillForAgentShare(
   // ones included, is left out of it, so an empty manifest can't tell "no
   // files" from "files withheld".
   if (summary.state !== 'ready') {
-    cancelPackageAnalysis(summary.analysisId);
+    await cancelPackageAnalysis(summary.analysisId).catch(() => undefined);
     return agentShareRefusal(
       skillName,
       summary.blockers
@@ -1282,11 +1282,11 @@ async function packageCustomSkillForAgentShare(
   }
   const hasContent = skillPackageHasContent(manifest);
   if (!hasContent || !manifest) {
-    cancelPackageAnalysis(summary.analysisId);
+    await cancelPackageAnalysis(summary.analysisId).catch(() => undefined);
     return { ok: true, fields: {} };
   }
   if (!packagesOnlyTheSkill(manifest)) {
-    cancelPackageAnalysis(summary.analysisId);
+    await cancelPackageAnalysis(summary.analysisId).catch(() => undefined);
     return agentShareRefusal(
       skillName,
       'It uses other skills or tools that would be shared with it.',
@@ -1301,7 +1301,7 @@ async function packageCustomSkillForAgentShare(
     });
     return { ok: true, fields: committed };
   } finally {
-    cancelPackageAnalysis(summary.analysisId);
+    await cancelPackageAnalysis(summary.analysisId).catch(() => undefined);
   }
 }
 

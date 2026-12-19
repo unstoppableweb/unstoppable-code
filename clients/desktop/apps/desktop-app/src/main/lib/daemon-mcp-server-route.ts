@@ -65,7 +65,7 @@ import {
 } from './daemon-mcp-curated-route';
 import { StoredSecretError } from './stored-secrets';
 import { logMainProcessWarn } from './main-process-logging';
-import { getDataDir } from './paths';
+import { getDataDir, isSameDataRoot } from './paths';
 import { getSecureStorageFailure } from './secure-storage-policy';
 
 /**
@@ -213,7 +213,7 @@ async function acquireSession(
   } catch (error) {
     throw markUnreachable(error, 'host_unavailable');
   }
-  if (context.canonicalDataRoot !== getDataDir()) {
+  if (!(await isSameDataRoot(context.canonicalDataRoot, getDataDir()))) {
     noteFallback(operation, 'data_root_mismatch', 'another data root spelling');
     return IN_PROCESS;
   }

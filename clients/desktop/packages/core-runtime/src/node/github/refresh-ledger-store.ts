@@ -63,9 +63,17 @@ export interface RefreshLedgerTarget {
 
 export interface RefreshLedgerStore {
   read(target: RefreshLedgerTarget): Promise<Entry | null>;
+  /**
+   * With `options.stands`, the write is decided when its turn comes and
+   * rechecked before each rename attempt: once it falls nothing is written
+   * and the stored entry answers unchanged. A guard that falls while an
+   * admitted rename is in flight restores the prior entry before the next
+   * read or write.
+   */
   record(
     target: RefreshLedgerTarget,
     outcome: CorePullRequestWatchLedgerOutcome,
+    options?: { readonly stands?: () => boolean },
   ): Promise<Entry>;
   remove(projectId: string, worktreeId: string): Promise<boolean>;
 }
@@ -81,7 +89,7 @@ export interface RefreshLedgerStoreOptions {
   readonly sleep?: RenameReplacingOptions['sleep'];
 }
 
-/** A removal's W5 recheck refused a rename attempt; nothing was replaced. */
+/** A `beforeRename` recheck refused a rename attempt; nothing was replaced. */
 class RemovalRecheckRefused extends Error {}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -338,8 +346,9 @@ export function createRefreshLedgerStore(
           return null;
         return { ...entry };
       }),
-    record: (target, outcome) =>
+    record: (target, outcome, recordOptions) =>
       serial(async () => {
+        const stands = recordOptions?.stands;
         const entries = await load();
         const found = findKey(entries, target.projectId, target.worktreeId);
         // A found key keeps its saved form.
@@ -359,8 +368,30 @@ export function createRefreshLedgerStore(
           },
           outcome,
         );
+        // A queued outcome whose read no longer stands is never written:
+        // hydration would restore it under whatever identity is current.
+        if (stands && !stands()) return { ...current };
         const updated = { ...entries, [key]: next };
-        await persist(updated, { prune: true });
+        const committed = await persist(updated, {
+          prune: true,
+          ...(stands && { beforeRename: stands }),
+        });
+        if (!committed) return { ...current };
+        if (stands && !stands()) {
+          // The read fell while its admitted rename was in flight. Restore
+          // the prior entry before any later read or write takes its turn:
+          // in memory first, which every hydration in this process reads,
+          // then on disk for the next process. The restore is best effort;
+          // the ledger is advisory and a stale disk entry is only cadence.
+          // The pre-write map, untouched by the candidate's pruning, so a
+          // discarded insert into a full ledger evicts no other entry.
+          const restored = { ...entries };
+          loaded = restored;
+          await persist({ ...restored }, { prune: false }).catch(
+            () => undefined,
+          );
+          return { ...current };
+        }
         loaded = updated;
         return { ...next };
       }),

@@ -3037,7 +3037,7 @@ async function watcherAuthorizationResources(
     // surface default; the renderer can use that model for the follow-up turn.
     const { readPreferencesFile } = await import('../lib/preferences-store');
     const preferences = await readPreferencesFile();
-    // With Labs › Bots on, a model-less Bot chat's turn runs on the Default
+    // With Bots on, a model-less Bot chat's turn runs on the Default
     // Bot model (BOTS-26), so that is the model authorized here.
     if (isBotProjectId(watcher.destination.projectId))
       destinationModel = isBotsExperimentEnabled()

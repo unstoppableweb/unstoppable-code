@@ -1031,7 +1031,9 @@ describe('projects:load revisions (CAN-3798)', () => {
   // code project keeps the palette and its 256-character name bound.
   it('saves a Cowork rename, recolor and Always show through the hosted module, with no new refusal', async () => {
     registerChatProjects();
-    const created = (await call(IPC_CHANNELS.chatProjectCreate, localSender, {
+    // A window's create goes to the daemon (CAN-9912 L6 S2), which this
+    // runtime can't reach; the bridge's still runs in process.
+    const created = (await call(IPC_CHANNELS.chatProjectCreate, remoteSender, {
       name: 'Notes',
     })) as { project: { id: string } };
     const cowork = created.project.id;
@@ -1154,7 +1156,9 @@ describe('projects:load revisions (CAN-3798)', () => {
 
     // A Cowork row whose workspace.json isn't Cowork is refused the same way,
     // also when the save changes no manifest field.
-    const created = (await call(IPC_CHANNELS.chatProjectCreate, localSender, {
+    // A window's create goes to the daemon (CAN-9912 L6 S2), which this
+    // runtime can't reach; the bridge's still runs in process.
+    const created = (await call(IPC_CHANNELS.chatProjectCreate, remoteSender, {
       name: 'Notes',
     })) as { project: { id: string } };
     const cowork = created.project.id;

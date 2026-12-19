@@ -305,7 +305,6 @@ import { resolveEnvironmentForRuntime } from '@canopy/desktop-shared/lib/user-en
 import {
   loadPipelinePluginCollectionPreferences,
   normalizePipelinePluginCollectionPreferences,
-  savePipelinePluginCollectionPreferences,
 } from '@canopy/execution-engine/node/pipelines/plugin-collection-store';
 import {
   pipelineMarkerRefusalMessage,
@@ -455,6 +454,7 @@ import { listPipelinePackageInstallsInDaemon } from '../lib/daemon-pipeline-pack
 import {
   loadPipelineModelAliasesInDaemon,
   savePipelineModelAliasesInDaemon,
+  savePipelinePluginCollectionsInDaemon,
 } from '../lib/daemon-pipeline-preferences-route';
 import { getSharedPipelineSaveImpact } from './shared-pipeline-save-impact';
 import {
@@ -2501,8 +2501,8 @@ export function registerPipelineHandlers(): void {
   );
   registerIpcHandler(
     PIPELINE_CHANNELS.CANCEL_PACKAGE_ANALYSIS,
-    (_event, request: PipelinePackageCancelAnalysisRequest) => {
-      cancelPackageAnalysis(request.analysisId);
+    async (_event, request: PipelinePackageCancelAnalysisRequest) => {
+      await cancelPackageAnalysis(request.analysisId);
       return { success: true };
     },
   );
@@ -3125,6 +3125,8 @@ export function registerPipelineHandlers(): void {
       }
     },
   );
+  // CAN-9910: core-daemon saves the plugin collection preferences; main
+  // never writes them in process for this IPC.
   registerIpcHandler(
     PIPELINE_CHANNELS.SAVE_PLUGIN_COLLECTION_PREFERENCES,
     async (
@@ -3144,13 +3146,12 @@ export function registerPipelineHandlers(): void {
             data: { ok: false, reason: 'missing-locator' },
           };
         }
-        const saved = await savePipelinePluginCollectionPreferences(
-          request.pipelinePreferenceLocator,
-          request.preferences,
-          'electron_main',
-          request.basePreferences ? { base: request.basePreferences } : {},
-        );
-        return { success: true, data: { ok: true, ...saved } };
+        const saved = await savePipelinePluginCollectionsInDaemon({
+          locator: request.pipelinePreferenceLocator,
+          preferences: request.preferences,
+          ...(request.basePreferences ? { base: request.basePreferences } : {}),
+        });
+        return { success: true, data: saved };
       } catch (error) {
         return {
           success: false,

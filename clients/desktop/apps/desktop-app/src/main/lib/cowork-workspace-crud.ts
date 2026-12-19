@@ -93,14 +93,19 @@ import {
 } from './sidebar-items';
 import { getSidebarItemsPreserveWorkspaceIds } from './sidebar-items-preservation';
 import {
+  getWorkspaceManifestRepository,
   readWorkspaceConfigDetailed,
   runBeforeProjectPluginDefaultsChange,
 } from './workspace-persistence';
+import { markDesktopW5ReadCacheDirty } from '../canopy-runtime/w5-read-cache-server';
 import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
 import { sendToAllWindows } from './window-send';
 import { IdentifierValidationError, validateId } from './validation';
 import { isWritableScope, READ_ONLY_SCOPE_ERROR } from './read-only-scope';
-import { MUTATION_FENCE_RESERVED_WORKSPACE_IDS } from '@canopy/protocol/canopy-core';
+import {
+  CoreWorkspaceCreateParamsSchema,
+  MUTATION_FENCE_RESERVED_WORKSPACE_IDS,
+} from '@canopy/protocol/canopy-core';
 import { cleanupPersistedWorktreeData } from './worktree-data-cleanup';
 import { withArchivedWorkspaceOperationLock } from './archived-containers';
 import { serializeWorkspaceMutation } from './chat-project-operation-queue';
@@ -326,6 +331,68 @@ export async function ensureDefaultCoworkWorkspace(
   return outcome.item;
 }
 
+/** A creation token is a UUID, compared as the exact string (CAN-9912). */
+const creationTokenSchema = CoreWorkspaceCreateParamsSchema.shape.creationToken;
+
+/**
+ * Main's post-commit effects for the daemon's committed create, on this
+ * attempt's own project only. A held key's replay answers the original
+ * receipt even when that project was deleted and another created under the
+ * same id since, so the manifest must still carry this attempt's creation
+ * token: a missing or different token is another creation, and `null`
+ * leaves it untouched. An id absent from an authoritative index is gone,
+ * also `null`. Any read that can't decide throws: may have been saved.
+ */
+export async function completeDaemonCoworkCreate(
+  workspaceId: string,
+  creationToken: string,
+  signal?: AbortSignal,
+): Promise<ChatProjectData | null> {
+  if (signal?.aborted) throw new Error('App is closing');
+  markDesktopW5ReadCacheDirty([
+    { kind: 'manifest', workspaceId },
+    { kind: 'worktrees', workspaceId },
+  ]);
+  // One read, with no removal cleanup persisted: the daemon's own id,
+  // never resolved as a legacy alias, committed before main writes under it.
+  const snapshot = await readAllSidebarItemsSnapshot({
+    persistRemovalCleanup: false,
+  });
+  if (signal?.aborted) throw new Error('App is closing');
+  // No project list at all: the project is gone too.
+  if (snapshot.indexAuthority === 'absent') return null;
+  if (snapshot.indexAuthority !== 'ok')
+    throw new Error("The project list couldn't be read.");
+  // The index itself, not the projection, which omits an indexed project
+  // whose manifest couldn't be read.
+  if (!snapshot.indexedWorkspaceIds.includes(workspaceId)) return null;
+  const manifest = await getWorkspaceManifestRepository().read(workspaceId);
+  if (signal?.aborted) throw new Error('App is closing');
+  if (manifest.authority !== 'ok')
+    throw new Error("The created project's settings couldn't be read.");
+  const stored: unknown = manifest.document.creationToken;
+  if (
+    !creationTokenSchema.safeParse(stored).success ||
+    typeof stored !== 'string' ||
+    stored !== creationToken
+  )
+    return null;
+  const created = (
+    await listCoworkWorkspacesAsChatProjects(snapshot, {
+      provisionDefaults: false,
+    })
+  ).find(({ id }) => id === workspaceId);
+  if (signal?.aborted) throw new Error('App is closing');
+  if (!created) throw new Error('Chat project not found');
+  await ensureCoworkHomeScaffold(workspaceId, signal);
+  if (signal?.aborted) throw new Error('App is closing');
+  await activateWorkEntryWorkspace(workspaceId, {
+    signal,
+    propagateDurableError: true,
+  });
+  return created;
+}
+
 /**
  * Lists projectable Cowork workspaces as `ChatProjectData`, provisioning the
  * Personal Chats default only when the index proves it is absent. The default
@@ -406,21 +473,27 @@ async function createAdmittedCoworkWorkspace(
   createdAt: string = new Date().toISOString(),
   installedFromTemplateExternalId?: string,
   owner?: WorkspaceOwnerBinding,
+  signal?: AbortSignal,
 ): Promise<ChatProjectData> {
+  if (signal?.aborted) throw new Error('App is closing');
   const trimmedName = name.trim();
   if (!trimmedName) {
     throw new Error('Project name is required');
   }
 
-  const newItem = await recordNewCoworkWorkspace({
-    source: 'managed_create',
-    name: trimmedName,
-    createdAt,
-    installedFromTemplateExternalId,
-    owner,
-  });
+  const newItem = await recordNewCoworkWorkspace(
+    {
+      source: 'managed_create',
+      name: trimmedName,
+      createdAt,
+      installedFromTemplateExternalId,
+      owner,
+    },
+    signal,
+  );
   const workspaceId = newItem.id;
-  await activateWorkEntryWorkspace(workspaceId);
+  if (signal?.aborted) throw new Error('App is closing');
+  await activateWorkEntryWorkspace(workspaceId, { signal });
 
   return toChatProjectData(newItem);
 }

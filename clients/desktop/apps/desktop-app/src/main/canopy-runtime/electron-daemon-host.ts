@@ -13,6 +13,7 @@ import {
   createMigrationDeviceKeySource,
   REMOTE_CONTROL_DEVICE_ID_RECORD,
 } from '../remote-control/remote-access-store';
+import { WINDOWS_DEVICE_KEY_SEED_SENDER } from '../remote-control/windows-device-key-seed-sender';
 import { getDataDir } from '../lib/paths';
 import { getSecretStoragePolicy } from '../lib/secure-storage-policy';
 import { mkdir, realpath } from 'node:fs/promises';
@@ -443,6 +444,11 @@ function e2eCloudAccountEnvironment(
       ? {
           CANOPY_E2E_LAUNCHDARKLY_BASE_URL:
             process.env.CANOPY_E2E_LAUNCHDARKLY_BASE_URL,
+        }
+      : {}),
+    ...(process.env.CANOPY_LINEAR_API_BASE_URL
+      ? {
+          CANOPY_LINEAR_API_BASE_URL: process.env.CANOPY_LINEAR_API_BASE_URL,
         }
       : {}),
     ...(fixture &&
@@ -977,12 +983,21 @@ export async function createElectronDaemonHost(
     connect(options): Promise<ElectronDaemonClient> {
       return verifiedConnect(
         options.signal ?? new AbortController().signal,
-        () =>
-          connectCanopyClient({
+        () => {
+          // CAN-5865: only a spawn-origin credential yields one, and only
+          // Windows asks, so the macOS wire is unchanged. Owner and claim
+          // connects never do.
+          const serverIdentity =
+            os === 'win32' && WINDOWS_DEVICE_KEY_SEED_SENDER
+              ? ownerCredential.spawnServerIdentity(launch.dataRootHash)
+              : undefined;
+          return connectCanopyClient({
             onListenerError: reportDaemonListenerError,
             ...options,
             desktopPeerProof: ownerCredential.peerProof(launch.dataRootHash),
-          }),
+            ...(serverIdentity && { serverIdentity }),
+          });
+        },
       );
     },
     owner: {

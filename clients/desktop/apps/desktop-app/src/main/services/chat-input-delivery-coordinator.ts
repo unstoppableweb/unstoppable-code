@@ -30,6 +30,7 @@ import {
   presentationChatKey,
   recordPresentationTurn,
   resolvePresentationSource,
+  resolveSendPresentationSource,
 } from '@canopy/desktop-shared/node/lib/presentation-state';
 import {
   isHostOnlyInputRequest,
@@ -2962,6 +2963,9 @@ export class ChatInputDeliveryCoordinator {
       worktreeId: target.worktreeId,
       chatTabId: target.chatId,
     };
+    // A steer joins a turn that is already running; it never relabels it
+    // from its own markers, so a watcher steered into the person's turn
+    // leaves that turn theirs (CAN-10531 records only turn starts).
     const source = resolvePresentationSource(
       row.payload,
       row.origin === 'portal' ? 'portal' : 'user',
@@ -3923,7 +3927,8 @@ export class ChatInputDeliveryCoordinator {
       // The provider has the request now. Its delivery id leaves the root's
       // admitted set, so nothing can replay it and the set stays bounded.
       delegationDeliveryOwnership(pickup.row.payload)?.retire();
-      const source = resolvePresentationSource(
+      const source = resolveSendPresentationSource(
+        target.projectId,
         pickup.row.payload,
         pickup.row.origin === 'portal' ? 'portal' : 'user',
       );
@@ -3943,10 +3948,7 @@ export class ChatInputDeliveryCoordinator {
             chatTabId: target.chatId,
           }),
           pickup.row.id,
-          resolvePresentationSource(
-            pickup.row.payload,
-            pickup.row.origin === 'portal' ? 'portal' : 'user',
-          ),
+          source,
         );
       }
       await this.onPickup(target, pickup.row, committedEvent);

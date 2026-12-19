@@ -40,6 +40,8 @@ export interface CanopyInitializeParamsInput {
   readonly ownerProof?: string;
   /** `client.desktopPeerProof` for the launching desktop's sessions. */
   readonly desktopPeerProof?: string;
+  /** `client.serverChallenge`: asks for `authentication.serverProof` (CAN-5865 L10). */
+  readonly serverChallenge?: string;
   /** `client.windowTicket` for a renderer window's own connection (CAN-8039). */
   readonly windowTicket?: {
     readonly ticketId: string;
@@ -58,6 +60,8 @@ export interface CanopyAcceptedInitialize {
    * `authentication.principal.userId` names it, or null when it names none.
    */
   readonly principal: CanopyConnectionPrincipal | null;
+  /** `authentication.serverProof` as a string, unverified; null when absent or not a string. */
+  readonly serverProof: string | null;
 }
 
 export interface CanopyConnectionPrincipal {
@@ -75,6 +79,13 @@ function principalOf(
   return typeof userId === 'string' && userId.length > 0
     ? Object.freeze({ userId })
     : null;
+}
+
+function serverProofOf(authentication: unknown): string | null {
+  if (typeof authentication !== 'object' || authentication === null)
+    return null;
+  const proof: unknown = Reflect.get(authentication, 'serverProof');
+  return typeof proof === 'string' ? proof : null;
 }
 
 function failure(
@@ -107,6 +118,9 @@ export function buildCanopyInitializeParams(
       }),
       ...(options.desktopPeerProof !== undefined && {
         desktopPeerProof: options.desktopPeerProof,
+      }),
+      ...(options.serverChallenge !== undefined && {
+        serverChallenge: options.serverChallenge,
       }),
       ...(options.windowTicket !== undefined && {
         windowTicket: {
@@ -221,6 +235,7 @@ export function acceptCanopyInitializeResult(
         ? limits.maxMessageBytes
         : null,
     principal,
+    serverProof: serverProofOf(parsed.data.authentication),
   };
 }
 

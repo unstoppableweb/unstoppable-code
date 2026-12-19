@@ -1,3 +1,5 @@
+import { isBotProjectId } from '@canopy/protocol/chat-targets';
+import { chatAgentSent } from '@canopy/protocol/remote-control/shell/external-agent-sender';
 import type {
   ChatSendMessageRequest,
   ShowFilesChatOrigin,
@@ -98,6 +100,46 @@ export function resolvePresentationSource(
   );
 }
 
+/**
+ * CAN-10531: the presentation source a send that starts a turn records. In a
+ * Bot or Orchestrator chat a watcher wake, or a message from another Canopy
+ * chat (a Bot's `bots.send_message`, a project chat, a pipeline or a cloud
+ * chat), is never the person's own turn, whatever usage source it carries (a
+ * watcher sends as `user` for usage), so its ShowFiles defers and it releases
+ * none of the person's browser handoffs. A tool sender (the owner's own chat
+ * app message, an MCP agent, a managed delegate) keeps today's source, as do
+ * other chats: {@link resolvePresentationSource}.
+ */
+export function resolveSendPresentationSource(
+  projectId: string,
+  request: Pick<
+    ChatSendMessageRequest,
+    'initiationSource' | 'automationName' | 'watcherFired' | 'agentSent'
+  >,
+  foreground: UsageInitiationSource,
+): UsageInitiationSource {
+  if (
+    isBotProjectId(projectId) &&
+    (request.watcherFired !== undefined ||
+      chatAgentSent(request.agentSent) !== undefined)
+  )
+    return 'automation';
+  return resolvePresentationSource(request, foreground);
+}
+
+/**
+ * CAN-10531/CAN-10533: whether a turn may move the person (select a Bot,
+ * entry, chat or tab, or take focus), from the source main recorded at its
+ * send. A turn an automation, a hook, a watcher or another chat started, or
+ * one with no record (a restart, a rollback), may not. The one rule for
+ * ShowFiles, presentation actions and a custom Bot's questions.
+ */
+export function presentationTurnMayMove(
+  source: UsageInitiationSource | undefined,
+): boolean {
+  return source !== undefined && source !== 'automation' && source !== 'hook';
+}
+
 export function showFilesPresentationPolicy(input: {
   intent: 'user' | 'agent';
   source?: UsageInitiationSource;
@@ -108,10 +150,11 @@ export function showFilesPresentationPolicy(input: {
   handoffId?: string;
 } {
   if (input.intent === 'user') return { presentation: 'foreground' };
-  if (input.source === 'automation' || input.source === 'hook')
-    return { presentation: 'deferred', reason: 'automation_turn' };
-  if (input.source === undefined)
-    return { presentation: 'deferred', reason: 'unknown_turn' };
+  if (!presentationTurnMayMove(input.source))
+    return {
+      presentation: 'deferred',
+      reason: input.source === undefined ? 'unknown_turn' : 'automation_turn',
+    };
   if (input.handoffId)
     return {
       presentation: 'background',

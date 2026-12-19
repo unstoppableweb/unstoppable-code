@@ -11,6 +11,7 @@ import {
   CORE_CONFIG_COMMITTED_EVENT,
   CORE_CONFIG_EVENT_FAMILY,
   CORE_CONFIG_INVALIDATED_EVENT,
+  CORE_CONFIG_USAGE_DATA_POLICY_CHANGED_EVENT,
   CoreConfigCommittedPayloadSchema,
   CoreConfigInvalidatedPayloadSchema,
   isConfigDocumentWritesHeld,
@@ -226,6 +227,100 @@ function deferredByDaemon(
   return definiteRefusal(error, DAEMON_PREFERENCES_DEFERRED_CODE);
 }
 
+const usageDataPolicyInvalidationListeners = new Set<() => void>();
+type UsageDataPolicyInvalidationStreamState = 'available' | 'unavailable';
+const unavailableUsageDataPolicyInvalidationRoutes = new Set<symbol>();
+const usageDataPolicyInvalidationStreamStateListeners = new Set<
+  (state: UsageDataPolicyInvalidationStreamState) => void
+>();
+
+function notifyUsageDataPolicyInvalidated(): void {
+  for (const listener of Array.from(usageDataPolicyInvalidationListeners)) {
+    try {
+      listener();
+    } catch {
+      // A failing policy listener must not disrupt preference event delivery.
+    }
+  }
+}
+
+function notifyUsageDataPolicyInvalidationStreamState(
+  state: UsageDataPolicyInvalidationStreamState,
+): void {
+  for (const listener of Array.from(
+    usageDataPolicyInvalidationStreamStateListeners,
+  )) {
+    try {
+      listener(state);
+    } catch {
+      // A failing policy listener must not disrupt preference event delivery.
+    }
+  }
+}
+
+function markUsageDataPolicyInvalidationStreamUnavailable(
+  routeToken: symbol,
+): void {
+  const wasAvailable = unavailableUsageDataPolicyInvalidationRoutes.size === 0;
+  unavailableUsageDataPolicyInvalidationRoutes.add(routeToken);
+  if (wasAvailable) {
+    notifyUsageDataPolicyInvalidationStreamState('unavailable');
+  }
+}
+
+function markUsageDataPolicyInvalidationStreamAvailable(
+  routeToken: symbol,
+): void {
+  if (!unavailableUsageDataPolicyInvalidationRoutes.delete(routeToken)) return;
+  if (unavailableUsageDataPolicyInvalidationRoutes.size === 0) {
+    notifyUsageDataPolicyInvalidationStreamState('available');
+  }
+}
+
+function clearUsageDataPolicyInvalidationStreamStateOnClose(
+  routeToken: symbol,
+): void {
+  unavailableUsageDataPolicyInvalidationRoutes.delete(routeToken);
+}
+
+/**
+ * Subscribe to daemon-side usage-data policy invalidation ticks delivered on
+ * the shared `core.config` event stream (cloud-account custody updates,
+ * workspace-context updates, or stream gaps; CAN-9905).
+ */
+export function subscribeDaemonUsageDataPolicyInvalidated(
+  listener: () => void,
+): () => void {
+  usageDataPolicyInvalidationListeners.add(listener);
+  return (): void => {
+    usageDataPolicyInvalidationListeners.delete(listener);
+  };
+}
+
+/**
+ * Whether an active `core.config` invalidation stream has failed or ended and
+ * has not yet reattached. While true, usage-data policy consumers fail closed
+ * so daemon-only organization prohibitions cannot be missed on a healthy RPC
+ * socket (CAN-9905).
+ */
+export function isDaemonUsageDataPolicyInvalidationStreamUnavailable(): boolean {
+  return unavailableUsageDataPolicyInvalidationRoutes.size > 0;
+}
+
+/**
+ * Subscribe to `core.config` invalidation stream availability transitions
+ * (`'unavailable'` on terminal stream end/error or failed attach; `'available'`
+ * once reattached and live; CAN-9905).
+ */
+export function subscribeDaemonUsageDataPolicyInvalidationStreamState(
+  listener: (state: UsageDataPolicyInvalidationStreamState) => void,
+): () => void {
+  usageDataPolicyInvalidationStreamStateListeners.add(listener);
+  return (): void => {
+    usageDataPolicyInvalidationStreamStateListeners.delete(listener);
+  };
+}
+
 /** One delivery as the client's event; anything it cannot read is a resync. */
 function toDocumentEvent(
   delivery: CanopyEventDelivery,
@@ -252,6 +347,7 @@ export function createDaemonPreferencesRoute(
   options: DaemonPreferencesRouteOptions,
 ): DaemonPreferencesRoute {
   const { log } = options;
+  const routeToken = Symbol('daemon-preferences-route');
   let listener: ((event: PreferencesDocumentEvent) => void) | null = null;
   let closed = false;
   // Set by a snapshot (first open, a new daemon, an expired cursor): the
@@ -267,6 +363,7 @@ export function createDaemonPreferencesRoute(
     number
   >();
   const watched = new WeakSet<AbortSignal>();
+  const watchedSessionSignals = new WeakSet<AbortSignal>();
 
   const emit = (event: PreferencesDocumentEvent): void => {
     try {
@@ -280,9 +377,20 @@ export function createDaemonPreferencesRoute(
     families: [CORE_CONFIG_EVENT_FAMILY],
     snapshot: () => {
       resyncOnOpen = true;
+      // Gate policy reads/capture while cursor recovery or initial open is in
+      // progress; policy consumers refresh only once the stream is `'open'`.
+      if (!closed && listener !== null) {
+        markUsageDataPolicyInvalidationStreamUnavailable(routeToken);
+      }
       return Promise.resolve(null);
     },
     handle: (delivery) => {
+      if (
+        delivery.kind === 'gap' ||
+        delivery.event.name === CORE_CONFIG_USAGE_DATA_POLICY_CHANGED_EVENT
+      ) {
+        notifyUsageDataPolicyInvalidated();
+      }
       const event = toDocumentEvent(delivery);
       if (event !== null) emit(event);
       return Promise.resolve();
@@ -296,6 +404,12 @@ export function createDaemonPreferencesRoute(
     return state === 'open' || state === 'rehydrating';
   };
 
+  const isStreamOpen = (client: PreferencesDocumentSessionClient): boolean => {
+    const { authorityId } = client.identity;
+    if (authorityId === null) return false;
+    return subscription.state(authorityId) === 'open';
+  };
+
   function scheduleRecheck(): void {
     if (closed || listener === null || recheck !== undefined) return;
     recheck = setTimeout(() => {
@@ -303,6 +417,68 @@ export function createDaemonPreferencesRoute(
       ensureStream();
     }, DAEMON_PREFERENCES_EVENTS_RECHECK_MS);
     recheck.unref?.();
+  }
+
+  function handleStreamSessionStopped(
+    client: PreferencesDocumentSessionClient,
+  ): void {
+    if (closed || listener === null || client !== attached) return;
+    if (isStreamOpen(client)) return;
+    markUsageDataPolicyInvalidationStreamUnavailable(routeToken);
+    if (options.client() !== client) {
+      ensureStream();
+      return;
+    }
+    if (!client.signal.aborted) {
+      scheduleRecheck();
+    }
+  }
+
+  function observeStreamClient(
+    client: PreferencesDocumentSessionClient,
+  ): CanopyEventsConnection {
+    return {
+      identity: client.identity,
+      manifest: client.manifest,
+      signal: client.signal,
+      instruction: (name, params, callOptions) =>
+        client.instruction(name, params, callOptions),
+      openStream: (name, params, streamOptions) => {
+        const streamSignal = streamOptions?.signal;
+        if (streamSignal && !watchedSessionSignals.has(streamSignal)) {
+          watchedSessionSignals.add(streamSignal);
+          if (streamSignal.aborted) {
+            handleStreamSessionStopped(client);
+          } else {
+            streamSignal.addEventListener(
+              'abort',
+              () => {
+                handleStreamSessionStopped(client);
+              },
+              { once: true },
+            );
+          }
+        }
+        return client.openStream(name, params, streamOptions).then((handle) => {
+          // Covers mid-stream snapshot_required reopens that complete without a
+          // new attach() call; wait one microtask turn past `await openStream`
+          // so subscription.ts has transitioned authority.state to `'open'`.
+          void Promise.resolve().then(() => {
+            queueMicrotask(() => {
+              if (
+                !closed &&
+                listener !== null &&
+                client === attached &&
+                isStreamOpen(client)
+              ) {
+                markUsageDataPolicyInvalidationStreamAvailable(routeToken);
+              }
+            });
+          });
+          return handle;
+        });
+      },
+    };
   }
 
   /** Keeps one stream open on the current session; never connects. */
@@ -319,15 +495,21 @@ export function createDaemonPreferencesRoute(
     if (failures >= MAX_ATTACHES_PER_CONNECTION) return;
     attached = client;
     attaching = true;
+    markUsageDataPolicyInvalidationStreamUnavailable(routeToken);
     if (!watched.has(client.signal)) {
       watched.add(client.signal);
       client.signal.addEventListener('abort', ensureStream, { once: true });
     }
     subscription
-      .attach(client)
+      .attach(observeStreamClient(client))
       .then(
         () => {
           attachFailures.delete(client);
+          if (!closed && listener !== null && isStreamOpen(client)) {
+            markUsageDataPolicyInvalidationStreamAvailable(routeToken);
+          } else if (!closed && listener !== null) {
+            markUsageDataPolicyInvalidationStreamUnavailable(routeToken);
+          }
           if (resyncOnOpen) {
             resyncOnOpen = false;
             emit({ name: 'resync' });
@@ -335,6 +517,9 @@ export function createDaemonPreferencesRoute(
         },
         (error: unknown) => {
           attachFailures.set(client, failures + 1);
+          if (!closed && listener !== null) {
+            markUsageDataPolicyInvalidationStreamUnavailable(routeToken);
+          }
           log.warn('Preference events could not be followed.', error);
         },
       )
@@ -425,12 +610,15 @@ export function createDaemonPreferencesRoute(
       (await owner()).instruction('core.config.loadError.acknowledge', params),
     subscribe: (next) => {
       listener = next;
+      // Gate policy consumers until the invalidation stream reaches `'open'`.
+      markUsageDataPolicyInvalidationStreamUnavailable(routeToken);
       ensureStream();
       return () => {
         if (listener === next) {
           listener = null;
           clearTimeout(recheck);
           recheck = undefined;
+          clearUsageDataPolicyInvalidationStreamStateOnClose(routeToken);
         }
       };
     },
@@ -439,6 +627,7 @@ export function createDaemonPreferencesRoute(
       listener = null;
       clearTimeout(recheck);
       recheck = undefined;
+      clearUsageDataPolicyInvalidationStreamStateOnClose(routeToken);
       stopReconnecting();
       await subscription.close();
     },

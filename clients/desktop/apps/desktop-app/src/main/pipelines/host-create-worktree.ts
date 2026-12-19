@@ -46,11 +46,11 @@ import { logMainProcessWarn } from '../lib/main-process-logging';
 import { readWorkspaceConfigDetailed } from '../lib/workspace-persistence';
 import { sendToAllWindows, sendToWindow } from '../lib/window-send';
 import { IdentifierValidationError } from '../lib/validation';
-import { WorktreeCreationRefusedError } from '../lib/worktree-creation-selection';
+import { WorktreeCreationRefusedError } from '@canopy/core-runtime/node/worktree/worktree-creation-selection';
 import type {
   WorktreeBaseSelection,
   WorktreeBranchSelection,
-} from '../lib/worktree-creation-selection';
+} from '@canopy/core-runtime/node/worktree/worktree-creation-selection';
 import {
   createWorktreeFromSelection,
   type WorktreeCreationOutcome,

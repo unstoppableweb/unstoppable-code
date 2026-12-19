@@ -6,6 +6,7 @@ import {
   CORE_AGENT_DEFERRED_TOOLS_GRANTS,
   CORE_AGENT_PROCESS_PIDS_GRANTS,
   CORE_AGENT_CODEX_RECONSTRUCTION_SEED_GRANTS,
+  CORE_AGENT_CLAUDE_WORKER_RUNTIME_GRANTS,
   CORE_CATALOG_SKILL_SHARE_NUDGE_GRANTS,
   CORE_CATALOG_SKILL_SUGGESTION_GRANTS,
   CORE_PULL_REQUEST_WATCH_LEDGER_GRANTS,
@@ -130,6 +131,8 @@ const RENDERER_WITHHELD_GRANTS: ReadonlySet<string> = new Set([
   CORE_AGENT_PROCESS_PIDS_GRANTS.host,
   // Electron main's own Codex seed publishes (CAN-9909 P4a): its peer only.
   CORE_AGENT_CODEX_RECONSTRUCTION_SEED_GRANTS.host,
+  // Electron main's own Claude worker folders (CAN-9909 W-a1'): its peer only.
+  CORE_AGENT_CLAUDE_WORKER_RUNTIME_GRANTS.host,
   // Electron main's own skill share nudges (CAN-9911): its peer only.
   CORE_CATALOG_SKILL_SHARE_NUDGE_GRANTS.host,
   // Electron main's own skill suggestions (CAN-9911): its peer only.

@@ -18,6 +18,34 @@ export interface CodeGraphDatabase {
 
 const activeWriteTransactions = new WeakSet<CodeGraphDatabase>();
 
+const statementCaches = new WeakMap<
+  CodeGraphDatabase,
+  Map<string, CodeGraphStatement>
+>();
+
+/**
+ * Prepares `sql` once per connection and reuses the statement afterwards.
+ * Only for the fixed SQL texts of hot writers and lookups, never for
+ * caller-supplied or data-dependent SQL; the cache lives as long as the
+ * connection. Statements always see the current transaction state.
+ */
+export function cachedStatement(
+  db: CodeGraphDatabase,
+  sql: string,
+): CodeGraphStatement {
+  let cache = statementCaches.get(db);
+  if (cache === undefined) {
+    cache = new Map();
+    statementCaches.set(db, cache);
+  }
+  let statement = cache.get(sql);
+  if (statement === undefined) {
+    statement = db.prepare(sql);
+    cache.set(sql, statement);
+  }
+  return statement;
+}
+
 /** Whether a shared immediate-transaction wrapper currently owns this writer. */
 export function hasActiveCodeGraphWriteTransaction(
   db: CodeGraphDatabase,
@@ -203,9 +231,10 @@ export function getMetadataValue(
   db: CodeGraphDatabase,
   key: string,
 ): string | null {
-  const row = db
-    .prepare('SELECT value FROM graph_metadata WHERE key = ?')
-    .get(key);
+  const row = cachedStatement(
+    db,
+    'SELECT value FROM graph_metadata WHERE key = ?',
+  ).get(key);
   if (row === undefined) {
     return null;
   }
@@ -273,11 +302,12 @@ export function setMetadataValue(
   key: string,
   value: string,
 ): void {
-  db.prepare(
+  cachedStatement(
+    db,
     'INSERT INTO graph_metadata (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
   ).run(key, value);
 }
 
 export function deleteMetadataValue(db: CodeGraphDatabase, key: string): void {
-  db.prepare('DELETE FROM graph_metadata WHERE key = ?').run(key);
+  cachedStatement(db, 'DELETE FROM graph_metadata WHERE key = ?').run(key);
 }

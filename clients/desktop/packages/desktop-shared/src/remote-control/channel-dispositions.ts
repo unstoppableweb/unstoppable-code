@@ -1247,6 +1247,11 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     // has a URL. Browsers only (`controller-profile.ts`); main serves only
     // the bridge.
     botsTriggersRead: 'tunnel',
+    // CAN-10512: a custom Bot's schedules for web Remote Control's read-only
+    // Bot settings: names, when they run, status and last result, never a
+    // prompt, run message or inputs. Browsers only (`controller-profile.ts`);
+    // main serves only the bridge.
+    botsSchedulesRead: 'tunnel',
     // CAN-9847: the controlled computer's agents' Slack interest terms are
     // that computer's, as is the block list a removal writes.
     slackInterestListTerms: 'tunnel',
@@ -1273,6 +1278,11 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     botsDelete: 'blocked',
     botsSettingsLoad: 'blocked',
     botsSettingsSave: 'blocked',
+    // CAN-10506: the Gmail poller's status and check now are this computer's
+    // own; a check now runs a paid poll. The web reads the status, never
+    // checks, through `botsTriggersRead`.
+    botsGmailStatusRead: 'blocked',
+    botsGmailStatusCheck: 'blocked',
     // CAN-9946: an avatar is generated on this computer's helper model for
     // its own Bot settings and New Bot; the web edits no Bot identity.
     botsGenerateAvatar: 'blocked',

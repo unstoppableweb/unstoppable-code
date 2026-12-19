@@ -74,6 +74,8 @@ const DATA_ROOT_FILES: ReadonlyMap<string, AdmittedStorageNamespace> = new Map([
   ['plugin-cache-index.json', 'plugin_cache_index'],
   // The shared-run comments registry (CAN-10301 A2): core-daemon's alone.
   ['shared-run-comments.json', 'shared_run_comments'],
+  // The turn feedback outbox (CAN-9905 / CAN-4171): core-daemon's alone.
+  ['turn-feedback-outbox.json', 'turn_feedback_outbox'],
   ['worktree-data-purges.json', 'worktree_data_purges'],
 ]);
 
@@ -110,6 +112,42 @@ function isCodexSeedPath(target: string, dataRoot: string | null): boolean {
         (rest.length === 2 && CODEX_SEED_FILE.test(rest[1] ?? ''))))
   );
 }
+const CLAUDE_WORKER_ID = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+/**
+ * The files a Claude worker launch stages (claude-terminal-settings.ts) and
+ * its transcript cursor, with the writer's temporary files beside them.
+ */
+const CLAUDE_WORKER_FILE =
+  /^(?:.+-(?:settings|mcp|env)\.json|.+-hook-callback\.(?:js|sh|cmd)|rtk-hook-wrapper\.(?:js|sh|cmd)|runtime\.json|transcript-cursor\.json|\..+\.tmp)$/;
+const CLAUDE_WORKER_BIN_FILE = /^(?:caffeinate|\.caffeinate\..+\.tmp)$/;
+/**
+ * `<data>/claude-workers`, a worker's folder and the files a launch stages in
+ * it: core-daemon's Claude worker runtime writer alone (CAN-9909 W-a1').
+ * Without a data root only that shape matches, so a folder of the same name
+ * elsewhere claims nothing else.
+ */
+function isClaudeWorkerRuntimePath(
+  target: string,
+  dataRoot: string | null,
+): boolean {
+  const parts = (
+    dataRoot === null ? fold(target) : relative(fold(dataRoot), fold(target))
+  ).split(sep);
+  const index = dataRoot === null ? parts.lastIndexOf('claude-workers') : 0;
+  if (index < 0 || parts[index] !== 'claude-workers') return false;
+  const rest = parts.slice(index + 1);
+  if (rest.length === 0) return true;
+  if (!CLAUDE_WORKER_ID.test(rest[0] ?? '')) return false;
+  const inside = rest.slice(1);
+  return (
+    inside.length === 0 ||
+    (inside.length === 1 &&
+      (inside[0] === 'bin' || CLAUDE_WORKER_FILE.test(inside[0] ?? ''))) ||
+    (inside.length === 2 &&
+      inside[0] === 'bin' &&
+      CLAUDE_WORKER_BIN_FILE.test(inside[1] ?? ''))
+  );
+}
 const PREFERENCES_BACKUP = /^preferences\.backup-.+\.json$/;
 const CLIENT_PREFERENCES_BACKUP = /^client-preferences\.backup-.+\.json$/;
 const MIGRATIONS_DAMAGED = /^migrations\.damaged-.+\.json$/;
@@ -119,17 +157,18 @@ const PIPELINE_PREFERENCES_DAMAGED =
 const PREFERENCE_OUTBOX_DAMAGED = /^preference-outbox\.json\.damaged-.+$/;
 /**
  * Temporary files (`.<file>.<id>.tmp`) of the PID files' writer (CAN-9909),
- * the refresh ledger store (CAN-9912) and the shared-run comments registry
- * (CAN-10301 A2).
+ * the refresh ledger store (CAN-9912), the shared-run comments registry
+ * (CAN-10301 A2) and the turn feedback outbox (CAN-9905 / CAN-4171).
  */
 const DATA_ROOT_TEMP_FILE =
-  /^\.(claude-process-pids|codex-app-server-pids|github-refresh-ledger|shared-run-comments)\.json\..+\.tmp$/;
+  /^\.(claude-process-pids|codex-app-server-pids|github-refresh-ledger|shared-run-comments|turn-feedback-outbox)\.json\..+\.tmp$/;
 const DATA_ROOT_TEMP_ROWS: Readonly<Record<string, AdmittedStorageNamespace>> =
   {
     'claude-process-pids': 'claude_process_pids',
     'codex-app-server-pids': 'codex_app_server_pids',
     'github-refresh-ledger': 'github_refresh_ledger',
     'shared-run-comments': 'shared_run_comments',
+    'turn-feedback-outbox': 'turn_feedback_outbox',
   };
 const PIPELINE_DEFINITION_FILE =
   /^(?:index\.json|index\.json\.damaged-\d+|[a-z0-9_-]+\.yaml)$/;
@@ -633,6 +672,7 @@ export function isAdmittedStorageCandidate(targetPath: string): boolean {
     dataRootFile(name) !== undefined ||
     isPluginCachePath(target, null) ||
     isCodexSeedPath(target, null) ||
+    isClaudeWorkerRuntimePath(target, null) ||
     WORKSPACE_FILES.has(name) ||
     TERMINAL_RECORD_FILE.test(name) ||
     isBotMemoryPath(target, null) ||
@@ -691,6 +731,8 @@ function fileRowForPath(
     return 'app_advisor_messaging_conversations';
   if (isPluginCachePath(target, dataRoot)) return 'plugin_cache';
   if (isCodexSeedPath(target, dataRoot)) return 'codex_reconstruction_seeds';
+  if (isClaudeWorkerRuntimePath(target, dataRoot))
+    return 'claude_worker_runtime';
   if (isRepoShadowAcceptancePath(target, dataRoot))
     return 'repo_shadow_acceptance';
   const labs = labsFileRow(target, dataRoot);
@@ -739,10 +781,11 @@ function fileRowForPath(
   )
     return 'pipeline_project_share_links';
   const rootFile = dataRootFile(name);
-  if (rootFile !== undefined)
-    return dataRoot === null || parent === fold(dataRoot)
-      ? rootFile
-      : undefined;
+  if (
+    rootFile !== undefined &&
+    (dataRoot === null || parent === fold(dataRoot))
+  )
+    return rootFile;
   // After the root files: one of their names keeps its shape-only check
   // (a record file is `<delegationId>.json`).
   if (isDelegationRecordsPath(target, dataRoot)) return 'delegation_records';
@@ -798,17 +841,20 @@ export function admittedStorageRowForSyncWrite(
     row !== 'collection_configs' &&
     row !== 'automations' &&
     row !== 'automation_runs' &&
-    row !== 'delegation_records'
+    row !== 'delegation_records' &&
+    row !== 'turn_feedback_outbox'
   )
     return row;
   if (row === undefined && terminalRecordsRoot(targetPath) === undefined)
     return row;
   // Do not extend legacy shape-only refusals to user files named like the new
-  // terminal rows, a `bots/<name>/memory` folder, a `collections` folder, or
-  // an `automations.json` or `automation-runs/*.jsonl` (CAN-9910) file, or a
-  // `delegation/runs` record (CAN-9909), which a user's checkout may well contain: those rows bind to the
-  // registered data root. Before canopy-paths registers a root, preserve their
-  // prior unfenced behavior; the writer still validates explicit owner claims.
+  // terminal rows, a `bots/<name>/memory` folder, a `collections` folder, an
+  // `automations.json` or `automation-runs/*.jsonl` (CAN-9910) file, a
+  // `delegation/runs` record (CAN-9909), or `turn-feedback-outbox.json`
+  // (CAN-9905), which a user's checkout may well contain: those rows bind to
+  // the registered data root. Before canopy-paths registers a root, preserve
+  // their prior unfenced behavior; the writer still validates explicit owner
+  // claims.
   const dataRoot = registeredCanopyDataRootResolver()?.();
   return dataRoot === undefined
     ? undefined

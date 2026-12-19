@@ -2,6 +2,17 @@ import { expect, test } from '@playwright/test';
 import { closeCanopy, launchCanopy } from './launchCanopy.mjs';
 
 /**
+ * The E2E override snapshot hides Bots, and the suite defaults do not pin
+ * it. These specs open the Orchestrator from the Bots-section row, so each
+ * launch turns it on. Caller flags merge over the suite defaults.
+ */
+const BOTS_ON_ENV = {
+  CANOPY_E2E_CLIENT_FEATURE_FLAGS: JSON.stringify({
+    'canopy-desktop-labs-bots': 'on',
+  }),
+};
+
+/**
  * The Orchestrator opens from its row in the sidebar's Bots section as a page
  * in the main window, in the normal chat layout:
  * the main window reports its content area over
@@ -75,7 +86,9 @@ async function offerLiveShare(electronApp) {
 }
 
 test('the Orchestrator opens as a page docked in the main window', async () => {
-  const { electronApp, userDataDir } = await launchCanopy();
+  const { electronApp, userDataDir } = await launchCanopy({
+    env: BOTS_ON_ENV,
+  });
   try {
     const page = await electronApp.firstWindow();
     await page.waitForLoadState('domcontentloaded');
@@ -150,7 +163,9 @@ test('the Orchestrator opens as a page docked in the main window', async () => {
  * opening the Orchestrator page or another destination leaves the share.
  */
 test('an open live share replaces the page, the Orchestrator page included', async () => {
-  const { electronApp, userDataDir } = await launchCanopy();
+  const { electronApp, userDataDir } = await launchCanopy({
+    env: BOTS_ON_ENV,
+  });
   try {
     const page = await electronApp.firstWindow();
     await page.waitForLoadState('domcontentloaded');

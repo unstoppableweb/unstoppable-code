@@ -1,17 +1,12 @@
 import type { ComponentType, JSX, ReactNode } from 'react';
-import {
-  BOTS_EXPERIMENT_ID,
-  EARLY_ACCESS_EXPERIMENT_ID,
-} from '@canopy/protocol/experiments';
+import { EARLY_ACCESS_EXPERIMENT_ID } from '@canopy/protocol/experiments';
 
 import {
   Activity,
   BarChart4BarsIcon,
-  Bot,
   ExperimentIcon,
   HistoryIcon,
   SidebarIcon,
-  SteerIcon,
   type AppIcon,
 } from '../icons/AppIcons';
 import { ErrorBanner } from '../primitives/StatusBlocks';
@@ -28,10 +23,8 @@ type LabsExperimentMarkId =
   | typeof EARLY_ACCESS_EXPERIMENT_ID
   | 'sidebar'
   | 'activity-card'
-  | typeof BOTS_EXPERIMENT_ID
   | 'statistics-page'
-  | 'audit-trail-page'
-  | 'steer-by-default';
+  | 'audit-trail-page';
 
 /**
  * Each experiment's mark. An experiment that brings back a page takes that
@@ -42,10 +35,8 @@ const LABS_EXPERIMENT_MARKS: Readonly<Record<LabsExperimentMarkId, AppIcon>> = {
   [EARLY_ACCESS_EXPERIMENT_ID]: ExperimentIcon,
   sidebar: SidebarIcon,
   'activity-card': Activity,
-  [BOTS_EXPERIMENT_ID]: Bot,
   'statistics-page': BarChart4BarsIcon,
   'audit-trail-page': HistoryIcon,
-  'steer-by-default': SteerIcon,
 };
 
 function isLabsExperimentMarkId(id: string): id is LabsExperimentMarkId {

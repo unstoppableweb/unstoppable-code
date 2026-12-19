@@ -4393,12 +4393,25 @@ describe('a widening global rule save in process while the owner connection is d
 
 describe('App Advisor config reads come from the authority its updates commit in (CAN-9905)', () => {
   it('reads ledger, profile, navigation and accountProxy from the daemon, keeps them in main while saves are queued, and keeps excluded agent and bridge reads in process', async () => {
-    const [daemonReadRoute, { LOCAL_DESKTOP_AUTHORITY_ID }] = await Promise.all(
-      [
-        import('../../canopy-runtime/daemon-config-read-route'),
-        import('../../canopy-runtime/desktop-runtime-identity'),
-      ],
-    );
+    const [
+      daemonReadRoute,
+      appAdvisorRoute,
+      { LOCAL_DESKTOP_AUTHORITY_ID },
+      { createCoreAppAdvisorWorkspaceRuntime },
+      { BRAND },
+      { CORE_APP_ADVISOR_WORKSPACE_GRANTS },
+      { markCanopyAnswer },
+      { CanopyOperationError },
+    ] = await Promise.all([
+      import('../../canopy-runtime/daemon-config-read-route'),
+      import('../../lib/daemon-app-advisor-route'),
+      import('../../canopy-runtime/desktop-runtime-identity'),
+      import('@canopy/core-runtime/node/app-advisor'),
+      import('@canopy/brand/current'),
+      import('@canopy/protocol/canopy-core'),
+      import('@canopy/core-client/outcome'),
+      import('@canopy/core-runtime'),
+    ]);
     const advisorCaller = {
       principalId: 'local-desktop-user',
       clientInstanceId: 'agent-action:advisor-chat',
@@ -4422,6 +4435,138 @@ describe('App Advisor config reads come from the authority its updates commit in
     await withDaemonPreferences(async (daemon) => {
       const { state, readDaemonNamespace, daemonUpdate } = daemon;
       await readPreferencesFile();
+      // App Advisor settings reads and updates both commit through
+      // core-daemon (`core.appAdvisor.settings.{read,save}`) rather than an
+      // in-process settings file (CAN-9910); wire the daemon workspace runtime
+      // over `dir` behind the real daemon route.
+      const appAdvisorRuntime = createCoreAppAdvisorWorkspaceRuntime({
+        dataRoot: dir,
+        projectConfigDirName: BRAND.storage.projectConfigDirNames[0],
+        touchAllWorkEntries: () => Promise.resolve(),
+      });
+      const appAdvisorInstructions =
+        appAdvisorRuntime.module.handlers.instructions;
+      const appAdvisorQueries = appAdvisorRuntime.module.handlers.queries;
+      const appAdvisorOps = new Set([
+        ...Object.keys(appAdvisorInstructions),
+        ...Object.keys(appAdvisorQueries),
+      ]);
+      const appAdvisorDaemonOps: string[] = [];
+      const invokeAppAdvisorDaemon = async (
+        registry: Record<string, unknown>,
+        operation: string,
+        params: Record<string, unknown>,
+        options?: {
+          metadata?: { idempotencyKey?: string };
+          markDispatched?: () => void;
+        },
+      ): Promise<unknown> => {
+        appAdvisorDaemonOps.push(operation);
+        options?.markDispatched?.();
+        const handler = registry[operation] as (
+          p: Record<string, unknown>,
+          ctx: unknown,
+        ) => Promise<unknown>;
+        try {
+          return await handler(params, {
+            requestId: randomUUID(),
+            caller: {
+              principalId: 'local-desktop-user',
+              clientInstanceId: 'electron-main:app-advisor-workspace',
+              authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+              interfaceKind: 'desktop',
+              dispatchTagPrincipal: 'local-desktop',
+              grants: [
+                CORE_APP_ADVISOR_WORKSPACE_GRANTS.instructionsRead,
+                CORE_APP_ADVISOR_WORKSPACE_GRANTS.instructionsWrite,
+                CORE_APP_ADVISOR_WORKSPACE_GRANTS.settingsRead,
+                CORE_APP_ADVISOR_WORKSPACE_GRANTS.settingsWrite,
+              ],
+            },
+            metadata: options?.metadata ?? {},
+            signal: new AbortController().signal,
+          });
+        } catch (error) {
+          if (error instanceof CanopyOperationError) {
+            throw markCanopyAnswer(new CanopyClientError(error.payload));
+          }
+          throw error;
+        }
+      };
+      type WorkspaceSenderHost = Parameters<
+        typeof appAdvisorRoute.appAdvisorWorkspaceSender
+      >[0];
+      const appAdvisorSender = appAdvisorRoute.appAdvisorWorkspaceSender({
+        selected: (): boolean => true,
+        connections: (): {
+          get: () => Promise<object>;
+          idle: () => Promise<boolean>;
+        } => ({
+          get: (): Promise<object> =>
+            Promise.resolve({
+              client: {
+                manifest: {
+                  has: (_kind: string, operation: string): boolean =>
+                    appAdvisorOps.has(operation),
+                },
+                identity: { runtimeId: 'rt-test', buildVersion: 'test' },
+                signal: new AbortController().signal,
+                query: (
+                  operation: string,
+                  params: Record<string, unknown>,
+                  options?: {
+                    metadata?: { idempotencyKey?: string };
+                    markDispatched?: () => void;
+                  },
+                ): Promise<unknown> =>
+                  invokeAppAdvisorDaemon(
+                    appAdvisorQueries,
+                    operation,
+                    params,
+                    options,
+                  ),
+                instruction: (
+                  operation: string,
+                  params: Record<string, unknown>,
+                  options?: {
+                    metadata?: { idempotencyKey?: string };
+                    markDispatched?: () => void;
+                  },
+                ): Promise<unknown> =>
+                  invokeAppAdvisorDaemon(
+                    appAdvisorInstructions,
+                    operation,
+                    params,
+                    options,
+                  ),
+              },
+              isClosed: (): boolean => false,
+              close: (): Promise<void> => Promise.resolve(),
+            }),
+          idle: (): Promise<boolean> => Promise.resolve(false),
+        }),
+        filesContext: (): Promise<{
+          authorityId: string;
+          canonicalDataRoot: string;
+        }> =>
+          Promise.resolve({
+            authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+            canonicalDataRoot: dir,
+          }),
+        sameDataRoot: (candidate: string): Promise<boolean> =>
+          Promise.resolve(candidate === dir),
+        health: {
+          isLatched: (): boolean => false,
+          enableConsumer: (): void => undefined,
+          noteFallback: (): void => undefined,
+        },
+        onLeaseActive: (): (() => void) => (): void => undefined,
+        adoptOwner: (): Promise<null> => Promise.resolve(null),
+        isAnotherBuild: (): boolean => false,
+      } as unknown as WorkspaceSenderHost);
+      appAdvisorRoute.setDaemonAppAdvisorWorkspaceSenderForTests(
+        appAdvisorSender,
+      );
       const daemonReadSpy = jest
         .spyOn(daemonReadRoute, 'readConfigNamespaceInDaemon')
         .mockImplementation((params) => readDaemonNamespace(params.namespace));
@@ -4508,7 +4653,9 @@ describe('App Advisor config reads come from the authority its updates commit in
         }
 
         // Agent-action callers keep the namespaces whose updates main
-        // commits, and the agent tools' git reads stay in process.
+        // commits (and appAdvisor, which routes via core.appAdvisor.settings.*)
+        // off the core.config.get daemon route, and the agent tools' git reads
+        // stay in process.
         // GetGitPreferences uses the gitPreferences row in agent-core-operations.ts.
         const gitToolCaller = contextFor({
           principalId: 'desktop-agent-git-preferences',
@@ -4558,9 +4705,44 @@ describe('App Advisor config reads come from the authority its updates commit in
           ],
         ];
         daemonReadSpy.mockClear();
+        appAdvisorDaemonOps.length = 0;
         for (const [namespace, context] of negatives)
           await get({ namespace, scope: {} }, context);
         expect(readGit).toHaveBeenCalledTimes(2);
+        expect(daemonReadSpy).not.toHaveBeenCalled();
+        expect(appAdvisorDaemonOps).toEqual(['core.appAdvisor.settings.read']);
+
+        // App Advisor's own reads and updates share the same daemon authority
+        // (`core.appAdvisor.settings.{read,save}`): the read revision commits
+        // cleanly and the follow-up read reflects the committed revision.
+        appAdvisorDaemonOps.length = 0;
+        const appAdvisorRead = await get(
+          { namespace: 'appAdvisor', scope: {} },
+          advisor,
+        );
+        const appAdvisorCommitted = await update(
+          {
+            namespace: 'appAdvisor',
+            patch: { autoArchiveDays: 14 },
+            expectedRevision: appAdvisorRead.revision,
+            _meta: { idempotencyKey: randomUUID() },
+          } as never,
+          advisorWrite,
+        );
+        expect(appAdvisorCommitted.value).toMatchObject({
+          autoArchiveDays: 14,
+        });
+        const appAdvisorAfter = await get(
+          { namespace: 'appAdvisor', scope: {} },
+          advisor,
+        );
+        expect(appAdvisorAfter.revision).toBe(appAdvisorCommitted.revision);
+        expect(appAdvisorAfter.value).toMatchObject({ autoArchiveDays: 14 });
+        expect(appAdvisorDaemonOps).toEqual([
+          'core.appAdvisor.settings.read',
+          'core.appAdvisor.settings.save',
+          'core.appAdvisor.settings.read',
+        ]);
         expect(daemonReadSpy).not.toHaveBeenCalled();
 
         // Queued saves keep the Advisor's reads on main's outbox overlay.
@@ -4583,6 +4765,7 @@ describe('App Advisor config reads come from the authority its updates commit in
         });
         expect(daemonReadSpy).not.toHaveBeenCalled();
       } finally {
+        appAdvisorRoute.setDaemonAppAdvisorWorkspaceSenderForTests(undefined);
         daemonReadSpy.mockRestore();
       }
     });
@@ -5480,3 +5663,7 @@ describe("the daemon's preferences save on Windows (CAN-9905)", () => {
     ).toEqual([]);
   });
 });
+
+import { registerUsageDataPolicyRouteSuite } from './usage-data-policy-route-suite';
+
+registerUsageDataPolicyRouteSuite();

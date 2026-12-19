@@ -7,7 +7,6 @@ import {
   type MemoryDropReason,
   type MemoryFeedbackRequest,
   type MemoryFeedbackResponse,
-  type MemoryFeedbackQueryResponse,
   type MemorySearchDiagnostics,
   type MemorySearchFact,
   type MemorySearchRequest,
@@ -16,8 +15,6 @@ import {
 import type {
   OrgMemoryFeedbackRequest,
   OrgMemoryFeedbackResponse,
-  OrgMemoryFeedbackQuery,
-  OrgMemoryFeedbackQueryResponse,
 } from '@canopy/desktop-shared/types';
 import { normalizeOrganizationExternalId } from '@canopy/desktop-shared/lib/org-memory';
 import { requestCanopyCloudJson } from '../canopy-cloud/client';
@@ -337,36 +334,6 @@ export async function submitOrgMemoryFeedback(
   } catch (error) {
     debugFailure(error);
     return { recorded: false };
-  }
-}
-
-export async function getOrgMemoryFeedback(
-  request: OrgMemoryFeedbackQuery,
-): Promise<OrgMemoryFeedbackQueryResponse> {
-  try {
-    const { organizationExternalId } = request;
-    if (!(await isOrgMemoryRequestAllowed(organizationExternalId))) {
-      return { feedback: null, canSubmit: false };
-    }
-    const query = new URLSearchParams({
-      organizationExternalId,
-      searchId: request.searchId,
-      factId: request.factId,
-    });
-    const response = await requestCanopyCloudJson<MemoryFeedbackQueryResponse>(
-      `/api/v1/${BRAND.web.apiNamespace}/memory/feedback?${query.toString()}`,
-      {
-        method: 'GET',
-        timeoutMs: FEEDBACK_FETCH_TIMEOUT_MS,
-      },
-    );
-    return {
-      feedback: response.feedback ?? null,
-      canSubmit: response.canSubmit === true,
-    };
-  } catch (error) {
-    debugFailure(error);
-    return { feedback: null, canSubmit: false };
   }
 }
 

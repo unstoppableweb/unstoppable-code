@@ -52,11 +52,10 @@ import {
   type BotTriggerSettings,
 } from '@canopy/protocol/bots/bot-triggers';
 import {
-  botTemplateProvenance,
+  checkBotTemplateSnapshot,
   isBotTriggerChangeSuggested,
   parseBotTemplateProvenance,
   type BotTemplateProvenance,
-  type BotTemplateRef,
 } from '@canopy/protocol/bots/bot-templates';
 import {
   BOT_SHARE_SCOPES,
@@ -154,7 +153,7 @@ export class BotHomeUnavailableError extends Error {
   ) {
     super(
       reason === 'experiment_off'
-        ? 'Bots are turned off in Labs.'
+        ? "Bots aren't available."
         : reason === 'unknown_bot'
           ? "This Bot doesn't exist or was deleted."
           : reason === 'archived'
@@ -2776,17 +2775,18 @@ export interface BotSettingsStore {
 
 /**
  * CAN-10491: records the template a new Bot was created from, for
- * `core.bots.settings.save` kind `templateProvenance` in either host. The
- * snapshot comes from the closed list: a ref that isn't in it at its current
- * version is refused before anything is written. A Bot that already records
- * a template keeps it as stored, and the answer is what is stored.
+ * `core.bots.settings.save` kind `templateProvenance` in either host.
+ * CAN-10567: `snapshot` is what main resolved; core never looks a template
+ * up. One that fails `checkBotTemplateSnapshot` is refused with a fixed
+ * reason before anything is written. A Bot that already records a template
+ * keeps it as stored, and the answer is what is stored.
  */
 export async function saveBotTemplateProvenance(
   store: Pick<BotSettingsStore, 'update'>,
   botId: BotId,
-  template: BotTemplateRef,
+  snapshot: unknown,
 ): Promise<BotTemplateProvenance | null> {
-  const provenance = botTemplateProvenance(template);
+  const provenance = checkBotTemplateSnapshot(snapshot);
   if (provenance === undefined) throw new BotRegistryError('invalid_input');
   const saved = await store.update(
     botId,

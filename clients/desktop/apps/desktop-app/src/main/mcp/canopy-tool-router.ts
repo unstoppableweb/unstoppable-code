@@ -17,6 +17,7 @@ import {
 import {
   ASK_USER_TIMEOUT_MS,
   CANOPY_INJECTED_TOOL_SURFACE_ALLOWLISTS,
+  reportStructuredResultReply,
   type CanopyInjectedToolSurface,
 } from '@canopy/execution-engine/lib/canopy-injected-tool-surfaces';
 import {
@@ -501,12 +502,7 @@ export class CanopyToolRouter {
       return {
         jsonrpc: '2.0',
         id,
-        result: toMcpToolResult({
-          text: result.ok
-            ? 'Structured result recorded. Stop now.'
-            : `The ReportStructuredResult arguments did not match the required schema: ${result.error ?? 'validation failed'}. Fix the arguments and call ReportStructuredResult again before stopping.`,
-          isError: !result.ok,
-        }),
+        result: toMcpToolResult(reportStructuredResultReply(result)),
       };
     }
     if (route.assistantMode === 'app-advisor') {

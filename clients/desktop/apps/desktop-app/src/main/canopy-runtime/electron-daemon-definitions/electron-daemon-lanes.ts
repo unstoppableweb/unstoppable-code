@@ -6,6 +6,8 @@
 // (electron-daemon-host.ts) composes ELECTRON_DAEMON_DEFINITIONS from these;
 // a new group, or a protocol constant spread directly, is added there.
 import {
+  CanopyErrorPayloadSchema,
+  CORE_AGENT_CLAUDE_WORKER_RUNTIME_INSTRUCTION_DEFINITIONS,
   CORE_AGENT_CODEX_RECONSTRUCTION_SEED_INSTRUCTION_DEFINITIONS,
   CORE_CHAT_VISUAL_STAGE_INSTRUCTION_DEFINITIONS,
   CORE_CLIENT_WINDOW_INSTRUCTION_DEFINITIONS,
@@ -40,6 +42,7 @@ import {
   CORE_PIPELINE_EXECUTION_QUERY_DEFINITIONS,
   CORE_MEMORY_EXPLORER_QUERY_DEFINITIONS,
   CORE_MEMORY_EXPLORER_INSTRUCTION_DEFINITIONS,
+  CORE_MEMORY_ORG_FEEDBACK_QUERY_DEFINITIONS,
   CORE_PLAN_COMMENT_INSTRUCTION_DEFINITIONS,
   CORE_PLAN_INSTRUCTION_DEFINITIONS,
   CORE_PLAN_STORE_INSTRUCTION_DEFINITIONS,
@@ -174,9 +177,11 @@ import {
   CORE_ORG_PROJECT_FOLDER_INSPECTION_QUERY_DEFINITIONS,
   CORE_ORG_PROJECT_LINKS_QUERY_DEFINITIONS,
   CORE_SLACK_INTEREST_BLOCK_LIST_QUERY_DEFINITIONS,
+  CORE_APP_ADVISOR_WORKSPACE_QUERY_DEFINITIONS,
   CORE_SHARE_RESOLVE_QUERY_DEFINITIONS,
   CORE_WORKSPACE_EXTERNAL_PROVIDER_PRESENCE_QUERY_DEFINITIONS,
   CORE_INTEGRATION_GITHUB_REPOSITORIES_QUERY_DEFINITIONS,
+  CORE_INTEGRATION_LINEAR_ISSUES_QUERY_DEFINITIONS,
   CORE_INTEGRATION_QUERIES,
   CORE_CHAT_MESSAGE_INSTRUCTION_DEFINITIONS,
   CORE_CHAT_TURN_LAUNCH_INSTRUCTION_DEFINITIONS,
@@ -202,6 +207,7 @@ import {
   CORE_CONFIG_INSTRUCTION_DEFINITIONS,
   CORE_CONFIG_TELEMETRY_SHARING_INSTRUCTION_DEFINITIONS,
   CORE_CONFIG_GIT_EXECUTABLE_INSTRUCTION_DEFINITIONS,
+  CORE_CONFIG_ENVIRONMENT_INSTRUCTION_DEFINITIONS,
   CORE_CONFIG_PROVIDER_CARRYOVER_QUERY_DEFINITIONS,
   CORE_PIPELINE_EXECUTION_INSTRUCTION_DEFINITIONS,
   CORE_PULL_REQUEST_MERGE_INSTRUCTION_DEFINITIONS,
@@ -212,6 +218,7 @@ import {
   CORE_ORG_PROJECT_CATALOG_INSTRUCTION_DEFINITIONS,
   CORE_ORG_PROJECT_LINKS_INSTRUCTION_DEFINITIONS,
   CORE_SLACK_INTEREST_BLOCK_LIST_INSTRUCTION_DEFINITIONS,
+  CORE_APP_ADVISOR_WORKSPACE_INSTRUCTION_DEFINITIONS,
   CORE_AGENT_DEFINITIONS_INSTRUCTION_DEFINITIONS,
   CORE_AGENT_DEFINITIONS_QUERY_DEFINITIONS,
   CORE_CATALOG_SOURCE_QUERY_DEFINITIONS,
@@ -236,6 +243,8 @@ import {
   CORE_FEATURE_FLAG_LABS_INSTRUCTION_DEFINITIONS,
   CORE_FEATURE_FLAG_LABS_QUERY_DEFINITIONS,
   CORE_FEATURE_FLAG_LABS_STREAM_DEFINITIONS,
+  CORE_FEEDBACK_INSTRUCTION_DEFINITIONS,
+  CORE_FEEDBACK_QUERY_DEFINITIONS,
   CORE_NOTIFICATION_INSTRUCTION_DEFINITIONS,
   CORE_NOTIFICATION_QUERY_DEFINITIONS,
   CORE_NOTIFICATION_STREAM_DEFINITIONS,
@@ -248,6 +257,8 @@ import {
   CORE_CATALOG_BLUEPRINT_QUERY_DEFINITIONS,
   CORE_CATALOG_INVOCABLE_INVENTORY_QUERY_DEFINITIONS,
   CORE_CATALOG_INVOCABLE_INVENTORY_INSTRUCTION_DEFINITIONS,
+  CORE_CATALOG_PACKAGE_ANALYSIS_QUERY_DEFINITIONS,
+  CORE_CATALOG_PACKAGE_ANALYSIS_INSTRUCTION_DEFINITIONS,
   CORE_CATALOG_CLAUDE_MODS_QUERY_DEFINITIONS,
   CORE_CATALOG_CLAUDE_MODS_INSTRUCTION_DEFINITIONS,
   CORE_CATALOG_COLLECTION_STORE_QUERY_DEFINITIONS,
@@ -285,6 +296,7 @@ import {
   CORE_WORKSPACE_INSTRUCTIONS_INSTRUCTIONS,
   CORE_CATALOG_MCP_ACCOUNT_QUERY_DEFINITIONS,
   CORE_CATALOG_MCP_ACCOUNT_INSTRUCTION_DEFINITIONS,
+  CORE_EXECUTION_QUERIES,
 } from '@canopy/protocol/canopy-core';
 
 // Shared base definitions and streams (Lane 0, CAN-9907): operations that
@@ -422,6 +434,8 @@ export const ELECTRON_DAEMON_BASE_DEFINITIONS = {
       CORE_MEMORY_MAINTENANCE_QUERY_DEFINITIONS['core.memory.snapshot.list'],
     // Eligible local memory Explorer reads (CAN-9910 M1a).
     ...CORE_MEMORY_EXPLORER_QUERY_DEFINITIONS,
+    // Organization memory feedback lookup over daemon Cloud custody (CAN-9910).
+    ...CORE_MEMORY_ORG_FEEDBACK_QUERY_DEFINITIONS,
     // Eligible local memory consolidation status reads (CAN-9910 M2a).
     ...CORE_MEMORY_CONSOLIDATION_QUERY_DEFINITIONS,
     // CAN-6995 S4: approval-pending and cursor-check queries served by the daemon.
@@ -438,9 +452,11 @@ export const ELECTRON_DAEMON_BASE_DEFINITIONS = {
     // Eligible local workspace instruction reads (CAN-8801).
     'core.workspace.instructions.get':
       CORE_WORKSPACE_INSTRUCTIONS_QUERIES['core.workspace.instructions.get'],
-    // Eligible local hook source reads (CAN-9076).
+    // Eligible local hook source reads (CAN-9076, CAN-9910).
     'core.initiatedWork.source.get':
       CORE_INITIATED_WORK_SOURCE_QUERIES['core.initiatedWork.source.get'],
+    'core.initiatedWork.source.list':
+      CORE_INITIATED_WORK_SOURCE_QUERIES['core.initiatedWork.source.list'],
     // Eligible local hook run list and chat plugin dependency inspection (CAN-3166).
     ...CORE_HOOK_RUN_QUERY_DEFINITIONS,
     // Eligible local window review reads (CAN-8939).
@@ -458,6 +474,10 @@ export const ELECTRON_DAEMON_BASE_DEFINITIONS = {
     ...CORE_ARCHIVE_CHAT_READ_QUERY_DEFINITIONS,
     // An archived worktree's pull request refresh, daemon only (CAN-9912).
     ...CORE_ARCHIVE_PULL_REQUEST_QUERY_DEFINITIONS,
+    // The daemon's on-demand execution status read for core.execution.status.get
+    // and resource-monitor:get-snapshot (CAN-9907 R208).
+    'core.execution.status.get':
+      CORE_EXECUTION_QUERIES['core.execution.status.get'],
   },
   instructions: {
     // CAN-5908: typing only; no production entry route is selected.
@@ -804,12 +824,15 @@ export const ELECTRON_DAEMON_RUNTIME_READS_QUERIES = {
   ...CORE_ORG_PROJECT_LINKS_QUERY_DEFINITIONS,
   // The Slack interest block list, the daemon its one writer (CAN-9910).
   ...CORE_SLACK_INTEREST_BLOCK_LIST_QUERY_DEFINITIONS,
+  ...CORE_APP_ADVISOR_WORKSPACE_QUERY_DEFINITIONS,
   // The deep-link landing's share read (CAN-9913 L7).
   ...CORE_SHARE_RESOLVE_QUERY_DEFINITIONS,
   // The external project import's provider presence probe (CAN-9912 L6).
   ...CORE_WORKSPACE_EXTERNAL_PROVIDER_PRESENCE_QUERY_DEFINITIONS,
   // The GitHub repository listing, main's peer session only (CAN-9912 L6).
   ...CORE_INTEGRATION_GITHUB_REPOSITORIES_QUERY_DEFINITIONS,
+  // Linear issue search, main's leased session (CAN-9905).
+  ...CORE_INTEGRATION_LINEAR_ISSUES_QUERY_DEFINITIONS,
   // The bundled GitHub CLI status, main's peer session only (CAN-9912 L6).
   'core.integration.githubCli.status.read':
     CORE_INTEGRATION_QUERIES['core.integration.githubCli.status.read'],
@@ -818,6 +841,8 @@ export const ELECTRON_DAEMON_RUNTIME_READS_QUERIES = {
   ...CORE_FEATURE_FLAG_LABS_QUERY_DEFINITIONS,
   // Space notification policy + campaign config main mirrors (CAN-9905).
   ...CORE_NOTIFICATION_QUERY_DEFINITIONS,
+  // Turn feedback list routed to core-daemon (CAN-9905 / CAN-4171).
+  ...CORE_FEEDBACK_QUERY_DEFINITIONS,
   // Eligible local cost scope, chat (CAN-9231) and workflow run (CAN-9910)
   // reads.
   'core.cost.scope.get': CORE_QUERY_DEFINITIONS['core.cost.scope.get'],
@@ -845,6 +870,9 @@ export const ELECTRON_DAEMON_RUNTIME_READS_QUERIES = {
     CORE_QUERY_DEFINITIONS['core.observability.usage.query'],
   'core.observability.summary.get':
     CORE_QUERY_DEFINITIONS['core.observability.summary.get'],
+  // CAN-9905: effective usage-data policy read on main's peer config session.
+  'core.config.usageDataPolicy.get':
+    CORE_QUERY_DEFINITIONS['core.config.usageDataPolicy.get'],
   // Bot registry and monitor reads served by core-daemon (CAN-9910).
   'core.bots.list': BOT_QUERY_DEFINITIONS['core.bots.list'],
   'core.bots.get': BOT_QUERY_DEFINITIONS['core.bots.get'],
@@ -1000,6 +1028,8 @@ export const ELECTRON_DAEMON_DELEGATION_CONTROL_INSTRUCTIONS = {
   ...WORKER_AGENT_SUBAGENT_CONTROL_INSTRUCTION_DEFINITIONS,
   // Electron main's Codex reconstruction seed publishes (CAN-9909 P4a).
   ...CORE_AGENT_CODEX_RECONSTRUCTION_SEED_INSTRUCTION_DEFINITIONS,
+  // Electron main's Claude worker runtime folders (CAN-9909 W-a1').
+  ...CORE_AGENT_CLAUDE_WORKER_RUNTIME_INSTRUCTION_DEFINITIONS,
 };
 
 // Memory definitions (Lane 4, CAN-9910).
@@ -1079,6 +1109,8 @@ export const ELECTRON_DAEMON_CATALOG_AND_AGENT_QUERIES = {
   ...CORE_CATALOG_BLUEPRINT_QUERY_DEFINITIONS,
   // Desktop invocable inventory cache reads and selection resolution (CAN-9911).
   ...CORE_CATALOG_INVOCABLE_INVENTORY_QUERY_DEFINITIONS,
+  // Sole-owner capability & pipeline package analysis registry reads (CAN-9911).
+  ...CORE_CATALOG_PACKAGE_ANALYSIS_QUERY_DEFINITIONS,
   // Claude Mod admission reads on core-daemon (CAN-9911).
   ...CORE_CATALOG_CLAUDE_MODS_QUERY_DEFINITIONS,
   // The local Collection store's reads for main's own callers (CAN-9911 T02).
@@ -1171,6 +1203,8 @@ export const ELECTRON_DAEMON_CATALOG_AND_PR_INSTRUCTIONS = {
   ...CORE_FEATURE_FLAG_LABS_INSTRUCTION_DEFINITIONS,
   // Space notification policy + campaign config main mirrors (CAN-9905).
   ...CORE_NOTIFICATION_INSTRUCTION_DEFINITIONS,
+  // Turn ratings, detail, clear and org-memory feedback on core-daemon (CAN-9905 / CAN-4171).
+  ...CORE_FEEDBACK_INSTRUCTION_DEFINITIONS,
   // S4 pipeline execution light write (setHidden) over the shared data root (CAN-3166).
   ...CORE_PIPELINE_EXECUTION_INSTRUCTION_DEFINITIONS,
   // MCP harness install record commits and removal (CAN-3166 S14).
@@ -1182,6 +1216,8 @@ export const ELECTRON_DAEMON_CATALOG_AND_PR_INSTRUCTIONS = {
   ...CORE_CATALOG_BLUEPRINT_INSTRUCTION_DEFINITIONS,
   // Desktop invocable inventory cache refresh (CAN-9911).
   ...CORE_CATALOG_INVOCABLE_INVENTORY_INSTRUCTION_DEFINITIONS,
+  // Sole-owner capability & pipeline package analysis registry writes (CAN-9911).
+  ...CORE_CATALOG_PACKAGE_ANALYSIS_INSTRUCTION_DEFINITIONS,
   // Claude Mod admission updates on core-daemon (CAN-9911).
   ...CORE_CATALOG_CLAUDE_MODS_INSTRUCTION_DEFINITIONS,
   // The local Collection store's writes; the daemon is its one writer (CAN-9911 T02).
@@ -1302,6 +1338,8 @@ export const ELECTRON_DAEMON_CATALOG_AND_PR_INSTRUCTIONS = {
   ...CORE_CONFIG_TELEMETRY_SHARING_INSTRUCTION_DEFINITIONS,
   // CAN-9912: Settings' Browse for Git, on the same proven peer session.
   ...CORE_CONFIG_GIT_EXECUTABLE_INSTRUCTION_DEFINITIONS,
+  // CAN-9905: environment config persistence, on the same proven peer session.
+  ...CORE_CONFIG_ENVIRONMENT_INSTRUCTION_DEFINITIONS,
   // Code-workspace attachment writes and workspace context switches (CAN-9912).
   'core.workspace.item.import':
     CORE_WORKSPACE_ITEM_INSTRUCTIONS['core.workspace.item.import'],
@@ -1313,6 +1351,7 @@ export const ELECTRON_DAEMON_CATALOG_AND_PR_INSTRUCTIONS = {
   ...CORE_ORG_PROJECT_CATALOG_INSTRUCTION_DEFINITIONS,
   ...CORE_ORG_PROJECT_LINKS_INSTRUCTION_DEFINITIONS,
   ...CORE_SLACK_INTEREST_BLOCK_LIST_INSTRUCTION_DEFINITIONS,
+  ...CORE_APP_ADVISOR_WORKSPACE_INSTRUCTION_DEFINITIONS,
 };
 
 // Workspace definitions (Lane 6, CAN-9912).
@@ -1354,6 +1393,25 @@ export const ELECTRON_DAEMON_WORKSPACE_PLUGINS_AND_SCRIPTS_INSTRUCTIONS = {
  * client's definition type stays within what the compiler serializes
  * (TS7056).
  */
+const workspaceCreateBase =
+  CORE_WORKSPACE_COMMAND_INSTRUCTION_DEFINITIONS['core.workspace.create'];
+// The daemon control plane's pre-dispatch in-flight cap replies with
+// `resource_exhausted` + `same_request` before reaching the keyed handler;
+// accept that exact payload on the client so `createCanopyClient` preserves
+// it for `createUnsent` instead of downgrading it to `internal` (CAN-9912).
+const workspaceCreateControlPlaneOverloadError =
+  CanopyErrorPayloadSchema.refine(
+    (payload) =>
+      payload.kind === 'resource_exhausted' &&
+      payload.code === undefined &&
+      payload.message === 'Too many requests in flight on this connection.' &&
+      payload.retry.kind === 'same_request',
+  );
+const workspaceCreateClientDefinition = {
+  ...workspaceCreateBase,
+  error: workspaceCreateBase.error.or(workspaceCreateControlPlaneOverloadError),
+};
+
 export const ELECTRON_DAEMON_WORKSPACE_SETTINGS_INSTRUCTIONS = {
   'core.workspace.instructions.update':
     CORE_WORKSPACE_INSTRUCTIONS_INSTRUCTIONS[
@@ -1363,6 +1421,8 @@ export const ELECTRON_DAEMON_WORKSPACE_SETTINGS_INSTRUCTIONS = {
     CORE_GUARDED_SETTINGS_INSTRUCTION_DEFINITIONS[
       'core.workspace.cowork.update'
     ],
+  // A window's empty Cowork project create (CAN-9912 L6 S2).
+  'core.workspace.create': workspaceCreateClientDefinition,
   // A code project's sidebar group writes (CAN-9912 B-1).
   ...CORE_SIDEBAR_GROUP_INSTRUCTION_DEFINITIONS,
   // A Cowork or Bot project's Work Entry order and pin (CAN-9912 L6 W5).

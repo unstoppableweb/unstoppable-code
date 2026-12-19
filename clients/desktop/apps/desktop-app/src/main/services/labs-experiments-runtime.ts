@@ -1,7 +1,4 @@
-import {
-  STEER_BY_DEFAULT_EXPERIMENT,
-  type LabsExperimentChoiceRequest,
-} from '@canopy/protocol/experiments';
+import type { LabsExperimentChoiceRequest } from '@canopy/protocol/experiments';
 import {
   LABS_EXPERIMENTS,
   labsExperimentsSnapshotSchema,
@@ -224,17 +221,6 @@ export function getLabsExperimentsService(): LabsExperimentsMirror {
   ];
   return instance;
 }
-export function readSteerByDefaultEnabledInMain(): boolean | 'unavailable' {
-  try {
-    return getLabsExperimentsService().isExperimentEnabled(
-      STEER_BY_DEFAULT_EXPERIMENT.id,
-    );
-  } catch (error) {
-    logMainProcessWarn('[steer-by-default] Could not read Labs setting', error);
-    return 'unavailable';
-  }
-}
-
 export function initializeLabsExperimentsService(): Promise<void> {
   getLabsExperimentsService().start();
   return Promise.resolve();

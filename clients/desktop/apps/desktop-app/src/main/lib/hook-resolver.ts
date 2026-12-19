@@ -28,6 +28,7 @@ import {
 import {
   readWorkspaceCanopyManifest,
   readWorkspaceRepoLayerContext,
+  type CanopyManifestReader,
   type WorkspaceRepoLayerPaths,
 } from './source-layer-resolution';
 import { readWorkspaceConfig } from './workspace-persistence';
@@ -49,6 +50,7 @@ export interface WorkspaceHookResolutionPaths {
   workspaceRootPath?: string;
   repoPath?: string;
   localConfig?: WorkspaceConfigFile;
+  readManifest?: CanopyManifestReader;
 }
 
 type ProjectHookSource = Pick<ProjectData, 'repoPath' | 'hooks'> &
@@ -57,10 +59,9 @@ type ProjectHookSource = Pick<ProjectData, 'repoPath' | 'hooks'> &
 export async function readProjectHookLayers(
   project: ProjectHookSource,
   repoPathOverride?: string,
+  readManifest: CanopyManifestReader = readCachedCanopyJson,
 ): Promise<HookLayerRead> {
-  const repoManifest = await readCachedCanopyJson(
-    repoPathOverride ?? project.repoPath,
-  );
+  const repoManifest = await readManifest(repoPathOverride ?? project.repoPath);
   return {
     layers: {
       scope: 'project',
@@ -89,6 +90,7 @@ export async function readWorkspaceRootHookLayers(
   const workspaceManifest = await readWorkspaceCanopyManifest(
     localConfig,
     paths?.workspaceRootPath,
+    paths?.readManifest,
   );
   return {
     layers: {

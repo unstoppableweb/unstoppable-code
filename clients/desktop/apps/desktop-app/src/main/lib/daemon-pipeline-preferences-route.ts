@@ -11,19 +11,27 @@ import {
   type PlatformOperatingSystem,
 } from '@canopy/core-runtime';
 import { DAEMON_LEASE_FENCED_MESSAGES } from '@canopy/core-runtime/runtime/errors';
-import { normalizePipelineModelAliasPreferences } from '@canopy/execution-engine/node/pipelines/plugin-collection-store';
+import { PIPELINE_PLUGIN_CHOICES_UNCONFIRMED_MESSAGE } from '@canopy/desktop-shared/lib/pipeline-preference-save';
+import {
+  normalizePipelineModelAliasPreferences,
+  normalizePipelinePluginCollectionPreferences,
+} from '@canopy/execution-engine/node/pipelines/plugin-collection-store';
 import type {
   PipelineModelAliasPreference,
+  PipelinePluginCollectionPreference,
   PipelinePreferenceLocator,
   SaveModelAliasPreferencesResponse,
+  SavePluginCollectionPreferencesResponse,
 } from '@canopy/execution-engine/types/pipeline';
 import {
   CANOPY_OUTCOME_UNKNOWN_CODE,
   PIPELINE_MODEL_ALIAS_MAX,
   PIPELINE_PREFERENCE_GRANTS,
   PipelineModelAliasesSetParamsSchema,
+  PipelinePluginCollectionsSetParamsSchema,
   type PipelineModelAliasesGetResult,
   type PipelineModelAliasesSetParams,
+  type PipelinePluginCollectionsSetParams,
 } from '@canopy/protocol/canopy-core';
 import {
   getElectronDaemonConnections,
@@ -41,14 +49,16 @@ import { getDaemonOwnerSession } from '../canopy-runtime/electron-daemon-owner';
 import { getDataDir, isSameDataRoot } from './paths';
 
 /*
- * Electron main's pipeline model alias choices on core-daemon (CAN-9910):
+ * Electron main's pipeline preferences on core-daemon (CAN-9910):
  * - `core.pipeline.preferences.modelAliases.get`
  * - `core.pipeline.preferences.modelAliases.set`
+ * - `core.pipeline.preferences.pluginCollections.set`
  *
- * The model alias IPC reads and saves only here, as the launching desktop's
- * proven peer, on every desktop platform. It fails closed: an outage, a
- * missing grant or a daemon on another data folder is a typed refusal, and
- * main never reads or writes the choices in process instead.
+ * The model alias IPC reads and saves, and the plugin collection save IPC
+ * saves, only here, as the launching desktop's proven peer, on every desktop
+ * platform. They fail closed: an outage, a missing grant or a daemon on
+ * another data folder is a typed refusal, and main never writes the
+ * preferences in process instead.
  *
  * Each save gets one fresh idempotency key and one dispatch. If the reply
  * is lost, the caller must check what was saved before saving again.
@@ -56,6 +66,8 @@ import { getDataDir, isSameDataRoot } from './paths';
 
 const GET = 'core.pipeline.preferences.modelAliases.get';
 const SET = 'core.pipeline.preferences.modelAliases.set';
+const SET_PLUGIN_COLLECTIONS =
+  'core.pipeline.preferences.pluginCollections.set';
 
 /** Every desktop platform routes; Windows main is its daemon's proven peer. */
 export const DAEMON_PIPELINE_PREFERENCE_PLATFORMS: Readonly<
@@ -85,12 +97,21 @@ function unavailable(cause?: unknown): CanopyOperationError {
   );
 }
 
-function unconfirmed(cause: unknown): CanopyOperationError {
+const UNCONFIRMED_MESSAGES = {
+  [SET]:
+    "Couldn't confirm the workflow models were saved because the app's background service stopped answering. Reopen the workflow to check them before saving again.",
+  // The renderer recognizes this exact message (pipeline-preference-save.ts).
+  [SET_PLUGIN_COLLECTIONS]: PIPELINE_PLUGIN_CHOICES_UNCONFIRMED_MESSAGE,
+} as const;
+
+function unconfirmed(
+  operation: keyof typeof UNCONFIRMED_MESSAGES,
+  cause: unknown,
+): CanopyOperationError {
   return new CanopyOperationError(
     {
       kind: 'unavailable',
-      message:
-        "Couldn't confirm the workflow models were saved because the app's background service stopped answering. Reopen the workflow to check them before saving again.",
+      message: UNCONFIRMED_MESSAGES[operation],
       retry: { kind: 'never' },
     },
     cause,
@@ -140,13 +161,17 @@ function notOffered(): CanopyOperationError {
 type Choices = PipelineModelAliasesSetParams['preferences'];
 type Stored = PipelineModelAliasesGetResult['preferences'];
 
-/** The two calls, sent on main's route session. */
+/** The calls, sent on main's route session. */
 export interface DaemonPipelinePreferenceSender {
   get(locator: PipelinePreferenceLocator): Promise<Stored>;
   set(
     params: PipelineModelAliasesSetParams,
     idempotencyKey: string,
   ): Promise<SaveModelAliasPreferencesResponse>;
+  setPluginCollections(
+    params: PipelinePluginCollectionsSetParams,
+    idempotencyKey: string,
+  ): Promise<SavePluginCollectionPreferencesResponse>;
 }
 
 /**
@@ -161,14 +186,14 @@ export function pipelinePreferenceSender(
 ): DaemonPipelinePreferenceSender {
   const sessions = createElectronDaemonRouteSessions<ElectronDaemonClient>({
     ...host,
-    operations: [GET, SET],
+    operations: [GET, SET, SET_PLUGIN_COLLECTIONS],
     clientInstanceId: 'electron-main:pipeline-preferences',
     grants: [PIPELINE_PREFERENCE_GRANTS.read, PIPELINE_PREFERENCE_GRANTS.write],
     unavailable,
     notOffered,
   });
   const run = async <T>(
-    operation: typeof GET | typeof SET,
+    operation: typeof GET | typeof SET | typeof SET_PLUGIN_COLLECTIONS,
     call: Parameters<typeof sessions.run<T>>[1],
   ): Promise<T> => {
     const deadline = AbortSignal.timeout(10_000);
@@ -199,30 +224,58 @@ export function pipelinePreferenceSender(
           session.query(GET, { locator }, options),
         )
       ).preferences,
-    set: async (params, idempotencyKey) => {
-      let dispatched = false;
-      let answered = false;
-      try {
-        return await run(SET, async (session, options) => {
-          try {
-            return await session.instruction(SET, params, {
-              ...options,
-              markDispatched: () => {
-                dispatched = true;
-              },
-              metadata: { ...options.metadata, idempotencyKey },
-            });
-          } catch (error) {
-            answered = definitiveAnswer(error);
-            throw error;
-          }
-        });
-      } catch (error) {
-        if (dispatched && !answered) throw unconfirmed(error);
-        throw error;
-      }
-    },
+    set: (params, idempotencyKey) =>
+      save(SET, (session, options) =>
+        session.instruction(SET, params, {
+          ...options,
+          metadata: { ...options.metadata, idempotencyKey },
+        }),
+      ),
+    setPluginCollections: (params, idempotencyKey) =>
+      save(SET_PLUGIN_COLLECTIONS, (session, options) =>
+        session.instruction(SET_PLUGIN_COLLECTIONS, params, {
+          ...options,
+          metadata: { ...options.metadata, idempotencyKey },
+        }),
+      ),
   };
+
+  /**
+   * One dispatch of a keyed save. A refusal before dispatch, or a definitive
+   * daemon answer after it, keeps its typed error. A dispatched save whose
+   * reply is lost, timed out, lease-fenced or past the daemon's queued-writer
+   * deadline is unconfirmed: it may have committed, and is never resent.
+   */
+  async function save<T>(
+    operation: typeof SET | typeof SET_PLUGIN_COLLECTIONS,
+    call: (
+      session: Parameters<Parameters<typeof sessions.run<T>>[1]>[0],
+      options: Parameters<Parameters<typeof sessions.run<T>>[1]>[1] & {
+        readonly markDispatched: () => void;
+      },
+    ) => Promise<T>,
+  ): Promise<T> {
+    let dispatched = false;
+    let answered = false;
+    try {
+      return await run<T>(operation, async (session, options) => {
+        try {
+          return await call(session, {
+            ...options,
+            markDispatched: () => {
+              dispatched = true;
+            },
+          });
+        } catch (error) {
+          answered = definitiveAnswer(error);
+          throw error;
+        }
+      });
+    } catch (error) {
+      if (dispatched && !answered) throw unconfirmed(operation, error);
+      throw error;
+    }
+  }
 }
 
 /**
@@ -353,4 +406,42 @@ export async function savePipelineModelAliasesInDaemon(
     },
     randomUUID(),
   );
+}
+
+interface PluginCollectionSave {
+  readonly locator: PipelinePreferenceLocator;
+  readonly preferences: Readonly<
+    Record<string, PipelinePluginCollectionPreference>
+  >;
+  readonly base?: Readonly<Record<string, PipelinePluginCollectionPreference>>;
+}
+
+/**
+ * Saves the plugin collection preferences on core-daemon, their writer for
+ * this desktop. Both maps go as the in-process store normalized them, so a
+ * collection it would drop is left out rather than refusing the whole save.
+ */
+export async function savePipelinePluginCollectionsInDaemon(
+  request: PluginCollectionSave,
+): Promise<SavePluginCollectionPreferencesResponse> {
+  const preferences = normalizePipelinePluginCollectionPreferences(
+    request.preferences,
+  );
+  const base =
+    request.base && normalizePipelinePluginCollectionPreferences(request.base);
+  const params = {
+    locator: request.locator,
+    preferences,
+    ...(base && { base }),
+  };
+  // A stored preference over the request limits cannot be sent back as the
+  // base. Refuse before any dispatch, so nothing is written.
+  if (!PipelinePluginCollectionsSetParamsSchema.safeParse(params).success)
+    throw new CanopyOperationError({
+      kind: 'invalid_argument',
+      message:
+        "Couldn't save the workflow's plugin choices because they're larger than the app can save.",
+      retry: { kind: 'never' },
+    });
+  return production().setPluginCollections(params, randomUUID());
 }

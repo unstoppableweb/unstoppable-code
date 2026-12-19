@@ -29,7 +29,7 @@ import {
   type WorktreeBranchSelection,
   type WorktreeCreationWorkspaceKind,
   type WorktreeSelectionFields,
-} from './worktree-creation-selection';
+} from '@canopy/core-runtime/node/worktree/worktree-creation-selection';
 import {
   createMultiRepoWorktree,
   createSingleRepoWorktree,

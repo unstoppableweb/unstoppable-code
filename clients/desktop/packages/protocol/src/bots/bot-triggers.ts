@@ -85,6 +85,59 @@ export function isBotGmailLabel(value: unknown): value is string {
   return isBotTriggerLabel(value) && !value.includes('"');
 }
 
+/**
+ * A Gmail filter field as typed in the Triggers tab (CAN-10507), read with
+ * the same rules as the stored settings, so the tab never saves what the
+ * reader would refuse. `too_many`: over the field's limit.
+ */
+export type BotGmailFilterInput<T> =
+  | { readonly ok: true; readonly value: T }
+  | { readonly ok: false; readonly error: 'invalid' | 'too_many' };
+
+function readTypedList(
+  entries: readonly string[],
+  max: number,
+  isEntry: (entry: unknown) => entry is string,
+): BotGmailFilterInput<string[]> {
+  const value = [...new Set(entries.filter((entry) => entry !== ''))];
+  if (!value.every(isEntry)) return { ok: false, error: 'invalid' };
+  if (value.length > max) return { ok: false, error: 'too_many' };
+  return { ok: true, value };
+}
+
+/** From: addresses or `@domain`, separated by commas or spaces, in lowercase. */
+export function parseBotGmailFromInput(
+  text: string,
+): BotGmailFilterInput<string[]> {
+  return readTypedList(
+    text.toLowerCase().split(/[\s,]+/),
+    BOT_GMAIL_FROM_MAX,
+    isBotGmailFrom,
+  );
+}
+
+/** Subject has: words separated by spaces. */
+export function parseBotGmailSubjectInput(
+  text: string,
+): BotGmailFilterInput<string[]> {
+  return readTypedList(
+    text.split(/\s+/),
+    BOT_GMAIL_SUBJECT_WORDS_MAX,
+    isBotGmailSubjectWord,
+  );
+}
+
+/** Label: one Gmail label name, or none when empty. */
+export function parseBotGmailLabelInput(
+  text: string,
+): BotGmailFilterInput<string | null> {
+  const label = text.trim();
+  if (label === '') return { ok: true, value: null };
+  return isBotGmailLabel(label)
+    ? { ok: true, value: label }
+    : { ok: false, error: 'invalid' };
+}
+
 function isIsoTime(value: unknown): value is string {
   return typeof value === 'string' && z.iso.datetime().safeParse(value).success;
 }
@@ -136,6 +189,18 @@ export interface BotTriggerSettings {
   readonly github: BotGitHubTriggerSettings | null;
   readonly webhook: BotWebhookTriggerSettings | null;
   readonly gmail: BotGmailTriggerSettings | null;
+}
+
+/** Gmail as the Triggers tab shows it: `since` stays with the writer. */
+export type BotGmailTriggerShown = Omit<BotGmailTriggerSettings, 'since'>;
+
+/**
+ * A Bot's triggers as the Triggers tab shows them (CAN-10507). `gmail` is
+ * `undefined` when the computer doesn't say (an older one, over Remote
+ * Control): unknown, never "not set up".
+ */
+export interface BotTriggersShown extends Omit<BotTriggerSettings, 'gmail'> {
+  readonly gmail: BotGmailTriggerShown | null | undefined;
 }
 
 export const EMPTY_BOT_TRIGGER_SETTINGS: BotTriggerSettings = {

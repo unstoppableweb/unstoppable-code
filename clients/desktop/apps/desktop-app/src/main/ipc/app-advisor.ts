@@ -1141,11 +1141,16 @@ async function sendRendererToolRequest(
           // agent-driven open is `background`: the window is revealed, but it
           // only takes OS focus when this app is already frontmost (CAN-1993).
           ...(hiddenSafe ? {} : { focus: true, background: true }),
-          ...(request.kind === 'dispatch_action'
-            ? { workEntryId: request.originWorktreeId }
-            : request.kind === 'show_files'
-              ? { workEntryId: request.payload.target.worktreeId }
-              : {}),
+          // CAN-10531: only ShowFiles names its entry, and the window selects
+          // it. Its presentation is decided from the turn that asked, so it
+          // is foreground only for a person's own turn or click. A browser
+          // action, from any turn, selects nothing: the renderer runs it on
+          // the chat that asked (`AppAdvisorRuntimeBridge`) and loads that
+          // entry's layout for it, so a watcher's or another Bot's turn never
+          // moves the person to its Bot or entry.
+          ...(request.kind === 'show_files'
+            ? { workEntryId: request.payload.target.worktreeId }
+            : {}),
         });
         return surfaces.getAppAdvisorWindow();
       })()

@@ -1,5 +1,6 @@
 import type { StoredDelegation } from '@canopy/core-runtime/node/chat/delegation/broker';
 import { registerDaemonCodexSeedRouteSuite } from './daemon-codex-seed-route-suite';
+import { registerDaemonClaudeWorkerRuntimeRouteSuite } from './daemon-claude-worker-runtime-route-suite';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import type * as CostReadRoute from '../../lib/daemon-cost-read-route';
 import type * as ObsReadRoute from '../daemon-observability-read-route';
@@ -7522,6 +7523,9 @@ describe('chat search index writes on core-daemon (CAN-9199 B1)', () => {
 // CAN-9909 P4a: Codex reconstruction seeds through core-daemon.
 registerDaemonCodexSeedRouteSuite();
 
+// CAN-9909 W-a1': Claude worker runtime folders through core-daemon.
+registerDaemonClaudeWorkerRuntimeRouteSuite();
+
 // Kept last in the file: it mocks the Cloud config and Settings modules.
 // CAN-9905: a candidate Cloud API key validates on core-daemon when its Cloud
 // is main's own, and the daemon's account status maps back to the Settings
@@ -8019,3 +8023,6 @@ describe('Cloud key validate route (CAN-9905)', () => {
     expect(mainProbe).not.toHaveBeenCalled();
   });
 });
+
+import { registerLinearIssueSearchRouteSuite } from './daemon-linear-issue-search-route-suite';
+registerLinearIssueSearchRouteSuite();

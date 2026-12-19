@@ -1,8 +1,10 @@
 import { W5CommitRefusedError } from '../commit-log/errors';
 import type { W5CommitLogFileStore } from '../commit-log-file-store';
-import type {
-  W5WorktreeListReadRow,
-  WorktreeListRepository,
+import type { W5CommitOptions } from '../commit-scope';
+import {
+  WorktreeRegistryUnreadableError,
+  type W5WorktreeListReadRow,
+  type WorktreeListRepository,
 } from '../worktree-list-repository';
 
 /*
@@ -48,6 +50,31 @@ export interface W5WorktreeRowUpdate {
     worktreeId: string,
     options?: { readonly complete?: boolean },
   ): Promise<W5WorktreeLifecycleRow | undefined>;
+  /**
+   * CAN-10304: applies `apply` to the whole list and writes the rows it
+   * answers, in one commit under the list's lock; `rows: null` writes
+   * nothing. An absent list reads as empty. A list it cannot read, or one
+   * missing rows it cannot read, is refused: a create can't prove a name or
+   * path free. `beforeWrite` runs just before the write. `expectedRevisions`
+   * is checked by the same commit, under the list's lock (CAN-10304).
+   */
+  updateList<R>(
+    workspaceId: string,
+    operation: string,
+    apply: (
+      worktrees: readonly W5WorktreeLifecycleRow[],
+    ) => Promise<ListDecision<R>> | ListDecision<R>,
+    options?: {
+      readonly beforeWrite?: () => void;
+      readonly expectedRevisions?: W5CommitOptions['expectedRevisions'];
+    },
+  ): Promise<R>;
+}
+
+/** A whole-list decision: the rows to write (`null` writes nothing) and its answer. */
+export interface ListDecision<R> {
+  readonly rows: W5WorktreeLifecycleRow[] | null;
+  readonly result: R;
 }
 
 type ListRead = Awaited<
@@ -77,6 +104,19 @@ function rowOf(
       `Worktree list for ${workspaceId} has rows that could not be read.`,
     );
   return row;
+}
+
+/**
+ * Every row of the list, or the desktop's own refusal (U2) when the list
+ * can't prove absence, so both hosts answer an unreadable list alike.
+ */
+function wholeListOf(list: ListRead): readonly W5WorktreeLifecycleRow[] {
+  if (list.authority === 'absent') return [];
+  if (list.authority !== 'ok' || !list.complete)
+    throw new WorktreeRegistryUnreadableError(
+      list.authority === 'unreadable' ? list.error : undefined,
+    );
+  return list.worktrees;
 }
 
 export function createW5WorktreeRowUpdate(deps: {
@@ -121,6 +161,27 @@ export function createW5WorktreeRowUpdate(deps: {
           workspaceId,
           worktreeId,
           options?.complete === true,
+        ),
+      ),
+    updateList: (workspaceId, operation, apply, options) =>
+      deps.admit(() =>
+        deps.store.withCommit(
+          {
+            operation,
+            locks: [{ kind: 'list', path: deps.lockPath(workspaceId) }],
+            ...(options?.expectedRevisions === undefined
+              ? {}
+              : { expectedRevisions: options.expectedRevisions }),
+          },
+          async () => {
+            const previous = await deps.list.read(workspaceId);
+            const { rows, result } = await apply(wholeListOf(previous));
+            if (rows !== null) {
+              options?.beforeWrite?.();
+              await deps.list.replace(workspaceId, rows, previous);
+            }
+            return result;
+          },
         ),
       ),
   };

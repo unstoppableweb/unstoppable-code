@@ -1,6 +1,7 @@
 import { revealCoworkFolderLocation } from '../lib/cowork-folder-location';
 import { shell } from 'electron';
 import type {
+  CanopyCallerDescriptor,
   CoworkFolderStatus,
   CoworkUnstartedSend,
 } from '@canopy/protocol/canopy-core';
@@ -65,6 +66,7 @@ import {
   createCoworkWorkspaceFromBlueprint,
   createCoworkWorkspaceFromTemplate,
   findCoworkWorkspaceTemplateInstall,
+  completeDaemonCoworkCreate,
   listCoworkWorkspacesAsChatProjects,
   setCoworkWorkspaceTemplateInstallMetadata,
   clearCoworkWorkspaceTemplateShare,
@@ -114,6 +116,13 @@ import {
   workspaceTemplateModelRequirements,
 } from '../plugins/workspace-template-authoring';
 import { serializeChatProjectOperation } from '../lib/chat-project-operation-queue';
+import {
+  admitCoworkCreate,
+  coworkCreatesClosedError,
+  routeCoworkCreate,
+  validateCoworkCreateRequest,
+  type CoworkCreateAdmission,
+} from '../lib/daemon-worktree-settings-route';
 import {
   listBlueprintsInDaemon,
   listSharedTemplatesInDaemon,
@@ -209,10 +218,46 @@ async function requireChatProject(
   return project;
 }
 
+/**
+ * A local window's create is decided by the daemon's `core.workspace.create`
+ * (CAN-9912 L6 S2), which writes only the index entry and manifest. Main then
+ * runs its own post-commit effects: the managed home scaffold (main-owned
+ * storage) and the Work Entry activation; the route's `afterSave` already
+ * scheduled the sidebar refresh. Anything the route keeps in process is
+ * created as before.
+ */
 async function createChatProject(
-  name: string,
+  req: CreateChatProjectRequest,
+  caller: CanopyCallerDescriptor,
+  admission: CoworkCreateAdmission,
 ): Promise<CreateChatProjectResponse> {
-  const project = await createCoworkWorkspace(name);
+  if (admission.signal.aborted) {
+    throw coworkCreatesClosedError();
+  }
+  const routed = await routeCoworkCreate(
+    req.name,
+    caller,
+    completeDaemonCoworkCreate,
+    {
+      ...(req.submissionId !== undefined && { submissionId: req.submissionId }),
+      admission,
+    },
+  );
+  if (routed === null && admission.signal.aborted) {
+    throw coworkCreatesClosedError();
+  }
+  const project =
+    routed?.created ??
+    (await createCoworkWorkspace(
+      req.name,
+      undefined,
+      undefined,
+      undefined,
+      admission.signal,
+    ));
+  if (admission.signal.aborted) {
+    throw coworkCreatesClosedError();
+  }
   recordStandaloneProjectCrudTelemetry({
     action: 'create',
     projectId: project.id,
@@ -636,8 +681,15 @@ export function registerChatProjectHandlers(runtime: {
 
   registerIpcHandler<[CreateChatProjectRequest], CreateChatProjectResponse>(
     IPC_CHANNELS.chatProjectCreate,
-    async (_event, req) =>
-      serializeChatProjectOperation(() => createChatProject(req.name)),
+    async (event, req) => {
+      validateCoworkCreateRequest(req);
+      const caller = runtime.resolveCaller(event);
+      return admitCoworkCreate((admission) =>
+        serializeChatProjectOperation(() =>
+          createChatProject(req, caller, admission),
+        ),
+      );
+    },
   );
 
   registerIpcHandler<

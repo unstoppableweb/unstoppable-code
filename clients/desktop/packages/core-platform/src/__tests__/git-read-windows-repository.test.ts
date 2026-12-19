@@ -1823,6 +1823,11 @@ describe('Windows repository command custody', () => {
     const clone = path.join(dir, 'partial');
     git('clone', '--quiet', '--no-checkout', '--filter=blob:none', pathToFileURL(remote).href, clone); // prettier-ignore
     repo = clone;
+    // The lazy fetch ends with `git maintenance run --auto --detach`. POSIX
+    // Git's fork stays in the read's process group until setsid(), so a slow
+    // runner can still find it there when the root exits. Windows Git cannot
+    // detach and runs maintenance inside the job, as this does.
+    if (!windows) git('config', 'maintenance.autoDetach', 'false');
     // The fetch goes through the SSH helper, which records the prompt switches
     // it inherits; the request asks for prompts (GCM_INTERACTIVE=always).
     ssh();
@@ -1834,7 +1839,6 @@ describe('Windows repository command custody', () => {
     const command = read({ kind: 'review-patch', base: 'HEAD' });
     const witness = createWindowsClosureWitness();
     const output = await witness.run(() => run(command));
-    expect(witness.accepts(witness.finalize())).toBe(true);
     // Without a checkout, the patch deletes the fetched blob's line.
     expect(output).toMatchObject({
       code: 0,
@@ -1842,6 +1846,12 @@ describe('Windows repository command custody', () => {
       stdout: expect.stringContaining('-one') as unknown,
       pipes: 'closed',
     });
+    // Fields first, so a failure names its cause: `started: 2` is an
+    // uncontained fallback; `unsafe` alone is a process left in the tree at
+    // the root's exit, or unconfirmed cleanup.
+    const report = witness.finalize();
+    expect(report).toMatchObject({ started: 1, pending: 0, unsafe: false });
+    expect(witness.accepts(report)).toBe(true);
     expect(missing()).toEqual([]);
     expect(record()).toMatchObject({ prompt: '0', interactive: 'never' });
     expect(output.stdout).toBe(

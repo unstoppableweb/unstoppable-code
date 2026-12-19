@@ -21,7 +21,7 @@ import {
 
 const ERROR_SCOPE = 'settings.account.appearance';
 
-/** The row's state while Labs "Steer by default" is on for the account. */
+/** The row's state once a read answered for the account. */
 export interface SendWhileRunningAccountSetting {
   /** The saved choice, or the pick being saved; `null` while none is saved. */
   readonly value: SendWhileRunning | null;
@@ -33,9 +33,9 @@ export interface SendWhileRunningAccountSetting {
 
 /**
  * Account → Appearance → "When a turn is running" (CAN-7352): the account's
- * Steer or Queue choice with the Labs state, read when the page mounts.
- * `null` keeps the row hidden: while loading, when the load fails (it is
- * logged), or while the experiment is off. Saves go out one after another,
+ * Steer or Queue choice, read when the page mounts. `null` keeps the row
+ * hidden until a read answers for an account: while loading, or when the
+ * load fails (it is logged). Saves go out one after another,
  * the newest pick shows while they run, and a failed save goes back to the
  * last saved choice, like chat detail. The state is the tab's one copy that a
  * composer's steer tip and its sends also read (CAN-10289); saves stay with
@@ -45,8 +45,7 @@ export interface SendWhileRunningAccountSetting {
 export function useSendWhileRunningAccountSetting(): SendWhileRunningAccountSetting | null {
   const client = useSettingsClient();
   const errorCopy = useSettingsErrorCopy(ERROR_SCOPE);
-  // The row is Labs-only, so a failed load hides it rather than showing a
-  // banner to accounts without the experiment.
+  // A failed load hides the row rather than showing a banner (CAN-7352).
   const onLoadFailure = useCallback(
     (caught: unknown): void => {
       errorCopy.loadFailure(caught);
@@ -71,7 +70,7 @@ export function useSendWhileRunningAccountSetting(): SendWhileRunningAccountSett
     [client],
   );
 
-  if (state.steerByDefault !== true) return null;
+  if (state.account === null) return null;
   return { ...sendWhileRunningAccountPicker(state), onChange, error };
 }
 

@@ -473,6 +473,12 @@ export function resolutionInputsTransferable(
   return true;
 }
 
+interface MemoizedModuleResolution {
+  resolution: TsModuleResolution;
+  /** Capture mode: the probes the first lookup recorded, for replay. */
+  observations: readonly ResolutionDependencyObservation[] | undefined;
+}
+
 export class TsModuleResolver {
   private readonly optionsByConfigPath = new Map<string, CompilerOptions>();
   private readonly configPathByDir = new Map<string, string | null>();
@@ -485,7 +491,25 @@ export class TsModuleResolver {
     readonly ResolutionDependencyObservation[]
   >();
 
+  // Per compiler options, this build's exact (containing directory,
+  // specifier) results. Resolution always runs without a resolution mode, so
+  // the mode is not part of the key. TypeScript's own module resolution cache
+  // is deliberately not used: it shares results across directories (a failed
+  // lookup cached for an ancestor ends a later Node10 lookup in its
+  // TypeScript-extension pass, before the JavaScript pass that would succeed)
+  // and folds key case by the host's default volume, not the worktree's.
+  private readonly resolutionsByOptions = new Map<
+    CompilerOptions,
+    Map<string, MemoizedModuleResolution>
+  >();
+
   private readonly inputFingerprints = new Map<string, string | null>();
+  // One build's existence probes (booleans only; file text is never kept).
+  // Every call still records its dependency; only the repeated syscall is
+  // skipped, as a build already assumes its
+  // inputs do not change while it runs.
+  private readonly fileExistsCache = new Map<string, boolean>();
+  private readonly directoryExistsCache = new Map<string, boolean>();
   public constructor(
     private readonly rootPath: string,
     private readonly capture?: ResolutionDependencyCapture,
@@ -514,7 +538,11 @@ export class TsModuleResolver {
   };
 
   private fileExists = (absolutePath: string): boolean => {
-    const exists = getTs().sys.fileExists(absolutePath);
+    let exists = this.fileExistsCache.get(absolutePath);
+    if (exists === undefined) {
+      exists = getTs().sys.fileExists(absolutePath);
+      this.fileExistsCache.set(absolutePath, exists);
+    }
     const legacyRelativePath = path.relative(this.rootPath, absolutePath);
     const relativePath = this.relativePath(absolutePath);
     this.inputFingerprints.set(
@@ -536,7 +564,11 @@ export class TsModuleResolver {
         'typescript-directoryExists-unavailable',
       );
     }
-    const exists = directoryExists?.(absolutePath) ?? false;
+    let exists = this.directoryExistsCache.get(absolutePath);
+    if (exists === undefined) {
+      exists = directoryExists?.(absolutePath) ?? false;
+      this.directoryExistsCache.set(absolutePath, exists);
+    }
     const legacyRelativePath = path.relative(this.rootPath, absolutePath);
     const relativePath = this.relativePath(absolutePath);
     this.inputFingerprints.set(
@@ -561,13 +593,21 @@ export class TsModuleResolver {
     );
   }
 
-  private systemHost(): typeof TsModule.sys {
+  /**
+   * @param enumerateDirectories false when the caller needs no file lists:
+   *   `readDirectory` then answers an empty list without walking the disk
+   *   or recording a dependency.
+   */
+  private systemHost(enumerateDirectories = true): typeof TsModule.sys {
     const ts = getTs();
+    const noDirectoryEnumeration: Partial<typeof TsModule.sys> =
+      enumerateDirectories ? {} : { readDirectory: (): string[] => [] };
     if (this.capture === undefined) {
       // Preserve the legacy host object and resolution_inputs behavior exactly
       // when dependency capture is disabled.
       return {
         ...ts.sys,
+        ...noDirectoryEnumeration,
         readFile: this.readInput,
         fileExists: this.fileExists,
         directoryExists: this.directoryExists,
@@ -575,42 +615,44 @@ export class TsModuleResolver {
     }
     const readDirectory = ts.sys.readDirectory?.bind(ts.sys);
     const readDirectoryOverride: Partial<typeof TsModule.sys> =
-      readDirectory === undefined
-        ? {}
-        : {
-            readDirectory: (
-              root,
-              extensions,
-              excludes,
-              includes,
-              depth,
-            ): string[] => {
-              const result = readDirectory(
+      !enumerateDirectories
+        ? noDirectoryEnumeration
+        : readDirectory === undefined
+          ? {}
+          : {
+              readDirectory: (
                 root,
                 extensions,
                 excludes,
                 includes,
                 depth,
-              );
-              const relativeResult = result.map((candidate) =>
-                this.relativePath(candidate),
-              );
-              const operation: ResolutionInputHostOperation = {
-                operation: 'readDirectory',
-                root: this.relativePath(root),
-                extensions: extensions ?? null,
-                excludes: excludes ?? null,
-                includes: includes ?? null,
-                depth: depth ?? null,
-              };
-              this.recordHostOperation(operation, relativeResult);
-              this.capture?.observeIfScoped(
-                resolutionDependencyKey.tsReadDirectory(operation),
-                relativeResult,
-              );
-              return result;
-            },
-          };
+              ): string[] => {
+                const result = readDirectory(
+                  root,
+                  extensions,
+                  excludes,
+                  includes,
+                  depth,
+                );
+                const relativeResult = result.map((candidate) =>
+                  this.relativePath(candidate),
+                );
+                const operation: ResolutionInputHostOperation = {
+                  operation: 'readDirectory',
+                  root: this.relativePath(root),
+                  extensions: extensions ?? null,
+                  excludes: excludes ?? null,
+                  includes: includes ?? null,
+                  depth: depth ?? null,
+                };
+                this.recordHostOperation(operation, relativeResult);
+                this.capture?.observeIfScoped(
+                  resolutionDependencyKey.tsReadDirectory(operation),
+                  relativeResult,
+                );
+                return result;
+              },
+            };
     const getDirectories = ts.sys.getDirectories?.bind(ts.sys);
     const getDirectoriesOverride: Partial<typeof TsModule.sys> =
       getDirectories === undefined
@@ -691,7 +733,7 @@ export class TsModuleResolver {
               return result;
             },
           };
-    if (readDirectory === undefined) {
+    if (enumerateDirectories && readDirectory === undefined) {
       this.capture?.markIncompleteForCurrent(
         'typescript-readDirectory-unavailable',
       );
@@ -795,8 +837,45 @@ export class TsModuleResolver {
       this.observeSpecifierResult(specifier, sourceFileId, external);
       return external;
     }
-    const ts = getTs();
     const options = this.optionsFor(containingAbsolutePath);
+    const key = `${path.dirname(containingAbsolutePath)}\u0000${specifier}`;
+    let memo = this.resolutionsByOptions.get(options);
+    if (memo === undefined) {
+      memo = new Map();
+      this.resolutionsByOptions.set(options, memo);
+    }
+    const memoized = memo.get(key);
+    if (memoized !== undefined) {
+      // The same directory, specifier and options resolve the same way in
+      // one build; the capture still sees every probe the lookup depends on.
+      if (memoized.observations !== undefined)
+        this.capture?.replay(memoized.observations);
+      this.observeSpecifierResult(specifier, sourceFileId, memoized.resolution);
+      return memoized.resolution;
+    }
+    const checkpoint = this.capture?.checkpoint();
+    const resolution = this.resolveUncached(
+      specifier,
+      containingAbsolutePath,
+      options,
+    );
+    memo.set(key, {
+      resolution,
+      observations:
+        this.capture !== undefined && checkpoint !== undefined
+          ? this.capture.observationsSince(checkpoint)
+          : undefined,
+    });
+    this.observeSpecifierResult(specifier, sourceFileId, resolution);
+    return resolution;
+  }
+
+  private resolveUncached(
+    specifier: string,
+    containingAbsolutePath: string,
+    options: CompilerOptions,
+  ): TsModuleResolution {
+    const ts = getTs();
     const result = ts.resolveModuleName(
       specifier,
       containingAbsolutePath,
@@ -804,25 +883,16 @@ export class TsModuleResolver {
       this.systemHost(),
     );
     const resolved = result.resolvedModule;
-    if (resolved === undefined) {
-      const unresolved: TsModuleResolution = { kind: 'unresolved' };
-      this.observeSpecifierResult(specifier, sourceFileId, unresolved);
-      return unresolved;
-    }
+    if (resolved === undefined) return { kind: 'unresolved' };
     if (
       resolved.isExternalLibraryImport === true ||
       resolved.resolvedFileName.includes('node_modules')
-    ) {
-      const external: TsModuleResolution = { kind: 'external' };
-      this.observeSpecifierResult(specifier, sourceFileId, external);
-      return external;
-    }
-    const local: TsModuleResolution = {
+    )
+      return { kind: 'external' };
+    return {
       kind: 'local',
       absolutePath: path.resolve(resolved.resolvedFileName),
     };
-    this.observeSpecifierResult(specifier, sourceFileId, local);
-    return local;
   }
 
   private observeSpecifierResult(
@@ -931,9 +1001,11 @@ export class TsModuleResolver {
       }
       return fallback;
     }
+    // Only the compiler options are used, never `parsed.fileNames`, so the
+    // config's include/files globs are not expanded against the disk.
     const parsed = ts.parseJsonConfigFileContent(
       readResult.config,
-      this.systemHost(),
+      this.systemHost(false),
       path.dirname(configPath),
     );
     const options: CompilerOptions = {

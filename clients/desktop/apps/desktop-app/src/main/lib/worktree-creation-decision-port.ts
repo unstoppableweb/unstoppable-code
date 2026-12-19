@@ -4,7 +4,7 @@ import {
   updateWorkspaceWorktree,
   updateWorkspaceWorktrees,
 } from './workspace-persistence';
-import { refuseWorktreeCreation } from './worktree-creation-selection';
+import { refuseWorktreeCreation } from '@canopy/core-runtime/node/worktree/worktree-creation-selection';
 import {
   applyReservedWorktreeRecordTo,
   applyWorktreeCreationReservationTo,

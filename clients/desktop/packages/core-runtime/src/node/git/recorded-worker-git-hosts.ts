@@ -1,5 +1,8 @@
 import { selectGitDefaultBranch } from './default-branch';
-import { selectAvailableGitBranchName } from './branch-writes';
+import {
+  isGitBranchNameFree,
+  selectAvailableGitBranchName,
+} from './branch-writes';
 import { addGitWorktree } from './worktree-writes';
 import { readGitHeadState } from './head-state';
 import type {
@@ -61,7 +64,7 @@ import {
   type WorkspaceWorktreeReadRow,
 } from '../workspace/read-formats';
 import { parseGitWorktreeListPorcelain } from './branch-list';
-import { worktreeCheckoutRootOfManifest } from '../workspace/worktree-checkout-location';
+import { worktreeCheckoutsRootOf } from '../workspace/worktree-checkout-location';
 import {
   GitBranchWriteInterrupted,
   parseGitCheckedOutBranches,
@@ -209,6 +212,22 @@ export interface RecordedGitWorktree {
   readonly worktreePath: string;
 }
 
+/** CAN-10304: an existing branch's facts for a create's admission. */
+export interface RecordedExistingBranchFacts {
+  readonly local: boolean;
+  readonly remote: boolean;
+  /** False when the fetch failed and the refs read are the ones it had. */
+  readonly originRefreshed: boolean;
+  /** The checkout that has the branch checked out, if any. */
+  readonly checkedOutAt?: string;
+}
+
+/** CAN-10304: a resolved base: the branch tracked and where Git starts. */
+export interface RecordedCreateBase {
+  readonly trackedBranch: string;
+  readonly startPoint: string;
+}
+
 export interface RecordedWorkerGitHosts {
   /**
    * The resolved Git common directory of the repository the scope's records
@@ -237,6 +256,52 @@ export interface RecordedWorkerGitHosts {
     path: string,
     context: CanopyHandlerContext,
   ) => Promise<boolean>;
+  /**
+   * CAN-10304: the desktop's `isBranchNameAvailable` in the repository
+   * `worktreeWrite`'s add for `scope` runs in: a valid branch name, no local
+   * branch of that name, and no ref hierarchy conflict. Origin is not read.
+   */
+  readonly isBranchNameAvailable: (
+    scope: WorkerGitWorktreeScope,
+    branch: string,
+    context: CanopyHandlerContext,
+  ) => Promise<boolean>;
+  /**
+   * CAN-10304: the desktop's `validateBranchName` in the repository
+   * `worktreeWrite`'s add for `scope` runs in: `git check-ref-format
+   * --branch`, and never an option-shaped name.
+   */
+  readonly isValidBranchName: (
+    scope: WorkerGitWorktreeScope,
+    branch: string,
+    context: CanopyHandlerContext,
+  ) => Promise<boolean>;
+  /**
+   * CAN-10304: the desktop's existing-branch facts for a create, in the
+   * repository an add for `scope` runs in. After a bounded `fetch origin`
+   * (a failure keeps the refs it has), whether `branch` is local or on
+   * origin, and the checkout that holds it. Admission reads, not effects.
+   * `fetch: false` reads the refs as they are (a suggested branch's
+   * checked-out check, which the desktop makes without fetching).
+   */
+  readonly existingBranchFacts: (
+    scope: WorkerGitWorktreeScope,
+    branch: string,
+    context: CanopyHandlerContext,
+    options?: { readonly fetch?: boolean },
+  ) => Promise<RecordedExistingBranchFacts>;
+  /**
+   * CAN-10304: the desktop's `resolveBaseBranch` for the forms the daemon
+   * create serves: a local branch, `origin/<name>`, or a branch only origin
+   * has, fetching as the desktop does. `origin-missing` is an `origin/`
+   * base origin lacks; `unsupported` is every other form (a commit ID, a
+   * `refs/` name, a tag), which the caller resolves in process.
+   */
+  readonly resolveBase: (
+    scope: WorkerGitWorktreeScope,
+    baseBranch: string,
+    context: CanopyHandlerContext,
+  ) => Promise<RecordedCreateBase | 'origin-missing' | 'unsupported'>;
   readonly branchList: WorkerGitBranchListHost<RecordedGitRepository>;
   readonly branchWrite: WorkerGitBranchWriteHost<
     RecordedGitRepository,
@@ -353,7 +418,8 @@ async function readRecordFile(
   }
 }
 
-const NODE_FILES: WorkerGitRecordFiles = {
+/** The record files a recorded host uses unless its options replace them. */
+export const NODE_FILES: WorkerGitRecordFiles = {
   readRecord: readRecordFile,
   readText: (absolutePath) => readFile(absolutePath, 'utf8'),
   stat: (absolutePath) => stat(absolutePath),
@@ -589,7 +655,7 @@ function createRecordedGitScopes(options: RecordOptions): RecordedGitScopes {
       workspaceId,
       type,
       base,
-      checkoutsRoot: join(base, worktreeCheckoutRootOfManifest(config)),
+      checkoutsRoot: worktreeCheckoutsRootOf(dataRoot, workspaceId, config),
       repoPath: type === 'single-repo' ? usablePath(config.repoPath) : null,
       sourceRepoPath: usablePath(config.sourceRepoPath),
       repos: recordedRepos(config),
@@ -1416,6 +1482,135 @@ export function createRecordedWorkerGitHosts(
       commands.probe({ kind: 'remote-branch', branch }),
     ]);
     return { local, remote };
+  }
+
+  async function isBranchNameAvailable(
+    scope: WorkerGitWorktreeScope,
+    branch: string,
+    context: CanopyHandlerContext,
+  ): Promise<boolean> {
+    const invocation = invocationOf(context);
+    const { succeeded, probe } = writeCommands(
+      await addRepository(scope, invocation),
+      invocation,
+    );
+    // CAN-7169: never hand Git an option-shaped name, even to validate it.
+    if (
+      branch.startsWith('-') ||
+      !(await probe({ kind: 'check-branch-name', name: branch }))
+    )
+      return false;
+    return isGitBranchNameFree(
+      {
+        localBranchExists: (name) =>
+          probe({ kind: 'local-branch', branch: name }),
+        listLocalBranchesUnder: (name) =>
+          succeeded({ kind: 'local-branches-under', name }),
+      },
+      branch,
+    );
+  }
+
+  async function isValidBranchName(
+    scope: WorkerGitWorktreeScope,
+    branch: string,
+    context: CanopyHandlerContext,
+  ): Promise<boolean> {
+    const invocation = invocationOf(context);
+    const { probe } = writeCommands(
+      await addRepository(scope, invocation),
+      invocation,
+    );
+    // CAN-7169: never hand Git an option-shaped name, even to validate it.
+    return (
+      !branch.startsWith('-') &&
+      probe({ kind: 'check-branch-name', name: branch })
+    );
+  }
+
+  async function existingBranchFacts(
+    scope: WorkerGitWorktreeScope,
+    branch: string,
+    context: CanopyHandlerContext,
+    options?: { readonly fetch?: boolean },
+  ): Promise<RecordedExistingBranchFacts> {
+    const invocation = invocationOf(context);
+    const repository = await addRepository(scope, invocation);
+    const { succeeded, probe } = writeCommands(repository, invocation);
+    let originRefreshed = options?.fetch !== false;
+    if (originRefreshed)
+      try {
+        await succeeded({ kind: 'fetch-origin-bounded' });
+      } catch (error) {
+        if (error instanceof GitBranchWriteInterrupted) throw error;
+        originRefreshed = false;
+      }
+    // As the desktop's settleAll (heron E6): every probe ends before the
+    // answer, so no Git process outlives a refusal that frees the key.
+    const [localRead, remoteRead, listRead] = await Promise.allSettled([
+      probe({ kind: 'local-branch', branch }),
+      probe({ kind: 'remote-branch', branch }),
+      git.read({ kind: 'worktree-list' }, repository, invocation),
+    ]);
+    if (localRead.status === 'rejected') throw localRead.reason;
+    if (remoteRead.status === 'rejected') throw remoteRead.reason;
+    if (listRead.status === 'rejected') throw listRead.reason;
+    const local = localRead.value;
+    const remote = remoteRead.value;
+    const listed = listRead.value;
+    const checkedOutAt = parseGitWorktreeListPorcelain(listed).find(
+      (entry) => entry.branchName === branch,
+    )?.worktreePath;
+    return {
+      local,
+      remote,
+      originRefreshed,
+      ...(checkedOutAt === undefined ? {} : { checkedOutAt }),
+    };
+  }
+
+  async function resolveBase(
+    scope: WorkerGitWorktreeScope,
+    baseBranch: string,
+    context: CanopyHandlerContext,
+  ): Promise<RecordedCreateBase | 'origin-missing' | 'unsupported'> {
+    // shortcut: a commit ID, a refs/ name or a tag resolve in process (C1a.2), until the hosts can read and peel a commit.
+    if (/^[a-fA-F0-9]{40}$/.test(baseBranch) || baseBranch.startsWith('refs/'))
+      return 'unsupported';
+    const invocation = invocationOf(context);
+    const repository = await addRepository(scope, invocation);
+    const { succeeded, probe } = writeCommands(repository, invocation);
+    // As the desktop's `fetchOrigin`: a failed fetch leaves the refs it has
+    // (heron E1). Only an interrupted call stops the create.
+    const fetchOrigin = async (): Promise<void> => {
+      try {
+        await succeeded({ kind: 'fetch-origin-bounded' });
+      } catch (error) {
+        if (error instanceof GitBranchWriteInterrupted) throw error;
+      }
+    };
+    if (baseBranch.startsWith('origin/')) {
+      const trackedBranch = baseBranch.slice('origin/'.length);
+      await fetchOrigin();
+      if (!(await probe({ kind: 'remote-branch', branch: trackedBranch })))
+        return 'origin-missing';
+      return {
+        trackedBranch,
+        startPoint: `refs/remotes/origin/${trackedBranch}`,
+      };
+    }
+    if (await probe({ kind: 'local-branch', branch: baseBranch }))
+      return {
+        trackedBranch: baseBranch,
+        startPoint: `refs/heads/${baseBranch}`,
+      };
+    await fetchOrigin();
+    if (await probe({ kind: 'remote-branch', branch: baseBranch }))
+      return {
+        trackedBranch: baseBranch,
+        startPoint: `refs/remotes/origin/${baseBranch}`,
+      };
+    return 'unsupported';
   }
 
   const worktreeWrite: WorkerGitWorktreeWriteHost = {
@@ -2564,6 +2759,10 @@ export function createRecordedWorkerGitHosts(
     worktreeWrite,
     addBranchFacts,
     checkoutRegistered,
+    isBranchNameAvailable,
+    isValidBranchName,
+    existingBranchFacts,
+    resolveBase,
     syncWrite,
     commitPush: createRecordedWorkerGitCommitPushHost({
       authorityId,
