@@ -44,6 +44,7 @@ import {
 import type { IPCResult } from '@canopy/execution-engine/types/pipeline';
 import type { IpcMainInvokeEvent } from 'electron';
 import { registerIpcHandler } from '../ipc/register';
+import { logMainProcessWarn } from '../lib/main-process-logging';
 import { reportCuratedPluginInstalled } from './curated-plugin-events';
 import { refreshInvocableInventoryAfterMutation } from './invocable-inventory-service';
 import { syncPreferencesFromAuthority } from '../lib/preferences-store';
@@ -70,17 +71,20 @@ import {
   type RetryItemHarnessInstallRequest,
   type PluginManifestPreviewResult,
 } from '@canopy/protocol/plugins';
-import {
-  installItemForHarnesses,
-  itemUninstallGeneration,
-  retryItemHarnessInstall,
-  withPluginHarnessInstalls,
-} from './harness-installs';
+import { withPluginHarnessInstalls } from './harness-installs';
 import {
   companionDecision,
-  itemHarnessInstallDeps,
+  companionServedHarnesses,
+  harnessRecordsUnavailable,
   itemHarnessInstallStore,
+  itemUninstallGeneration,
+  linkItemCompanions,
+  runHarnessAdd,
+  assertHarnessAddAllowed,
+  releaseCompanionLinksOnDaemon,
   resyncHarnessInstallsAfterUpdate,
+  restoreForRetry,
+  withConfirmedSetUp,
   beginCompanionInstall,
   companionInstallInFlight,
   companionRemovalPending,
@@ -163,6 +167,7 @@ import {
 import { failClosedReadFallback } from '../lib/daemon-mcp-curated-route';
 import {
   CATALOG_PLUGIN_PORTABLE_REFS_MAX,
+  type CanopyJsonValue,
   type PluginWriteOrigin,
 } from '@canopy/protocol/canopy-core';
 import {
@@ -966,6 +971,9 @@ async function installCompanions(
   companions: readonly ItemHarnessCompanion[],
   mode: InstallItemForHarnessesRequest['mode'],
   remote: boolean,
+  origin: PluginWriteOrigin,
+  /** When the item's Add began (CAN-9911). */
+  startedAt: string,
 ): Promise<CompanionInstallResult> {
   const inFlight: string[] = [];
   // Every selected copy reports once; anything not settled below failed.
@@ -981,6 +989,8 @@ async function installCompanions(
       companions,
       mode,
       remote,
+      origin,
+      startedAt,
       inFlight,
       outcomes,
     );
@@ -1008,6 +1018,8 @@ async function installAndLinkCompanions(
   companions: readonly ItemHarnessCompanion[],
   mode: InstallItemForHarnessesRequest['mode'],
   remote: boolean,
+  origin: PluginWriteOrigin,
+  startedAt: string,
   /** The copies this Add marked in flight; the caller ends them. */
   inFlight: string[],
   /** Each selected copy's outcome by key, `failed` until settled here. */
@@ -1023,7 +1035,7 @@ async function installAndLinkCompanions(
       inFlight.splice(index, 1);
     }
   };
-  if (companions.length === 0) return undefined;
+  if (companions.length === 0 || item.kind !== 'plugin') return undefined;
   const itemKey = harnessInstallItemKey(item);
   // An uninstall of the item while its copies install removes the copies
   // this Add brought instead of leaving them behind unlinked.
@@ -1062,6 +1074,7 @@ async function installAndLinkCompanions(
     // where an item's link already named it.
     let fetched = false;
     try {
+      await assertHarnessAddAllowed(companion.item);
       const before = await itemHarnessInstallStore
         .read()
         .then((records) => records[harnessInstallItemKey(companion.item)])
@@ -1106,20 +1119,27 @@ async function installAndLinkCompanions(
         fetched = true;
       }
       // Only the harnesses this copy serves for the item: the item itself
-      // (or another copy) already covers the rest.
-      const record = await installItemForHarnesses(
-        // The copy itself is staged for its harnesses as it is.
-        {
-          ...itemHarnessInstallDeps,
-          confirmedSetUpHarnesses: undefined,
-          companionServed: undefined,
-        },
+      // (or another copy) already covers the rest. The copy itself is
+      // staged for its harnesses as it is, on the daemon.
+      const record = await installForHarnessesOnDaemon(
         {
           item: companion.item,
           harnesses: companion.harnesses,
           ...(mode !== undefined ? { mode } : {}),
+          startedAt,
         },
-      );
+        remote,
+        origin,
+      ).catch((error: unknown) => {
+        // A reply lost after the daemon may have written the copy's record:
+        // treated as written, so a copy that serves nothing goes again.
+        if (
+          error instanceof CanopyOperationError &&
+          error.payload.retry.kind === 'same_idempotency_key'
+        )
+          touched = true;
+        throw error;
+      });
       touched ||= record !== null;
       const installed = companion.harnesses.filter(
         (harness) => record?.harnesses[harness]?.status === 'installed',
@@ -1161,33 +1181,40 @@ async function installAndLinkCompanions(
   const added = owned.filter(
     (companion) => !state.linked.has(harnessInstallItemKey(companion.item)),
   );
-  // Joined to the copies an earlier Add linked, so adding one harness's copy
-  // later never drops another's.
-  // A link the disk refuses leaves the copies this Add brought unowned, so
-  // they go again like an uninstall race's, and a retry starts clean.
-  const record = await itemHarnessInstallStore
-    .update(itemKey, (existing) => {
-      if (existing === undefined) return existing;
-      const merged = [...(existing.companions ?? [])];
-      for (const companion of owned) {
-        if (addedOnItsOwn(companion)) continue;
-        const key = harnessInstallItemKey(companion.item);
-        const index = merged.findIndex(
-          (entry) => harnessInstallItemKey(entry.item) === key,
+  // Joined to the copies an earlier Add linked, on the daemon, so adding one
+  // harness's copy later never drops another's. A link the daemon refuses
+  // leaves the copies this Add brought unowned, so they go again like an
+  // uninstall race's, and a retry starts clean.
+  const linking = owned.filter((companion) => !addedOnItsOwn(companion));
+  let record =
+    linking.length === 0
+      ? undefined
+      : await linkItemCompanions(item, linking, startedAt).catch(
+          (): undefined => {
+            logMainProcessWarn(
+              '[harness-installs]',
+              "Could not link an Add's native copies.",
+            );
+            return undefined;
+          },
         );
-        const current = index === -1 ? undefined : merged[index];
-        if (current === undefined) merged.push(companion);
-        else
-          merged[index] = {
-            item: companion.item,
-            harnesses: [
-              ...new Set([...current.harnesses, ...companion.harnesses]),
-            ],
-          };
-      }
-      return { ...existing, companions: merged };
-    })
-    .catch((): undefined => undefined);
+  // A copy the user added on its own while the link was on its way is theirs:
+  // the daemon lets go of it again, so removing this item never removes it.
+  const adopted = linking.filter((companion) => addedOnItsOwn(companion));
+  // Released whether or not the link's reply came back: a link that landed
+  // with its reply lost must not keep the user's copy either.
+  if (adopted.length > 0) {
+    for (const companion of adopted) {
+      outcomes.set(harnessInstallItemKey(companion.item), 'kept');
+      await releaseCompanionLinksOnDaemon(companion.item);
+    }
+    if (record !== undefined)
+      record =
+        (await itemHarnessInstallStore
+          .read()
+          .then((records) => records[itemKey])
+          .catch((): undefined => undefined)) ?? record;
+  }
   if (record === undefined || itemUninstallGeneration(itemKey) !== generation) {
     const orphaned = added.filter((companion) => !addedOnItsOwn(companion));
     // Another item's copy keeps that link and stays installed.
@@ -1213,54 +1240,122 @@ async function installAndLinkCompanions(
 export async function addItemForHarnesses(
   request: InstallItemForHarnessesRequest,
   remote: boolean,
+  origin: PluginWriteOrigin,
 ): Promise<ItemHarnessInstalls | null> {
   // One read of the rule (CAN-9832 fix 2): the harnesses a native copy
   // serves are recorded `skipped`, never converted, and the same candidates
   // then install for them. Read before staging, from the rows the Works
-  // with promise read.
-  const decision = await companionDecision(request.item);
-  const copyServed = decision?.served ?? new Set<HarnessCompatibilityHarness>();
-  const own = await installItemForHarnesses(
-    {
-      ...itemHarnessInstallDeps,
-      companionServed: () => Promise.resolve(copyServed),
+  // with promise read; the daemon stages and records the rest.
+  return runHarnessAdd(
+    request.item,
+    async () => ({
+      decision: await companionDecision(request.item),
+      confirmed: await withConfirmedSetUp(request),
+    }),
+    async ({ decision, confirmed }, startedAt) => {
+      const copyServed =
+        decision?.served ?? new Set<HarnessCompatibilityHarness>();
+      const own = await installForHarnessesOnDaemon(
+        {
+          ...confirmed,
+          ...(copyServed.size > 0 ? { companionServed: [...copyServed] } : {}),
+          startedAt,
+        },
+        remote,
+        origin,
+      ).catch(async (error: unknown) => {
+        // A reply lost after the daemon may have saved the Add: the plugin is
+        // the user's own either way, so no item keeps it as a copy.
+        if (
+          request.mode !== 'catch-up' &&
+          error instanceof CanopyOperationError &&
+          error.payload.retry.kind === 'same_idempotency_key'
+        )
+          await releasePluginCompanionLinks(request.item);
+        throw error;
+      });
+      if (own !== null && request.mode !== 'catch-up')
+        await releasePluginCompanionLinks(request.item);
+      let record = own;
+      let companionOutcomes: readonly ItemHarnessCompanionOutcome[] = [];
+      // Only a user's Add brings copies: a background catch-up has nobody to
+      // tell what each copy did.
+      if (
+        decision !== undefined &&
+        own !== null &&
+        request.mode !== 'catch-up'
+      ) {
+        // Only the harnesses handed to a copy that the record holds (set up, or
+        // still checking): a copy serves those, the item the rest.
+        const handed = (harness: HarnessCompatibilityHarness): boolean =>
+          copyServed.has(harness) &&
+          own.harnesses[harness] !== undefined &&
+          own.harnesses[harness]?.status !== 'installed';
+        const companions = decision.candidates.flatMap((companion) => {
+          const harnesses = companion.harnesses.filter(handed);
+          return harnesses.length === 0 ? [] : [{ ...companion, harnesses }];
+        });
+        const result = await installCompanions(
+          request.item,
+          companions,
+          request.mode,
+          remote,
+          origin,
+          startedAt,
+        );
+        record = result.record ?? own;
+        companionOutcomes = result.outcomes;
+      }
+      const { notifyInstalledItemsChanged } =
+        await import('../installed-items/installed-item-events');
+      notifyInstalledItemsChanged();
+      if (record === null) return null;
+      const served = await servedItemRecord(request.item, record);
+      return companionOutcomes.length > 0
+        ? { ...served, companionOutcomes }
+        : served;
     },
-    request,
   );
-  if (own !== null && request.mode !== 'catch-up')
-    await releasePluginCompanionLinks(request.item);
-  let record = own;
-  let companionOutcomes: readonly ItemHarnessCompanionOutcome[] = [];
-  // Only a user's Add brings copies: a background catch-up has nobody to
-  // tell what each copy did.
-  if (decision !== undefined && own !== null && request.mode !== 'catch-up') {
-    // Only the harnesses handed to a copy that the record holds (set up, or
-    // still checking): a copy serves those, the item the rest.
-    const handed = (harness: HarnessCompatibilityHarness): boolean =>
-      copyServed.has(harness) &&
-      own.harnesses[harness] !== undefined &&
-      own.harnesses[harness]?.status !== 'installed';
-    const companions = decision.candidates.flatMap((companion) => {
-      const harnesses = companion.harnesses.filter(handed);
-      return harnesses.length === 0 ? [] : [{ ...companion, harnesses }];
-    });
-    const result = await installCompanions(
-      request.item,
-      companions,
-      request.mode,
+}
+
+/**
+ * One Add for every harness of one item, on the daemon (CAN-9911): it checks
+ * each harness and writes the record. Main has no in-process writer, so a
+ * daemon it can't reach, an earlier one or one without the host refuses.
+ */
+async function installForHarnessesOnDaemon(
+  request: InstallItemForHarnessesRequest & {
+    readonly companionServed?: readonly HarnessCompatibilityHarness[];
+    readonly startedAt?: string;
+  },
+  remote: boolean,
+  origin: PluginWriteOrigin,
+): Promise<ItemHarnessInstalls | null> {
+  const outcome = await daemonPluginWriteRoute.installForHarnesses(
+    {
+      item: request.item,
+      harnesses: [...request.harnesses],
+      ...(request.pendingHarnesses !== undefined
+        ? { pendingHarnesses: [...request.pendingHarnesses] }
+        : {}),
+      ...(request.mode !== undefined ? { mode: request.mode } : {}),
+      ...(request.standIn !== undefined ? { standIn: request.standIn } : {}),
+      ...(request.companionServed !== undefined
+        ? { companionServed: [...request.companionServed] }
+        : {}),
+      ...(request.startedAt !== undefined
+        ? { startedAt: request.startedAt }
+        : {}),
       remote,
-    );
-    record = result.record ?? own;
-    companionOutcomes = result.outcomes;
-  }
-  const { notifyInstalledItemsChanged } =
-    await import('../installed-items/installed-item-events');
-  notifyInstalledItemsChanged();
-  if (record === null) return null;
-  const served = await servedItemRecord(request.item, record);
-  return companionOutcomes.length > 0
-    ? { ...served, companionOutcomes }
-    : served;
+      origin,
+    },
+    (fallback): Promise<never> =>
+      Promise.reject(harnessRecordsUnavailable(fallback)),
+  );
+  // Runtime validation of the daemon wire record.
+  return outcome.result.record === null
+    ? null
+    : parseRoutedHarnessInstalls(outcome.result.record);
 }
 
 /**
@@ -1538,33 +1633,14 @@ export function registerPluginHandlers(
     async (event, request: unknown) => {
       const parsed = parseInstallForHarnessesRequest(request);
       const device = resolveRemoteBridgeSender(event.sender);
-      const remote = device !== null;
-      const outcome = await daemonPluginWriteRoute.installForHarnesses(
-        {
-          item: parsed.item,
-          harnesses: [...parsed.harnesses],
-          ...(parsed.pendingHarnesses !== undefined
-            ? { pendingHarnesses: [...parsed.pendingHarnesses] }
-            : {}),
-          ...(parsed.mode !== undefined ? { mode: parsed.mode } : {}),
-          ...(parsed.standIn !== undefined ? { standIn: parsed.standIn } : {}),
-          remote,
-          origin: pluginWriteOrigin(event.sender.id, device),
-        },
-        () => addItemForHarnesses(parsed, remote),
+      // The daemon records each harness (and each native copy's); main reads
+      // the set-up checks and the companion rule, and fetches the copies.
+      // Served with outside changes (CAN-6817); every window rereads status.
+      return addItemForHarnesses(
+        parsed,
+        device !== null,
+        pluginWriteOrigin(event.sender.id, device),
       );
-      if (outcome.routed) {
-        installedItemsChanged();
-        // Served like the in-process answer (CAN-6817 outside changes), with
-        // runtime validation of the daemon wire record.
-        return outcome.result.record === null
-          ? null
-          : servedItemRecord(
-              parsed.item,
-              parseRoutedHarnessInstalls(outcome.result.record),
-            );
-      }
-      return outcome.result;
     },
   );
   registerIpcHandler(
@@ -1573,32 +1649,42 @@ export function registerPluginHandlers(
       const parsed = parseRetryHarnessInstallRequest(request);
       const device = resolveRemoteBridgeSender(event.sender);
       const remote = device !== null;
-      const outcome = await daemonPluginWriteRoute.retryHarnessInstall(
-        {
-          item: parsed.item,
-          harness: parsed.harness,
-          remote,
-          origin: pluginWriteOrigin(event.sender.id, device),
-        },
-        async () => {
-          const record = await retryItemHarnessInstall(
-            itemHarnessInstallDeps,
-            parsed,
-            // A remote caller can check again but never fetch a plugin's source.
-            { restore: !remote },
+      // Try again is also the repair for a copy removed outside the app
+      // (CAN-6817): main puts it back first, for this computer's own window
+      // only (a remote caller can check again but never fetch a plugin's
+      // source). The daemon then checks and records the harness.
+      const record = await runHarnessAdd(
+        parsed.item,
+        () => companionServedHarnesses(parsed.item),
+        async (companionServed, startedAt) => {
+          const outcome = await daemonPluginWriteRoute.retryHarnessInstall(
+            {
+              item: parsed.item,
+              harness: parsed.harness,
+              ...(companionServed !== undefined && companionServed.length > 0
+                ? { companionServed }
+                : {}),
+              startedAt,
+              remote,
+              origin: pluginWriteOrigin(event.sender.id, device),
+            },
+            (fallback): Promise<never> =>
+              Promise.reject(harnessRecordsUnavailable(fallback)),
           );
-          installedItemsChanged();
-          return servedItemRecord(parsed.item, record);
+          return parseRoutedHarnessInstalls(outcome.result.record);
         },
+        remote
+          ? undefined
+          : (): Promise<void> => restoreForRetry(parsed.item, parsed.harness),
       );
-      if (outcome.routed) {
-        installedItemsChanged();
-        return servedItemRecord(
-          parsed.item,
-          parseRoutedHarnessInstalls(outcome.result.record),
-        );
-      }
-      return outcome.result;
+      // Unlike Add, Try again must answer with a record or a refusal.
+      if (record === null)
+        throw harnessRecordsUnavailable({
+          daemonDeclined: false,
+          outage: 'latched',
+        });
+      installedItemsChanged();
+      return servedItemRecord(parsed.item, record);
     },
   );
   // `providerUpdates` is caller-supplied rather than pinned to 'always'.
@@ -1642,30 +1728,42 @@ export function registerPluginHandlers(
   registerIpcHandler(
     PLUGINS_CHANNELS.ADD,
     async (event, repo: string, fromShare?: unknown) => {
-      // A share's add names its ref (CAN-9985): recorded before any fetch.
-      let refused: { success: false; error: string } | undefined;
-      if (fromShare !== undefined) {
-        try {
-          refused = await recordMarketplaceShare(fromShare, repo);
-        } catch (error) {
-          const outage = sharePreflightOutage(error);
-          if (outage && resolveRemoteBridgeSender(event.sender) === null)
-            throw pluginWriteOutageError(outage.outage);
-          throw error;
-        }
-      }
-      if (refused) return refused;
       const progress = progressFor(event);
+      // A share's add names its ref (CAN-9985), recorded before any fetch:
+      // by the daemon (CAN-9911 A2), or here when main runs the add.
+      const inProcess = async (): Promise<
+        | Awaited<ReturnType<typeof addMarketplaceForCaller>>
+        | { success: false; error: string }
+      > => {
+        if (fromShare !== undefined) {
+          let refused: { success: false; error: string } | undefined;
+          try {
+            refused = await recordMarketplaceShare(fromShare, repo);
+          } catch (error) {
+            const outage = sharePreflightOutage(error);
+            if (outage && resolveRemoteBridgeSender(event.sender) === null)
+              throw pluginWriteOutageError(outage.outage);
+            throw error;
+          }
+          if (refused) return refused;
+        }
+        return addMarketplaceForCaller(repo, progress);
+      };
       const outcome = await runMarketplaceWrite(
         marketplaceSession,
         'add',
         progress,
         (route, idempotencyKey) =>
           route.addMarketplace(
-            { repo, idempotencyKey },
-            failClosedForSender(event.sender, () =>
-              addMarketplaceForCaller(repo, progress),
-            ),
+            {
+              repo,
+              idempotencyKey,
+              // Checked by the daemon's schema; main's own add reads it too.
+              ...(fromShare !== undefined && {
+                fromShare: fromShare as CanopyJsonValue,
+              }),
+            },
+            failClosedForSender(event.sender, inProcess),
             progress,
           ),
       );

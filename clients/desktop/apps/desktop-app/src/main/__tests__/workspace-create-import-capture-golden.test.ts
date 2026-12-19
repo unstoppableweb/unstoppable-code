@@ -111,7 +111,17 @@ import * as destructiveRecovery from '../lib/w5-destructive-recovery';
 import { getWorkspaceWorkEntriesFilePath } from '../lib/paths';
 import { discoverExternalProjects } from '../external-projects/discovery';
 import { importExternalProjects } from '../external-projects/import';
-import { readCodexReconstructionSeed } from '@canopy/core-runtime/node/agent/providers/codex';
+import type { ChatScopeImportTabsRoute } from '../canopy-runtime/daemon-chat-scope-import-tabs-route';
+import {
+  codexProviderRuntime,
+  readCodexReconstructionSeed,
+} from '@canopy/core-runtime/node/agent/providers/codex';
+import { publishCodexReconstructionSeed as publishSeedFile } from '@canopy/core-runtime/node/agent/providers/codex/reconstruction-seed-writer';
+import { createElectronDaemonConnectionService } from '../canopy-runtime/electron-daemon-connection';
+import {
+  codexSeedSender,
+  createDaemonCodexSeedRoute,
+} from '../canopy-runtime/daemon-codex-seed-route';
 import { BRAND } from '@canopy/brand/current';
 import { getBrandOwnedDataDirRoots } from '@canopy/execution-engine/canopy-paths';
 import { brandOwnedDataRoots } from '@canopy/core-runtime/node/external-projects/excluded-roots';
@@ -1963,6 +1973,187 @@ test('an imported Codex chat whose tool call holds a token stores its reconstruc
   }
 });
 
+// CAN-9909 P4a: a reopened desktop's shared daemon socket predates its owner
+// takeover, so the seed publish must replace it, and another route's call in
+// flight on it refuses that retryably. The publish waits for it to go idle:
+// the chat is never saved read-only, so the ledger never skips a demoted one.
+test('a Codex import over a busy pre-takeover shared socket still saves a continuable chat', async () => {
+  const fixture = realpathSync(
+    mkdtempSync(join(homedir(), '.canopy-create-capture-')),
+  );
+  const savedCodexHome = process.env.CODEX_HOME;
+  const authorityId = 'authority-seeds';
+  let adopted = false;
+  let attaches = 0;
+  let answerRead = (): void => undefined;
+  const readGate = new Promise<void>((resolve) => {
+    answerRead = resolve;
+  });
+  // A daemon socket offers and serves the publish only if it initialized
+  // after the takeover; the real seed writer stands in for core-daemon's.
+  const attach = (
+    signal: AbortSignal,
+    connected?: (c: object) => void,
+  ): Promise<object> => {
+    signal.throwIfAborted();
+    attaches += 1;
+    const proven = adopted;
+    const socket = new AbortController();
+    const transportClosed = new Promise<void>((resolve) =>
+      socket.signal.addEventListener('abort', (): void => resolve()),
+    );
+    const client = {
+      identity: { authorityId, profile: 'core' as const },
+      signal: socket.signal,
+      manifest: {
+        has: (_kind: string, name: string): boolean =>
+          proven && name === 'core.agent.codexReconstructionSeed.publish',
+      },
+      instruction: (
+        name: string,
+        params: Record<string, unknown>,
+      ): Promise<unknown> => {
+        if (name === 'core.client.lease.acquire')
+          return Promise.resolve({
+            ...params,
+            leaseId: `lease-${attaches}`,
+            expiresAt: new Date(Date.now() + 60_000).toISOString(),
+            renewAfterMs: 15_000,
+            revision: 0,
+          });
+        if (name !== 'core.agent.codexReconstructionSeed.publish')
+          return Promise.resolve({});
+        if (!proven) return Promise.reject(new Error('missing grant'));
+        return publishSeedFile(
+          dataDir,
+          params.items as Parameters<typeof publishSeedFile>[1],
+        ).then((seedId) => ({ seedId }));
+      },
+      query: (): Promise<unknown> => readGate.then(() => ({ ok: true })),
+      openStream: (): Promise<{ close(): void }> =>
+        Promise.resolve({ close: (): void => undefined }),
+      connection: { transportClosed, signal: socket.signal },
+      close: (): Promise<void> => {
+        socket.abort();
+        return Promise.resolve();
+      },
+    };
+    connected?.(client);
+    return Promise.resolve(client);
+  };
+  const connections = createElectronDaemonConnectionService<never>({
+    enabled: true,
+    authorityId,
+    attach: attach as never,
+    cleanupTimeoutMs: 1_000,
+  });
+  const publish = createDaemonCodexSeedRoute({
+    platform: 'darwin',
+    reachable: () => true,
+    daemonDataRoot: () => Promise.resolve(dataDir),
+    sameDataRoot: () => Promise.resolve(true),
+    send: codexSeedSender({
+      selected: () => true,
+      connections: () => connections,
+      filesContext: () =>
+        Promise.resolve({ authorityId, canonicalDataRoot: dataDir }),
+      sameDataRoot: () => Promise.resolve(true),
+      health: {
+        isLatched: () => false,
+        enableConsumer: () => undefined,
+        noteFallback: () => undefined,
+      },
+      onLeaseActive: (): (() => void) => (): void => undefined,
+      adoptOwner: (): Promise<unknown> => {
+        adopted = true;
+        return Promise.resolve({});
+      },
+      isAnotherBuild: () => false,
+    }),
+  });
+  const runtime = codexProviderRuntime();
+  const seedSpy = jest
+    .spyOn(runtime, 'publishCodexReconstructionSeed')
+    .mockImplementation((items) => {
+      // The sibling's read is still in flight when the publish starts.
+      setTimeout(answerRead, 100);
+      return publish(items);
+    });
+  try {
+    const folder = join(fixture, 'busy-socket-notes');
+    mkdirSync(folder);
+    const codexHome = join(fixture, 'codex');
+    process.env.CODEX_HOME = codexHome;
+    const file = writeRollout(
+      codexHome,
+      '01a16b49-4d4b-7460-aee8-869cae209909',
+      folder,
+    );
+    const payload = {
+      type: 'message',
+      role: 'user',
+      content: [{ type: 'input_text', text: 'Plan the release' }],
+    };
+    writeFileSync(
+      file,
+      `${readFileSync(file, 'utf8')}${JSON.stringify({ timestamp: '2026-11-03T10:00:01.000Z', type: 'response_item', payload })}\n`,
+    );
+    // Another route reads on the shared socket opened before the takeover.
+    const sibling = await connections.get(
+      {
+        principalId: 'local-desktop-user',
+        clientInstanceId: 'electron-main:config-reads',
+        authorityId,
+        interfaceKind: 'desktop',
+        grants: [],
+      },
+      new AbortController().signal,
+    );
+    const read = (
+      sibling.client as unknown as { query(n: string): Promise<unknown> }
+    ).query('slow');
+
+    const scan = await discoverExternalProjects({ providers: ['codex'] });
+    const candidate = scan.candidates.find((c) => c.rootPath === folder);
+    const selections = [
+      { candidateId: candidate?.id ?? folder, importChats: true },
+    ];
+    const first = await importExternalProjects({
+      scanId: scan.scanId,
+      selections,
+    });
+    expect(first.results).toMatchObject([
+      { status: 'imported', chatsImported: 1, chatsReadOnly: 0 },
+    ]);
+    expect(JSON.stringify(first.results)).not.toContain('read-only');
+    await expect(read).resolves.toEqual({ ok: true });
+    // One fresh handshake replaced the pre-takeover one once it was idle.
+    expect(attaches).toBe(2);
+    expect(seedSpy).toHaveBeenCalledTimes(1);
+    await expect(seedSpy.mock.results[0]?.value).resolves.toMatch(
+      /^[0-9a-f]{64}$/,
+    );
+
+    // The ledger records the continuable chat, so a re-import skips it.
+    const rescan = await discoverExternalProjects({ providers: ['codex'] });
+    const again = rescan.candidates.find((c) => c.rootPath === folder);
+    const second = await importExternalProjects({
+      scanId: rescan.scanId,
+      selections: [{ candidateId: again?.id ?? folder, importChats: true }],
+    });
+    expect(second.results).toMatchObject([
+      { chatsImported: 0, chatsReadOnly: 0 },
+    ]);
+    expect(seedSpy).toHaveBeenCalledTimes(1);
+  } finally {
+    seedSpy.mockRestore();
+    await connections.dispose();
+    if (savedCodexHome === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = savedCodexHome;
+    rmSync(fixture, { recursive: true, force: true });
+  }
+});
+
 test("CAN-7777: App Advisor's tracked-plan reads refuse a paired task's ids as plans it can't read here, and read nothing", async () => {
   const real = mainAdvisorWorkspaceActionHost({ chatId: 'bot-chat' });
   const reads = jest.fn(() => Promise.reject(new Error('read a paired plan')));
@@ -2379,5 +2570,413 @@ describe('core.workspace.delete on a Cowork project fences Work Entry registry w
     await remove();
     expect(indexIds()).not.toContain(workspaceId);
     expect(existsSync(retiredMarker(workspaceId))).toBe(false);
+  });
+});
+
+describe('CAN-9908: an external import saves its chats through core.chat.scope.importTabs once main composes no chat state service', () => {
+  type ImportTabsRoute = ChatScopeImportTabsRoute['importTabs'];
+
+  test('sends the prepared tab under a fresh key and keeps the destination; a refusal rolls it back; an unknown outcome keeps it', async () => {
+    const fixture = realpathSync(
+      mkdtempSync(join(homedir(), '.canopy-create-capture-')),
+    );
+    const savedCodexHome = process.env.CODEX_HOME;
+    const constructionGate =
+      await import('../services/chat-state-construction-gate');
+    const scopeRoute =
+      await import('../canopy-runtime/daemon-chat-scope-import-tabs-route');
+    const { CanopyOperationError } = jest.requireActual<typeof LockCoreRuntime>(
+      '@canopy/core-runtime',
+    );
+    const { CanopyOutcomeUnknownError } =
+      await import('@canopy/core-client/outcome');
+    const sent: Parameters<ImportTabsRoute>[] = [];
+    let answer: ImportTabsRoute = () =>
+      Promise.reject(new Error('no answer set'));
+    const admitted = jest
+      .spyOn(constructionGate, 'isChatStateConstructionAdmitted')
+      .mockReturnValue(false);
+    const routed = jest
+      .spyOn(scopeRoute, 'createChatScopeImportTabsRoute')
+      .mockImplementation(() => ({
+        importTabs: (
+          ...args: Parameters<ImportTabsRoute>
+        ): ReturnType<ImportTabsRoute> => {
+          sent.push(args);
+          return answer(...args);
+        },
+      }));
+    try {
+      const codexHome = join(fixture, 'codex');
+      process.env.CODEX_HOME = codexHome;
+      const writeImportRollout = (folder: string, id: string): void => {
+        const file = writeRollout(codexHome, id, folder);
+        // A transcript message, so the chat has something to import.
+        const payload = {
+          type: 'message',
+          role: 'user',
+          content: [{ type: 'input_text', text: 'Plan the release' }],
+        };
+        writeFileSync(
+          file,
+          `${readFileSync(file, 'utf8')}${JSON.stringify({ timestamp: '2026-11-03T10:00:01.000Z', type: 'response_item', payload })}\n`,
+        );
+      };
+      const importFolder = async (
+        name: string,
+        id: string,
+        again = false,
+      ): Promise<{
+        result: Awaited<
+          ReturnType<typeof importExternalProjects>
+        >['results'][number];
+        entries: string[];
+      }> => {
+        const folder = join(fixture, name);
+        if (!again) {
+          mkdirSync(folder);
+          writeImportRollout(folder, id);
+        }
+        const scan = await discoverExternalProjects({ providers: ['codex'] });
+        const candidate = scan.candidates.find((c) => c.rootPath === folder);
+        const { results } = await importExternalProjects({
+          scanId: scan.scanId,
+          selections: [
+            { candidateId: candidate?.id ?? folder, importChats: true },
+          ],
+        });
+        const [result] = results;
+        if (!result?.workspaceId) throw new Error('Expected a workspace');
+        return {
+          result,
+          entries: await listWorkEntryIds(result.workspaceId),
+        };
+      };
+
+      answer = (_scope, tabs): ReturnType<ImportTabsRoute> =>
+        Promise.resolve({
+          outcome: 'applied',
+          importedChatIds: tabs.map((tab) => tab.id),
+        });
+      const saved = await importFolder(
+        'tabs-saved',
+        '01a16b49-4d4b-7460-aee8-869cae9908a1',
+      );
+      expect(saved.result).toMatchObject({
+        status: 'imported',
+        workspaceType: 'cowork',
+        chatsSkipped: 0,
+      });
+      expect(saved.result.chatsImported + saved.result.chatsReadOnly).toBe(1);
+      expect(sent).toHaveLength(1);
+      const [scope, tabs, options] = sent[0] ?? [];
+      expect(scope).toEqual({
+        projectId: saved.result.workspaceId,
+        worktreeId: saved.entries[0],
+      });
+      expect(saved.entries).toHaveLength(1);
+      expect(tabs).toHaveLength(1);
+      // No activation is sent: the daemon activates the first imported chat
+      // in a scope with none, so the request never depends on this run.
+      expect(options).not.toHaveProperty('activeTabId');
+      expect(typeof options?.idempotencyKey).toBe('string');
+
+      sent.length = 0;
+      answer = (): ReturnType<ImportTabsRoute> =>
+        Promise.reject(
+          new CanopyOperationError({
+            kind: 'already_exists',
+            message: 'The chat scope already holds a chat the operation names.',
+            retry: { kind: 'never' },
+          }),
+        );
+      const refused = await importFolder(
+        'tabs-refused',
+        '01a16b49-4d4b-7460-aee8-869cae9908a2',
+      );
+      expect(sent).toHaveLength(1);
+      expect(refused.result).toMatchObject({
+        status: 'imported',
+        chatsImported: 0,
+        chatsReadOnly: 0,
+        chatsSkipped: 1,
+      });
+      expect(refused.result.message).toContain('Chats could not be saved');
+      // Nothing landed, so the Work Entry made for the chats is undone.
+      expect(refused.entries).toEqual([]);
+
+      sent.length = 0;
+      answer = (): ReturnType<ImportTabsRoute> =>
+        Promise.reject(new CanopyOutcomeUnknownError());
+      const unknown = await importFolder(
+        'tabs-unknown',
+        '01a16b49-4d4b-7460-aee8-869cae9908a3',
+      );
+      expect(sent).toHaveLength(1);
+      expect(unknown.result).toMatchObject({
+        chatsImported: 0,
+        chatsSkipped: 1,
+      });
+      // The chats may have landed, so their destination stays.
+      expect(unknown.entries).toHaveLength(1);
+      // A Retry lands in that destination with the same tab ids under the
+      // same key, so the daemon replays the first write instead of adding a
+      // second copy.
+      const [lostScope, lostTabs, lostOptions] = sent[0] ?? [];
+      sent.length = 0;
+      answer = (_scope, tabs): ReturnType<ImportTabsRoute> =>
+        Promise.resolve({
+          outcome: 'applied',
+          importedChatIds: tabs.map((tab) => tab.id),
+        });
+      const retried = await importFolder(
+        'tabs-unknown',
+        '01a16b49-4d4b-7460-aee8-869cae9908a3',
+        true,
+      );
+      expect(retried.result.chatsImported + retried.result.chatsReadOnly).toBe(
+        1,
+      );
+      expect(sent).toHaveLength(1);
+      // The whole request, activation included, so the daemon's
+      // request-bound replay answers it rather than refusing it.
+      expect(sent[0]).toEqual([lostScope, lostTabs, lostOptions]);
+
+      // A lost reply after a commit, then the transcript grew: the Retry's
+      // request differs (new key), the daemon refuses the ids it holds, and
+      // the import counts them as landed instead of failing forever.
+      const held = new Set<string>();
+      sent.length = 0;
+      answer = (_scope, tabs): ReturnType<ImportTabsRoute> => {
+        for (const tab of tabs) held.add(tab.id);
+        return Promise.reject(new CanopyOutcomeUnknownError());
+      };
+      const grown = await importFolder(
+        'tabs-grown',
+        '01a16b49-4d4b-7460-aee8-869cae9908a5',
+      );
+      expect(grown.result).toMatchObject({ chatsImported: 0, chatsSkipped: 1 });
+      const grownRollout = readdirSync(
+        join(codexHome, 'sessions', '2026', '11', '03'),
+      ).find((name) => name.includes('869cae9908a5'));
+      const grownFile = join(
+        codexHome,
+        'sessions',
+        '2026',
+        '11',
+        '03',
+        grownRollout ?? '',
+      );
+      writeFileSync(
+        grownFile,
+        `${readFileSync(grownFile, 'utf8')}${JSON.stringify({
+          timestamp: '2026-11-03T10:00:02.000Z',
+          type: 'response_item',
+          payload: {
+            type: 'message',
+            role: 'user',
+            content: [{ type: 'input_text', text: 'And the notes' }],
+          },
+        })}\n`,
+      );
+      const [grownScope, grownTabs, grownOptions] = sent[0] ?? [];
+      sent.length = 0;
+      answer = (_scope, tabs): ReturnType<ImportTabsRoute> => {
+        const clash = tabs.filter((tab) => held.has(tab.id));
+        if (clash.length > 0)
+          return Promise.reject(
+            new CanopyOperationError({
+              kind: 'already_exists',
+              message:
+                'The chat scope already holds a chat the operation names.',
+              details: {
+                reason: 'chat_exists',
+                chatIds: clash.map((tab) => tab.id),
+              },
+              retry: { kind: 'never' },
+            }),
+          );
+        return Promise.resolve({
+          outcome: 'applied',
+          importedChatIds: tabs.map((tab) => tab.id),
+        });
+      };
+      const settled = await importFolder(
+        'tabs-grown',
+        '01a16b49-4d4b-7460-aee8-869cae9908a5',
+        true,
+      );
+      expect(settled.result.chatsImported + settled.result.chatsReadOnly).toBe(
+        1,
+      );
+      expect(settled.result.chatsSkipped).toBe(0);
+      expect(sent).toHaveLength(1);
+      const [settledScope, settledTabs, settledOptions] = sent[0] ?? [];
+      expect(settledScope).toEqual(grownScope);
+      expect(settledTabs?.map((tab) => tab.id)).toEqual(
+        grownTabs?.map((tab) => tab.id),
+      );
+      expect(settledOptions?.idempotencyKey).not.toBe(
+        grownOptions?.idempotencyKey,
+      );
+    } finally {
+      routed.mockRestore();
+      admitted.mockRestore();
+      if (savedCodexHome === undefined) delete process.env.CODEX_HOME;
+      else process.env.CODEX_HOME = savedCodexHome;
+      rmSync(fixture, { recursive: true, force: true });
+    }
+  });
+
+  test("keeps an already-tracked project's pending destination after an unknown outcome, so a Retry lands in it again", async () => {
+    const fixture = realpathSync(
+      mkdtempSync(join(homedir(), '.canopy-create-capture-')),
+    );
+    const savedCodexHome = process.env.CODEX_HOME;
+    const constructionGate =
+      await import('../services/chat-state-construction-gate');
+    const scopeRoute =
+      await import('../canopy-runtime/daemon-chat-scope-import-tabs-route');
+    const ledger = await import('../external-projects/ledger');
+    const { CanopyOutcomeUnknownError } =
+      await import('@canopy/core-client/outcome');
+    const sent: Parameters<ImportTabsRoute>[] = [];
+    let answer: ImportTabsRoute = () =>
+      Promise.reject(new Error('no answer set'));
+    const admitted = jest
+      .spyOn(constructionGate, 'isChatStateConstructionAdmitted')
+      .mockReturnValue(false);
+    const routed = jest
+      .spyOn(scopeRoute, 'createChatScopeImportTabsRoute')
+      .mockImplementation(() => ({
+        importTabs: (
+          ...args: Parameters<ImportTabsRoute>
+        ): ReturnType<ImportTabsRoute> => {
+          sent.push(args);
+          return answer(...args);
+        },
+      }));
+    try {
+      const codexHome = join(fixture, 'codex');
+      process.env.CODEX_HOME = codexHome;
+      const folder = join(fixture, 'tracked-notes');
+      mkdirSync(folder);
+      const file = writeRollout(
+        codexHome,
+        '01a16b49-4d4b-7460-aee8-869cae9908a4',
+        folder,
+      );
+      const payload = {
+        type: 'message',
+        role: 'user',
+        content: [{ type: 'input_text', text: 'Plan the release' }],
+      };
+      writeFileSync(
+        file,
+        `${readFileSync(file, 'utf8')}${JSON.stringify({ timestamp: '2026-11-03T10:00:01.000Z', type: 'response_item', payload })}\n`,
+      );
+      const run = async (
+        importChats: boolean,
+      ): Promise<
+        Awaited<ReturnType<typeof importExternalProjects>>['results'][number]
+      > => {
+        const scan = await discoverExternalProjects({ providers: ['codex'] });
+        const candidate = scan.candidates.find((c) => c.rootPath === folder);
+        const { results } = await importExternalProjects({
+          scanId: scan.scanId,
+          selections: [{ candidateId: candidate?.id ?? folder, importChats }],
+        });
+        const [result] = results;
+        if (!result?.workspaceId) throw new Error('Expected a workspace');
+        return result;
+      };
+      // Tracked without a ledger entry: registered, then forgotten by the
+      // ledger, as a project the user added by hand.
+      const registered = await run(false);
+      await ledger.removeExternalProjectImport(registered.candidateId);
+      const workspaceId = registered.workspaceId ?? '';
+
+      answer = (): ReturnType<ImportTabsRoute> =>
+        Promise.reject(new CanopyOutcomeUnknownError());
+      const lost = await run(true);
+      expect(lost).toMatchObject({ chatsImported: 0, chatsSkipped: 1 });
+      expect(sent).toHaveLength(1);
+      const [lostScope] = sent[0] ?? [];
+      // The provisional entry stays and still names the pending destination.
+      expect(
+        (await ledger.readExternalProjectImportLedger()).imports[
+          registered.candidateId
+        ]?.chatWorktreeId,
+      ).toBe(lostScope?.worktreeId);
+      await expect(listWorkEntryIds(workspaceId)).resolves.toEqual([
+        lostScope?.worktreeId,
+      ]);
+
+      const first = sent[0];
+      sent.length = 0;
+      answer = (_scope, tabs): ReturnType<ImportTabsRoute> =>
+        Promise.resolve({
+          outcome: 'applied',
+          importedChatIds: tabs.map((tab) => tab.id),
+        });
+      const retried = await run(true);
+      expect(retried.chatsImported + retried.chatsReadOnly).toBe(1);
+      // The same destination and the same request, never a second copy.
+      expect(sent).toEqual([first]);
+      await expect(listWorkEntryIds(workspaceId)).resolves.toEqual([
+        lostScope?.worktreeId,
+      ]);
+    } finally {
+      routed.mockRestore();
+      admitted.mockRestore();
+      if (savedCodexHome === undefined) delete process.env.CODEX_HOME;
+      else process.env.CODEX_HOME = savedCodexHome;
+      rmSync(fixture, { recursive: true, force: true });
+    }
+  });
+
+  test('splits the tabs under the call caps, in order, and sets aside a tab over the byte cap', async () => {
+    const { importTabBatches } = await import('../external-projects/import');
+    const {
+      CORE_CHAT_SCOPE_IMPORT_TABS_MAX_BYTES,
+      CORE_CHAT_SCOPE_IMPORT_TABS_MAX_TABS,
+    } = await import('@canopy/protocol/canopy-core');
+    const tab = (
+      id: string,
+      title = id,
+    ): { id: string; title: string; createdAt: string; messages: [] } => ({
+      id,
+      title,
+      createdAt: '2026-12-18T00:00:00.000Z',
+      messages: [],
+    });
+    const many = Array.from(
+      { length: CORE_CHAT_SCOPE_IMPORT_TABS_MAX_TABS + 1 },
+      (_, index) => tab(`t${index}`),
+    );
+    const byCount = importTabBatches(many);
+    expect(byCount.batches.map((batch) => batch.length)).toEqual([
+      CORE_CHAT_SCOPE_IMPORT_TABS_MAX_TABS,
+      1,
+    ]);
+    expect(byCount.batches.flat()).toEqual(many);
+    expect(byCount.oversized).toEqual([]);
+    // Two tabs of a little over a third of the cap each fit one call, a
+    // third does not; a two-byte character counts twice.
+    const third = 'é'.repeat(
+      Math.floor(CORE_CHAT_SCOPE_IMPORT_TABS_MAX_BYTES / 6) + 1,
+    );
+    const half = 'é'.repeat(CORE_CHAT_SCOPE_IMPORT_TABS_MAX_BYTES / 2);
+    const bySize = importTabBatches([
+      tab('a', third),
+      tab('huge', half),
+      tab('b', third),
+      tab('c', third),
+    ]);
+    expect(bySize.batches.map((batch) => batch.map(({ id }) => id))).toEqual([
+      ['a', 'b'],
+      ['c'],
+    ]);
+    expect(bySize.oversized.map(({ id }) => id)).toEqual(['huge']);
   });
 });

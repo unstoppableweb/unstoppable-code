@@ -31,6 +31,7 @@ import {
   CoreChatScopeDeletionCompleteParamsSchema,
   CoreChatScopeFlushParamsSchema,
   CoreChatScopeImportParamsSchema,
+  CoreChatScopeImportTabsParamsSchema,
   type CanopyCallerDescriptor,
   type CanopyOperationCode,
   type CanopySchemaOutput,
@@ -111,7 +112,7 @@ import {
  * launching desktop's proven peer holds them (`daemon.ts`).
  */
 
-/** The seven scope instructions this module registers, sorted. */
+/** The eight scope instructions this module registers, sorted. */
 export const DAEMON_CHAT_SCOPE_OPERATIONS = [
   'core.chat.scope.capture',
   'core.chat.scope.copy',
@@ -120,6 +121,7 @@ export const DAEMON_CHAT_SCOPE_OPERATIONS = [
   'core.chat.scope.deletion.complete',
   'core.chat.scope.flush',
   'core.chat.scope.import',
+  'core.chat.scope.importTabs',
 ] as const;
 
 export const DAEMON_CHAT_SCOPE_MODULE = 'core.daemon.chat-scope';
@@ -173,6 +175,8 @@ type CopyParams = ScopeParams<'core.chat.scope.copy'>;
 type CaptureResult = ScopeResult<'core.chat.scope.capture'>;
 type ImportResult = ScopeResult<'core.chat.scope.import'>;
 type CopyResult = ScopeResult<'core.chat.scope.copy'>;
+type ImportTabsParams = ScopeParams<'core.chat.scope.importTabs'>;
+type ImportTabsResult = ScopeResult<'core.chat.scope.importTabs'>;
 type ChatState = Awaited<ReturnType<ChatStateV2Repository['getState']>>;
 
 /** Electron main's `chatScopeLifecycleKey`. */
@@ -1505,7 +1509,8 @@ type KeyedResult =
   | AbortResult
   | CaptureResult
   | ImportResult
-  | CopyResult;
+  | CopyResult
+  | ImportTabsResult;
 
 /**
  * The `core.chat.scope.*` module of the daemon chat host. Built in
@@ -1634,7 +1639,8 @@ export function createDaemonChatScopeModule(
     operation: string,
     params: { readonly _meta: { readonly idempotencyKey: string } },
     context: CanopyHandlerContext,
-    start: (final: () => void) => Promise<R>,
+    /** `fingerprint` digests the request's params, its key aside. */
+    start: (final: () => void, fingerprint: string) => Promise<R>,
   ): Promise<R> => {
     // Bound to the caller, not its lease: a replay after a reconnect answers
     // the first result, as a keyed instruction does. A failure answers again
@@ -1668,7 +1674,7 @@ export function createDaemonChatScopeModule(
     }
     const attempt = start(() => {
       binding.final = true;
-    });
+    }, fingerprint);
     binding.inFlight = attempt;
     try {
       const result = await attempt;
@@ -2283,6 +2289,133 @@ export function createDaemonChatScopeModule(
       }
     });
 
+  /**
+   * CAN-9908: tabs Electron main already prepared (an external project
+   * import) written into a scope in one repository transaction, admitted
+   * through the fences as an import is, under the same core.chat.host grant.
+   * Like import and copy it never overwrites: a tab id the scope holds, live
+   * or archived, refuses `already_exists` and writes nothing. A same-key
+   * replay after a restart answers from the committed mutation id.
+   */
+  const importTabs = async (
+    params: ImportTabsParams,
+    context: CanopyHandlerContext,
+  ): Promise<ImportTabsResult> =>
+    once(
+      'core.chat.scope.importTabs',
+      params,
+      context,
+      async (_final, fingerprint) => {
+        try {
+          requireDaemonWriter();
+          const { repository, fences } = requireHost();
+          await confine(params.scope);
+          // Bound to the caller, the key and the whole request (scope, tabs,
+          // activation): after a restart only the identical request replays,
+          // and a reused key with other params is a new write, never a false
+          // `applied`.
+          const mutationId = `scope-import-tabs:${requestKeyOf(
+            context,
+            params._meta.idempotencyKey,
+          )}:${fingerprint}`;
+          // An import never mints a Primary chat. The wire types a tab's
+          // identity only; the chat state reducer owns the rest of its shape,
+          // and only the launching desktop's proven peer holds core.chat.host.
+          const tabs = params.tabs.map((incoming) => {
+            const { role: _role, ...tab } = incoming;
+            void _role;
+            return tab as unknown as ChatState['tabsFile']['tabs'][number];
+          });
+          const tabIds = tabs.map((tab) => tab.id);
+          return await fences.admitScopeWrite(
+            params.scope,
+            holderOf(context),
+            undefined,
+            async () => {
+              // No format 4 gate: these are plain tab writes, as
+              // core.chat.create makes, and a new destination has no storage
+              // yet (the repository creates it).
+              // The committed request wrote exactly these tabs, all or none.
+              if (await repository.hasMutation(params.scope, mutationId))
+                return { outcome: 'applied' as const, importedChatIds: tabIds };
+              try {
+                await repository.transactWith(
+                  params.scope,
+                  (current) => {
+                    const held = idsOf(current);
+                    const existing = new Set([...held.chats, ...held.archives]);
+                    const clashes = tabIds.filter((tabId) =>
+                      existing.has(tabId),
+                    );
+                    if (clashes.length > 0)
+                      throw new ChatScopeChatExistsError(clashes.sort());
+                    if (
+                      existing.size + tabs.length >
+                      CORE_CHAT_SCOPE_MAX_ENTRIES
+                    )
+                      throw tooLarge();
+                    const { activeTabId: currentActive } = current.tabsFile;
+                    const activeTabId =
+                      params.activeTabId ??
+                      (currentActive !== '' &&
+                      held.chats.includes(currentActive)
+                        ? undefined
+                        : tabIds[0]);
+                    return [
+                      ...tabs.map((tab) => ({
+                        type: 'tab.created' as const,
+                        tab,
+                      })),
+                      ...(activeTabId === undefined
+                        ? []
+                        : [
+                            {
+                              type: 'tab.active_changed' as const,
+                              activeTabId,
+                              lastActiveEditableChatId:
+                                current.tabsFile.lastActiveEditableChatId,
+                              lastActiveChatProvider:
+                                current.tabsFile.lastActiveChatProvider,
+                            },
+                          ]),
+                    ];
+                  },
+                  { source: 'import', mutationId },
+                );
+              } catch (error) {
+                if (error instanceof PrimaryChatProtectedError)
+                  return {
+                    outcome: 'rejected' as const,
+                    refusal: error.refusal,
+                    importedChatIds: [],
+                  };
+                // The held ids are the caller's own tab ids: a caller whose
+                // ids are stable (a Retry) can count them as landed.
+                if (error instanceof ChatScopeChatExistsError)
+                  throw new CanopyOperationError(
+                    {
+                      kind: 'already_exists',
+                      message:
+                        'The chat scope already holds a chat the operation names.',
+                      details: {
+                        reason: 'chat_exists',
+                        chatIds: [...error.chatIds],
+                      },
+                      retry: { kind: 'never' },
+                    },
+                    error,
+                  );
+                throw error;
+              }
+              return { outcome: 'applied' as const, importedChatIds: tabIds };
+            },
+          );
+        } catch (error) {
+          throw translateScopeWriteError(error);
+        }
+      },
+    );
+
   const definitions = CORE_CHAT_SCOPE_INSTRUCTION_DEFINITIONS;
   return defineRuntimeModule({
     name: DAEMON_CHAT_SCOPE_MODULE,
@@ -2300,6 +2433,7 @@ export function createDaemonChatScopeModule(
           definitions['core.chat.scope.deletion.complete'],
         'core.chat.scope.flush': definitions['core.chat.scope.flush'],
         'core.chat.scope.import': definitions['core.chat.scope.import'],
+        'core.chat.scope.importTabs': definitions['core.chat.scope.importTabs'],
       },
       streams: {},
     },
@@ -2323,6 +2457,11 @@ export function createDaemonChatScopeModule(
           flush(CoreChatScopeFlushParamsSchema.parse(params), context),
         'core.chat.scope.import': (params, context) =>
           importScope(CoreChatScopeImportParamsSchema.parse(params), context),
+        'core.chat.scope.importTabs': (params, context) =>
+          importTabs(
+            CoreChatScopeImportTabsParamsSchema.parse(params),
+            context,
+          ),
       },
       streams: {},
     },

@@ -14,6 +14,9 @@
  * request. An input without a row is read from the chat's page: a person's or
  * the host's own input carries none, and an agent's (a scheduled send fired
  * natively) carries the set its message kept, or is the floor without one.
+ * Each turn's limit is its own starter's (CAN-10434): the owner's own
+ * Slack, Telegram or Discord message carries none, and a teammate's ambient
+ * Slack message is always the floor and never the context of a later turn.
  * Work a turn armed (a watcher delivery, a fork's first message) adds the
  * set it carries, on its row or its message (C3).
  *
@@ -50,16 +53,60 @@ import {
   isBotId,
   type BotId,
 } from '@canopy/protocol/chat-targets';
+import { isEgressHeldTriggerKind } from '@canopy/protocol/bots/bot-triggers';
+import { isSlackAmbientMessageId } from '@canopy/protocol/remote-control/channels';
+import { parseExternalAgentSender } from '@canopy/protocol/remote-control/shell/external-agent-sender';
+import { FIRST_PARTY_CLIENT_NAMES } from '../remote-control/host/controller-profile';
 import { isBotModesEnabled } from './bot-modes-rollout';
 
-/** A turn's origins as read: a set, or the Read-only floor. */
+/**
+ * A turn's origins as read: a set, or the Read-only floor. A floor with
+ * `egress: 'held'` is a turn in a tab a Gmail event reached (CAN-10502): it
+ * may read only what the mail-turn allow-list names.
+ */
 export type TurnBotModeOrigins =
   | { readonly kind: 'set'; readonly origins: BotModeOrigins }
-  | { readonly kind: 'floor' };
+  | { readonly kind: 'floor'; readonly egress?: 'held' };
 
 export const TURN_BOT_MODE_FLOOR: TurnBotModeOrigins = Object.freeze({
   kind: 'floor',
 });
+
+export const TURN_BOT_MODE_EGRESS_HELD: TurnBotModeOrigins = Object.freeze({
+  kind: 'floor',
+  egress: 'held',
+});
+
+/**
+ * Whether a stored request is a trigger event whose source holds egress
+ * (CAN-10502), alone or as a merged part. Read before anything else about
+ * the input, so such an input always reads as the floor.
+ */
+export function requestHoldsEgress(request: ChatSendMessageRequest): boolean {
+  return (
+    isEgressHeldTriggerKind(request.watcherFired?.kind) ||
+    (request.watcherPartSnapshots ?? []).some((part) =>
+      isEgressHeldTriggerKind(part.kind),
+    )
+  );
+}
+
+/**
+ * Whether the tab keeps any input that holds egress (CAN-10502): a row's
+ * request or attempt, or a message on the page. Rows are never pruned.
+ */
+function tabHoldsEgress(tab: PersistedChatTab): boolean {
+  return (
+    (tab.inputDelivery?.rows ?? []).some((row) =>
+      [row.payload, ...row.attempts.map((a) => a.payloadSnapshot)].some(
+        (request) => request !== undefined && requestHoldsEgress(request),
+      ),
+    ) ||
+    tab.messages.some((message) =>
+      isEgressHeldTriggerKind(message.watcherFired?.kind),
+    )
+  );
+}
 
 export interface TurnOriginsChat {
   readonly projectId: string;
@@ -112,6 +159,29 @@ const UNNAMED_SOURCES: ReadonlySet<string> = new Set([
   'unknown',
 ]);
 
+/**
+ * The verified first-party chat apps whose messages are the owner's own
+ * (CAN-10434): a non-ambient Slack, Telegram or Discord message comes from
+ * the owner's linked account. A webhook, Linear or Bot trigger names no
+ * person, and an unverified agent may take any name, so those stay the
+ * floor. Only these exact names, and only when the sender is verified.
+ */
+const OWNER_CHAT_APP_SENDERS: ReadonlySet<string> = new Set([
+  FIRST_PARTY_CLIENT_NAMES.slack,
+  FIRST_PARTY_CLIENT_NAMES.telegram,
+  FIRST_PARTY_CLIENT_NAMES.discord,
+]);
+
+/** Whether a stored `agentSent` is the owner's own chat-app message. */
+function isOwnerChatAppMessage(agentSent: unknown): boolean {
+  const sender = parseExternalAgentSender(agentSent);
+  return (
+    sender !== null &&
+    sender.verified &&
+    OWNER_CHAT_APP_SENDERS.has(sender.clientName)
+  );
+}
+
 /** A turn, or one input, the reader can't place (CAN-10222). */
 const UNPLACEABLE = 'unplaceable';
 
@@ -149,6 +219,11 @@ function requestOrigins(
   request: ChatSendMessageRequest | undefined,
 ): ReadOrigins {
   if (request === undefined) return NO_BOT_MODE_ORIGINS;
+  // A Gmail event: anyone can send email (CAN-10502).
+  if (requestHoldsEgress(request)) return null;
+  // A teammate's Slack message (CAN-9801) is always Read-only, whatever its
+  // request says of itself (CAN-10434).
+  if (isSlackAmbientMessageId(request.userMessageId)) return null;
   // The set main gives an automation run's native send (CAN-10162 C2a), or
   // the set of what armed the work: a watcher's turn, a fork's source turn
   // (C3). It adds to whatever the request says of itself.
@@ -185,13 +260,21 @@ function requestOrigins(
 
 /** The origins an input with no row carries, from its message. */
 function messageOrigins(message: PersistedChatMessage): BotModeOrigins | null {
+  // A Gmail event's message with no row (CAN-10502).
+  if (isEgressHeldTriggerKind(message.watcherFired?.kind)) return null;
+  // A teammate's Slack message (CAN-9801) is always Read-only (CAN-10434).
+  if (isSlackAmbientMessageId(message.id)) return null;
   // An automation run's native send (CAN-10162 C2a), a watcher delivery or
   // a fork's first message (C3) keeps its set; else a person's or the host's
-  // own input carries none, and an agent's is the floor.
+  // own input carries none, the owner's own chat-app message too, and an
+  // agent's is the floor.
   const kept = parseBotModeOrigins(message.botModeOrigins);
   if (kept.kind === 'garbled') return null;
   if (kept.kind === 'set') return kept.origins;
-  return message.agentSent === undefined ? NO_BOT_MODE_ORIGINS : null;
+  return message.agentSent === undefined ||
+    isOwnerChatAppMessage(message.agentSent)
+    ? NO_BOT_MODE_ORIGINS
+    : null;
 }
 
 /** The set a set or floor reads as, made distinct and sorted. */
@@ -279,6 +362,13 @@ export interface TurnOriginsOptions {
 /**
  * The origins of the turn a call in this chat runs in, from the chat's
  * durable runtime and tab. Every unreadable case is the floor.
+ *
+ * In a tab a Gmail event reached (CAN-10502) every turn that reads as the
+ * floor holds egress: the event's own turn (its input reads as the floor),
+ * a steer or resume of it, and any wake-up or background work the reader
+ * can't place. A turn that reads as a set, such as the person's own reply,
+ * is untouched. One pass over the whole tab, after the turn is read, so no
+ * early return above drops it.
  */
 export function turnBotModeOrigins(
   runtime: TurnOriginsRuntime | undefined,
@@ -287,10 +377,15 @@ export function turnBotModeOrigins(
 ): TurnBotModeOrigins {
   if (tab === undefined) return TURN_BOT_MODE_FLOOR;
   const placed = placedTurnOrigins(runtime, tab);
-  if (placed !== UNPLACEABLE) return asTurnOrigins(placed);
-  return options.withoutActingBot === true
-    ? asTurnOrigins(chatOrigins(tab))
-    : TURN_BOT_MODE_FLOOR;
+  const read =
+    placed !== UNPLACEABLE
+      ? asTurnOrigins(placed)
+      : options.withoutActingBot === true
+        ? asTurnOrigins(chatOrigins(tab))
+        : TURN_BOT_MODE_FLOOR;
+  return read.kind === 'floor' && tabHoldsEgress(tab)
+    ? TURN_BOT_MODE_EGRESS_HELD
+    : read;
 }
 
 /**
@@ -302,7 +397,8 @@ export function turnBotModeOrigins(
 function chatOrigins(tab: PersistedChatTab): BotId[] | null {
   const rows = tab.inputDelivery?.rows ?? [];
   const union: BotId[] = [];
-  for (const row of rows)
+  for (const row of rows) {
+    if (isSlackAmbientMessageId(row.id)) return null;
     for (const request of [
       row.payload,
       ...row.attempts.map((attempt) => attempt.payloadSnapshot),
@@ -311,6 +407,7 @@ function chatOrigins(tab: PersistedChatTab): BotId[] | null {
       if (origins === null) return null;
       if (origins !== UNPLACEABLE) union.push(...origins);
     }
+  }
   const rowIds = new Set(rows.map((row) => row.id));
   for (const message of tab.messages) {
     if (rowIds.has(message.id)) continue;
@@ -346,6 +443,24 @@ function placedTurnOrigins(
     if (current.startedByTurnId === last?.id) records.push(last);
     else unplaceable = true;
   } else if (current === undefined || background.length > 0) records.push(last);
+  // A teammate's Slack turn runs alone: nothing joins it, it joins nothing,
+  // starts no work and is never resumed (CAN-9801). So once it has ended
+  // and the host runs a later message, it is never that turn's context,
+  // even before the record catches up (CAN-10434). Only an ended turn that
+  // started no later than the host's: one still recorded as current may
+  // have a call in flight, and stays counted.
+  const host = runtime?.activeTurn;
+  if (
+    last !== undefined &&
+    host !== undefined &&
+    !isSlackAmbientMessageId(host.userMessageId) &&
+    isSlackAmbientMessageId(last.userMessageId) &&
+    !(last.inputIds ?? []).includes(host.userMessageId) &&
+    last.startedAtMs <= host.startedAt
+  ) {
+    const index = records.indexOf(last);
+    if (index >= 0) records.splice(index, 1);
+  }
   // Background work keeps the turn that started it (the turn reducer names
   // the turn whose inputs decide it). Work no one placed is the floor; work
   // from a named turn not read here can't be placed.
@@ -391,6 +506,8 @@ function placedTurnOrigins(
   }
   const union: BotId[] = [];
   for (const id of ids) {
+    // A teammate's Slack message, by its row or message id (CAN-10434).
+    if (isSlackAmbientMessageId(id)) return null;
     const row = rows.find((candidate) => candidate.id === id);
     if (row === undefined) {
       const message = tab.messages.find((candidate) => candidate.id === id);
@@ -457,6 +574,23 @@ export async function readTurnBotModeOrigins(
     return turnBotModeOrigins(runtime, tab, { withoutActingBot });
   } catch {
     return TURN_BOT_MODE_FLOOR;
+  }
+}
+
+/**
+ * Whether `chat`'s tab keeps an input that holds egress (CAN-10525), read
+ * now: for a send the turn reader can't see yet. An unreadable tab keeps
+ * none, as the reader's plain floor.
+ */
+export async function readTabHoldsEgress(
+  chat: TurnOriginsChat,
+  deps: TurnOriginsReadDeps = TURN_ORIGINS_READ_DEPS,
+): Promise<boolean> {
+  try {
+    const { tab } = await deps.load(chat);
+    return tab !== undefined && tabHoldsEgress(tab);
+  } catch {
+    return false;
   }
 }
 

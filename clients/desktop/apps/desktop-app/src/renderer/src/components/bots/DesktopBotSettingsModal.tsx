@@ -4,7 +4,6 @@
  * person-only Bot settings route and the desktop plugin picker. Plugins save
  * as soon as they change, as the Orchestrator's do; the rest saves with Save.
  */
-import { BRAND } from '@canopy/brand/current';
 import {
   useCallback,
   useEffect,
@@ -33,12 +32,16 @@ import {
   BotWorkAtOnceSetting,
   linearConnectionPort,
   SIGNED_OUT_LINEAR_CONNECTION,
+  useBotTelegramTrigger,
   useLinearTriggerConnection,
   type BotDeleteStopSharing,
+  type BotTelegramTrigger,
   type BotWorkAtOnceValue,
   type LinearTriggerConnection,
 } from '@canopy/ui-app/bots';
 import type { AccountOrganizationSettingsClient } from '@canopy/app-core/settings';
+import { settingsRouteToPath } from '@canopy/protocol/settings';
+import { useMessagingThisComputer } from '@canopy/ui-app/settings/messaging';
 import type { ChatTabPluginSelections } from '@canopy/desktop-shared/types';
 import type { BotSettingsFocusRequest } from '@/components/app-advisor/AppAdvisorWindowSettings';
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
@@ -64,8 +67,11 @@ import {
   useDesktopBotTriggersEnabled,
 } from '@/lib/bots/desktop-bot-triggers';
 import { useDesktopBotWebhook } from '@/lib/bots/desktop-bot-webhook';
+import { useDesktopBotComputerSetup } from '@/lib/bots/desktop-bot-computer-setup';
 import { useCanopyCloudAccountId } from '@/hooks/useCanopyCloudConnected';
 import { useRemoteControlSubscription } from '@/hooks/useRemoteControlSubscription';
+import { openAuthenticatedCloudPage } from '@/lib/openAuthenticatedCloudPage';
+import { DesktopMessagingAppsProvider } from '@/components/settings/hosted/DesktopMessagingAppsSettings';
 import {
   getRemoteControlApi,
   useRemoteControlStore,
@@ -271,7 +277,8 @@ function BotResumeAfterUsageLimitsPicker({
 
 /**
  * CAN-10216: a custom Bot's Triggers tab, read from and saved to its
- * settings at once. GitHub events come from the pinned projects. Mounted
+ * settings at once. GitHub events come from the pinned projects; a source
+ * not set up shows what the Bot's template suggests (CAN-10493). Mounted
  * keyed by the Bot, so nothing carries over to another Bot.
  */
 function BotTriggersTab({
@@ -289,6 +296,7 @@ function BotTriggersTab({
   readonly slack: ReactNode | null;
 }): JSX.Element {
   const state = useDesktopBotTriggers(botId);
+  const thisComputer = useDesktopBotComputerSetup();
   const webhook = useDesktopBotWebhook(
     botId,
     state.triggers?.webhook?.webhookId ?? null,
@@ -310,7 +318,10 @@ function BotTriggersTab({
   const hydrated = useRemoteControlStore((store) => store.hydrated);
   const thisDeviceId =
     hydrated || getRemoteControlApi() === null ? deviceId : undefined;
-  const panel = (linear: LinearTriggerConnection): JSX.Element => (
+  const panel = (
+    linear: LinearTriggerConnection,
+    telegram?: BotTelegramTrigger,
+  ): JSX.Element => (
     <BotTriggersPanel
       botId={botId}
       botName={botName}
@@ -321,10 +332,12 @@ function BotTriggersTab({
       onChange={state.change}
       hasPinnedProjects={hasPinnedProjects}
       repositories={repositories}
-      linearAppUser={BRAND.shortName}
       linear={linear}
       webhook={webhook}
+      thisComputer={thisComputer}
       slack={slack}
+      {...(telegram === undefined ? {} : { telegram })}
+      createdFromTemplate={state.createdFromTemplate}
       testIdPrefix="bot-settings"
     />
   );
@@ -332,13 +345,74 @@ function BotTriggersTab({
     return panel(SIGNED_OUT_LINEAR_CONNECTION);
   // Keyed by the account, so nothing read for one account shows for another.
   return (
-    <DesktopLinearConnection
-      key={accountId}
-      client={client}
-      thisDeviceId={thisDeviceId}
-      render={panel}
-    />
+    <DesktopMessagingAppsProvider key={accountId}>
+      <DesktopLinearConnection
+        client={client}
+        thisDeviceId={thisDeviceId}
+        render={(linear): JSX.Element => (
+          <DesktopTelegramTrigger
+            client={client}
+            thisDeviceId={thisDeviceId}
+            answers={state.answersTelegram}
+            onAnswersChange={state.setAnswersTelegram}
+            render={(telegram): JSX.Element => panel(linear, telegram)}
+          />
+        )}
+      />
+    </DesktopMessagingAppsProvider>
   );
+}
+
+/**
+ * Settings → Connections, where Telegram is connected, moved and paused. Bot
+ * settings show in the Bot page's own window, which has no Settings, so it
+ * opens on the web, signed in.
+ */
+const CONNECTIONS_PATH = settingsRouteToPath({
+  scope: 'account',
+  page: 'integrations',
+});
+
+function openConnectionsOnWeb(): void {
+  openAuthenticatedCloudPage(CONNECTIONS_PATH);
+}
+
+/**
+ * The Telegram tab for this computer (CAN-10499): the person's Telegram link
+ * as Connections reads it, compared with this computer's relay device, and
+ * whether this computer listens for Telegram, which Turn on changes.
+ */
+function DesktopTelegramTrigger({
+  client,
+  thisDeviceId,
+  answers,
+  onAnswersChange,
+  render,
+}: {
+  readonly client: AccountOrganizationSettingsClient;
+  readonly thisDeviceId: string | null | undefined;
+  readonly answers: boolean | null;
+  readonly onAnswersChange: (answers: boolean) => void;
+  readonly render: (telegram: BotTelegramTrigger) => JSX.Element;
+}): JSX.Element {
+  const here = useMessagingThisComputer();
+  const { setListening } = here;
+  const telegram = useBotTelegramTrigger({
+    readLinks: () => client.read('account.telegram.link.read', {}),
+    deviceId: thisDeviceId,
+    here: 'this_computer',
+    listening: here.listening('telegram'),
+    answers,
+    onAnswersChange,
+    onOpenConnections: openConnectionsOnWeb,
+    ...(setListening === undefined
+      ? {}
+      : {
+          setListening: (listening: boolean): Promise<void> =>
+            setListening('telegram', listening),
+        }),
+  });
+  return render(telegram);
 }
 
 /** Linear sign-in opens in the person's browser. */

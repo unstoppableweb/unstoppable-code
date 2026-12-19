@@ -13,6 +13,12 @@ export {
   type SidebarListRowGap,
 } from './SidebarList';
 export {
+  useBotFirstSectionLines,
+  type BotFirstSectionLines,
+} from './bot-first-section-lines';
+export {
+  NO_CHATS_YET_LABEL,
+  NO_PROJECTS_YET_LABEL,
   SidebarNoneFoundRow,
   type SidebarNoneFoundRowProps,
 } from './SidebarNoneFoundRow';
@@ -21,6 +27,7 @@ export {
   type SidebarComputerStatusRowProps,
 } from './SidebarComputerStatusRow';
 export {
+  CLOUD_PROJECTS_OFFLINE_LABEL,
   SidebarOfflineRow,
   type SidebarOfflineRowProps,
 } from './SidebarOfflineRow';
@@ -77,7 +84,9 @@ export * from './sidebar-ordering';
 export * from './standalone-work-entries';
 export {
   SidebarListMemoryContext,
+  sidebarSectionsListMemory,
   useProjectListPagination,
+  type SidebarListMemory,
 } from './useProjectListPagination';
 export {
   SIDEBAR_NAVIGATION_MASK_EDGE_PX,
@@ -112,3 +121,8 @@ export {
   SidebarAutoDeleteNotice,
 } from '../SidebarAutoDelete';
 export * from './SettingsSearchResults';
+export {
+  CustomizeSidebarModal,
+  type CustomizeSidebarLayout,
+  type CustomizeSidebarModalProps,
+} from './CustomizeSidebarModal';

@@ -1,10 +1,24 @@
 import {
+  CORE_ORG_PROJECT_FOLDER_INSPECTION_GRANTS,
+  type CanopyCallerDescriptor,
+} from '@canopy/protocol/canopy-core';
+import {
   createOrgMemberFolderInspector,
   type GitTopLevelProbe,
   type OrgMemberFolderInspector,
 } from '@canopy/core-runtime/node/org-projects/folder-inspection';
-import type { SidebarItem } from '@canopy/desktop-shared/types';
+import type {
+  OrgMemberFolderInspection,
+  SidebarItem,
+} from '@canopy/desktop-shared/types';
 import { realpath } from 'node:fs/promises';
+import {
+  getElectronDaemonConnections,
+  getElectronDaemonFilesContext,
+} from '../canopy-runtime/electron-daemon-access';
+import type { ElectronDaemonSession } from '../canopy-runtime/electron-daemon-connection';
+import { getElectronDaemonHealth } from '../canopy-runtime/electron-daemon-health';
+import type { ElectronDaemonClient } from '../canopy-runtime/electron-daemon-host';
 import { getDataDir, getDefaultReposDir } from './paths';
 import {
   getGitCommonDir,
@@ -27,6 +41,60 @@ export {
   type OrgMemberFolderInspectorDeps,
   type OrgMemberFolderPlacementOptions,
 } from '@canopy/core-runtime/node/org-projects/folder-inspection';
+
+/** The daemon serves `core.orgProject.folder.inspect` on every platform (CAN-9912). */
+export const DAEMON_ORG_PROJECT_FOLDER_INSPECTION_PLATFORMS = {
+  darwin: true,
+  linux: true,
+  win32: true,
+} as const;
+
+type Session = ElectronDaemonSession<ElectronDaemonClient>;
+let opened: Promise<Session> | null = null;
+
+function session(): Promise<Session> {
+  opened ??= (async (): Promise<Session> => {
+    const { authorityId } = await getElectronDaemonFilesContext();
+    const caller: CanopyCallerDescriptor = {
+      principalId: 'local-desktop-user',
+      clientInstanceId: 'electron-main:org-project-links',
+      authorityId,
+      interfaceKind: 'desktop',
+      grants: [CORE_ORG_PROJECT_FOLDER_INSPECTION_GRANTS.read],
+    };
+    const next = await getElectronDaemonConnections().get(
+      caller,
+      new AbortController().signal,
+    );
+    next.signal.addEventListener('abort', () => {
+      if (opened === pending) opened = null;
+    });
+    return next;
+  })();
+  const pending = opened;
+  pending.catch(() => {
+    if (opened === pending) opened = null;
+  });
+  return pending;
+}
+
+/** Fail-closed daemon route for `org-projects:inspect-folder` (CAN-9912). */
+export async function inspectOrgMemberFolderInDaemon(
+  organizationId: string,
+  path: string,
+): Promise<OrgMemberFolderInspection> {
+  if (getElectronDaemonHealth().isLatched())
+    return { kind: 'refused', reason: 'unreadable' };
+  try {
+    const s = await session();
+    return await s.client.query('core.orgProject.folder.inspect', {
+      organizationId,
+      path,
+    });
+  } catch {
+    return { kind: 'refused', reason: 'unreadable' };
+  }
+}
 
 let inspector: OrgMemberFolderInspector | undefined;
 
@@ -80,4 +148,5 @@ export function getOrgMemberFolderInspector(): OrgMemberFolderInspector {
 
 export function resetOrgMemberFolderInspectorForTests(): void {
   inspector = undefined;
+  opened = null;
 }

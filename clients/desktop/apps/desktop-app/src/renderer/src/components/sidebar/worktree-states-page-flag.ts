@@ -9,7 +9,7 @@ export const WORKTREE_STATES_PAGE_STORAGE_KEY = 'canopy.dev.worktreeStatesPage';
  *
  *   localStorage.setItem('canopy.dev.worktreeStatesPage', '1')
  *
- * Packaged builds never show it. Mirrors `desktop-sidebar-shadow-flag.ts`.
+ * Packaged builds never show it.
  */
 export function isWorktreeStatesPageEnabled(): boolean {
   if (__CANOPY_E2E__) return true;

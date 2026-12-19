@@ -25,6 +25,7 @@ import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
 import type * as CloudConfig from '../canopy-cloud/config';
 import type * as SkillCatalogRoute from '../lib/daemon-skill-catalog-route';
 import type * as CloudEndpointRoute from '../canopy-cloud/daemon-cloud-endpoint-route';
+import type * as FolderInspection from '../lib/org-member-folder-inspection';
 import type * as SettingsModule from '../ipc/settings';
 import type * as DaemonConnection from '../canopy-runtime/electron-daemon-connection';
 import type * as Instrumentation from '@canopy/desktop-instrumentation/node';
@@ -2671,8 +2672,20 @@ describe('daemon account provisioning from the app sign-in (CAN-9094)', () => {
     return parsed;
   };
 
-  /** The daemon's real account authority and module, with its Cloud offline. */
-  async function daemonAccount(): Promise<{
+  type MemoryVault = ReturnType<typeof createMemoryVaultRepository>;
+
+  /**
+   * The daemon's real account authority and module, with its Cloud offline.
+   * `vault` is the data that outlives a daemon restart; `keyRefused` models a
+   * Keychain that refuses this daemon build its vault key (CAN-10418): the
+   * production vault then answers every read and put `blocked: locked`.
+   */
+  async function daemonAccount(
+    from: {
+      readonly vault?: MemoryVault;
+      readonly keyRefused?: () => boolean;
+    } = {},
+  ): Promise<{
     readonly session: DaemonCloudAccountSession;
     /** Every provision this app's route delivered, as the daemon received it. */
     readonly sent: CoreCloudAccountProvisionParams[];
@@ -2687,12 +2700,26 @@ describe('daemon account provisioning from the app sign-in (CAN-9094)', () => {
     recover(): void;
     /** While unreachable, this app's client rejects as a down daemon does. */
     reach(up: boolean): void;
+    readonly vault: MemoryVault;
     stop(): Promise<void>;
   }> {
-    const memory = createMemoryVaultRepository();
+    const memory = from.vault ?? createMemoryVaultRepository();
+    const refused = (): boolean => from.keyRefused?.() === true;
+    const locked = { kind: 'blocked', reason: 'locked' } as const;
+    const writer = memory.writer(CLOUD_ACCOUNT_VAULT_FAMILY);
     const services = createDaemonCloudAccountServices({
-      repository: () => Promise.resolve(memory.repository),
-      writer: () => Promise.resolve(memory.writer(CLOUD_ACCOUNT_VAULT_FAMILY)),
+      repository: () =>
+        Promise.resolve({
+          ...memory.repository,
+          get: (ref) =>
+            refused() ? Promise.resolve(locked) : memory.repository.get(ref),
+        }),
+      writer: () =>
+        Promise.resolve({
+          ...writer,
+          put: (request) =>
+            refused() ? Promise.resolve(locked) : writer.put(request),
+        }),
       cloud: endpoint,
       fetch: () => Promise.resolve(new Response(null, { status: 503 })),
     });
@@ -2781,6 +2808,7 @@ describe('daemon account provisioning from the app sign-in (CAN-9094)', () => {
       reach: (next) => {
         up = next;
       },
+      vault: memory,
       stop: async () => {
         await graph.shutdown('test');
         await services.dispose();
@@ -2943,6 +2971,107 @@ describe('daemon account provisioning from the app sign-in (CAN-9094)', () => {
       expect(await daemon.held()).toBeNull();
       for (const params of daemon.sent)
         expect(params.expectedCredentialGeneration).toEqual(expect.any(Number));
+    } finally {
+      await daemon.stop();
+    }
+  });
+
+  it('a restarted daemon serves the signed-in account again without a new sign-in, and an emptied one is re-provisioned on the first connection (CAN-10418)', async () => {
+    const current = signedIn('csk-one');
+    const launch = (): ReturnType<typeof createDaemonCloudAccountRoute> =>
+      createDaemonCloudAccountRoute({
+        endpointAuthority: () => endpointAuthority,
+        selected: true,
+        current: () => Promise.resolve(current),
+      });
+    const first = await daemonAccount();
+    const firstLaunch = launch();
+    firstLaunch.observe(first.session);
+    await firstLaunch.idle();
+    expect(await first.held()).toBe('csk-one');
+    await first.stop();
+    // Same build, same data: the next app launch hands the account over
+    // again at the held fence, which keeps its generation.
+    const restarted = await daemonAccount({ vault: first.vault });
+    const emptied = await daemonAccount();
+    try {
+      const next = launch();
+      next.observe(restarted.session);
+      await next.idle();
+      expect(
+        restarted.sent.map((params) => params.expectedCredentialGeneration),
+      ).toEqual([1]);
+      expect(await restarted.held()).toBe('csk-one');
+      expect(next.provisioned(restarted.session.client)).toBe(true);
+      // A daemon that lost its account data gets the app's sign-in on its
+      // first observation; nobody signs in again.
+      next.observe(emptied.session);
+      await next.idle();
+      expect(emptied.sent).toHaveLength(1);
+      expect(await emptied.held()).toBe('csk-one');
+      expect(next.provisioned(emptied.session.client)).toBe(true);
+    } finally {
+      await restarted.stop();
+      await emptied.stop();
+    }
+  });
+
+  it('never writes over custody the daemon cannot read, logs why once, and provisions once it can read again (CAN-10418)', async () => {
+    const current = signedIn('csk-one');
+    const warnings: string[] = [];
+    const route = createDaemonCloudAccountRoute({
+      endpointAuthority: () => endpointAuthority,
+      selected: true,
+      current: () => Promise.resolve(current),
+      warn: (message) => warnings.push(message),
+    });
+    // Signed in under one build; the rebuilt dev daemon's Keychain then
+    // refuses it the vault key that holds the saved account.
+    const saved = await daemonAccount();
+    const handedOver = createDaemonCloudAccountRoute({
+      endpointAuthority: () => endpointAuthority,
+      selected: true,
+      current: () => Promise.resolve(current),
+    });
+    handedOver.observe(saved.session);
+    await handedOver.idle();
+    expect(await saved.held()).toBe('csk-one');
+    await saved.stop();
+    let refused = true;
+    const daemon = await daemonAccount({
+      vault: saved.vault,
+      keyRefused: () => refused,
+    });
+    try {
+      route.observe(daemon.session);
+      await route.idle();
+      // Each retry, as the next get or a recovered lease, stays quiet.
+      for (let retry = 0; retry < 2; retry += 1) {
+        daemon.recover();
+        route.observe(daemon.session);
+        await route.idle();
+      }
+      expect(daemon.sent).toEqual([]);
+      expect(route.provisioned(daemon.session.client)).toBe(false);
+      expect(warnings).toEqual([
+        '[cloud-account] this sign-in did not reach the daemon (custody_unavailable); the next connection retries',
+      ]);
+      expect(warnings.join()).not.toContain('csk-one');
+      // Readable again: the app's sign-in lands with no new sign-in.
+      refused = false;
+      daemon.recover();
+      route.observe(daemon.session);
+      await route.idle();
+      expect(await daemon.held()).toBe('csk-one');
+      expect(daemon.sent).toHaveLength(1);
+      expect(route.provisioned(daemon.session.client)).toBe(true);
+      expect(warnings).toHaveLength(1);
+      // A later refusal is a new transition, so it logs again.
+      refused = true;
+      daemon.recover();
+      route.observe(daemon.session);
+      await route.idle();
+      expect(warnings).toHaveLength(2);
     } finally {
       await daemon.stop();
     }
@@ -7205,5 +7334,533 @@ describe('org member folder inspection pure move and wire sanitization (CAN-9912
     expect(
       CoreOrgProjectFolderInspectResultSchema.safeParse(wireMixed).success,
     ).toBe(true);
+  });
+});
+
+describe('org member folder inspection on core-daemon (CAN-9912)', () => {
+  const ORG_ID = '11111111-1111-4111-8111-111111111111';
+  const makeProject = (
+    id: string,
+    owner: string,
+    name: string,
+    use = true,
+  ): Record<string, unknown> => ({
+    id,
+    organizationId: ORG_ID,
+    name,
+    description: null,
+    kind: 'CODE',
+    purpose: 'project',
+    visibility: 'organization',
+    memberOwned: false,
+    location: 'LOCAL',
+    repository: {
+      provider: 'github',
+      host: 'github.com',
+      owner,
+      name,
+      verification: 'VERIFIED',
+      providerRepoId: id,
+    },
+    state: 'ACTIVE',
+    revision: 1,
+    authorizationVersion: 1,
+    defaultListed: true,
+    preference: 'FOLLOW_DEFAULTS',
+    listed: true,
+    capabilities: { administer: false, use, manageCloud: false },
+    instance: null,
+  });
+
+  const provenCaller = (
+    grants: readonly CanopyCallerDescriptor['grants'][number][],
+  ): CanopyCallerDescriptor => ({
+    principalId: 'local-desktop-user',
+    clientInstanceId: 'electron-main:org-project-links',
+    authorityId: 'auth-1',
+    interfaceKind: 'desktop',
+    grants: [...grants],
+  });
+
+  it('serves org folder inspection parity, W5 overlaps, CAN-8418 clone/notGitRepository rules, multi-repo sanitization, and grant refusal', async () => {
+    const { createCoreOrgProjectFolderInspectionModule, isQualifiedHostPath } =
+      await import('@canopy/core-runtime/node/org-projects/folder-inspection');
+    const { GitRepositoryReadError } =
+      await import('@canopy/core-runtime/node/git/repository-reads');
+    const { CORE_ORG_PROJECT_FOLDER_INSPECTION_GRANTS } =
+      await import('@canopy/protocol/canopy-core');
+
+    const { realpathSync } = await import('node:fs');
+    const base = realpathSync(
+      mkdtempSync(join(tmpdir(), 'org-folder-daemon-')),
+    );
+    const dataRoot = join(base, 'data');
+    const wsRoot = join(dataRoot, 'workspaces');
+    const reposRoot = join(dataRoot, 'repos');
+    const external = join(base, 'ext');
+    mkdirSync(wsRoot, { recursive: true });
+    mkdirSync(reposRoot, { recursive: true });
+    mkdirSync(external, { recursive: true });
+
+    const dirMatch = join(external, 'repo-match');
+    const dirNew = join(external, 'repo-new');
+    const dirNoAccess = join(external, 'repo-no-access');
+    const dirAmbig = join(external, 'repo-ambig');
+    const dirCowork = join(external, 'cowork-dir');
+    const dirMultiOk = join(external, 'multi-ok');
+    const dirMultiOut = join(external, 'multi-out');
+    const dirOrgTracked = join(external, 'org-tracked');
+    const dirOrgChild = join(dirOrgTracked, 'sub');
+    const dirPersonalSingle = join(external, 'personal-single');
+    const dirPersonalSlash = join(external, 'personal-slash');
+    const dirCloneOk = join(reposRoot, 'cloned-repo');
+    const dirCloneDubious = join(reposRoot, 'dubious-repo');
+    const dirCloneStaging = join(reposRoot, '.canopy-setup-1', 'staged');
+    const dirDataMisc = join(dataRoot, 'misc');
+    for (const d of [
+      dirMatch,
+      dirNew,
+      dirNoAccess,
+      dirAmbig,
+      dirCowork,
+      dirMultiOk,
+      dirMultiOut,
+      dirOrgTracked,
+      dirOrgChild,
+      dirPersonalSingle,
+      dirPersonalSlash,
+      dirCloneOk,
+      dirCloneDubious,
+      dirCloneStaging,
+      dirDataMisc,
+    ]) {
+      mkdirSync(d, { recursive: true });
+    }
+    for (const d of [
+      dirMatch,
+      dirNew,
+      dirNoAccess,
+      dirAmbig,
+      dirMultiOk,
+      dirMultiOut,
+      dirPersonalSingle,
+      dirPersonalSlash,
+      dirCloneOk,
+    ]) {
+      mkdirSync(join(d, '.git'), { recursive: true });
+    }
+
+    const writeW5 = (
+      id: string,
+      name: string,
+      type: 'single-repo' | 'multi-repo',
+      manifest: Record<string, unknown>,
+    ): Record<string, unknown> => {
+      mkdirSync(join(wsRoot, id), { recursive: true });
+      writeFileSync(
+        join(wsRoot, id, 'workspace.json'),
+        JSON.stringify({ version: 1, name, repos: [], ...manifest }),
+      );
+      return { id, name, type, color: '#000000' };
+    };
+    const w5Entries = [
+      writeW5('org-ws', 'OrgRepo', 'single-repo', {
+        type: 'single-repo',
+        repoPath: dirOrgTracked,
+        owner: {
+          type: 'organization',
+          organizationId: ORG_ID,
+          projectId: '22222222-2222-4222-8222-222222222222',
+          instanceId: '33333333-3333-4333-8333-333333333333',
+          bindingGeneration: 0,
+        },
+      }),
+      writeW5('personal-single', 'PersonalSingle', 'single-repo', {
+        type: 'single-repo',
+        repoPath: dirPersonalSingle,
+      }),
+      writeW5('personal-slash', 'Tools / experiments', 'multi-repo', {
+        type: 'multi-repo',
+        sourceRepoPath: dirPersonalSlash,
+        repos: [],
+      }),
+    ];
+    writeFileSync(
+      join(wsRoot, 'index.json'),
+      JSON.stringify({ version: 1, workspaces: w5Entries }),
+    );
+
+    const projects = [
+      makeProject('p-match', 'acme', 'alpha', true),
+      makeProject('p-beta', 'acme', 'beta', true),
+      makeProject('p-no-access', 'acme', 'locked', false),
+      makeProject('p-ambig-1', 'acme', 'dup', true),
+      makeProject('p-ambig-2', 'acme', 'dup', true),
+    ];
+
+    const remotes = new Map<string, string>([
+      [dirMatch, 'https://github.com/acme/alpha.git'],
+      [dirNew, 'https://github.com/acme/fresh.git'],
+      [dirNoAccess, 'https://github.com/acme/locked.git'],
+      [dirAmbig, 'https://github.com/acme/dup.git'],
+      [dirMultiOk, 'https://github.com/acme/alpha.git'],
+      [dirMultiOut, 'https://github.com/acme/alpha.git'],
+      [dirPersonalSingle, 'https://github.com/acme/alpha.git'],
+      [dirPersonalSlash, 'https://github.com/outside/root.git'],
+      [dirCloneOk, 'https://github.com/acme/fresh.git'],
+    ]);
+    let gitAvailable = true;
+    let catalogStale = false;
+    const unqualifiedGitTargets: string[] = [];
+    const gitReader = {
+      read: (
+        read: { kind: string; directory?: string },
+        cwd: string,
+      ): Promise<string> => {
+        const target = read.directory ?? cwd;
+        if (!isQualifiedHostPath(target, process.platform === 'win32')) {
+          unqualifiedGitTargets.push(target);
+          return Promise.reject(new Error(`unqualified git path: ${target}`));
+        }
+        if (read.kind === 'git-dir') {
+          if (target === dirCowork)
+            return Promise.reject(
+              new GitRepositoryReadError('exit_status', {
+                exitCode: 128,
+                notGitRepository: true,
+              }),
+            );
+          if (target === dirCloneDubious)
+            return Promise.reject(
+              new GitRepositoryReadError('exit_status', {
+                exitCode: 128,
+                notGitRepository: false,
+              }),
+            );
+          return Promise.resolve('.git\n');
+        }
+        if (read.kind === 'toplevel') return Promise.resolve(`${target}\n`);
+        if (read.kind === 'common-dir') return Promise.resolve('.git\n');
+        if (read.kind === 'origin-url') {
+          const url = remotes.get(target);
+          return url
+            ? Promise.resolve(`${url}\n`)
+            : Promise.reject(
+                new GitRepositoryReadError('exit_status', { exitCode: 2 }),
+              );
+        }
+        if (read.kind === 'remote-names') return Promise.resolve('');
+        return Promise.reject(new Error(`unexpected git read ${read.kind}`));
+      },
+    };
+
+    const canopyJson = {
+      candidates: (dir: string): readonly string[] => [
+        join(dir, 'canopy.json'),
+      ],
+      read: (
+        dir: string,
+      ): Promise<
+        | { kind: 'absent' }
+        | {
+            kind: 'valid';
+            file: { repos?: { id: string; name: string; url: string }[] };
+          }
+      > => {
+        if (dir === dirMultiOk)
+          return Promise.resolve({
+            kind: 'valid',
+            file: {
+              repos: [
+                {
+                  id: 'r-beta',
+                  name: 'beta',
+                  url: 'https://github.com/acme/beta.git',
+                },
+              ],
+            },
+          });
+        if (dir === dirMultiOut)
+          return Promise.resolve({
+            kind: 'valid',
+            file: {
+              repos: [
+                {
+                  id: 'r-ext',
+                  name: 'ext-repo',
+                  url: 'https://github.com/other/ext.git',
+                },
+              ],
+            },
+          });
+        return Promise.resolve({ kind: 'absent' });
+      },
+    };
+
+    const folderModule = createCoreOrgProjectFolderInspectionModule({
+      catalog: {
+        refresh: () =>
+          Promise.resolve({
+            context: ORG_ID,
+            revision: 'rev-1',
+            projects: projects as never,
+            fetchedAt: '2026-12-17T00:00:00.000Z',
+            stale: catalogStale,
+            error: catalogStale ? ('unavailable' as const) : null,
+          }),
+      },
+      dataRoot,
+      git: () => (gitAvailable ? (gitReader as never) : undefined),
+      gitTimeoutMs: 2_000,
+      canopyJson: canopyJson as never,
+      platform: process.platform,
+    });
+    const graph = createRuntimeProfileGraph({
+      profile: 'core+worker',
+      modules: [folderModule],
+      identity: { runtimeId: 'rt', hostId: 'host', authorityId: 'auth-1' },
+      phaseDeadlineMs: 1_000,
+      shutdownTimeoutMs: 50,
+    });
+    await graph.start();
+    try {
+      const inspect = (
+        path: string,
+        grants: readonly CanopyCallerDescriptor['grants'][number][] = [
+          CORE_ORG_PROJECT_FOLDER_INSPECTION_GRANTS.read,
+        ],
+      ): Promise<unknown> =>
+        graph.dispatcher.query(
+          'core.orgProject.folder.inspect',
+          { organizationId: ORG_ID, path },
+          { caller: provenCaller(grants) },
+        );
+
+      // Org member code match, new repo, no-access, ambiguous, cowork
+      await expect(inspect(dirMatch)).resolves.toEqual({
+        kind: 'code',
+        target: { projectId: 'p-match', projectName: 'alpha' },
+        repository: { host: 'github.com', owner: 'acme', name: 'alpha' },
+      });
+      await expect(inspect(dirNew)).resolves.toEqual({
+        kind: 'code',
+        target: 'new',
+        repository: { host: 'github.com', owner: 'acme', name: 'fresh' },
+      });
+      await expect(inspect(dirNoAccess)).resolves.toEqual({
+        kind: 'refused',
+        reason: 'no-access',
+      });
+      await expect(inspect(dirAmbig)).resolves.toEqual({
+        kind: 'refused',
+        reason: 'ambiguous',
+      });
+      await expect(inspect(dirCowork)).resolves.toEqual({ kind: 'cowork' });
+
+      // Multi-repo match + outside-organization
+      await expect(inspect(dirMultiOk)).resolves.toEqual({
+        kind: 'multi-repo',
+        repositoryCount: 2,
+      });
+      await expect(inspect(dirMultiOut)).resolves.toEqual({
+        kind: 'refused',
+        reason: 'outside-organization',
+        repositories: ['ext-repo'],
+      });
+
+      // W5 tracked-root overlaps & Personal adoption + slash-name wire sanitization
+      await expect(inspect(dirOrgTracked)).resolves.toEqual({
+        kind: 'refused',
+        reason: 'already-org-project',
+      });
+      await expect(inspect(dirOrgChild)).resolves.toEqual({
+        kind: 'refused',
+        reason: 'overlaps-project',
+      });
+      await expect(inspect(dirPersonalSingle)).resolves.toEqual({
+        kind: 'code',
+        target: { projectId: 'p-match', projectName: 'alpha' },
+        repository: { host: 'github.com', owner: 'acme', name: 'alpha' },
+        personalWorkspaceId: 'personal-single',
+      });
+      await expect(inspect(dirPersonalSlash)).resolves.toEqual({
+        kind: 'refused',
+        reason: 'outside-organization',
+      });
+
+      // CAN-8418 data-dir, app-clone exemption, staging, dubious ownership
+      await expect(inspect(dirDataMisc)).resolves.toEqual({
+        kind: 'refused',
+        reason: 'app-data-folder',
+      });
+      await expect(inspect(dirCloneStaging)).resolves.toEqual({
+        kind: 'refused',
+        reason: 'app-data-folder',
+      });
+      await expect(inspect(dirCloneOk)).resolves.toEqual({
+        kind: 'code',
+        target: 'new',
+        repository: { host: 'github.com', owner: 'acme', name: 'fresh' },
+      });
+      await expect(inspect(dirCloneDubious)).resolves.toEqual({
+        kind: 'refused',
+        reason: 'unreadable',
+      });
+
+      // Invalid path, Windows & POSIX qualified path checks, stale catalog & split mode fail closed
+      expect(isQualifiedHostPath('\\folder', true)).toBe(false);
+      expect(isQualifiedHostPath('C:folder', true)).toBe(false);
+      expect(isQualifiedHostPath('\\\\?\\C:\\folder', true)).toBe(false);
+      expect(isQualifiedHostPath('C:\\folder', true)).toBe(true);
+      expect(isQualifiedHostPath('\\\\server\\share\\folder', true)).toBe(true);
+      expect(isQualifiedHostPath('/folder', false)).toBe(true);
+      expect(isQualifiedHostPath('relative/folder', false)).toBe(false);
+      expect(isQualifiedHostPath('\\folder', false)).toBe(false);
+      const winMod = createCoreOrgProjectFolderInspectionModule({
+        catalog: { refresh: () => Promise.reject(new Error('unused')) },
+        dataRoot,
+        git: () => undefined,
+        gitTimeoutMs: 2_000,
+        canopyJson: canopyJson as never,
+        platform: 'win32',
+      });
+      const winInspect =
+        winMod.handlers.queries['core.orgProject.folder.inspect'];
+      const ctx = {
+        caller: provenCaller([CORE_ORG_PROJECT_FOLDER_INSPECTION_GRANTS.read]),
+        signal: new AbortController().signal,
+      } as never;
+      await expect(
+        winInspect({ organizationId: ORG_ID, path: '\\folder' }, ctx),
+      ).resolves.toEqual({ kind: 'refused', reason: 'unreadable' });
+      await expect(
+        winInspect({ organizationId: ORG_ID, path: 'C:folder' }, ctx),
+      ).resolves.toEqual({ kind: 'refused', reason: 'unreadable' });
+      await expect(inspect('relative/path')).resolves.toEqual({
+        kind: 'refused',
+        reason: 'unreadable',
+      });
+      await expect(inspect(`${dirMatch}\0bad`)).resolves.toEqual({
+        kind: 'refused',
+        reason: 'unreadable',
+      });
+      catalogStale = true;
+      await expect(inspect(dirMatch)).resolves.toEqual({
+        kind: 'refused',
+        reason: 'unreadable',
+      });
+      catalogStale = false;
+      gitAvailable = false;
+      await expect(inspect(dirMatch)).resolves.toEqual({
+        kind: 'refused',
+        reason: 'unreadable',
+      });
+      gitAvailable = true;
+
+      // Proven-peer-only grant enforcement
+      await expect(
+        inspect(dirMatch, ['core.orgProject.links.read']),
+      ).rejects.toMatchObject({ payload: { kind: 'permission_denied' } });
+
+      // Persisted multi-repo with an unqualified child path must fail closed
+      // even when its root matches an organization repository.
+      const badChildEntry = writeW5(
+        'personal-bad-child',
+        'OrgRootBadChild',
+        'multi-repo',
+        {
+          type: 'multi-repo',
+          sourceRepoPath: dirMatch,
+          repos: [
+            { id: 'rel-child', name: 'rel-child', repoPath: 'relative/child' },
+          ],
+        },
+      );
+      writeFileSync(
+        join(wsRoot, 'index.json'),
+        JSON.stringify({
+          version: 1,
+          workspaces: [...w5Entries, badChildEntry],
+        }),
+      );
+      await expect(inspect(dirMatch)).resolves.toEqual({
+        kind: 'refused',
+        reason: 'unreadable',
+      });
+      expect(unqualifiedGitTargets).toEqual([]);
+    } finally {
+      await graph.shutdown('test');
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+
+  it('desktop route fails closed on latched or unreachable daemon with zero main fallback', async () => {
+    const query = jest.fn();
+    const getConn = jest.fn();
+    let latched = false;
+    let mod: typeof FolderInspection | null = null;
+    jest.isolateModules(() => {
+      jest.doMock('../canopy-runtime/electron-daemon-access', () => ({
+        getElectronDaemonFilesContext: (): Promise<unknown> =>
+          Promise.resolve({ authorityId: 'auth-1', canonicalDataRoot: '/x' }),
+        getElectronDaemonConnections: (): unknown => ({
+          get: (caller: CanopyCallerDescriptor): Promise<unknown> => {
+            getConn(caller);
+            return Promise.resolve({
+              client: { query },
+              signal: new AbortController().signal,
+            });
+          },
+        }),
+      }));
+      jest.doMock('../canopy-runtime/electron-daemon-health', () => ({
+        getElectronDaemonHealth: (): unknown => ({
+          isLatched: (): boolean => latched,
+        }),
+      }));
+      mod = jest.requireActual('../lib/org-member-folder-inspection');
+    });
+    if (mod === null) throw new Error('folder inspection module not loaded');
+    const route: typeof FolderInspection = mod;
+
+    expect(IPC_CHANNELS.orgProjectsInspectFolder).toBe(
+      'org-projects:inspect-folder',
+    );
+    expect(route.DAEMON_ORG_PROJECT_FOLDER_INSPECTION_PLATFORMS).toEqual({
+      darwin: true,
+      linux: true,
+      win32: true,
+    });
+
+    // Happy path routes to core.orgProject.folder.inspect with peer-only grant
+    query.mockResolvedValueOnce({ kind: 'cowork' });
+    await expect(
+      route.inspectOrgMemberFolderInDaemon(ORG_ID, '/work/folder'),
+    ).resolves.toEqual({ kind: 'cowork' });
+    expect(query).toHaveBeenLastCalledWith('core.orgProject.folder.inspect', {
+      organizationId: ORG_ID,
+      path: '/work/folder',
+    });
+    expect(getConn).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        clientInstanceId: 'electron-main:org-project-links',
+        grants: ['core.orgProject.folderInspection.read'],
+      }),
+    );
+
+    // Daemon error fails closed to unreadable (no main fallback)
+    query.mockRejectedValueOnce(new Error('daemon disconnected'));
+    await expect(
+      route.inspectOrgMemberFolderInDaemon(ORG_ID, '/work/folder'),
+    ).resolves.toEqual({ kind: 'refused', reason: 'unreadable' });
+
+    // Latched daemon fails closed without opening a session
+    route.resetOrgMemberFolderInspectorForTests();
+    getConn.mockClear();
+    latched = true;
+    await expect(
+      route.inspectOrgMemberFolderInDaemon(ORG_ID, '/work/folder'),
+    ).resolves.toEqual({ kind: 'refused', reason: 'unreadable' });
+    expect(getConn).not.toHaveBeenCalled();
   });
 });

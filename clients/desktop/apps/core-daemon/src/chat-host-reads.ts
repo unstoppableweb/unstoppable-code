@@ -385,6 +385,11 @@ export async function assertDerivedChatStorageConfined(
     scope.workspaceId,
     scope.worktreeId,
   );
+  // CAN-9908 G7: a plan explore scope's tabs and store sit in the data root.
+  if (classifyChatScopeProject(scope.workspaceId) === 'plan_explore') {
+    await confinePlanExploreChatPaths(canonicalDataRoot, tabsPath);
+    return;
+  }
   await confineChatIndexPaths(
     canonicalDataRoot,
     // A Bot's and code review's chats live in their app-managed folder
@@ -476,6 +481,57 @@ export async function confineChatIndexPaths(
   if (!isStrictlyInside(realDataRoot, realWorkspaceRoot)) {
     throw new ChatScopePathEscapeError();
   }
+  await confineScopeStorage(workspaceRoot, scopeId, realWorkspaceRoot);
+}
+
+/**
+ * CAN-9908 G7: a plan explore scope's legacy tabs file is
+ * `<data>/plan-explore-chats/{planId}.json` and its store
+ * `<data>/chat-storage-v2/plan-explore-chats-{planId}`
+ * (ChatStorageV2.fromLegacyPaths), all confined to the real data root.
+ */
+async function confinePlanExploreChatPaths(
+  canonicalDataRoot: string,
+  tabsPath: string,
+): Promise<void> {
+  const folder = resolve(canonicalDataRoot, 'plan-explore-chats');
+  const planId = basename(tabsPath, '.json');
+  if (
+    resolve(dirname(tabsPath)) !== folder ||
+    planId.length === 0 ||
+    planId === '.' ||
+    planId === '..' ||
+    /[/\\\0]/.test(planId)
+  )
+    throw new ChatScopePathEscapeError();
+  let realDataRoot: string;
+  try {
+    realDataRoot = await realpath(canonicalDataRoot);
+  } catch (error) {
+    if (errorCodeOf(error) === 'ENOENT') return;
+    if (isTransientConfinementFsError(error)) {
+      throw new DerivedChatStorageConfinementTransientError(error);
+    }
+    throw new ChatScopePathEscapeError();
+  }
+  await assertNoSymlinkChain(
+    canonicalDataRoot,
+    ['plan-explore-chats', `${planId}.json`],
+    'file',
+    realDataRoot,
+  );
+  await confineScopeStorage(
+    canonicalDataRoot,
+    `plan-explore-chats-${planId}`,
+    realDataRoot,
+  );
+}
+
+async function confineScopeStorage(
+  workspaceRoot: string,
+  scopeId: string,
+  realWorkspaceRoot: string,
+): Promise<void> {
   const storageDirExists = await assertNoSymlinkChain(
     workspaceRoot,
     ['chat-storage-v2', scopeId],

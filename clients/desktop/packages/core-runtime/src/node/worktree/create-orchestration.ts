@@ -239,7 +239,7 @@ export interface WorktreeCreateBase {
 /**
  * How an add creates its checkout: `worker.git.worktree.add` revision 2's
  * `WorkerGitWorktreeAddMode`, restated because this module imports no Git
- * policy (check:core-git-boundary). No mode is revision 1's new branch.
+ * policy. No mode is revision 1's new branch.
  */
 export type WorktreeCreateAddMode =
   | {

@@ -3,18 +3,24 @@ import { join } from 'node:path';
 import { defineRuntimeModule, type RuntimeModule } from '@canopy/core-runtime';
 import {
   createCredentialValidateHandler,
+  type CredentialProbeOutcome,
   type LinearIntegrationPort,
 } from '@canopy/core-runtime/node/github';
 import {
   LINEAR_GRAPHQL_ENDPOINT,
   validateLinearApiToken,
 } from '@canopy/core-runtime/node/linear';
-import { CORE_INTEGRATION_INSTRUCTIONS } from '@canopy/protocol/canopy-core';
+import {
+  CORE_INTEGRATION_CREDENTIAL_VALIDATE_SCHEMA_REVISION,
+  CORE_INTEGRATION_INSTRUCTIONS,
+} from '@canopy/protocol/canopy-core';
+import type { DaemonCloudEndpoint } from '@canopy/core-runtime/node/cloud-account/daemon';
+import { createCloudKeyStatusPort } from './cloud-key-status';
 import type { DaemonEgressPolicy } from './egress-policy';
 
 declare const __CANOPY_E2E__: boolean | undefined;
 
-/** CAN-9905: serves `core.integration.credential.validate` for `linear.apiToken`. */
+/** CAN-9905: serves `core.integration.credential.validate` (Linear, Cloud). */
 export const CORE_INTEGRATION_CREDENTIAL_VALIDATE_OPERATIONS: readonly string[] =
   ['core.integration.credential.validate'];
 
@@ -66,6 +72,9 @@ export function createDaemonIntegrationCredentialValidate(options: {
   readonly validateLinearToken?: LinearIntegrationPort['validate'];
   readonly send?: typeof fetch;
   readonly endpoint?: string;
+  /** The daemon's Cloud; without it no Cloud key is validated here. */
+  readonly cloud?: DaemonCloudEndpoint | null;
+  readonly cloudDisplayName?: string;
 }): RuntimeModule {
   const e2eEndpoint =
     typeof __CANOPY_E2E__ !== 'undefined' && __CANOPY_E2E__
@@ -86,6 +95,39 @@ export function createDaemonIntegrationCredentialValidate(options: {
             send: options.send ?? globalThis.fetch,
             endpoint,
           }));
+  const cloud = options.cloud;
+  const cloudPort =
+    cloud &&
+    createCloudKeyStatusPort({
+      cloud,
+      cloudDisplayName: options.cloudDisplayName ?? 'Canopy Cloud',
+      ...(options.send && { send: options.send }),
+    });
+  const handler = createCredentialValidateHandler({
+    linear: { validate },
+    ...(cloud &&
+      cloudPort && {
+        cloudAccount: {
+          // A local-only profile that blocks the Cloud host sends nothing:
+          // unavailable here, so the caller keeps its own policy and probe.
+          validate: async (
+            secret,
+            probeOptions,
+          ): Promise<CredentialProbeOutcome> =>
+            options.egressPolicy.profile === 'local-only' &&
+            (await isBlockedByEgress(
+              cloud.baseUrl,
+              options.dataRoot,
+              options.egressPolicy,
+            ))
+              ? {
+                  kind: 'not-configured',
+                  cause: new Error('Cloud egress is blocked by local-only.'),
+                }
+              : cloudPort.validate(secret, probeOptions),
+        },
+      }),
+  });
   return defineRuntimeModule({
     name: 'core.integration.credentialValidate',
     plane: 'core',
@@ -93,11 +135,26 @@ export function createDaemonIntegrationCredentialValidate(options: {
     handlers: {
       queries: {},
       instructions: {
-        'core.integration.credential.validate': createCredentialValidateHandler(
-          { linear: { validate } },
-        ),
+        'core.integration.credential.validate': async (params, context) => {
+          const result = await handler(params, context);
+          // Only a caller that asked gets the status: v1 callers never see it.
+          if (
+            params.credentialKind === 'canopyCloud.apiKey' &&
+            params.includeCloudStatus
+          )
+            return result;
+          if (!result.cloudStatus) return result;
+          const verdict = { ...result };
+          delete verdict.cloudStatus;
+          return verdict;
+        },
       },
       streams: {},
+    },
+    // Fixed text on every failed keyed Cloud request (cloud-key-status.ts).
+    schemaRevisions: {
+      'core.integration.credential.validate':
+        CORE_INTEGRATION_CREDENTIAL_VALIDATE_SCHEMA_REVISION,
     },
   });
 }

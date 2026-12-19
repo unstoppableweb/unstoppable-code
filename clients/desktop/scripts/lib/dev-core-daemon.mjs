@@ -805,6 +805,12 @@ function buildPending({
         );
     }
     built.push(status.label);
+    // CAN-10418: macOS ties each data root's vault key to the ad-hoc
+    // signature of the daemon that created it, so a rebuilt one is refused.
+    if (isDaemon && platform === 'darwin')
+      warn(
+        'Note: this daemon build has a new ad-hoc signature, so profiles whose vault an earlier build created cannot open it (Labs stays "unresolved", for example). See "Daemon rebuilds and the vault" in docs/development-workflow.md.',
+      );
   }
   const final = inspect();
   for (const status of [final.ownedChild, final.daemon]) {

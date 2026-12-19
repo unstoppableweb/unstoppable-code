@@ -14,6 +14,15 @@
  *   (`AGENTS.md`). Without them, the home keeps the orchestration template
  *   that creation scaffolds. A save that fails leaves the Bot created and
  *   says so; replaying the same request saves them once.
+ * - A template the dialog names (CAN-10491) is checked against the closed
+ *   list before anything is written: an unknown id or a version other than
+ *   the list's is `invalid_input`. Once the Bot exists, it records the
+ *   template once (`templateSetupSaved`); the snapshot it stores comes from
+ *   the list, never from the window. A replay records it at most once.
+ * - Then the template's routines (CAN-10492) are added off and held, each
+ *   under the dialog's key and its id, with content from the list only.
+ *   `templateSetupSaved` covers them: true once every one has its record. A
+ *   replay finds each one and adds only what is missing.
  * - Bots off: nothing is read or written.
  */
 import type { IpcMainInvokeEvent } from 'electron';
@@ -39,7 +48,15 @@ import {
   type CanopyCallerDescriptor,
 } from '@canopy/protocol/canopy-core';
 import { BOT_INSTRUCTIONS_MAX_LENGTH } from '@canopy/agent-actions/families/bots/actions';
+import {
+  botTemplateProvenance,
+  type BotTemplateRef,
+} from '@canopy/protocol/bots/bot-templates';
 import type { BotId } from '@canopy/protocol/chat-targets';
+import {
+  installBotTemplateRoutines,
+  type CreateBotTemplateRoutine,
+} from '../bots/bot-template-routines';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from '../canopy-runtime/desktop-runtime-identity';
 import type { DesktopCanopyDispatcher } from '../canopy-runtime/desktop-runtime';
 import { registerIpcHandler } from './register';
@@ -83,6 +100,21 @@ export const BotCreateEntryRequestSchema = BotCreateRequestSchema.extend({
   glyph: BotGlyphWriteSchema.optional(),
 });
 
+/**
+ * New Bot's own request: the entry request plus the template it starts from
+ * (CAN-10491). Only the id's and version's shape is checked here;
+ * `createBotAsPerson` checks them against the list and answers
+ * `invalid_input` for one that isn't in it.
+ */
+const NewBotCreateRequestSchema = BotCreateEntryRequestSchema.extend({
+  template: z
+    .strictObject({
+      id: z.string().min(1).max(64),
+      version: z.number().int().min(1).max(1_000_000),
+    })
+    .optional(),
+});
+
 /** Registry refusals the dialog shows as they are. */
 const REGISTRY_REASONS: readonly BotCreateFailureReason[] = [
   'name_conflict',
@@ -101,7 +133,12 @@ export interface BotCreateDependencies {
   ) => Promise<unknown>;
 }
 
-export interface BotCreateHandlerDependencies extends BotCreateDependencies {
+/** New Bot's own dependencies: also the template routines' create. */
+export interface NewBotCreateDependencies extends BotCreateDependencies {
+  createTemplateRoutine?: CreateBotTemplateRoutine;
+}
+
+export interface BotCreateHandlerDependencies extends NewBotCreateDependencies {
   /** True only for the live main frame of this computer's own app window. */
   isTrustedSender: (event: IpcMainInvokeEvent) => boolean;
   isEnabled: () => boolean;
@@ -130,11 +167,18 @@ function failureReason(error: unknown): BotCreateFailureReason {
  * the shared Bot importer creates under `bots.import` (CAN-9527).
  */
 export async function createBotAsPerson(
-  dependencies: BotCreateDependencies,
-  request: BotCreateFields,
+  dependencies: NewBotCreateDependencies,
+  request: BotCreateFields & {
+    readonly template?: { readonly id: string; readonly version: number };
+  },
   keyScope: 'bots.new' | 'bots.import' = 'bots.new',
 ): Promise<BotCreateResponse> {
-  const { idempotencyKey, instructions, ...fields } = request;
+  const { idempotencyKey, instructions, template, ...fields } = request;
+  // CAN-10491: refused before anything is written.
+  const provenance =
+    template === undefined ? undefined : botTemplateProvenance(template);
+  if (template !== undefined && provenance === undefined)
+    return { ok: false, reason: 'invalid_input' };
   const metadata = { idempotencyKey: `${keyScope}:${idempotencyKey}` };
   let bot: BotRecord;
   try {
@@ -152,15 +196,62 @@ export async function createBotAsPerson(
   } catch (error) {
     return { ok: false, reason: failureReason(error) };
   }
-  return {
-    ok: true,
-    bot,
-    instructionsSaved: await saveBotInstructionsAsPerson(
-      dependencies,
-      bot.botId,
-      instructions,
-    ),
-  };
+  const instructionsSaved = await saveBotInstructionsAsPerson(
+    dependencies,
+    bot.botId,
+    instructions,
+  );
+  return provenance === undefined
+    ? { ok: true, bot, instructionsSaved }
+    : {
+        ok: true,
+        bot,
+        instructionsSaved,
+        templateSetupSaved:
+          (await recordBotTemplateAsPerson(dependencies, bot.botId, {
+            id: provenance.id,
+            version: provenance.version,
+          })) &&
+          // Only on a Bot that records this template.
+          (await installBotTemplateRoutines(
+            dependencies.createTemplateRoutine ?? noTemplateRoutines,
+            bot.botId,
+            provenance.id,
+            idempotencyKey,
+          )),
+      };
+}
+
+/** Without a routine create, no template routine can be added. */
+const noTemplateRoutines: CreateBotTemplateRoutine = () =>
+  Promise.resolve(false);
+
+/**
+ * CAN-10491: records the template the new Bot came from. True only when the
+ * Bot records exactly that template afterwards: a Bot that already records
+ * another one keeps it (write-once), which answers false.
+ */
+async function recordBotTemplateAsPerson(
+  dependencies: Pick<BotCreateDependencies, 'runtime'>,
+  botId: BotId,
+  template: BotTemplateRef,
+): Promise<boolean> {
+  try {
+    const saved = await dependencies
+      .runtime()
+      .instruction(
+        'core.bots.settings.save',
+        { botId, kind: 'templateProvenance', template },
+        { caller: PERSON_CALLER },
+      );
+    return (
+      saved.kind === 'templateProvenance' &&
+      saved.createdFromTemplate?.id === template.id &&
+      saved.createdFromTemplate.version === template.version
+    );
+  } catch {
+    return false;
+  }
 }
 
 /** Saves the person's text unless the home already holds it; false on failure. */
@@ -214,7 +305,7 @@ export function createBotCreateHandler(
   return async (event, request) => {
     if (!dependencies.isTrustedSender(event))
       throw new Error('New Bot creates only in this computer’s app window.');
-    const parsed = BotCreateEntryRequestSchema.safeParse(request);
+    const parsed = NewBotCreateRequestSchema.safeParse(request);
     if (!parsed.success) throw new Error('Invalid New Bot request.');
     if (!dependencies.isEnabled())
       return { ok: false, reason: 'experiment_off' };

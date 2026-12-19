@@ -3,11 +3,8 @@ import { withSharedLifecycleJournalAccess } from '../lib/w5-destructive-recovery
 import { countDestructiveJournalsNeedingAttention } from '@canopy/core-runtime/node/w5/destructive-journal';
 import { inspectDestructiveJournals } from '@canopy/desktop-shared/node/w5-destructive-journal';
 import { electronW5RecoveryObservations } from './w5-recovery-observations';
-import {
-  createPlatformEndpointServices,
-  hostPlatformOperatingSystem,
-  hostPlatformServices,
-} from '@canopy/core-platform';
+import { getW5RecoveryPlatform } from './w5-recovery-platform';
+import { hostPlatformOperatingSystem } from '@canopy/core-platform';
 import type {
   W5RecoveryEntry,
   W5RecoveryReason,
@@ -22,6 +19,8 @@ import {
 import { W5_RESOLVABLE_RESERVATION_OPERATIONS } from '../lib/w5-maintenance-decisions';
 import {
   readW5RecoveryResult,
+  requirePrivateW5RecoveryRuntime,
+  w5RecoveryDataRoot,
   writeW5RecoveryRequest,
 } from '../lib/w5-recovery-request';
 import { disposeElectronDaemonConnections } from './electron-daemon-access';
@@ -89,6 +88,9 @@ export function getDesktopW5RecoveryController(): DesktopW5RecoveryController {
   let journalsRemain = true;
   let knownCommitIds: readonly number[] = [];
   let releasableReservation = false;
+  // The startup launch resolves the same spelling (w5-recovery-desktop.ts).
+  const recoveryRoot = (): Promise<string> =>
+    w5RecoveryDataRoot(getCanopyDataDir());
   const snapshot = (
     entries: readonly W5RecoveryEntry[],
     retained: readonly W5RecoveryEntry[],
@@ -118,11 +120,10 @@ export function getDesktopW5RecoveryController(): DesktopW5RecoveryController {
   };
   const recovery = createW5RecoveryController({
     enabled: isW5RecoveryAvailable,
-    supported: () => hostPlatformOperatingSystem() !== 'win32',
     live: async (): Promise<W5RecoverySnapshot> => {
       liveReadAt = Date.now();
       if (lastResult === undefined)
-        lastResult = await readW5RecoveryResult(getCanopyDataDir());
+        lastResult = await readW5RecoveryResult(await recoveryRoot());
       const retained =
         lastResult?.entries.filter(
           (entry) =>
@@ -208,9 +209,7 @@ export function getDesktopW5RecoveryController(): DesktopW5RecoveryController {
         .catch(() => undefined);
     },
     peers: async () => {
-      const platform = hostPlatformServices(
-        createPlatformEndpointServices(hostPlatformOperatingSystem()),
-      );
+      const { platform } = await getW5RecoveryPlatform();
       const legacy = await listW5HostPeers({
         dataRoot: getCanopyDataDir(),
         secureFiles: platform.secureFiles,
@@ -229,6 +228,12 @@ export function getDesktopW5RecoveryController(): DesktopW5RecoveryController {
         ]),
       ];
     },
+    // win32 only, so POSIX outcomes stay unchanged; the writer still checks on
+    // every platform. Revisit once a Linux run can verify the POSIX change.
+    preflight: async (): Promise<void> => {
+      if (hostPlatformOperatingSystem() === 'win32')
+        await requirePrivateW5RecoveryRuntime(await recoveryRoot());
+    },
     quiesce: async (): Promise<void> => {
       revokeDesktopW5ReadCache();
       getElectronDaemonHealth().beginRecovery();
@@ -244,7 +249,7 @@ export function getDesktopW5RecoveryController(): DesktopW5RecoveryController {
         await disposeElectronDaemonConnections();
       }
     },
-    request: () => writeW5RecoveryRequest(getCanopyDataDir()),
+    request: async () => writeW5RecoveryRequest(await recoveryRoot()),
   });
   controller = {
     ...recovery,

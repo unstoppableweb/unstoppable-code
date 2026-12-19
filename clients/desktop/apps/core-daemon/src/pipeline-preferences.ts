@@ -27,7 +27,8 @@ import {
  * writes `pipeline_plugin_preferences` through its one admitted store module,
  * as an opted-in legacy writer beside Electron main and the CLI: the store's
  * cross-process lock serializes all three. Only the launching desktop's
- * proven peer reads or writes; no desktop route sends these yet (P1b).
+ * proven peer reads or writes; Electron main's model alias IPC sends them
+ * on every desktop platform (daemon-pipeline-preferences-route.ts).
  */
 
 const NEVER = { kind: 'never' } as const;
@@ -85,6 +86,9 @@ async function save(
       'daemon',
       {
         ...(params.aliasIds && { aliasIds: params.aliasIds }),
+        ...(params.explicitAliasIds && {
+          explicitAliasIds: params.explicitAliasIds,
+        }),
         ...(params.base && { base: params.base }),
       },
     );

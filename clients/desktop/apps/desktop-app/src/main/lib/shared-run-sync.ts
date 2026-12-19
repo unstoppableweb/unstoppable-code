@@ -21,11 +21,11 @@ import {
   createSharedRun,
   unshareSharedRunByClientLocalId,
 } from '../runs/canopy-server-client';
+import { sharedRunIdempotencyKey } from '@canopy/core-runtime/node/publication/run-comment-keys';
 import {
-  registerSharedRunForComments,
-  sharedRunIdempotencyKey,
-  unregisterSharedRunForComments,
-} from './shared-run-comments-registry';
+  unwatchPublicationComments,
+  watchPublicationComments,
+} from './daemon-publication-comment-route';
 import { rollupFromEntries } from './shared-run-rollup';
 import { readWorktreeSummary } from './worktree-summary-persistence';
 import { listTrackedPlans } from './plan-persistence';
@@ -301,15 +301,16 @@ export async function shareRun(
   };
 
   const ref = await createSharedRun(payload);
-  // Register the grant so the comment poller (CAN-397) watches it. Best-effort:
-  // a registry write failure must never fail the share itself — the next
-  // (re-)share re-registers it.
-  await registerSharedRunForComments({
+  // Ask core-daemon, the comment registry's single writer, to watch the run
+  // (CAN-397, CAN-10301 A2). Best effort: a failed watch never fails the
+  // share, and is logged; the next share watches it again. A chat that
+  // watches no run is also backfilled by its comment list.
+  await watchPublicationComments({
     projectId,
     worktreeId,
     chatId,
     externalId: ref.externalId,
-  }).catch(() => undefined);
+  });
   return { externalId: ref.externalId };
 }
 
@@ -331,12 +332,9 @@ export async function unshareRun(
   );
   const result = await unshareSharedRunByClientLocalId(clientLocalRunId);
   // Stop polling this session's comments; the threads cascaded away with the
-  // grant. Best-effort, for the same reason registration is.
-  await unregisterSharedRunForComments({
-    projectId,
-    worktreeId,
-    chatId,
-  }).catch(() => undefined);
+  // grant. Best effort, as the watch is; a run the poll finds gone (404 or
+  // 410) also stops being watched.
+  await unwatchPublicationComments({ projectId, worktreeId, chatId });
   return { unshared: result.unshared };
 }
 

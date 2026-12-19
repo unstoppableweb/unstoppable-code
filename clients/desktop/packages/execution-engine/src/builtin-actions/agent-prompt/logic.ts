@@ -943,6 +943,22 @@ function isRtkEnabledFromEnv(): boolean {
   return getBrandEnv(process.env, 'PREF_RTK_ENABLED') !== 'false';
 }
 
+// Set only by the desktop step runner, from its host option, on a step a
+// turned-off Claude terminal worker would have run (CAN-9909): the SDK query
+// keeps the worker's strict MCP boundary, so only the servers the step
+// passes load.
+function isClaudeWorkerStrictMcpFromEnv(): boolean {
+  return getBrandEnv(process.env, 'PIPELINE_CLAUDE_STRICT_MCP') === '1';
+}
+
+// The terminal launcher's managed-settings guard: a deny rule that matches no
+// command, so Claude's built-in plugin guard stays ahead of a Mod's own tool
+// check. Same value as desktop-shared's claudeManagedSettingsGuard, which this
+// package can't import (CAN-9909).
+const CLAUDE_WORKER_MANAGED_SETTINGS_GUARD = {
+  permissions: { deny: ['Bash(canopy-never-matches-7f3a)'] },
+} as const;
+
 function resolveClaudeModAdmissionLaunch(
   input: QueryOptionInput,
 ): ClaudeModAdmissionLaunch | undefined {
@@ -956,6 +972,14 @@ function resolveClaudeModAdmissionLaunch(
 }
 
 export function buildQueryOptions(input: QueryOptionInput): Options {
+  const claudeWorkerStrictMcp = isClaudeWorkerStrictMcpFromEnv();
+  // The step runner refuses such a step under any other preset, as only the
+  // worker applied the host's tool approvals. Never run it unchecked here.
+  if (claudeWorkerStrictMcp && input.permissionPreset !== 'dangerous_all') {
+    throw new Error(
+      "This step needs the app's tool approvals, which only a Claude terminal worker applies, and Claude terminal workers are off on this build.",
+    );
+  }
   const claudeModAdmission = resolveClaudeModAdmissionLaunch(input);
   const ledgerTools =
     input.permissionPreset === 'plan' ? undefined : input.ledgerTools;
@@ -1041,6 +1065,18 @@ export function buildQueryOptions(input: QueryOptionInput): Options {
       'claude',
     settingSources: input.settingSources ?? DEFAULT_SETTING_SOURCES,
     ...permissionOptions,
+    // Match the terminal launcher's denial of provider-native wakeups.
+    ...(claudeWorkerStrictMcp
+      ? {
+          strictMcpConfig: true,
+          disallowedTools: ['ScheduleWakeup'],
+          managedSettings: {
+            permissions: {
+              deny: [...CLAUDE_WORKER_MANAGED_SETTINGS_GUARD.permissions.deny],
+            },
+          },
+        }
+      : {}),
     ...(input.model ? { model: input.model } : {}),
     ...(thinkingOptions ?? {}),
     // Merge with the thinking settings (Ultra sets `ultracode`) so the

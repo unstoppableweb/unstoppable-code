@@ -45,6 +45,7 @@ import {
   LOCAL_PIPELINE_PRINCIPAL,
   pipelineExecutionOwnerOf,
 } from './pipeline-operation-owner';
+import type { DaemonWorkerControlReplayAt } from './daemon-pipeline-worker-control';
 import type {
   ExecutionHandle,
   ExecutionOptions,
@@ -321,6 +322,8 @@ export async function controlPipelineThroughLocalWorker(
    * the app's executor keeps, or a rerun, which starts a run of its own.
    */
   appOnly = false,
+  /** A Resume's own folder, where the app's replay resolves its actions. */
+  replayAt: DaemonWorkerControlReplayAt = {},
 ): Promise<PipelineControlSettlement> {
   const { executionId, requestId } = control.params;
   // One control at a time (CAN-9910 S3), taken before anything is read: an
@@ -346,12 +349,15 @@ export async function controlPipelineThroughLocalWorker(
     ]);
     if (stored && route.isExecutedElsewhere(stored))
       throw new Error(DAEMON_PIPELINE_CONTROL_REFUSED_MESSAGE);
-    const { executionsDir } = createElectronExecutionRuntime();
+    const executionRuntime = createElectronExecutionRuntime();
+    const { executionsDir } = executionRuntime;
     // A run this app sent to the daemon is controlled there, from its durable
     // mark, so no second writer in this app takes it (CAN-9910 S3).
-    const marked =
-      stored !== null &&
-      (await route.readDaemonRunMark(executionsDir, executionId)) !== null;
+    const mark =
+      stored === null
+        ? null
+        : await route.readDaemonRunMark(executionsDir, executionId);
+    const marked = mark !== null;
     if (!marked) {
       controlling.delete(executionId);
       held = false;
@@ -376,6 +382,27 @@ export async function controlPipelineThroughLocalWorker(
       const settled = await launch(dispatched, signal, secrets);
       await route.forgetDaemonRun(executionsDir, executionId);
       return settled;
+    };
+    // A control that stays in the app (appOnly) of a strictly checked run
+    // is checked as the daemon route checks it before the app takes the run
+    // over: anything the walk can't settle refuses, mark kept (CAN-9909).
+    const checkedTakeOver: PipelineControlLaunch = async (
+      dispatched,
+      signal,
+      secrets,
+    ) => {
+      const strict = await import('./daemon-pipeline-worker-control');
+      const mode =
+        mark === null ? null : await strict.daemonStrictControlMode(mark);
+      if (mode !== null && mark !== null && stored !== null)
+        await strict.daemonWorkerControlTarget(stored, executionRuntime, {
+          mode,
+          mark,
+          replayAt,
+          appRuns: true,
+          failedOnlyRetry: isFailedOnlyRetry(dispatched),
+        });
+      return takeOver(dispatched, signal, secrets);
     };
     let grant: ExecutionSecretGrantHandle | undefined;
     if (
@@ -406,6 +433,10 @@ export async function controlPipelineThroughLocalWorker(
             if (isStaleResume(dispatched, stored))
               return { outcome: 'stale_noop', state: stored };
             let resumeAfterCancel = false;
+            // Set while the worker check runs: a refusal it raised stands
+            // even when the daemon no longer holds the run, so nothing takes
+            // it over here and its mark stays.
+            let strictRefused = false;
             const gated = await withDaemonControlStartGates(
               dispatched,
               stored,
@@ -423,23 +454,53 @@ export async function controlPipelineThroughLocalWorker(
                         signal,
                       )
                     : secrets.env;
-                const env = await (
+                const { env, claudeWorkerStrictMcp } = await (
                   await import('./pipeline-resume-service')
                 ).currentPipelineControlEnv(stored);
-                return { secretEnv, env };
+                // CAN-9909: a run the daemon took as a plain worker, or with
+                // only the app's desktop host, goes on there only while the
+                // real classifier still admits its stored definition; a model
+                // step goes on in the app, and anything it can't settle
+                // refuses here, mark kept.
+                const strict = await import('./daemon-pipeline-worker-control');
+                const mode =
+                  mark === null
+                    ? null
+                    : await strict.daemonStrictControlMode(
+                        mark,
+                        claudeWorkerStrictMcp,
+                      );
+                let app = false;
+                if (mode !== null && mark !== null) {
+                  strictRefused = true;
+                  app =
+                    (await strict.daemonWorkerControlTarget(
+                      stored,
+                      executionRuntime,
+                      {
+                        mode,
+                        mark,
+                        failedOnlyRetry: isFailedOnlyRetry(dispatched),
+                      },
+                    )) === 'app';
+                  strictRefused = false;
+                }
+                return { secretEnv, env, app };
               },
               // A held control (null) starts nothing, so it brings no
               // secrets and no environment for a run to go on with.
               (prepared) => {
-                // Only the continuation needs the app's commit helper. The
+                // Only the continuation needs the app's commit helper, or
+                // the app's executor for a worker run's model step. The
                 // live host still owns the paused variant, so let it record
                 // the cancel before the app takes over through Resume.
                 if (
                   prepared &&
-                  !admitsDaemonCommitPreference(
-                    stored.pipeline_snapshot,
-                    prepared.env,
-                  )
+                  (prepared.app ||
+                    !admitsDaemonCommitPreference(
+                      stored.pipeline_snapshot,
+                      prepared.env,
+                    ))
                 ) {
                   if (
                     dispatched.operation !==
@@ -461,7 +522,8 @@ export async function controlPipelineThroughLocalWorker(
             // A variant cancel the app admitted no resume for is recorded and
             // leaves the run paused; the refusal says why it did not go on,
             // as the app's own cancel says it.
-            if (settled && gated.refusal) throw gated.refusal;
+            if (gated.refusal && (settled || strictRefused))
+              throw gated.refusal;
             if (
               resumeAfterCancel &&
               settled?.outcome === 'updated' &&
@@ -477,10 +539,20 @@ export async function controlPipelineThroughLocalWorker(
               executionId,
               executionsDir,
             );
+            // A variant cancel only records the cancellation here, whether
+            // the check passed, never ran, or a gate stopped its resume: it
+            // never takes the run over, so the mark stays. The Resume after
+            // it is a control of its own, checked again, and the mark goes
+            // only when that Resume goes on in the app (CAN-9909).
+            if (dispatched.operation === 'worker.pipeline.matrixVariant.cancel')
+              return launch(dispatched, signal, secrets);
             return takeOver(dispatched, signal, secrets);
           }
-        : marked && !rerun
-          ? takeOver
+        : // Here too a variant cancel never drops the mark (CAN-9909).
+          marked &&
+            !rerun &&
+            control.operation !== 'worker.pipeline.matrixVariant.cancel'
+          ? checkedTakeOver
           : launch;
     const staged = stagePipelineControl(requestId, routed);
     let result: Awaited<
@@ -664,6 +736,14 @@ async function variantCancelResumes(
     // The daemon answers the cancel's own refusal.
     return false;
   }
+}
+
+/** A retry that reruns a run's failed work in place (CAN-9909). */
+function isFailedOnlyRetry(control: PipelineControlRequest): boolean {
+  return (
+    control.operation === 'worker.pipeline.execution.retry' &&
+    control.params.mode === 'failed_only'
+  );
 }
 
 /** The runs a control is under way for (CAN-9910 S3). */

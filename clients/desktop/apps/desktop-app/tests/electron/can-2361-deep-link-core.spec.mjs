@@ -81,7 +81,19 @@ test('a share link opened during onboarding waits until onboarding closes', asyn
     // A plain click: a landing over onboarding would intercept it.
     await expect(primary).toHaveText(/^Next/);
     await expect(window.getByTestId('deep-link-share-landing')).toHaveCount(0);
+    // CAN-10443: Bots is on and the mock provider is connected, so the
+    // account step says so and "Make it yours" follows it.
+    await expect(
+      window.getByRole('heading', { level: 1, name: 'Connect an account' }),
+    ).toBeVisible();
     await primary.click();
+    await expect(window.getByTestId('onboarding-bot-identity')).toBeVisible();
+    await expect(primary).toHaveText(/^Next/);
+    await expect(window.getByTestId('deep-link-share-landing')).toHaveCount(0);
+    await primary.click();
+    // CAN-10444: the first-job step takes the projects step's place, last;
+    // with nothing picked its action is Skip.
+    await expect(window.getByTestId('onboarding-first-job')).toBeVisible();
     await expect(primary).toHaveText(/^Skip/);
     await expect(window.getByTestId('deep-link-share-landing')).toHaveCount(0);
     await primary.click();

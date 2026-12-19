@@ -2303,7 +2303,9 @@ export function saveBotSettingsInDaemon(
   // `expectedVersion`, and `retention`/`plugins` are idempotent full-value
   // overwrites where re-reading/re-saving recovers cleanly after a disconnect;
   // `botModeIntroSeen` is write-once, so a repeat keeps the first time and
-  // answers `recorded: false`, which shows no second card, CAN-10161).
+  // answers `recorded: false`, which shows no second card, CAN-10161;
+  // `templateProvenance` is write-once too and answers what is stored,
+  // CAN-10491).
   return runDaemonWrite(
     getOwnerClient,
     'core.bots.settings.save',
@@ -2314,11 +2316,15 @@ export function saveBotSettingsInDaemon(
       }),
     inProcess,
     // Recording the Autopilot card (CAN-10161), Resume after usage limits
-    // (CAN-10174) or a trigger change (CAN-10216) changes nothing a Bot
-    // session reads, so it never marks the Bot's sessions for rebuilding.
+    // (CAN-10174), a trigger change (CAN-10216), Answer Telegram messages
+    // (CAN-10495) or a new Bot's template (CAN-10491) changes nothing a
+    // Bot session reads, so it never marks the Bot's sessions for
+    // rebuilding.
     params.kind === 'botModeIntroSeen' ||
       params.kind === 'resumeAfterUsageLimits' ||
-      params.kind === 'triggers'
+      params.kind === 'triggers' ||
+      params.kind === 'answersTelegram' ||
+      params.kind === 'templateProvenance'
       ? null
       : { kind: 'settings_changed', botId: params.botId },
   );

@@ -20,6 +20,10 @@ import {
   loadOwnedChildProbe,
   ownedChildProbeFile,
 } from './fixtures/owned-child-probe';
+import {
+  migrationChannelVersion,
+  openMigrationChannel,
+} from '@canopy/core-transport/node/migration-records';
 
 // CAN-5843 W1, plan §6/§9: native custody only, never migration admission.
 // host.launch / loaded.launch retain their ordinary execution behavior; W1
@@ -112,6 +116,14 @@ function object(value: unknown): object {
   if (typeof value !== 'object' || value === null)
     throw new Error('Missing native handle');
   return value;
+}
+
+/** A per-spawn migration secret, as the desktop host mints one (CAN-5865 Unit B). */
+function unitBAuth(): { secret: string; dataRootHash: string } {
+  return {
+    secret: randomBytes(32).toString('hex'),
+    dataRootHash: 'b'.repeat(64),
+  };
 }
 
 function pipeName(nonce: string): string {
@@ -434,6 +446,47 @@ suite('Windows private launcher channel (W1)', () => {
       ).toBe('duplex');
     },
   );
+
+  // CAN-5865 Unit B: Windows selects v2 records. The fixture echoes every byte
+  // after its report, so it plays a peer that reflects the daemon's own records.
+  it('refuses its own v2 records reflected over the channel, and closes for good', async () => {
+    expect(migrationChannelVersion('win32')).toBe('v2');
+    const { channel } = await launch();
+    await readLine(channel);
+    const records = await openMigrationChannel(
+      channel,
+      'daemon',
+      () => windowsChannelPeer(channel).state === 'connected',
+      AbortSignal.timeout(10000),
+      { version: 'v2', auth: unitBAuth() },
+    );
+    await records.write(Buffer.from('reflected'));
+    await expect(records.read(AbortSignal.timeout(10000))).rejects.toThrow(
+      'Migration records refused.',
+    );
+    await expect(records.write(Buffer.from('x'))).rejects.toThrow(
+      'Migration channel closed.',
+    );
+    expect(windowsChannelPeer(channel)).toEqual({ state: 'refused' });
+  });
+
+  it('reads a v2 channel its child ends without a sealed close as a truncation', async () => {
+    const { channel } = await launch();
+    await readLine(channel);
+    const records = await openMigrationChannel(
+      channel,
+      'daemon',
+      () => windowsChannelPeer(channel).state === 'connected',
+      AbortSignal.timeout(10000),
+      { version: 'v2', auth: unitBAuth() },
+    );
+    // Raw, past the records: the fixture's `exit` ends its echo and closes.
+    await channel.write(Buffer.from('exit'));
+    await expect(records.read(AbortSignal.timeout(10000))).rejects.toThrow(
+      'Migration channel truncated.',
+    );
+    await expect(records.read()).rejects.toThrow('Migration channel closed.');
+  });
 
   it('refuses malformed, oversized and NUL stdin before launch', async () => {
     for (const input of ['x'.repeat(4097), '\0', '🔐'.repeat(1025)])

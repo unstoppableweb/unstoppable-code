@@ -8,9 +8,15 @@ import {
   writeFile,
 } from 'node:fs/promises';
 import { basename, join } from 'node:path';
+import {
+  gitignoreTextHasReposEntry,
+  gitignoreTextWithReposEntry,
+  WORKSPACE_ROOT_GITIGNORE_REPOS_ENTRY,
+} from '@canopy/core-runtime/node/workspace/root-files';
 
 /** Member repositories live under `repos/` and are never tracked. */
-export const WORKSPACE_SOURCE_REPO_GITIGNORE_ENTRY = 'repos/';
+export const WORKSPACE_SOURCE_REPO_GITIGNORE_ENTRY =
+  WORKSPACE_ROOT_GITIGNORE_REPOS_ENTRY;
 
 export const WORKSPACE_SOURCE_REPO_INITIAL_COMMIT_MESSAGE =
   'Initialize project source repo';
@@ -119,11 +125,7 @@ export async function gitignoreContainsReposEntry(
     return false;
   }
 
-  const content = await readFile(gitignorePath, 'utf8');
-  return content
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .includes(WORKSPACE_SOURCE_REPO_GITIGNORE_ENTRY);
+  return gitignoreTextHasReposEntry(await readFile(gitignorePath, 'utf8'));
 }
 
 export async function ensureGitignoreContainsReposEntry(
@@ -133,23 +135,10 @@ export async function ensureGitignoreContainsReposEntry(
   const existing = (await pathExists(gitignorePath))
     ? await readFile(gitignorePath, 'utf8')
     : '';
-
-  const lines = existing
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter((line) => line.length > 0);
-
-  if (lines.includes(WORKSPACE_SOURCE_REPO_GITIGNORE_ENTRY)) {
+  const nextContent = gitignoreTextWithReposEntry(existing);
+  if (nextContent === null) {
     return;
   }
-
-  const eol = existing.includes('\r\n') ? '\r\n' : '\n';
-  const nextContent =
-    existing.length === 0
-      ? `${WORKSPACE_SOURCE_REPO_GITIGNORE_ENTRY}${eol}`
-      : existing.endsWith('\n')
-        ? `${existing}${WORKSPACE_SOURCE_REPO_GITIGNORE_ENTRY}${eol}`
-        : `${existing}${eol}${WORKSPACE_SOURCE_REPO_GITIGNORE_ENTRY}${eol}`;
 
   await writeFile(gitignorePath, nextContent, 'utf8');
 }

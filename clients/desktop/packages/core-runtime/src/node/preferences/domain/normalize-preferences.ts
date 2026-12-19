@@ -376,6 +376,8 @@ function normalizeDomainPreferenceFields(
   );
   // CAN-10151: only a Bot mode; anything else reads as not set.
   const defaultBotMode = parseBotMode(data?.defaultBotMode);
+  // CAN-10427: the Orchestrator's own mode, read the same way.
+  const appAdvisorBotMode = parseBotMode(data?.appAdvisorBotMode);
 
   return {
     cursorEnabled: data?.cursorEnabled === true,
@@ -476,6 +478,7 @@ function normalizeDomainPreferenceFields(
       modelSelectionValidation,
     ),
     ...(defaultBotMode === undefined ? {} : { defaultBotMode }),
+    ...(appAdvisorBotMode === undefined ? {} : { appAdvisorBotMode }),
     defaultWorktreeProvider: providerDefaults.defaultWorktreeProvider,
     defaultWorktreeModelByProvider:
       providerDefaults.defaultWorktreeModelByProvider,
@@ -1172,6 +1175,9 @@ function normalizeDomainPreferenceFields(
     ...(typeof data?.mobileInstallCueSnoozedUntil === 'string' &&
     data.mobileInstallCueSnoozedUntil.trim().length > 0
       ? { mobileInstallCueSnoozedUntil: data.mobileInstallCueSnoozedUntil }
+      : {}),
+    ...(data?.mobileInstallCueDismissed === true
+      ? { mobileInstallCueDismissed: true }
       : {}),
     ...(homeOnboardingSuggestions !== undefined
       ? { homeOnboardingSuggestions }

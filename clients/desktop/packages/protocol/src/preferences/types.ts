@@ -33,7 +33,7 @@ import type { SendWhileRunning } from '../remote-control/shell/input-delivery';
 import type { ProfileRoleId } from '../plugin-catalog';
 import type { ChatTabPluginSelections } from '../plugins/selections';
 import type { ReferenceEnrichmentMode } from '../reference-previews';
-import type { SidebarNavLayout } from '../sidebar';
+import type { SidebarNavLayout, SidebarSectionLayout } from '../sidebar';
 import type { SuggestionsState } from '../suggestions';
 import type { TelemetryShareScope } from '../telemetry';
 import type { TerminalPreset, TerminalShellProfileId } from '../terminal';
@@ -767,6 +767,12 @@ export interface PreferencesData extends TerminalDrawerPreferences {
   sidebarOrchestratorCollapsed: boolean;
   /** Left-nav ordering and main-nav/More split. Normalized on read. */
   sidebarNavLayout: SidebarNavLayout;
+  /**
+   * The rail's section order and the sections the user hid (Customize
+   * sidebar). Client-local; absent until the user changes it, which reads as
+   * `DEFAULT_SIDEBAR_SECTION_LAYOUT`. Normalized on read.
+   */
+  sidebarSectionLayout?: SidebarSectionLayout;
   branchNamePrefixMode: BranchNamePrefixMode;
   branchNameCustomPrefix: string;
   deleteBranchOnArchive: boolean;
@@ -795,6 +801,14 @@ export interface PreferencesData extends TerminalDrawerPreferences {
    * `resolveBotMode` (`@canopy/protocol/bots/bot-mode`).
    */
   defaultBotMode?: BotMode;
+  /**
+   * CAN-10427: the Orchestrator's own Bot mode, as a custom Bot's lives in
+   * its settings file. Absent when not chosen; a stored value that is not a
+   * mode reads as absent. Only the Bot mode dialog's save writes it (main's
+   * `bots:settings:save`); every caller-supplied preferences save drops it
+   * (`CONFIG_DOCUMENT_DROPPED_KEYS`).
+   */
+  appAdvisorBotMode?: BotMode;
   defaultWorktreeProvider: AgentProviderType;
   defaultWorktreeModelByProvider: ModelDefaultsByProvider;
   /**
@@ -1013,6 +1027,8 @@ export interface PreferencesData extends TerminalDrawerPreferences {
     refs: InstalledItemRef[];
     /** Scope that authorized this removal. Missing only on legacy recovery. */
     context?: WorkspaceContext;
+    /** Outgoing companion keys preserved by a partially completed plugin forget. */
+    harnessKeep?: 'all' | string[];
     /** Device-only custody retry. Absent on legacy intents; stages live in the receipt. */
     mcpRemoval?: McpRemovalRecovery;
   }>;
@@ -1665,6 +1681,13 @@ export interface PreferencesData extends TerminalDrawerPreferences {
    * snoozed. Absent until the signed-in user dismisses a promotion.
    */
   mobileInstallCueSnoozedUntil?: string;
+  /**
+   * Set once the signed-in user closes the desktop mobile-install prompt. The
+   * prompt is shown once: after this is `true` it never returns. A present
+   * `mobileInstallCueSnoozedUntil` from the earlier one-day snooze also counts
+   * as closed. Absent until the user closes it.
+   */
+  mobileInstallCueDismissed?: boolean;
   /**
    * Read-only legacy input for CAN-4008/#5222's independent plan-mode migration.
    * Remove after that converter is integrated; never use for checklist UI.

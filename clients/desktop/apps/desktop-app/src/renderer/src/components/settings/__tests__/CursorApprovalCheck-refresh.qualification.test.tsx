@@ -22,6 +22,7 @@ import { offeredSearchEntries } from '../catalog/search-facts';
 import { useSettingsSearchFacts } from '../catalog/use-search-facts';
 import { CursorApprovalCheck } from '../CursorApprovalCheck';
 import { registerDataSharingDismissSuite } from './useDataSharingOptIn-dismiss-suite';
+import { registerGitHubCliStatusRefetchSuite } from './useGitHubCliStatus-refetch-suite';
 
 declare global {
   var IS_REACT_ACT_ENVIRONMENT: boolean | undefined;
@@ -404,3 +405,4 @@ describe('the Always allow Bot changes switch (CAN-9953)', () => {
 });
 
 registerDataSharingDismissSuite();
+registerGitHubCliStatusRefetchSuite();

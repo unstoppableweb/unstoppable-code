@@ -7,6 +7,8 @@ import type * as OpenCodePort from '@canopy/core-runtime/node/agent/providers/op
 import type * as AgentSessionRuntime from '@canopy/desktop-shared/node/agent/session/runtime';
 import type * as CodexProviderPort from '@canopy/core-runtime/node/agent/providers/codex';
 import type * as CodexProviderRuntime from '@canopy/desktop-shared/node/agent/providers/codex/runtime';
+import type * as CodexSeedWriter from '@canopy/core-runtime/node/agent/providers/codex/reconstruction-seed-writer';
+import type * as CanopyPaths from '@canopy/execution-engine/canopy-paths';
 import type * as AntigravityRuntime from '@canopy/desktop-shared/node/agent/providers/antigravity/runtime';
 import type * as CopilotRuntime from '@canopy/desktop-shared/node/agent/providers/copilot/runtime';
 import type * as CursorRuntime from '@canopy/desktop-shared/node/agent/providers/cursor/runtime';
@@ -162,5 +164,12 @@ codexPort.setCodexProviderHostPortTestResolver(() => {
 codexPort.setCodexProviderRuntimeTestResolver(() => {
   const { createCodexProviderRuntime } =
     require('@canopy/desktop-shared/node/agent/providers/codex/runtime') as typeof CodexProviderRuntime;
-  return createCodexProviderRuntime();
+  // The daemon's own seed writer stands in for core-daemon (CAN-9909 P4a).
+  const { publishCodexReconstructionSeed: publish } =
+    require('@canopy/core-runtime/node/agent/providers/codex/reconstruction-seed-writer') as typeof CodexSeedWriter;
+  const { getCanopyDataDir } =
+    require('@canopy/execution-engine/canopy-paths') as typeof CanopyPaths;
+  return createCodexProviderRuntime((items) =>
+    publish(getCanopyDataDir(), items),
+  );
 });

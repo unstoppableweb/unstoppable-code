@@ -180,12 +180,25 @@ export function createDaemonLabsExperimentsModule(options: {
     UNREAD,
     labsExperimentRegistry(),
   );
+  /** The custody failure last logged, so each backoff pass stays quiet. */
+  let unreadableLogged: string | undefined;
   /** Custody's account (credential-free), or null while it is unreadable. */
   const readSession = async (): Promise<Session | null> => {
     if (!account || cloudBaseUrl === null) return LOCAL;
     const read = await readCloudAccountAccess(account.authority).catch(
       () => null,
     );
+    // CAN-10418: a closed reason, logged once per change, never the record.
+    // `busy` only means another read held the queue, so it changes nothing.
+    const unreadable =
+      read === null ? 'failed' : read.kind === 'unavailable' ? read.reason : '';
+    if (unreadable !== 'busy') {
+      if (unreadable && unreadable !== unreadableLogged)
+        void process.stderr.write(
+          `[labs-experiments] account custody is unreadable (${unreadable}); Labs stays unresolved and retries\n`,
+        );
+      unreadableLogged = unreadable || undefined;
+    }
     if (read?.kind !== 'ok') return read?.kind === 'inactive' ? LOCAL : null;
     if (!read.hasCredential) return LOCAL;
     // Guests stay local (no sync) but are still targeted as their account.

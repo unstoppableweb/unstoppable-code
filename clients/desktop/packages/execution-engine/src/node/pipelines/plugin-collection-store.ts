@@ -729,16 +729,16 @@ function applyFieldSave<T>(
   stored: Record<string, T>,
   next: Record<string, T>,
   base: Record<string, T> | undefined,
-  removed: ReadonlySet<string> = new Set(),
+  explicit: ReadonlySet<string> = new Set(),
 ): PipelinePreferenceSaveResult<T> {
   if (base === undefined || sameValue(stored, base)) {
     return { preferences: next, merged: false };
   }
   const preferences = { ...stored };
-  const keys = [...Object.keys(base), ...Object.keys(next), ...removed];
+  const keys = [...Object.keys(base), ...Object.keys(next), ...explicit];
   for (const key of new Set(keys)) {
-    // An explicit removal is a change even where the base had no entry.
-    if (!removed.has(key) && sameValue(next[key], base[key])) continue;
+    // Explicit edits include resets and choices paired with a reset.
+    if (!explicit.has(key) && sameValue(next[key], base[key])) continue;
     if (Object.prototype.hasOwnProperty.call(next, key)) {
       preferences[key] = next[key];
     } else {
@@ -807,6 +807,8 @@ export function loadPipelineModelAliasPreferences(
 export interface PipelineModelAliasSaveOptions extends PipelinePreferenceSaveOptions<PipelineModelAliasPreference> {
   /** When non-empty, only these aliases are kept in the saved field. */
   aliasIds?: readonly string[];
+  /** A submitted choice paired with a reset wins even if it matches the base. */
+  explicitAliasIds?: readonly string[];
 }
 
 function keepAliases<T>(
@@ -836,7 +838,7 @@ export async function savePipelineModelAliasPreferences(
     normalizePipelineModelAliasPreferences(preferences),
     aliasIds,
   );
-  const resets = new Set(
+  const explicit = new Set(
     Object.entries(preferences)
       .filter(([, entry]) => isRecord(entry) && entry.mode === 'reset')
       .map(([aliasId]) => aliasId.trim())
@@ -844,6 +846,12 @@ export async function savePipelineModelAliasPreferences(
         (aliasId) => aliasId && (aliasIds.size === 0 || aliasIds.has(aliasId)),
       ),
   );
+  // Only a retained value can be marked explicit. An absent or filtered
+  // alias must never turn into an extra deletion.
+  for (const raw of options.explicitAliasIds ?? []) {
+    const id = raw.trim();
+    if (Object.prototype.hasOwnProperty.call(normalized, id)) explicit.add(id);
+  }
   const base =
     options.base === undefined
       ? undefined
@@ -864,7 +872,7 @@ export async function savePipelineModelAliasPreferences(
         ),
         normalized,
         base,
-        resets,
+        explicit,
       );
       return { ...entry, model_aliases: result.preferences };
     }),

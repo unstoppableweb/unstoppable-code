@@ -21,7 +21,7 @@ import {
 } from '@canopy/protocol/installed-items';
 import { normalizeMcpServerFile } from '@canopy/execution-engine/types/mcp-servers';
 import { isBuiltInPluginMarketplaceId } from '@canopy/protocol/plugins';
-import { claudeMarketplaceNames } from '../plugins/inherited-cursor-plugins';
+import { claudeMarketplaceNames } from '@canopy/desktop-shared/node/cursor/inherited-cursor-plugins';
 import { resolvePluginInfoPath } from '../plugins/plugin-resolver';
 import {
   createInstalledItemStatusService,
@@ -467,13 +467,14 @@ export const installedItemService = createInstalledItemStatusService({
   parkCodex: uninstallCodexPlugin,
   restoreCodex,
   logError: logMainProcessError,
-  async setMcpEnabled(ref, enabled, validateCurrent) {
+  async setMcpEnabled(ref, enabled, validateCurrent, options) {
     if (ref.kind === 'mcp-config') {
       await setRemoteControlMcpConfigEnabled(
         ref.serverId,
         ref.configId,
         enabled,
         validateCurrent,
+        options,
       );
       return;
     }
@@ -639,7 +640,7 @@ export const installedItemService = createInstalledItemStatusService({
         );
     }
   },
-  async prune(refs, target, validateCurrent, context, companions) {
+  async prune(refs, target, validateCurrent, context, companions, recordOnly) {
     const expandedRefs = refs.flatMap<InstalledItemRef>((ref) => {
       if (ref.kind !== 'plugin') return [ref];
       const marketplace = canonicalMarketplaces.find(
@@ -715,11 +716,19 @@ export const installedItemService = createInstalledItemStatusService({
     for (const ref of refs)
       if (ref.kind === 'plugin' || ref.kind === 'skill') {
         await validateCurrent?.();
-        const report = await forgetItemHarnessInstalls(ref, {
-          ...(context !== undefined ? { context } : {}),
-          ...(validateCurrent !== undefined ? { validateCurrent } : {}),
-          ...(companions !== undefined ? { companions } : {}),
-        });
+        // The core daemon writes the record (CAN-9911); a write it never
+        // confirmed throws, so this uninstall keeps its recovery receipt
+        // and its retry sends the write again.
+        const report = await forgetItemHarnessInstalls(
+          ref,
+          {
+            ...(context !== undefined ? { context } : {}),
+            ...(validateCurrent !== undefined ? { validateCurrent } : {}),
+            ...(companions !== undefined ? { companions } : {}),
+            ...(recordOnly !== undefined ? { recordOnly } : {}),
+          },
+          { required: true },
+        );
         removed.push(...report.removed);
         kept.push(...report.failed);
       }

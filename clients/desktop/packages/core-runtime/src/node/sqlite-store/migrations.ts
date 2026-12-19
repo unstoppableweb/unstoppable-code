@@ -374,6 +374,7 @@ export function applySqliteStoreMigration(
   definition: SqliteStoreDefinition,
   fromVersion: number,
   now: () => Date,
+  fenced = false,
 ): number {
   requireIdleStoreWorker(db);
   if (
@@ -383,6 +384,11 @@ export function applySqliteStoreMigration(
   ) {
     throw new SqliteStoreError('INVALID_REQUEST', undefined, {
       step: 'schema_version',
+    });
+  }
+  if (fenced) {
+    throw new SqliteStoreError('STORE_UNSUPPORTED_SCHEMA', undefined, {
+      step: 'older_schema',
     });
   }
   const toVersion = fromVersion + 1;

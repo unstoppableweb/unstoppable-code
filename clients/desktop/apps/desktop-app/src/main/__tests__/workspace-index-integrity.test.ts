@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import type * as LegacyStorage from '../lib/__tests__/fixtures/w5-legacy-storage';
 jest.mock('@canopy/core-runtime/storage', () =>
   jest
@@ -189,6 +190,7 @@ import {
   isWorkspaceWorktreeRecentlyRemoved,
   readWorkspaceWorktreesUnlocked,
   removeWorkspaceWorktrees,
+  setBeforeProjectPluginDefaultsChangeHandler,
   updateWorkspaceOwnership,
 } from '../lib/workspace-persistence';
 import { readPersonalProjectPreviewRows } from '../services/personal-project-preview-rows';
@@ -222,6 +224,11 @@ import {
 } from '../lib/w5-commit-log-file-store';
 import { nodeW5FileStore } from '../lib/w5-file-store';
 import {
+  W5AuthorityUnreachableError,
+  W5RecordOverloadedError,
+  type W5FileStore,
+} from '@canopy/core-runtime/node/w5/file-store';
+import {
   createW5DegradedStore,
   W5DaemonHandoffError,
 } from '../lib/w5-handoff-store';
@@ -247,6 +254,7 @@ import { scheduleDesktopStructureChanged } from '../services/desktop-structure-s
 import * as worktreeDataCleanup from '@canopy/desktop-shared/node/lib/worktree-data-cleanup';
 import * as git from '../lib/git';
 import * as instructions from '../lib/instruction-files';
+import * as pluginDefaultsLayer from '../lib/workspace-plugin-defaults';
 import {
   createOrReuseTemporaryWorkspaceFromRepos,
   createOrReuseTemporaryWorkspaceFromWorkspaces,
@@ -2191,7 +2199,8 @@ describe('workspace metadata decided only by the daemon (CAN-9912 C1)', () => {
   // CAN-10226: chat-project:update's name, color and Always show are
   // core.workspace.update, decided only by the daemon for a window and a
   // Remote Control bridge alike. Its Cowork settings land first, and its
-  // explicit default plugins are written in process last (named debt).
+  // explicit default plugins are core.workspace.plugins.update, last, also
+  // decided only by the daemon (CAN-10263).
   describe('chat-project:update presentation (CAN-10226)', () => {
     const windowSender = { id: 1, isDestroyed: (): boolean => false };
     const bridgeSender = { id: 7, isDestroyed: (): boolean => false };
@@ -2243,45 +2252,68 @@ describe('workspace metadata decided only by the daemon (CAN-9912 C1)', () => {
       };
     }
 
-    /** A fake daemon for the Cowork settings part; it writes nothing. */
+    /**
+     * A fake daemon for the Cowork settings and default plugins parts; it
+     * writes nothing. `plugins` records each plugins send's params.
+     */
     function settingsDaemon(
       log: string[],
-      options: { readonly reachable?: boolean } = {},
+      options: {
+        readonly reachable?: boolean;
+        readonly platform?: 'linux' | null;
+        readonly pluginsOffered?: boolean;
+        readonly plugins?: unknown[];
+        readonly pluginsAnswer?: (
+          params: unknown,
+          call: { readonly metadata: Record<string, unknown> },
+        ) => unknown;
+        readonly afterSave?: (save: {
+          readonly workspaceId: string;
+        }) => Promise<void>;
+      } = {},
     ): void {
       unregisterSettings?.();
       unregisterSettings = registerDaemonWorktreeSettingsRoute(
         createDaemonWorktreeSettingsRoute({
-          platform: 'linux',
+          platform: options.platform === undefined ? 'linux' : options.platform,
           reachable: () => options.reachable !== false,
           session: () =>
             Promise.resolve({
               signal: new AbortController().signal,
               manifest: {
                 has: (_kind: string, operation: string) =>
-                  operation === 'core.workspace.cowork.update',
+                  operation === 'core.workspace.cowork.update' ||
+                  (operation === 'core.workspace.plugins.update' &&
+                    options.pluginsOffered !== false),
               },
-              instruction: ((operation: string) => {
+              instruction: ((
+                operation: string,
+                params: unknown,
+                call: { readonly metadata: Record<string, unknown> },
+              ) => {
                 log.push(operation);
-                return Promise.resolve({ workspaceId: 'alpha' });
+                if (operation !== 'core.workspace.plugins.update')
+                  return Promise.resolve({ workspaceId: 'alpha' });
+                options.plugins?.push(params);
+                try {
+                  return Promise.resolve(
+                    options.pluginsAnswer?.(params, call) ?? {
+                      workspaceId: 'alpha',
+                      written: true,
+                    },
+                  );
+                } catch (error) {
+                  return Promise.reject(
+                    error instanceof Error ? error : new Error(String(error)),
+                  );
+                }
               }) as never,
             } as never),
           unreachableReason: () => 'connect_timeout',
           readWorktreeRevision: () => Promise.resolve(null),
+          ...(options.afterSave && { afterSave: options.afterSave }),
         }),
       );
-    }
-
-    function manifest(): Record<string, unknown> {
-      const parsed: unknown = JSON.parse(
-        readFileSync(getWorkspaceConfigPath('alpha'), 'utf8'),
-      );
-      if (
-        typeof parsed !== 'object' ||
-        parsed === null ||
-        Array.isArray(parsed)
-      )
-        throw new Error('Unexpected workspace manifest');
-      return Object.fromEntries(Object.entries(parsed));
     }
 
     function records(): { readonly index: Buffer; readonly manifest: Buffer } {
@@ -2324,6 +2356,9 @@ describe('workspace metadata decided only by the daemon (CAN-9912 C1)', () => {
       });
     }
 
+    // The plugins part reads its preimage through a captured W5 view.
+    let host: W5CommitLogHost | undefined;
+
     beforeEach(() => {
       mkdirSync(path.dirname(getWorkspaceConfigPath('alpha')), {
         recursive: true,
@@ -2332,11 +2367,27 @@ describe('workspace metadata decided only by the daemon (CAN-9912 C1)', () => {
         getWorkspaceConfigPath('alpha'),
         JSON.stringify({ version: 1, type: 'cowork' }),
       );
+      const started = new W5CommitLogHost({
+        root: path.join(dataDir, 'workspaces'),
+        dbPath: path.join(dataDir, 'w5/commit-log.sqlite'),
+        workerEntry: path.join(
+          __dirname,
+          '../lib/__tests__/fixtures/w5-commit-log-source-worker.ts',
+        ),
+      });
+      host = started;
+      __setDesktopW5FileStoreForTests(
+        createW5CommitLogFileStore(() => started),
+      );
     });
 
-    afterEach(() => {
+    afterEach(async () => {
       unregisterSettings?.();
       unregisterSettings = undefined;
+      await settleDetachedWork();
+      __setDesktopW5FileStoreForTests(nodeW5FileStore);
+      await host?.shutdown();
+      host = undefined;
     });
 
     it('sends a rename, recolor and Always show from a window or a bridge, with nothing in process', async () => {
@@ -2424,36 +2475,476 @@ describe('workspace metadata decided only by the daemon (CAN-9912 C1)', () => {
     });
 
     it('saves settings, then the presentation, then the explicit default plugins', async () => {
+      const update = chatProjectUpdate();
+      const before = records();
+      // A bridge's settings part still runs in process (CAN-9913 S1b), so
+      // the mixed save is a window's; the bridge's plugins are below.
+      {
+        const order: string[] = [];
+        const pluginsSent: unknown[] = [];
+        settingsDaemon(order, { plugins: pluginsSent });
+        const sent = daemon({
+          answer: (operation) => {
+            order.push(operation);
+            return workspace;
+          },
+        });
+        await update(windowSender, {
+          projectId: 'alpha',
+          description: 'Notes',
+          name: 'Renamed',
+          color: '#7C3AED',
+          alwaysShow: true,
+          defaultPluginSelections: plugins,
+        });
+        expect(order).toEqual([
+          'core.workspace.cowork.update',
+          'core.workspace.update',
+          'core.workspace.plugins.update',
+        ]);
+        expect(sent.map(({ params }) => params)).toEqual([
+          expect.objectContaining({
+            patch: { name: 'Renamed', color: '#7C3AED', alwaysShow: true },
+          }),
+        ]);
+        // CAN-10263: decided only by the daemon, never written in process.
+        expect(pluginsSent).toEqual([
+          expect.objectContaining({
+            workspaceId: 'alpha',
+            change: { kind: 'setDefaults', defaultPluginSelections: plugins },
+          }),
+        ]);
+      }
+      expect(records()).toEqual(before);
+    });
+
+    // CAN-10263: the MCP defaults editor and the agent action send only
+    // explicit defaults; the daemon decides them for a window and a bridge.
+    it('sends a plugins-only save to the daemon, normalized as main stored it', async () => {
+      const update = chatProjectUpdate();
+      const before = records();
+      const normalizedFor: string[] = [];
+      setBeforeProjectPluginDefaultsChangeHandler((workspaceId) => {
+        normalizedFor.push(workspaceId);
+        return Promise.resolve();
+      });
+      try {
+        for (const sender of [windowSender, bridgeSender]) {
+          const order: string[] = [];
+          const pluginsSent: unknown[] = [];
+          settingsDaemon(order, { plugins: pluginsSent });
+          const sent = daemon();
+          await update(sender, {
+            projectId: 'alpha',
+            defaultPluginSelections: {
+              // The legacy collection alias and an account ref main can't
+              // resolve are stored as the in-process writer stored them.
+              bundleIds: ['legacy-collection'],
+              skillRefs: [],
+              pluginRefs: [],
+              mcpServerRefs: [
+                { serverId: 'account:conn-1', configId: 'default' },
+              ],
+            },
+          });
+          expect(order).toEqual(['core.workspace.plugins.update']);
+          expect(sent).toEqual([]);
+          expect(pluginsSent).toEqual([
+            expect.objectContaining({
+              change: {
+                kind: 'setDefaults',
+                defaultPluginSelections: expect.objectContaining({
+                  collectionIds: ['legacy-collection'],
+                  mcpServerRefs: [
+                    { serverId: 'account:conn-1', configId: 'default' },
+                  ],
+                }) as unknown,
+              },
+            }),
+          ]);
+          expect(JSON.stringify(pluginsSent)).not.toContain('bundleIds');
+        }
+        // Chats are normalized once per save, against the replaced defaults.
+        expect(normalizedFor).toEqual(['alpha', 'alpha']);
+      } finally {
+        setBeforeProjectPluginDefaultsChangeHandler(undefined);
+      }
+      expect(records()).toEqual(before);
+    });
+
+    it('refuses explicit default plugins it cannot send, with nothing written', async () => {
+      const update = chatProjectUpdate();
+      const before = records();
+      const pluginsOnly = {
+        projectId: 'alpha',
+        defaultPluginSelections: plugins,
+      };
+
+      // A daemon without the operation, or a host that isn't selected: the
+      // same coded refusal as an unserved presentation, never in process.
+      for (const options of [
+        { pluginsOffered: false },
+        { platform: null },
+      ] as const) {
+        const order: string[] = [];
+        settingsDaemon(order, options);
+        for (const sender of [windowSender, bridgeSender]) {
+          const unserved = await update(sender, pluginsOnly).catch(
+            (error: unknown) => error,
+          );
+          expect(String(unserved)).toContain(
+            "Couldn't save this project change with this background service. Restart the app and try again.",
+          );
+          expect(decoded(unserved)?.operationFailure).toEqual({
+            status: 'capability_unavailable',
+            code: WORKSPACE_METADATA_DAEMON_UNSERVED_CODE,
+            retry: { kind: 'never' },
+            effects: 'none',
+          });
+          expect(decoded(unserved)?.appError).toMatchObject({
+            code: 'external.background_service_unavailable',
+          });
+        }
+        expect(order).toEqual([]);
+      }
+
+      // No route registered: refused before the send, presented as the
+      // outage; a mixed save refuses before its settings part writes.
+      unregisterSettings?.();
+      unregisterSettings = undefined;
+      for (const sender of [windowSender, bridgeSender]) {
+        const unrouted = await update(sender, pluginsOnly).catch(
+          (error: unknown) => error,
+        );
+        expect(String(unrouted)).toContain(
+          "Couldn't save this project change because the background service isn't ready. Try again.",
+        );
+        expect(decoded(unrouted)?.appError).toMatchObject({
+          code: 'external.background_service_unavailable',
+        });
+      }
+
+      // A latched daemon: the outage, with nothing sent. Main holds no key,
+      // so the refusal asks for the same request again.
+      const latched: string[] = [];
+      settingsDaemon(latched, { reachable: false });
+      const outage = await update(windowSender, pluginsOnly).catch(
+        (error: unknown) => error,
+      );
+      expect(decoded(outage)?.appError).toMatchObject({
+        code: 'external.background_service_unavailable',
+      });
+      expect(decoded(outage)?.operationFailure).toEqual({
+        status: 'unavailable',
+        retry: { kind: 'same_request' },
+        effects: 'none',
+      });
+      expect(latched).toEqual([]);
+
+      // Neither a window nor a bridge, as the presentation part refuses one.
       const order: string[] = [];
-      let pluginsAtPresentation: unknown = 'unread';
       settingsDaemon(order);
-      const sent = daemon({
-        answer: (operation) => {
-          order.push(operation);
-          pluginsAtPresentation = manifest().defaultPluginSelections;
-          return workspace;
+      await expect(update(agentSender, pluginsOnly)).rejects.toThrow(
+        "This project change can't be made from here.",
+      );
+      // A read-only scope, from either client.
+      for (const sender of [windowSender, bridgeSender])
+        await expect(
+          update(sender, {
+            projectId: SHARED_CONTAINER_VIEWER_PROJECT_ID,
+            defaultPluginSelections: plugins,
+          }),
+        ).rejects.toThrow(READ_ONLY_SCOPE_ERROR);
+      expect(order).toEqual([]);
+
+      // A manifest that isn't Cowork: refused not-found before the send.
+      writeFileSync(
+        getWorkspaceConfigPath('alpha'),
+        JSON.stringify({ version: 1, type: 'single' }),
+      );
+      const codeProject = records();
+      await expect(update(windowSender, pluginsOnly)).rejects.toThrow(
+        'Project alpha not found.',
+      );
+      expect(order).toEqual([]);
+      expect(records()).toEqual(codeProject);
+      writeFileSync(getWorkspaceConfigPath('alpha'), before.manifest);
+      expect(records()).toEqual(before);
+
+      // No Cowork index row (missing, or a code project's), as the
+      // in-process Cowork writer refused: not found before chats normalize.
+      // A row this version can't read leaves the index unavailable, the
+      // in-process writer's refusal.
+      const normalizedFor: string[] = [];
+      setBeforeProjectPluginDefaultsChangeHandler((workspaceId) => {
+        normalizedFor.push(workspaceId);
+        return Promise.resolve();
+      });
+      try {
+        const index = await readIndexDocument();
+        const notFound = 'Project alpha not found.';
+        for (const [workspaces, refusal] of [
+          [index.workspaces.filter((entry) => entry.id !== 'alpha'), notFound],
+          [
+            index.workspaces.map((entry) =>
+              entry.id === 'alpha'
+                ? { ...entry, type: 'multi-repo', repos: [] }
+                : entry,
+            ),
+            notFound,
+          ],
+          [
+            index.workspaces.map((entry) =>
+              entry.id === 'alpha' ? { ...entry, type: 'notebook' } : entry,
+            ),
+            'The workspace index is unavailable',
+          ],
+        ] as const) {
+          writeFileSync(
+            getWorkspaceIndexFilePath(),
+            JSON.stringify({ ...index, workspaces }),
+          );
+          const unindexed = records();
+          for (const sender of [windowSender, bridgeSender]) {
+            const refused = await update(sender, pluginsOnly).catch(
+              (error: unknown) => error,
+            );
+            expect(String(refused)).toContain(refusal);
+            expect(mayHaveBeenSaved(refused)).toBe(false);
+          }
+          expect(order).toEqual([]);
+          expect(normalizedFor).toEqual([]);
+          expect(records()).toEqual(unindexed);
+        }
+      } finally {
+        setBeforeProjectPluginDefaultsChangeHandler(undefined);
+        writeFileSync(getWorkspaceIndexFilePath(), before.index);
+      }
+      expect(records()).toEqual(before);
+
+      // Main's own reads (the project list, then the project's file for the
+      // preimage) can't reach the daemon (the record port's health latch),
+      // or find it busy: the save's own outage and busy refusals, with
+      // nothing sent and nothing reconciled, never `app.unexpected`.
+      const started = host;
+      if (!started) throw new Error('Expected the commit log host');
+      const store = createW5CommitLogFileStore(() => started);
+      const reconciles = jest.spyOn(
+        pluginDefaultsLayer,
+        'reconcileManifestPluginDefaults',
+      );
+      try {
+        for (const read of ['index', 'manifest'] as const)
+          for (const [unserved, code] of [
+            [
+              new W5AuthorityUnreachableError('refused', 'held'),
+              'external.background_service_unavailable',
+            ],
+            [
+              new W5RecordOverloadedError('resource_exhausted', {
+                kind: 'same_request',
+              }),
+              'external.service_unavailable',
+            ],
+          ] as const) {
+            let manifestCaptures = 0;
+            const captureRefused: typeof store = {
+              ...store,
+              capture: (request) => {
+                if (!request.files.some((file) => file.kind === 'manifest'))
+                  throw new Error('Expected a manifest capture');
+                manifestCaptures += 1;
+                return Promise.reject(unserved);
+              },
+            };
+            const indexRefused: W5FileStore = {
+              read: (filePath) =>
+                filePath === getWorkspaceIndexFilePath()
+                  ? Promise.resolve({ state: 'unreadable', error: unserved })
+                  : store.read(filePath),
+              remove: (...args) => store.remove(...args),
+              replace: (...args) => store.replace(...args),
+            };
+            __setDesktopW5FileStoreForTests(
+              read === 'index' ? indexRefused : captureRefused,
+            );
+            try {
+              for (const sender of [windowSender, bridgeSender]) {
+                const refused = await update(sender, pluginsOnly).catch(
+                  (error: unknown) => error,
+                );
+                expect(decoded(refused)?.appError).toMatchObject({ code });
+                expect(decoded(refused)?.operationFailure).toEqual({
+                  status: 'unavailable',
+                  retry: { kind: 'same_request' },
+                  effects: 'none',
+                });
+                expect(mayHaveBeenSaved(refused)).toBe(false);
+              }
+            } finally {
+              __setDesktopW5FileStoreForTests(store);
+            }
+            expect(manifestCaptures).toBe(read === 'index' ? 0 : 2);
+            expect(order).toEqual([]);
+            expect(reconciles).not.toHaveBeenCalled();
+          }
+      } finally {
+        reconciles.mockRestore();
+      }
+      expect(records()).toEqual(before);
+    });
+
+    it('presents a lost plugins reply refresh-first, and resends it as a new save under a fresh key', async () => {
+      const update = chatProjectUpdate();
+      const order: string[] = [];
+      const pluginsSent: unknown[] = [];
+      const preimagesSent: unknown[] = [];
+      const field = (value: unknown, name: string): unknown =>
+        value !== null && typeof value === 'object' && name in value
+          ? (Object.getOwnPropertyDescriptor(value, name)?.value as unknown)
+          : undefined;
+      const manifestPath = getWorkspaceConfigPath('alpha');
+      const sha = (raw: string): string =>
+        createHash('sha256').update(raw).digest('hex');
+      const storeDefaults = (defaultPluginSelections: unknown): void =>
+        writeFileSync(
+          manifestPath,
+          JSON.stringify({
+            version: 1,
+            type: 'cowork',
+            defaultPluginSelections,
+          }),
+        );
+      const storedDefaults = (): unknown =>
+        field(
+          JSON.parse(readFileSync(manifestPath, 'utf8')),
+          'defaultPluginSelections',
+        );
+      // As the daemon does: a known key replays its receipt before any
+      // check; a new key is refused if the manifest changed since its
+      // preimage, else writes its defaults. `lose` drops the reply after;
+      // `meanwhile` is another writer's edit just before the decision.
+      const receipts = new Set<string>();
+      let lose = false;
+      let meanwhile: (() => void) | undefined;
+      // Stands in for production's afterSave plus the commit-event
+      // reconcile (CAN-10387): one plugin-layer reconcile per sent save,
+      // never another in the Cowork wrapper.
+      const afterSaves: string[] = [];
+      const wrapperReconciles = jest.spyOn(
+        pluginDefaultsLayer,
+        'reconcileManifestPluginDefaults',
+      );
+      settingsDaemon(order, {
+        afterSave: async ({ workspaceId }) => {
+          afterSaves.push(workspaceId);
+          await pluginDefaultsLayer.reconcileDaemonPluginDefaults(workspaceId);
+        },
+        plugins: pluginsSent,
+        pluginsAnswer: (params, call) => {
+          preimagesSent.push(call.metadata.pluginDefaultsPreimage);
+          const key = JSON.stringify(field(params, '_meta'));
+          if (!receipts.has(key)) {
+            meanwhile?.();
+            meanwhile = undefined;
+            if (
+              sha(readFileSync(manifestPath, 'utf8')) !==
+              call.metadata.pluginDefaultsPreimage
+            )
+              throw new CanopyOperationError({
+                kind: 'conflict',
+                message:
+                  'The project changed while its chats were being updated. Refresh and try again.',
+                details: { reason: 'plugin-defaults-preimage-changed' },
+                retry: { kind: 'after_refresh', resource: 'workspaces' },
+              });
+            receipts.add(key);
+            storeDefaults(
+              field(field(params, 'change'), 'defaultPluginSelections'),
+            );
+          }
+          if (!lose) return undefined;
+          lose = false;
+          throw new Error('socket closed');
         },
       });
-      await chatProjectUpdate()(windowSender, {
-        projectId: 'alpha',
-        description: 'Notes',
-        name: 'Renamed',
-        color: '#7C3AED',
-        alwaysShow: true,
-        defaultPluginSelections: plugins,
+      const keys = (): unknown[] =>
+        pluginsSent.map((params) => field(params, '_meta'));
+      const selections = (id: string): Record<string, unknown> => ({
+        collectionIds: [id],
+        skillRefs: [],
+        pluginRefs: [],
       });
-      expect(order).toEqual([
-        'core.workspace.cowork.update',
-        'core.workspace.update',
-      ]);
-      expect(sent.map(({ params }) => params)).toEqual([
-        expect.objectContaining({
-          patch: { name: 'Renamed', color: '#7C3AED', alwaysShow: true },
-        }),
-      ]);
-      // The plugins are written in process only after the presentation.
-      expect(pluginsAtPresentation).toBeUndefined();
-      expect(manifest().defaultPluginSelections).toEqual(plugins);
+      const save = (id: string): Record<string, unknown> => ({
+        projectId: 'alpha',
+        defaultPluginSelections: selections(id),
+      });
+      let normalized = 0;
+      setBeforeProjectPluginDefaultsChangeHandler(() => {
+        normalized += 1;
+        return Promise.resolve();
+      });
+      try {
+        // (a) The lost reply landed. The resend is a new save under a fresh
+        // key, against the defaults it already left: still stored, and its
+        // chats aren't normalized again.
+        lose = true;
+        const lost = await update(windowSender, save('picked')).catch(
+          (error: unknown) => error,
+        );
+        expect(decoded(lost)?.appError).toMatchObject({
+          code: 'external.state_changed',
+        });
+        expect(decoded(lost)?.operationFailure).toEqual({
+          status: 'unavailable',
+          retry: { kind: 'after_refresh', resource: 'workspaces' },
+        });
+        expect(storedDefaults()).toEqual(selections('picked'));
+        await update(windowSender, save('picked'));
+        expect(keys()).toHaveLength(2);
+        expect(keys()[1]).not.toEqual(keys()[0]);
+        expect(storedDefaults()).toEqual(selections('picked'));
+        expect(normalized).toBe(1);
+        expect(afterSaves).toEqual(['alpha', 'alpha']);
+        expect(wrapperReconciles).not.toHaveBeenCalled();
+
+        // (b) Lost again, then another writer (a Cowork preset change, or a
+        // recommended connector's add) replaced the defaults before the
+        // resend. No receipt of the first key can be replayed: the resend's
+        // fresh key and preimage of the new bytes store the selection.
+        lose = true;
+        await expect(update(windowSender, save('second'))).rejects.toThrow();
+        expect(storedDefaults()).toEqual(selections('second'));
+        storeDefaults(selections('preset'));
+        const foreign = sha(readFileSync(manifestPath, 'utf8'));
+        await update(windowSender, save('second'));
+        expect(keys()).toHaveLength(4);
+        expect(keys()[3]).not.toEqual(keys()[2]);
+        expect(preimagesSent[3]).toBe(foreign);
+        expect(storedDefaults()).toEqual(selections('second'));
+        expect(afterSaves).toHaveLength(4);
+        expect(wrapperReconciles).not.toHaveBeenCalled();
+
+        // (c) Another writer edits the manifest between the preimage and the
+        // daemon's decision: refused refresh-first, nothing of it stored;
+        // the same request made again then saves.
+        meanwhile = (): void => storeDefaults(selections('raced'));
+        const conflict = await update(windowSender, save('third')).catch(
+          (error: unknown) => error,
+        );
+        expect(decoded(conflict)?.operationFailure).toMatchObject({
+          status: 'conflict',
+          retry: { kind: 'after_refresh', resource: 'workspaces' },
+        });
+        expect(storedDefaults()).toEqual(selections('raced'));
+        await update(windowSender, save('third'));
+        expect(keys()).toHaveLength(6);
+        expect(keys()[5]).not.toEqual(keys()[4]);
+        expect(storedDefaults()).toEqual(selections('third'));
+      } finally {
+        wrapperReconciles.mockRestore();
+        setBeforeProjectPluginDefaultsChangeHandler(undefined);
+      }
     });
 
     it('refuses an outage at the first part with nothing written', async () => {
@@ -2537,13 +3028,13 @@ describe('workspace metadata decided only by the daemon (CAN-9912 C1)', () => {
         'core.workspace.cowork.update',
       ]);
 
-      // The in-process plugins write fails after the presentation landed.
-      const sent = daemon({
-        answer: () => {
-          rmSync(getWorkspaceConfigPath('alpha'));
-          return workspace;
+      // The plugins part's answer is lost after the presentation landed.
+      settingsDaemon(settingsSent, {
+        pluginsAnswer: () => {
+          throw new Error('socket closed');
         },
       });
+      const sent = daemon();
       const pluginsFailure = await update(bridgeSender, {
         projectId: 'alpha',
         alwaysShow: true,

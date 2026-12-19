@@ -604,7 +604,7 @@ interface NavigationState {
   /**
    * Counts page requests: every write that names a page, including the page
    * already open. A request is navigation even when the page stays, which
-   * the docked Orchestrator page leaves on (`lib/appAdvisorDockLeave.ts`).
+   * the docked Orchestrator page leaves on (`lib/mainContentCoverLeave.ts`).
    */
   pageRequestSeq: number;
   /** Curated catalog key consumed after the lazy Pipelines page mounts. */
@@ -729,13 +729,11 @@ interface NavigationState {
   addWorkspaceInitialRepoUrl: string | null;
   addWorkspaceInitialProjectType: 'cowork' | 'single-repo' | null;
   /**
-   * Transient request flag set by the sidebar's "Customize sidebar" item (or
-   * App Advisor's `navigation.open_customize_sidebar` action) so `AppSidebar`
-   * can open its existing `CustomizeSidebarModal` local state without an
-   * external caller needing a direct reference to that component. Consumed
-   * (cleared) once `AppSidebar` reacts to it.
+   * Whether Customize sidebar is open. The sidebar's items and App Advisor's
+   * `navigation.open_customize_sidebar` action open it directly; the sidebar
+   * renders the dialog while this is set.
    */
-  customizeSidebarRequested: boolean;
+  customizeSidebarOpen: boolean;
   /**
    * Transient worktree-row action requests set by the sidebar's worktree
    * action menu. `WorktreeManager` (always mounted under `MainPage`) consumes
@@ -940,8 +938,8 @@ interface NavigationState {
     initialProjectType?: 'cowork' | 'single-repo';
   }) => void;
   closeAddWorkspaceModal: () => void;
-  requestCustomizeSidebar: () => void;
-  consumeCustomizeSidebarRequest: () => void;
+  openCustomizeSidebar: () => void;
+  closeCustomizeSidebar: () => void;
   requestDispatchPipeline: (request: WorktreeActionRequest) => void;
   consumeDispatchPipelineRequest: () => void;
   requestAddRepoAdhoc: (request: WorktreeActionRequest) => void;
@@ -1240,7 +1238,7 @@ export const useNavigationStore = create<NavigationState>(
     addWorkspaceModalOpen: false,
     addWorkspaceInitialRepoUrl: null,
     addWorkspaceInitialProjectType: null,
-    customizeSidebarRequested: false,
+    customizeSidebarOpen: false,
     navigate: (requestedPage): void => {
       if (requestedPage === 'agents') {
         if (!isPageAvailable('plugins')) {
@@ -2108,12 +2106,12 @@ export const useNavigationStore = create<NavigationState>(
       });
     },
 
-    requestCustomizeSidebar: (): void => {
-      set({ customizeSidebarRequested: true });
+    openCustomizeSidebar: (): void => {
+      set({ customizeSidebarOpen: true });
     },
 
-    consumeCustomizeSidebarRequest: (): void => {
-      set({ customizeSidebarRequested: false });
+    closeCustomizeSidebar: (): void => {
+      set({ customizeSidebarOpen: false });
     },
 
     requestDispatchPipeline: (request): void => {

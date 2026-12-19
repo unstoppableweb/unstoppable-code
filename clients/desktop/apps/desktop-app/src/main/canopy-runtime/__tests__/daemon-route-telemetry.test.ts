@@ -66,6 +66,10 @@ import type * as PluginReadRowsModule from '../../services/catalog-account-mcp-r
 import type * as PluginReadProtocolModule from '@canopy/protocol/canopy-core';
 import type * as AgentProvidersRouteModule from '../../agent-providers/daemon-agent-providers-route';
 import type * as ProviderPlatformProjectionModule from '../../agent-providers/provider-platform-projection';
+import type * as ProviderUsageRouteModule from '../../agent-providers/daemon-provider-usage-route';
+import type * as ProviderUsageRefreshModule from '../../agent-providers/provider-usage-refresh';
+import type * as CodexLoginModule from '../../auth/codex-login';
+import type * as ProviderAuthStateModule from '../../auth/provider-auth-state';
 import type * as TelemetrySharingRouteModule from '../../lib/daemon-telemetry-sharing-route';
 import type * as DiagnosticsRouteModule from '../daemon-observability-diagnostics-route';
 import type * as UiDataSharingFeaturesModule from '@canopy/ui-shared/lib/data-sharing-features';
@@ -2218,6 +2222,7 @@ describe('archived container list route on the daemon (CAN-9100)', () => {
   let withDaemonArchiveListRead: ArchiveListRoute['withDaemonArchiveListRead'];
   let readArchivedChatInDaemon: ArchiveListRoute['readArchivedChatInDaemon'];
   let readArchivedChatForMain: ArchiveListRoute['readArchivedChatForMain'];
+  let readArchivedContainerChatInDaemon: ArchiveListRoute['readArchivedContainerChatInDaemon'];
   beforeEach(async () => {
     await jest.isolateModulesAsync(async () => {
       jest.doMock('../electron-daemon-access', () => ({
@@ -2262,6 +2267,7 @@ describe('archived container list route on the daemon (CAN-9100)', () => {
         withDaemonArchiveListRead,
         readArchivedChatInDaemon,
         readArchivedChatForMain,
+        readArchivedContainerChatInDaemon,
       } = await import('../../lib/daemon-archive-list-route'));
     });
   });
@@ -2933,6 +2939,189 @@ describe('archived container list route on the daemon (CAN-9100)', () => {
         CHAT_IN_PROCESS,
       );
       expect(inProcess).toHaveBeenCalledTimes(2);
+    });
+  });
+
+  // archived-containers:list-chats routes core.archive.chat.summaries.list and
+  // archived-containers:read-chat routes core.archive.chat.tab.get.
+  describe('archived container chat list and viewer tab (CAN-9912)', () => {
+    const CONTAINER = { workspaceId: WORKSPACE, archiveId: 'container-1' };
+    const SUMMARIES = {
+      chats: [
+        {
+          chatId: 'chat-1',
+          title: 'On daemon',
+          turnCount: 1,
+          archivedAt: '2026-12-01T00:00:00.000Z',
+          createdAt: '2026-12-01T00:00:00.000Z',
+          lastActivityAt: 1,
+          unread: false,
+        },
+      ],
+    };
+    const TAB = {
+      tab: {
+        id: 'chat-1',
+        title: 'On daemon',
+        createdAt: '2026-12-01T00:00:00.000Z',
+        messages: [],
+      },
+    };
+    type ChatReadClient = {
+      query: (operation: string, params: unknown) => Promise<unknown>;
+    };
+    const listChats = (): Promise<unknown> =>
+      readArchivedContainerChatInDaemon(
+        WORKSPACE,
+        'container-1',
+        'core.archive.chat.summaries.list',
+        (client) =>
+          (client as unknown as ChatReadClient).query(
+            'core.archive.chat.summaries.list',
+            CONTAINER,
+          ),
+      );
+    const readTab = (chatId: string): Promise<unknown> =>
+      readArchivedContainerChatInDaemon(
+        WORKSPACE,
+        'container-1',
+        'core.archive.chat.tab.get',
+        (client) =>
+          (client as unknown as ChatReadClient).query(
+            'core.archive.chat.tab.get',
+            { ...CONTAINER, chatId },
+          ),
+      );
+    const listSession = (
+      answer: () => Promise<unknown>,
+      advertised = true,
+    ): ReturnType<typeof session> =>
+      session(
+        answer,
+        new AbortController().signal,
+        advertised,
+        'core.archive.chat.summaries.list',
+      );
+    const tabSession = (
+      answer: () => Promise<unknown>,
+    ): ReturnType<typeof session> =>
+      session(
+        answer,
+        new AbortController().signal,
+        true,
+        'core.archive.chat.tab.get',
+      );
+    const refusal = (
+      kind: 'not_found' | 'failed_precondition',
+      code: `core.${string}.${string}`,
+    ): Error =>
+      new CanopyClientError({
+        kind,
+        code,
+        message: 'refused',
+        retry: { kind: 'never' },
+      });
+
+    it("lists and reads a v2 archive's chats on the daemon session after main's writes land", async () => {
+      const list = listSession(() => Promise.resolve(SUMMARIES));
+      mockGet.mockResolvedValue({ client: list.client });
+      await expect(listChats()).resolves.toEqual(SUMMARIES);
+      expect(list.query).toHaveBeenCalledWith(
+        'core.archive.chat.summaries.list',
+        CONTAINER,
+      );
+      const tab = tabSession(() => Promise.resolve(TAB));
+      mockGet.mockResolvedValue({ client: tab.client });
+      await expect(readTab('chat-1')).resolves.toEqual(TAB);
+      expect(tab.query).toHaveBeenCalledWith('core.archive.chat.tab.get', {
+        ...CONTAINER,
+        chatId: 'chat-1',
+      });
+      expect(mockWaitForWrites).toHaveBeenCalledWith(WORKSPACE);
+      expect(mockChatsAreNative).toHaveBeenCalledWith(WORKSPACE, 'container-1');
+    });
+
+    it("probes the archive and asks the daemon only after main's in-flight writes land", async () => {
+      let land!: () => void;
+      mockWaitForWrites.mockReturnValue(
+        new Promise<void>((resolve) => {
+          land = resolve;
+        }),
+      );
+      const daemon = listSession(() => Promise.resolve(SUMMARIES));
+      mockGet.mockResolvedValue({ client: daemon.client });
+      const listing = listChats();
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(mockChatsAreNative).not.toHaveBeenCalled();
+      expect(daemon.query).not.toHaveBeenCalled();
+      land();
+      await expect(listing).resolves.toEqual(SUMMARIES);
+      expect(daemon.query).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+      [
+        'still legacy',
+        (): void => void mockChatsAreNative.mockResolvedValue(false),
+      ],
+      [
+        'unreadable',
+        (): void => void mockChatsAreNative.mockRejectedValue(new Error('bad')),
+      ],
+      [
+        'legacy while the daemon is latched out',
+        (): void => {
+          mockLatched = true;
+          mockChatsAreNative.mockResolvedValue(false);
+        },
+      ],
+      ['app-managed', (): void => void mockAppManaged.add(WORKSPACE)],
+      ['on an unlisted host', (): void => void (mockPlatform = 'freebsd')],
+    ])(
+      'leaves an archive that is %s to main, never asking the daemon',
+      async (_label, arrange) => {
+        arrange();
+        await expect(listChats()).resolves.toBeNull();
+        await expect(readTab('chat-1')).resolves.toBeNull();
+        expect(mockGet).not.toHaveBeenCalled();
+      },
+    );
+
+    it('leaves the read to main when the daemon does not advertise it or cannot project the tab', async () => {
+      const unadvertised = listSession(() => Promise.resolve(SUMMARIES), false);
+      mockGet.mockResolvedValue({ client: unadvertised.client });
+      await expect(listChats()).resolves.toBeNull();
+      expect(unadvertised.query).not.toHaveBeenCalled();
+      mockGet.mockResolvedValue({
+        client: tabSession(() =>
+          Promise.reject(
+            refusal('failed_precondition', 'core.archive.chat.unportable'),
+          ),
+        ).client,
+      });
+      await expect(readTab('chat-1')).resolves.toBeNull();
+    });
+
+    it("answers the daemon's not_found, and refuses an outage as unavailable without reading in process", async () => {
+      mockGet.mockResolvedValue({
+        client: tabSession(() =>
+          Promise.reject(refusal('not_found', 'core.archive.chat.notFound')),
+        ).client,
+      });
+      await expect(readTab('gone')).rejects.toMatchObject({
+        payload: { kind: 'not_found', code: 'core.archive.chat.notFound' },
+      });
+      mockLatched = true;
+      await expect(listChats()).rejects.toMatchObject({
+        payload: { kind: 'unavailable' },
+      });
+      mockLatched = false;
+      mockGet.mockRejectedValue(
+        markUnreachable(new Error('down'), 'connection_lost'),
+      );
+      await expect(listChats()).rejects.toMatchObject({
+        payload: { kind: 'unavailable' },
+      });
     });
   });
 });
@@ -11652,6 +11841,7 @@ describe('core.catalog.mcpServer.* daemon route (CAN-3166 S11a)', () => {
       getElectronDaemonHealth: (): unknown => ({
         setConsumerEnabled: (): void => undefined,
         isLatched: (): boolean => mockLatched,
+        getHold: (): string => 'none',
         noteFallback: (...args: unknown[]): void => {
           mockNoteFallback(...args);
         },
@@ -12364,7 +12554,11 @@ describe('core.catalog.mcpServer.* daemon route (CAN-3166 S11a)', () => {
       fallbackSave,
     );
     expect(preSendFallbackId).toMatch(/^[a-f0-9-]+$/);
-    expect(fallbackSave).toHaveBeenCalledWith(preSendFallbackId);
+    // With the admission it checks again in its disk turn (CAN-10242).
+    expect(fallbackSave).toHaveBeenCalledWith(
+      preSendFallbackId,
+      expect.any(Function),
+    );
     expect(fellBack.servedByDaemon).toBe(false);
     expect(fellBack.value.server.definition.id).toBe(preSendFallbackId);
   });
@@ -21450,6 +21644,8 @@ describe('invocable inventory daemon route (CAN-9911)', () => {
   const mockFilesContext = jest.fn<Promise<unknown>, []>();
   const mockNoteFallback = jest.fn();
   const mockSetConsumerEnabled = jest.fn();
+  const mockOwnerUp = jest.fn();
+  let mockSettleFails = false;
   let mockLatched = false;
   let mockPlatform: string | undefined;
   let mockDataDir = '/data';
@@ -21462,6 +21658,8 @@ describe('invocable inventory daemon route (CAN-9911)', () => {
     '@canopy/protocol/canopy-core',
     '../electron-daemon-connection',
     '../../lib/paths',
+    '../../lib/daemon-catalog-selection-route',
+    '../../pipelines/daemon-pipeline-owner',
   ];
 
   let route: typeof InvocableInventoryRouteModule;
@@ -21509,6 +21707,20 @@ describe('invocable inventory daemon route (CAN-9911)', () => {
     }));
     jest.doMock('@canopy/core-platform', () => ({
       hostPlatformOperatingSystem: (): string | undefined => mockPlatform,
+    }));
+    // chatList and chatResolve put main's catalog owner answer up first.
+    jest.doMock('../../lib/daemon-catalog-selection-route', () => ({
+      registerDaemonCatalogOwnerHandler: (): void => {
+        mockOwnerUp('registered');
+      },
+    }));
+    jest.doMock('../../pipelines/daemon-pipeline-owner', () => ({
+      ensureDaemonPipelineOwnerSettlement: (): Promise<void> => {
+        mockOwnerUp('settled');
+        return mockSettleFails
+          ? Promise.reject(new Error('owner down'))
+          : Promise.resolve();
+      },
     }));
     await jest.isolateModulesAsync(async () => {
       route = await import('../../lib/daemon-invocable-inventory-route');
@@ -21711,6 +21923,114 @@ describe('invocable inventory daemon route (CAN-9911)', () => {
       'catalog_invocable_inventory',
       'host_unavailable',
     );
+  });
+
+  it('routes editor:list-invocables and editor:resolve-invocable to chatList and chatResolve with the peer grant, and a missing chat is the answer, not a lapsed lease', async () => {
+    const menu = { commands: [], stale: false, rebuilding: false };
+    const query = jest.fn(() => Promise.resolve(menu));
+    const client = (call: jest.Mock): { client: unknown } => ({
+      client: {
+        query: call,
+        manifest: { has: (): boolean => true },
+        signal: new AbortController().signal,
+      },
+    });
+    mockGet.mockResolvedValue(client(query));
+    const params = {
+      scope: { workspaceId: 'ws-1', worktreeId: 'wt-1' },
+      chatId: 'chat-1',
+      readWorktreeDiscovery: true,
+      providerType: 'claude' as const,
+    };
+    await expect(route.listChatInvocablesInDaemon(params)).resolves.toEqual(
+      menu,
+    );
+    expect(query).toHaveBeenCalledWith(
+      'core.catalog.invocableInventory.chatList',
+      params,
+    );
+    // Main's catalog owner answer is up after the daemon is reached (which
+    // can start it) and before the peer session, as catalog selection does.
+    expect(mockOwnerUp.mock.calls).toEqual([['registered'], ['settled']]);
+    expect(mockFilesContext.mock.invocationCallOrder[0]).toBeLessThan(
+      mockOwnerUp.mock.invocationCallOrder[1] ?? 0,
+    );
+    expect(mockOwnerUp.mock.invocationCallOrder[1]).toBeLessThan(
+      mockGet.mock.invocationCallOrder[0] ?? 0,
+    );
+    expect(mockGet.mock.calls[0]?.[0]).toMatchObject({
+      grants: ['core.catalog.invocableInventory.manage'],
+    });
+
+    // Without main's owner answer the read fails closed, never queried.
+    mockSettleFails = true;
+    query.mockClear();
+    await expect(
+      route.listChatInvocablesInDaemon(params),
+    ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+    expect(query).not.toHaveBeenCalled();
+    mockSettleFails = false;
+
+    // editor:resolve-invocable -> core.catalog.invocableInventory.chatResolve
+    const resolved = { insertText: '/review ', invocationKey: '/review' };
+    const resolveQuery = jest.fn(() => Promise.resolve(resolved));
+    mockGet.mockResolvedValue(client(resolveQuery));
+    const resolveParams = {
+      scope: params.scope,
+      chatId: 'chat-1',
+      entryId: 'claude:skill:local:review',
+    };
+    await expect(
+      route.resolveChatInvocableInDaemon(resolveParams),
+    ).resolves.toEqual(resolved);
+    expect(resolveQuery).toHaveBeenCalledWith(
+      'core.catalog.invocableInventory.chatResolve',
+      resolveParams,
+    );
+
+    mockGet.mockResolvedValue(
+      client(
+        jest.fn(() =>
+          Promise.reject(
+            new CanopyClientErrorClass({
+              kind: 'not_found',
+              code: 'core.catalog.invocableInventory.chatNotFound',
+              message: 'The chat was not found.',
+              retry: { kind: 'never' },
+            }),
+          ),
+        ),
+      ),
+    );
+    await expect(
+      route.listChatInvocablesInDaemon(params),
+    ).rejects.toMatchObject({
+      payload: {
+        kind: 'not_found',
+        code: 'core.catalog.invocableInventory.chatNotFound',
+      },
+    });
+    // A row removed since the menu opened is the answer too.
+    mockGet.mockResolvedValue(
+      client(
+        jest.fn(() =>
+          Promise.reject(
+            new CanopyClientErrorClass({
+              kind: 'not_found',
+              code: 'core.catalog.invocableInventory.itemUnavailable',
+              message: 'The selected item is no longer available.',
+              retry: { kind: 'never' },
+            }),
+          ),
+        ),
+      ),
+    );
+    await expect(
+      route.resolveChatInvocableInDaemon(resolveParams),
+    ).rejects.toMatchObject({
+      payload: { code: 'core.catalog.invocableInventory.itemUnavailable' },
+    });
+    expect(mockNoteFallback).not.toHaveBeenCalled();
   });
 
   it('invocable-inventory facade rejects forged entry kinds, skips disabled collections, preserves selection collision ordering, and enforces org skill auth', async () => {
@@ -23051,6 +23371,1339 @@ describe('daemon agent providers route (CAN-9909)', () => {
       },
     });
     expect(platformFallback).not.toHaveBeenCalled();
+  });
+});
+
+describe('provider-usage:load on the daemon route (CAN-9909)', () => {
+  const mockGet = jest.fn<Promise<{ client: unknown }>, [unknown, unknown]>();
+  const mockFilesContext = jest.fn<Promise<unknown>, []>();
+  const mockNoteFallback = jest.fn();
+  const mockSetConsumerEnabled = jest.fn();
+  const leaseActive = new Set<() => void>();
+  let mockLatched = false;
+  let mockPlatform = 'darwin';
+
+  // Main's own usage facts, as getObservabilityService().subscribe, the
+  // account proxy inventory and the AI Credits routing choice report them.
+  const usageListeners = new Set<(event: { type: string }) => void>();
+  const codexAccountListeners = new Set<() => void>();
+  let codexUsagePending = false;
+  // Main's own Codex sign-in transitions, and the session retirement each
+  // one awaits (CAN-9909).
+  const noteCodexAccountTransition = jest.fn();
+  let retireCodexSessions: () => Promise<void> = () => Promise.resolve();
+  const routingListeners = new Set<() => void>();
+  const inventoryListeners = new Set<() => void>();
+  let overview: unknown;
+  let proxyStatus: unknown;
+
+  let route: typeof ProviderUsageRouteModule;
+  let refresh: typeof ProviderUsageRefreshModule;
+  let login: typeof CodexLoginModule;
+  const recordGrant = jest.fn<Promise<void>, []>();
+  let providerAuth: typeof ProviderAuthStateModule;
+  let toIpcRejection: (channel: string, thrown: unknown) => Error;
+  let CanopyClientError: typeof MemoryReadsClientModule.CanopyClientError;
+  let markUnreachable: typeof MemoryReadsConnectionModule.markUnreachable;
+  let health: typeof MemoryReadsHealthModule;
+  let platform: typeof MemoryReadsPlatformModule;
+  const ipcHandlers = new Map<
+    string,
+    (event: unknown, ...args: unknown[]) => Promise<unknown>
+  >();
+  const spies: jest.SpyInstance[] = [];
+  const MOCKED = [
+    '../electron-daemon-access',
+    '../electron-daemon-owner',
+    '../../lib/paths',
+    '../../ipc/register',
+    '../../observability',
+    '../../account-proxy/service',
+    '../../agents/ai-credits-routing',
+    '@canopy/core-runtime/node/agent/session',
+    '../../codex/runtime-service',
+    '../../lib/usage-limited-chats-registry',
+    '../../auth/daemon-provider-auth-route',
+    '../../sign-in-runs/sign-in-runs',
+    '../../pipelines/pipeline-execution-registry',
+  ] as const;
+
+  beforeAll(async () => {
+    jest.doMock('../electron-daemon-access', () => ({
+      getElectronDaemonConnections: (): unknown => ({
+        get: (caller: unknown, signal: unknown) => mockGet(caller, signal),
+        idle: (): Promise<boolean> => Promise.resolve(false),
+      }),
+      getElectronDaemonFilesContext: (): Promise<unknown> => mockFilesContext(),
+      isAdmittedAnotherBuildDaemon: (): boolean => false,
+      onElectronDaemonLeaseActive: (listener: () => void): (() => void) => {
+        leaseActive.add(listener);
+        return (): boolean => leaseActive.delete(listener);
+      },
+    }));
+    jest.doMock('../electron-daemon-owner', () => ({
+      getDaemonOwnerSession: (): Promise<unknown> => Promise.resolve(undefined),
+    }));
+    jest.doMock('../../lib/paths', () => ({
+      getDataDir: (): string => '/d',
+      isSameDataRoot: (): Promise<boolean> => Promise.resolve(true),
+    }));
+    jest.doMock('../../ipc/register', () => ({
+      registerIpcHandler: (
+        channel: string,
+        handler: (event: unknown, ...args: unknown[]) => Promise<unknown>,
+      ): void => {
+        ipcHandlers.set(channel, handler);
+      },
+    }));
+    jest.doMock('@canopy/core-runtime/node/agent/session', () => ({
+      agentSessionRuntime: (): unknown => ({
+        invalidateProviderAuthSessions: (): Promise<void> =>
+          retireCodexSessions(),
+      }),
+    }));
+    jest.doMock('../../lib/usage-limited-chats-registry', () => ({
+      recordCodexAuthenticationGrant: recordGrant,
+    }));
+    jest.doMock('../../auth/daemon-provider-auth-route', () => ({
+      selectDaemonProviderAuth: (): boolean => false,
+      observeProviderAuthOnDaemon: (): Promise<never> =>
+        Promise.reject(new Error('offline')),
+    }));
+    jest.doMock('../../sign-in-runs/sign-in-runs', emptyModule);
+    jest.doMock('../../pipelines/pipeline-execution-registry', emptyModule);
+    jest.doMock('../../codex/runtime-service', () => ({
+      getCodexRuntimeService: (): unknown => ({
+        admin: (): unknown => ({
+          // Ends the check before any probe: only the fence is under test.
+          suspendWorkersForExternalAuthChange: (): Promise<void> =>
+            Promise.reject(new Error('no app-server in this test')),
+        }),
+      }),
+    }));
+    jest.doMock('../../observability', () => ({
+      peekObservabilityService: (): unknown => ({
+        noteCodexAccountTransition: (): void => {
+          noteCodexAccountTransition();
+        },
+      }),
+      getObservabilityService: (): unknown => ({
+        getUsageOverview: (): unknown => overview,
+        subscribe: (listener: (event: { type: string }) => void) => {
+          usageListeners.add(listener);
+          return (): boolean => usageListeners.delete(listener);
+        },
+        onCodexAccountUpdated: (listener: () => void) => {
+          codexAccountListeners.add(listener);
+          return (): boolean => codexAccountListeners.delete(listener);
+        },
+        isCodexAccountUsagePending: (): boolean => codexUsagePending,
+        refreshProviderUsage: (): Promise<void> => Promise.resolve(),
+        refreshAccountProxyUsage: (): Promise<void> => Promise.resolve(),
+      }),
+    }));
+    jest.doMock('../../account-proxy/service', () => ({
+      getAccountProxyStatus: (): Promise<unknown> =>
+        Promise.resolve(proxyStatus),
+      onAccountProxyInventoryChanged: (listener: () => void) => {
+        inventoryListeners.add(listener);
+        return (): boolean => inventoryListeners.delete(listener);
+      },
+    }));
+    jest.doMock('../../agents/ai-credits-routing', () => ({
+      isAiCreditsChosenOverAccountProxy: (): boolean => false,
+      subscribeAiCreditsRoutingModeChanges: (listener: () => void) => {
+        routingListeners.add(listener);
+        return (): boolean => routingListeners.delete(listener);
+      },
+    }));
+    await jest.isolateModulesAsync(async () => {
+      health = await import('../electron-daemon-health');
+      platform = await import('@canopy/core-platform');
+      ({ CanopyClientError } = await import('@canopy/core-client'));
+      ({ markUnreachable } = await import('../electron-daemon-connection'));
+      route = await import('../../agent-providers/daemon-provider-usage-route');
+      refresh = await import('../../agent-providers/provider-usage-refresh');
+      providerAuth = await import('../../auth/provider-auth-state');
+      login = await import('../../auth/codex-login');
+      ({ toIpcRejection } = await import('../../ipc/app-error-rejection'));
+      (
+        await import('../../ipc/provider-usage')
+      ).registerProviderUsageHandlers();
+    });
+  });
+
+  beforeEach(() => {
+    mockGet.mockReset();
+    mockFilesContext.mockReset().mockResolvedValue({
+      authorityId: 'local-auth',
+      canonicalDataRoot: '/d',
+    });
+    mockNoteFallback.mockReset();
+    mockSetConsumerEnabled.mockReset();
+    mockLatched = false;
+    mockPlatform = 'darwin';
+    codexUsagePending = false;
+    noteCodexAccountTransition.mockReset();
+    retireCodexSessions = (): Promise<void> => Promise.resolve();
+    overview = {
+      updatedAt: '2026-12-17T20:00:00.000Z',
+      providers: [
+        {
+          provider: 'claude',
+          authState: 'authenticated',
+          accountEmail: 'person@example.com',
+          subscriptionLabel: 'Claude Max 20x',
+        },
+        { provider: 'codex', authState: 'unauthenticated' },
+      ],
+    };
+    proxyStatus = null;
+    spies.push(
+      jest.spyOn(health, 'getElectronDaemonHealth').mockReturnValue({
+        setConsumerEnabled: (...args: unknown[]): void => {
+          mockSetConsumerEnabled(...args);
+        },
+        isLatched: (): boolean => mockLatched,
+        noteFallback: (...args: unknown[]): void => {
+          mockNoteFallback(...args);
+        },
+      } as unknown as ReturnType<typeof health.getElectronDaemonHealth>),
+      jest
+        .spyOn(platform, 'hostPlatformOperatingSystem')
+        .mockImplementation(
+          () =>
+            mockPlatform as ReturnType<
+              typeof platform.hostPlatformOperatingSystem
+            >,
+        ),
+    );
+  });
+
+  afterEach(() => {
+    for (const spy of spies.splice(0)) spy.mockRestore();
+  });
+
+  afterAll(() => {
+    for (const name of MOCKED) forgetDoMock(name);
+  });
+
+  interface PublishParams {
+    publisherId: string;
+    revision: number;
+    state: { kind: string; projection?: unknown };
+  }
+
+  /** A daemon that holds what main publishes, as the snapshot owner does. */
+  function fakeDaemon(): {
+    readonly client: unknown;
+    readonly instruction: jest.Mock;
+    readonly query: jest.Mock;
+    restart(): void;
+    afterNextQuery(hook: () => void): void;
+  } {
+    let held: PublishParams | undefined;
+    let afterQuery: (() => void) | undefined;
+    const instruction = jest.fn((_name: string, params: PublishParams) => {
+      held = params;
+      return Promise.resolve({
+        publisherId: params.publisherId,
+        revision: params.revision,
+      });
+    });
+    const query = jest.fn(
+      (_name: string, params: { publisherId: string; minRevision: number }) => {
+        const hook = afterQuery;
+        afterQuery = undefined;
+        // The reply is decided now; the hook runs while it is in flight.
+        queueMicrotask(() => hook?.());
+        if (
+          !held ||
+          held.publisherId !== params.publisherId ||
+          held.state.kind !== 'present'
+        )
+          return Promise.reject(
+            new CanopyClientError({
+              kind: 'unavailable',
+              code: 'worker.agent.providerUsageUnavailable',
+              message: 'No provider usage snapshot has been published.',
+              retry: { kind: 'never' },
+            }),
+          );
+        if (held.revision < params.minRevision)
+          return Promise.reject(
+            new CanopyClientError({
+              kind: 'unavailable',
+              code: 'worker.agent.providerUsageStale',
+              message:
+                'The provider usage snapshot is older than the latest one.',
+              retry: { kind: 'never' },
+            }),
+          );
+        return Promise.resolve({
+          revision: held.revision,
+          projection: held.state.projection,
+        });
+      },
+    );
+    return {
+      client: client({ instruction, query }),
+      instruction,
+      query,
+      restart: (): void => {
+        held = undefined;
+      },
+      afterNextQuery: (hook): void => {
+        afterQuery = hook;
+      },
+    };
+  }
+
+  /** A live session client that offers both operations. */
+  function client(calls: {
+    instruction: jest.Mock;
+    query: jest.Mock;
+  }): unknown {
+    return {
+      ...calls,
+      signal: new AbortController().signal,
+      manifest: { has: (): boolean => true },
+      identity: {},
+    };
+  }
+
+  /** The route's real session runner over this test's mocked daemon access. */
+  const sessions = (): ReturnType<
+    typeof ProviderUsageRouteModule.createProviderUsageRouteSessions
+  > =>
+    route.createProviderUsageRouteSessions({
+      selected: () => true,
+      connections: () =>
+        ({
+          get: (caller: unknown, signal: unknown) => mockGet(caller, signal),
+          idle: (): Promise<boolean> => Promise.resolve(false),
+        }) as unknown as ReturnType<
+          Parameters<
+            typeof ProviderUsageRouteModule.createProviderUsageRouteSessions
+          >[0]['connections']
+        >,
+      filesContext: () =>
+        mockFilesContext() as Promise<{
+          authorityId: string;
+          canonicalDataRoot: string;
+        }>,
+      sameDataRoot: () => Promise.resolve(true),
+      health: {
+        isLatched: () => mockLatched,
+        enableConsumer: (): void => {
+          mockSetConsumerEnabled('observability_reads', true);
+        },
+        noteFallback: (reason): void => {
+          mockNoteFallback('observability_reads', reason);
+        },
+      },
+      onLeaseActive: () => () => undefined,
+      adoptOwner: () => Promise.resolve(undefined),
+      isAnotherBuild: () => false,
+    });
+
+  /** The projection main's in-process read derives from the same facts. */
+  const inProcess = (): ReturnType<
+    ReturnType<typeof ProviderUsageRefreshModule.getProviderUsageReader>['load']
+  > => refresh.getProviderUsageReader().load();
+
+  const routeOver = (
+    read: typeof inProcess,
+    extra: {
+      readonly publisherId?: string;
+      readonly onReconnect?: (listener: () => void) => () => void;
+      readonly onChanged?: (listener: () => void) => () => void;
+      readonly onSignInChanged?: (listener: () => void) => () => void;
+      readonly onAccountsChanged?: (listener: () => void) => () => void;
+    } = {},
+  ): ProviderUsageRouteModule.ProviderUsageDaemonRoute =>
+    route.createProviderUsageDaemonRoute({
+      source: {
+        read,
+        onChanged: extra.onChanged ?? ((): (() => void) => () => undefined),
+        onSignInChanged:
+          extra.onSignInChanged ?? ((): (() => void) => () => undefined),
+        onAccountsChanged:
+          extra.onAccountsChanged ?? ((): (() => void) => () => undefined),
+      },
+      sessions: sessions(),
+      onReconnect: extra.onReconnect ?? (() => () => undefined),
+      ...(extra.publisherId === undefined
+        ? {}
+        : { publisherId: extra.publisherId }),
+    });
+
+  it('selects darwin, linux and win32', () => {
+    expect(route.DAEMON_PROVIDER_USAGE_PLATFORMS).toEqual({
+      darwin: true,
+      linux: true,
+      win32: true,
+    });
+  });
+
+  it.each(['darwin', 'linux', 'win32'])(
+    'answers provider-usage:load from worker.agent.providerUsage.load on %s, after publishing the projection main derives',
+    async (os) => {
+      mockPlatform = os;
+      expect(route.selectDaemonProviderUsage()).toBe(true);
+      const daemon = fakeDaemon();
+      mockGet.mockResolvedValue({ client: daemon.client });
+      const publisherId = '00000000-0000-4000-8000-000000000001';
+      const usageRoute = routeOver(inProcess, { publisherId });
+      try {
+        const expected = await inProcess();
+        await expect(usageRoute.load()).resolves.toEqual(expected);
+        expect(mockGet.mock.calls[0]?.[0]).toEqual({
+          principalId: 'local-desktop-user',
+          clientInstanceId: 'electron-main:provider-usage',
+          authorityId: 'local-auth',
+          interfaceKind: 'desktop',
+          grants: ['worker.agent.providerUsage'],
+        });
+        expect(mockSetConsumerEnabled).toHaveBeenCalledWith(
+          'observability_reads',
+          true,
+        );
+        expect(daemon.instruction).toHaveBeenCalledWith(
+          'worker.agent.providerUsage.snapshot.publish',
+          {
+            publisherId,
+            revision: 1,
+            state: { kind: 'present', projection: expected },
+          },
+          expect.anything(),
+        );
+        // The daemon enforces the call's deadline.
+        const calls: readonly (readonly unknown[])[] =
+          daemon.instruction.mock.calls;
+        const callOptions = calls[0]?.[2] as
+          | { metadata?: { deadlineAt?: unknown } }
+          | undefined;
+        expect(typeof callOptions?.metadata?.deadlineAt).toBe('string');
+        expect(daemon.query).toHaveBeenCalledWith(
+          'worker.agent.providerUsage.load',
+          { publisherId, minRevision: 1 },
+          expect.anything(),
+        );
+        // Unchanged facts are not sent again, even with a new read time.
+        overview = {
+          ...(overview as object),
+          updatedAt: '2026-12-17T20:00:01.000Z',
+        };
+        await expect(usageRoute.load()).resolves.toEqual(await inProcess());
+        expect(daemon.instruction).toHaveBeenCalledTimes(1);
+      } finally {
+        usageRoute.dispose();
+      }
+    },
+  );
+
+  it.each(['source read', 'daemon query'])(
+    'drops a snapshot superseded by native sign-out during the %s while its replacement is pending',
+    async (stage) => {
+      const daemon = fakeDaemon();
+      mockGet.mockResolvedValue({ client: daemon.client });
+      const signedIn = await inProcess();
+      const signedOut = {
+        updatedAt: '2026-12-17T20:01:00.000Z',
+        providers: [],
+      };
+      const replacement = Promise.withResolvers<void>();
+      let changed = (): void => {};
+      let current = signedIn;
+      const signOut = (): void => {
+        current = signedOut;
+        changed();
+      };
+      const usageRoute = routeOver(
+        async () => {
+          const captured = current;
+          if (captured === signedOut) await replacement.promise;
+          else if (stage === 'source read') {
+            await Promise.resolve();
+            signOut();
+          }
+          return captured;
+        },
+        {
+          onChanged(listener) {
+            changed = listener;
+            return (): void => undefined;
+          },
+        },
+      );
+      try {
+        if (stage === 'daemon query') daemon.afterNextQuery(signOut);
+        const load = usageRoute.load();
+        await settle();
+        replacement.resolve();
+        await expect(load).resolves.toEqual(signedOut);
+        if (stage === 'source read')
+          expect(daemon.instruction).toHaveBeenCalledTimes(1);
+      } finally {
+        replacement.resolve();
+        usageRoute.dispose();
+      }
+    },
+  );
+
+  it('answers a published load while a later passive read is still pending', async () => {
+    const daemon = fakeDaemon();
+    mockGet.mockResolvedValue({ client: daemon.client });
+    const slow = Promise.withResolvers<void>();
+    const projection = await inProcess();
+    const read = jest
+      .fn(inProcess)
+      .mockResolvedValueOnce(projection)
+      .mockImplementationOnce(async () => {
+        await slow.promise;
+        return projection;
+      });
+    const usageRoute = routeOver(read);
+    try {
+      const answered = jest.fn();
+      const first = usageRoute.load().then(answered);
+      const second = usageRoute.load();
+      await settle();
+      const beforeRelease = answered.mock.calls.slice();
+      slow.resolve();
+      await Promise.all([first, second]);
+      expect(beforeRelease).toEqual([[projection]]);
+      expect(read).toHaveBeenCalledTimes(2);
+    } finally {
+      slow.resolve();
+      usageRoute.dispose();
+    }
+  });
+
+  it('retries an account invalidation queued during a failed background publish without another trigger', async () => {
+    const daemon = fakeDaemon();
+    mockGet.mockResolvedValue({ client: daemon.client });
+    let invalidate = (): void => {};
+    const usageRoute = routeOver(inProcess, {
+      onAccountsChanged(listener) {
+        invalidate = listener;
+        return (): void => undefined;
+      },
+    });
+    try {
+      await usageRoute.load();
+      const ack = Promise.withResolvers<void>();
+      daemon.instruction.mockReturnValueOnce(ack.promise);
+      overview = {
+        updatedAt: '2026-12-17T20:01:00.000Z',
+        providers: [{ provider: 'claude', authState: 'unauthenticated' }],
+      };
+      invalidate();
+      await settle();
+      expect(daemon.instruction).toHaveBeenCalledTimes(2);
+      overview = { updatedAt: '2026-12-17T20:02:00.000Z', providers: [] };
+      invalidate();
+      ack.reject(new Error('disconnected'));
+      await settle();
+      expect(daemon.instruction).toHaveBeenNthCalledWith(
+        3,
+        'worker.agent.providerUsage.snapshot.publish',
+        expect.objectContaining({
+          state: { kind: 'absent', reason: 'invalidated' },
+        }),
+        expect.anything(),
+      );
+      expect(daemon.instruction).toHaveBeenNthCalledWith(
+        4,
+        'worker.agent.providerUsage.snapshot.publish',
+        expect.objectContaining({
+          state: { kind: 'present', projection: await inProcess() },
+        }),
+        expect.anything(),
+      );
+    } finally {
+      usageRoute.dispose();
+    }
+  });
+
+  it('resends a snapshot when the previous lease acknowledges after reconnect', async () => {
+    const daemon = fakeDaemon();
+    mockGet.mockResolvedValue({ client: daemon.client });
+    let reconnect = (): void => {};
+    const usageRoute = routeOver(inProcess, {
+      onReconnect(listener) {
+        reconnect = listener;
+        return (): void => undefined;
+      },
+    });
+    try {
+      await usageRoute.load();
+      const ack = Promise.withResolvers<void>();
+      daemon.instruction.mockReturnValueOnce(ack.promise);
+      reconnect();
+      await settle();
+      reconnect();
+      ack.resolve();
+      await settle();
+      expect(daemon.instruction).toHaveBeenCalledTimes(3);
+    } finally {
+      usageRoute.dispose();
+    }
+  });
+
+  it('presents a moved lease as a retryable outage', async () => {
+    const daemon = fakeDaemon();
+    mockGet.mockResolvedValue({ client: daemon.client });
+    daemon.query.mockRejectedValueOnce(
+      new CanopyClientError({
+        kind: 'failed_precondition',
+        message: 'The client lease moved to another connection.',
+        retry: { kind: 'never' },
+      }),
+    );
+    const usageRoute = routeOver(inProcess);
+    try {
+      await expect(usageRoute.load()).rejects.toMatchObject({
+        payload: { kind: 'unavailable', retry: { kind: 'same_request' } },
+      });
+    } finally {
+      usageRoute.dispose();
+    }
+  });
+
+  it('routes the provider-usage:load IPC through the daemon, republishing on usage, account, routing and reconnect changes', async () => {
+    const daemon = fakeDaemon();
+    mockGet.mockResolvedValue({ client: daemon.client });
+    const handler = ipcHandlers.get('provider-usage:load');
+    if (!handler) throw new Error('provider-usage:load is not registered');
+    await expect(handler({}, 'extra')).rejects.toThrow(
+      'Provider usage load takes no arguments',
+    );
+    await expect(handler({})).resolves.toEqual(await inProcess());
+    expect(daemon.query).toHaveBeenLastCalledWith(
+      'worker.agent.providerUsage.load',
+      expect.objectContaining({ minRevision: 1 }),
+      expect.anything(),
+    );
+
+    // A usage event (getObservabilityService().subscribe) republishes the
+    // changed projection before the next load reads it.
+    overview = {
+      updatedAt: '2026-12-17T20:05:00.000Z',
+      providers: [
+        { provider: 'claude', authState: 'unauthenticated' },
+        { provider: 'codex', authState: 'unauthenticated' },
+      ],
+    };
+    for (const listener of usageListeners) listener({ type: 'usage' });
+    await settle();
+    await settle();
+    expect(daemon.instruction).toHaveBeenCalledTimes(2);
+    await expect(handler({})).resolves.toEqual(await inProcess());
+    expect(daemon.instruction).toHaveBeenCalledTimes(2);
+
+    // An inventory refresh that lists the same accounts publishes nothing.
+    const unchanged = daemon.instruction.mock.calls.length;
+    for (const listener of inventoryListeners) listener();
+    await settle();
+    await settle();
+    expect(daemon.instruction).toHaveBeenCalledTimes(unchanged);
+
+    // An account proxy change invalidates the held revision first.
+    const before = daemon.instruction.mock.calls.length;
+    overview = {
+      updatedAt: '2026-12-17T20:06:00.000Z',
+      providers: [
+        {
+          provider: 'claude',
+          authState: 'authenticated',
+          accountEmail: 'proxy-switch@example.com',
+        },
+        { provider: 'codex', authState: 'unauthenticated' },
+      ],
+    };
+    for (const listener of inventoryListeners) listener();
+    await settle();
+    await settle();
+    const states = daemon.instruction.mock.calls
+      .slice(before)
+      .map(([, params]) => (params as PublishParams).state);
+    expect(states[0]).toEqual({ kind: 'absent', reason: 'invalidated' });
+    expect(states[1]).toMatchObject({ kind: 'present' });
+
+    // A reconnect resends the same state, since a restarted daemon holds
+    // none; an AI Credits routing change, which can drop the proxy's
+    // accounts, invalidates first as an account change does.
+    const beforeReconnect = daemon.instruction.mock.calls.length;
+    for (const listener of leaseActive) listener();
+    await settle();
+    await settle();
+    expect(daemon.instruction.mock.calls.length).toBe(beforeReconnect + 1);
+    overview = {
+      updatedAt: '2026-12-17T20:07:00.000Z',
+      providers: [
+        { provider: 'claude', authState: 'unauthenticated' },
+        { provider: 'codex', authState: 'unauthenticated' },
+      ],
+    };
+    for (const listener of routingListeners) listener();
+    await settle();
+    await settle();
+    const routed = daemon.instruction.mock.calls
+      .slice(beforeReconnect + 1)
+      .map(([, params]) => (params as PublishParams).state.kind);
+    expect(routed).toEqual(['absent', 'present']);
+    const revisions = daemon.instruction.mock.calls.map(
+      ([, params]) => (params as PublishParams).revision,
+    );
+    expect(revisions).toEqual(revisions.map((_, index) => index + 1));
+    await expect(handler({})).resolves.toEqual(await inProcess());
+    expect(daemon.query).toHaveBeenLastCalledWith(
+      'worker.agent.providerUsage.load',
+      expect.objectContaining({ minRevision: revisions.at(-1) }),
+      expect.anything(),
+    );
+  });
+
+  it('never returns accounts an account change overtook, and resends once to a daemon that restarted inside the load', async () => {
+    const daemon = fakeDaemon();
+    mockGet.mockResolvedValue({ client: daemon.client });
+    const accountListeners = new Set<() => void>();
+    const nativeListeners = new Set<() => void>();
+    let label = 'first';
+    const usageRoute = routeOver(
+      () =>
+        Promise.resolve({
+          updatedAt: '2026-12-17T20:00:00.000Z',
+          providers: [
+            {
+              provider: 'claude' as const,
+              authState: 'authenticated' as const,
+              accountEmail: `${label}@example.com`,
+              windows: [],
+            },
+          ],
+        }),
+      {
+        onChanged: (listener) => {
+          nativeListeners.add(listener);
+          return (): void => {
+            nativeListeners.delete(listener);
+          };
+        },
+        onAccountsChanged: (listener) => {
+          accountListeners.add(listener);
+          return (): void => {
+            accountListeners.delete(listener);
+          };
+        },
+      },
+    );
+    try {
+      // The account changes while the first load's query is in flight.
+      daemon.afterNextQuery(() => {
+        label = 'second';
+        for (const listener of accountListeners) listener();
+      });
+      const loaded = await usageRoute.load();
+      expect(JSON.stringify(loaded)).toContain('second@example.com');
+      expect(JSON.stringify(loaded)).not.toContain('first@example.com');
+      const states = daemon.instruction.mock.calls.map(
+        ([, params]) => (params as PublishParams).state.kind,
+      );
+      expect(states).toContain('absent');
+
+      // A native sign-in change (a usage event) overtakes the next read: the
+      // newer revision it publishes is read instead.
+      daemon.afterNextQuery(() => {
+        label = 'third';
+        for (const listener of nativeListeners) listener();
+      });
+      await expect(usageRoute.load()).resolves.toEqual(
+        expect.objectContaining({
+          providers: [
+            expect.objectContaining({ accountEmail: 'third@example.com' }),
+          ],
+        }),
+      );
+
+      // The daemon restarts and the load's own session reconnects first:
+      // main sends its facts again once, then reads them.
+      daemon.restart();
+      const sent = daemon.instruction.mock.calls.length;
+      const reloaded = await usageRoute.load();
+      expect(JSON.stringify(reloaded)).toContain('third@example.com');
+      expect(daemon.instruction.mock.calls.length).toBe(sent + 1);
+    } finally {
+      usageRoute.dispose();
+    }
+  });
+
+  it('withholds the old Codex account from the moment its native sign-in changes until usage of the new one is read', async () => {
+    const daemon = fakeDaemon();
+    mockGet.mockResolvedValue({ client: daemon.client });
+    const handler = ipcHandlers.get('provider-usage:load');
+    if (!handler) throw new Error('provider-usage:load is not registered');
+    const codex = (accountEmail: string): unknown => ({
+      updatedAt: '2026-12-17T20:10:00.000Z',
+      providers: [
+        { provider: 'claude', authState: 'unauthenticated' },
+        {
+          provider: 'codex',
+          authState: 'authenticated',
+          accountEmail,
+          rateLimits: [{ limitId: 'codex', primary: { usedPercent: 40 } }],
+        },
+      ],
+    });
+    overview = codex('old@example.com');
+    expect(JSON.stringify(await handler({}))).toContain('old@example.com');
+
+    // account/updated arrives; the asynchronous Codex read has not settled,
+    // so the cached overview still names the old account and no usage
+    // event has fired. The held revision is invalidated at once.
+    const published = daemon.instruction.mock.calls.length;
+    codexUsagePending = true;
+    for (const listener of codexAccountListeners) listener();
+    await settle();
+    await settle();
+    const states = daemon.instruction.mock.calls
+      .slice(published)
+      .map(([, params]) => (params as PublishParams).state);
+    expect(states[0]).toEqual({ kind: 'absent', reason: 'invalidated' });
+    const pending = (await handler({})) as {
+      providers: { provider: string; authState: string }[];
+    };
+    expect(JSON.stringify(pending)).not.toContain('old@example.com');
+    expect(
+      pending.providers.find((entry) => entry.provider === 'codex'),
+    ).toEqual({ provider: 'codex', authState: 'unknown', windows: [] });
+    // A refresh of another provider answers the full projection with a
+    // newer read time; it withholds the old account too.
+    const refreshHandler = ipcHandlers.get('provider-usage:refresh');
+    if (!refreshHandler)
+      throw new Error('provider-usage:refresh is not registered');
+    expect(
+      JSON.stringify(await refreshHandler({}, { provider: 'claude' })),
+    ).not.toContain('old@example.com');
+
+    // A sign-in change during a load's query: the reply read before it
+    // never answers, even though no usage event follows yet.
+    codexUsagePending = false;
+    overview = codex('old@example.com');
+    for (const listener of usageListeners) listener({ type: 'usage' });
+    await settle();
+    daemon.afterNextQuery(() => {
+      codexUsagePending = true;
+      for (const listener of codexAccountListeners) listener();
+    });
+    expect(JSON.stringify(await handler({}))).not.toContain('old@example.com');
+
+    // The replacement read settles: the new account is served.
+    codexUsagePending = false;
+    overview = codex('new@example.com');
+    for (const listener of usageListeners) listener({ type: 'usage' });
+    await settle();
+    expect(JSON.stringify(await handler({}))).toContain('new@example.com');
+  });
+
+  it('withholds the old Codex account while a sign-in change retires its sessions, then reads the new one after cutover', async () => {
+    const daemon = fakeDaemon();
+    mockGet.mockResolvedValue({ client: daemon.client });
+    const handler = ipcHandlers.get('provider-usage:load');
+    if (!handler) throw new Error('provider-usage:load is not registered');
+    overview = {
+      updatedAt: '2026-12-17T20:10:00.000Z',
+      providers: [
+        { provider: 'claude', authState: 'unauthenticated' },
+        {
+          provider: 'codex',
+          authState: 'authenticated',
+          accountEmail: 'old@example.com',
+          rateLimits: [{ limitId: 'codex', primary: { usedPercent: 40 } }],
+        },
+      ],
+    };
+    expect(JSON.stringify(await handler({}))).toContain('old@example.com');
+
+    // A terminal sign-in main applies itself: no account/updated arrives,
+    // and retirement of the old sessions is still draining.
+    let finishRetirement = (): void => undefined;
+    retireCodexSessions = (): Promise<void> =>
+      new Promise<void>((resolve) => {
+        finishRetirement = resolve;
+      });
+    noteCodexAccountTransition.mockImplementation((): void => {
+      codexUsagePending = true;
+      for (const listener of codexAccountListeners) listener();
+    });
+    const checked = providerAuth
+      .checkCodexAuthStatusObserved('terminal-sign-in', {
+        forceAuthenticatedInvalidation: true,
+        prepareExplicitTransitionBeforeProbe: true,
+      })
+      .catch((): undefined => undefined);
+    await settle();
+    expect(noteCodexAccountTransition).toHaveBeenCalledTimes(1);
+    // The read the fence started settles against the draining app-server,
+    // which still answers for the old account.
+    codexUsagePending = false;
+    for (const listener of usageListeners) listener({ type: 'usage' });
+    await settle();
+    await settle();
+    expect(JSON.stringify(await handler({}))).not.toContain('old@example.com');
+    const refreshHandler = ipcHandlers.get('provider-usage:refresh');
+    if (!refreshHandler)
+      throw new Error('provider-usage:refresh is not registered');
+    expect(
+      JSON.stringify(await refreshHandler({}, { provider: 'claude' })),
+    ).not.toContain('old@example.com');
+
+    // Cutover: the fence is raised again and the new account is read.
+    finishRetirement();
+    await checked;
+    await settle();
+    expect(noteCodexAccountTransition).toHaveBeenCalledTimes(2);
+    expect(JSON.stringify(await handler({}))).not.toContain('old@example.com');
+  });
+
+  it('withholds usage from managed login success through the recovery grant and the first post-cutover read', async () => {
+    const daemon = fakeDaemon();
+    mockGet.mockResolvedValue({ client: daemon.client });
+    const usageRoute = refresh.getProviderUsageDaemonRoute();
+    const usage = (accountEmail: string): unknown => ({
+      updatedAt: '2026-12-17T20:10:00.000Z',
+      providers: [
+        {
+          provider: 'codex',
+          authState: 'authenticated',
+          accountEmail,
+          rateLimits: [{ limitId: 'codex', primary: { usedPercent: 40 } }],
+        },
+      ],
+    });
+    overview = usage('old@example.com');
+    expect(JSON.stringify(await usageRoute.load())).toContain(
+      'old@example.com',
+    );
+    noteCodexAccountTransition.mockImplementation(() => {
+      codexUsagePending = true;
+      for (const listener of codexAccountListeners) listener();
+    });
+    spies.push(
+      jest
+        .spyOn(providerAuth, 'fingerprintCodexRecoveryIdentity')
+        .mockReturnValue('replacement'),
+    );
+    const grant = Promise.withResolvers<void>();
+    recordGrant.mockReturnValueOnce(grant.promise);
+    const manager = new login.CodexLoginManager();
+    Object.assign(manager, {
+      state: { attemptId: 'test', phase: 'waiting', activeWorkCount: 1 },
+      session: {
+        retireLogin: () => Promise.resolve(),
+        verifyAccount: () =>
+          Promise.resolve({
+            account: {
+              type: 'chatgpt',
+              email: 'new@example.com',
+              planType: 'plus',
+            },
+          }),
+        close: () => Promise.resolve(),
+      },
+    });
+    const verification = manager.finish('success');
+    const fencedImmediately = codexUsagePending;
+    await settle();
+    expect(recordGrant).toHaveBeenCalledWith('test', 'replacement');
+    // A read that settles before the login lease closes cannot release usage.
+    codexUsagePending = false;
+    for (const listener of usageListeners) listener({ type: 'usage' });
+    const pending = await usageRoute.load();
+    const refreshed = await refresh.getProviderUsageReader().refresh('claude');
+    grant.resolve();
+    await expect(verification).resolves.toMatchObject({
+      phase: 'complete',
+      outcome: 'success',
+    });
+    for (const projection of [pending, refreshed, await usageRoute.load()]) {
+      expect(
+        projection.providers.find((entry) => entry.provider === 'codex'),
+      ).toEqual({
+        provider: 'codex',
+        authState: 'unknown',
+        windows: [],
+      });
+    }
+    expect(fencedImmediately).toBe(true);
+    overview = usage('new@example.com');
+    codexUsagePending = false;
+    for (const listener of usageListeners) listener({ type: 'usage' });
+    expect(JSON.stringify(await usageRoute.load())).toContain(
+      'new@example.com',
+    );
+  });
+
+  it.each(['inventory', 'routing'])(
+    'rechecks a late proxy lookup after a %s change before dating the refresh',
+    async (change) => {
+      mockGet.mockResolvedValue({ client: fakeDaemon().client });
+      const reader = refresh.getProviderUsageReader();
+      const providers = [
+        {
+          provider: 'claude',
+          authState: 'authenticated',
+          accountEmail: 'native@example.com',
+        },
+      ];
+      overview = { providers, updatedAt: '2026-12-17T20:10:00.000Z' };
+      const lookup = Promise.withResolvers<unknown>();
+      proxyStatus = lookup.promise;
+      const pending = reader.refresh('copilot');
+      await settle();
+      proxyStatus = null;
+      const listeners =
+        change === 'inventory' ? inventoryListeners : routingListeners;
+      for (const listener of listeners) listener();
+      const native = await reader.load();
+      overview = { providers, updatedAt: '2026-12-17T20:11:00.000Z' };
+      lookup.resolve({
+        available: true,
+        connection: { kind: 'remote', url: 'https://proxy.example.test' },
+        state: 'connected',
+        error: null,
+        routeClaude: true,
+        accounts: [
+          {
+            authIndex: 'retired',
+            provider: 'claude',
+            label: 'Previous account',
+            source: 'sign-in',
+            fileName: null,
+            planType: null,
+            status: 'active',
+            statusMessage: null,
+            availableAt: null,
+            limits: [],
+          },
+        ],
+      });
+      const late = await pending;
+      expect(late.updatedAt).toBe('2026-12-17T20:11:00.000Z');
+      expect(late.providers).toEqual(native.providers);
+    },
+  );
+
+  it('never answers a refresh with the Codex account a sign-out replaced during the proxy lookup', async () => {
+    let finishLookup = (): void => undefined;
+    const signedIn = {
+      updatedAt: '2026-12-17T20:10:00.000Z',
+      providers: [
+        {
+          provider: 'codex',
+          authState: 'authenticated',
+          accountEmail: 'old@example.com',
+        },
+      ],
+    };
+    let current: unknown = signedIn;
+    const reader = refresh.createProviderUsageReader({
+      usageOverview: () =>
+        current as ReturnType<
+          Parameters<
+            typeof refresh.createProviderUsageReader
+          >[0]['usageOverview']
+        >,
+      accountProxySource: () =>
+        new Promise((resolve) => {
+          finishLookup = (): void => {
+            resolve({ status: null, aiCreditsChosen: false });
+          };
+        }),
+      refreshAccountProxyUsage: () => Promise.resolve(),
+      refreshProviderUsage: () => Promise.resolve(),
+    });
+    const loading = reader.load();
+    await settle();
+    // Codex signs out while the proxy status lookup is pending.
+    current = {
+      updatedAt: '2026-12-17T20:11:00.000Z',
+      providers: [{ provider: 'codex', authState: 'unauthenticated' }],
+    };
+    finishLookup();
+    expect(JSON.stringify(await loading)).not.toContain('old@example.com');
+  });
+
+  it('never publishes a proxy account label derived from its credential file name', async () => {
+    const daemon = fakeDaemon();
+    mockGet.mockResolvedValue({ client: daemon.client });
+    const account = (
+      authIndex: string,
+      label: string,
+      fileName: string | null,
+    ): unknown => ({
+      authIndex,
+      provider: 'codex',
+      label,
+      source: fileName === null ? 'api-key' : 'sign-in',
+      fileName,
+      planType: null,
+      status: 'active',
+      statusMessage: null,
+      availableAt: null,
+      limits: [],
+    });
+    proxyStatus = {
+      available: true,
+      connection: { kind: 'remote', url: 'https://proxy.example.test' },
+      state: 'connected',
+      error: null,
+      accounts: [
+        account('a1', 'codex-team-7.json', 'codex-team-7.json'),
+        account('a2', 'nested.json', 'auths/nested.json'),
+        account('a3', 'person@example.com', 'codex-person.json'),
+        account('a4', 'team-keys', null),
+      ],
+      routeClaude: false,
+      routeCodex: true,
+      local: { phase: 'stopped', port: null },
+    };
+    const usageRoute = routeOver(inProcess);
+    try {
+      const loaded = await usageRoute.load();
+      const codex = loaded.providers.find(
+        (entry) => entry.provider === 'codex',
+      );
+      expect(codex?.accounts?.map((entry) => [entry.id, entry.label])).toEqual([
+        ['a1', undefined],
+        ['a2', undefined],
+        ['a3', 'person@example.com'],
+        ['a4', 'team-keys'],
+      ]);
+      const sent = JSON.stringify(daemon.instruction.mock.calls);
+      expect(sent).not.toContain('codex-team-7');
+      expect(sent).not.toContain('nested.json');
+    } finally {
+      usageRoute.dispose();
+    }
+  });
+
+  it('answers an in-flight load across an inventory refresh that keeps the same accounts, without republishing', async () => {
+    const daemon = fakeDaemon();
+    mockGet.mockResolvedValue({ client: daemon.client });
+    let refreshed = (): void => {};
+    const usageRoute = routeOver(inProcess, {
+      onAccountsChanged(listener) {
+        refreshed = listener;
+        return (): void => undefined;
+      },
+    });
+    try {
+      await usageRoute.load();
+      expect(daemon.instruction).toHaveBeenCalledTimes(1);
+      const queries = daemon.query.mock.calls.length;
+      daemon.afterNextQuery(() => refreshed());
+      await expect(usageRoute.load()).resolves.toEqual(await inProcess());
+      expect(daemon.instruction).toHaveBeenCalledTimes(1);
+      expect(daemon.query.mock.calls.length).toBe(queries + 1);
+    } finally {
+      usageRoute.dispose();
+    }
+  });
+
+  it('queries a newer revision a recheck verified without spending another fact check', async () => {
+    const daemon = fakeDaemon();
+    mockGet.mockResolvedValue({ client: daemon.client });
+    let changed = (): void => {};
+    let label = 'first';
+    const usageRoute = routeOver(
+      () =>
+        Promise.resolve({
+          updatedAt: '2026-12-17T20:30:00.000Z',
+          providers: [
+            {
+              provider: 'claude' as const,
+              authState: 'authenticated' as const,
+              accountEmail: `${label}@example.com`,
+              windows: [],
+            },
+          ],
+        }),
+      {
+        onSignInChanged(listener) {
+          changed = listener;
+          return (): void => undefined;
+        },
+      },
+    );
+    try {
+      // A sign-out overtakes the first query, then the replacement read
+      // overtakes the second: the third query reads the verified revision.
+      daemon.afterNextQuery(() => {
+        label = 'second';
+        changed();
+        daemon.afterNextQuery(() => {
+          label = 'third';
+          changed();
+        });
+      });
+      const loaded = await usageRoute.load();
+      expect(JSON.stringify(loaded)).toContain('third@example.com');
+      expect(daemon.query).toHaveBeenCalledTimes(3);
+    } finally {
+      usageRoute.dispose();
+    }
+  });
+
+  it.each(['publish', 'query'])(
+    'retries, within its bound, a load whose %s failed after a change overtook it',
+    async (stage) => {
+      const daemon = fakeDaemon();
+      mockGet.mockResolvedValue({ client: daemon.client });
+      let signIn = (): void => {};
+      let label = 'first';
+      const usageRoute = routeOver(
+        () =>
+          Promise.resolve({
+            updatedAt: '2026-12-17T20:20:00.000Z',
+            providers: [
+              {
+                provider: 'claude' as const,
+                authState: 'authenticated' as const,
+                accountEmail: `${label}@example.com`,
+                windows: [],
+              },
+            ],
+          }),
+        {
+          onSignInChanged(listener) {
+            signIn = listener;
+            return (): void => undefined;
+          },
+        },
+      );
+      const lost = (): Error =>
+        new CanopyClientError({
+          kind: 'internal',
+          message: 'The connection closed.',
+          retry: { kind: 'never' },
+        });
+      try {
+        await usageRoute.load();
+        if (stage === 'publish') {
+          // The publish of changed facts is in flight when the sign-in
+          // changes; the old call then fails, the signed-out one succeeds.
+          const ack = Promise.withResolvers<void>();
+          daemon.instruction.mockReturnValueOnce(ack.promise);
+          label = 'second';
+          const load = usageRoute.load();
+          await settle();
+          label = 'third';
+          signIn();
+          ack.reject(lost());
+          const loaded = await load;
+          expect(JSON.stringify(loaded)).toContain('third@example.com');
+        } else {
+          daemon.query.mockImplementationOnce(() => {
+            label = 'second';
+            signIn();
+            return Promise.reject(lost());
+          });
+          const loaded = await usageRoute.load();
+          expect(JSON.stringify(loaded)).toContain('second@example.com');
+        }
+      } finally {
+        usageRoute.dispose();
+      }
+    },
+  );
+
+  it('refuses typed, never in process, when the daemon or a current snapshot is missing', async () => {
+    const usageRoute = routeOver(inProcess);
+    try {
+      // Latched: nothing is sent and nothing is answered in process, and
+      // the IPC rejection presents it as the background service's outage.
+      mockLatched = true;
+      const latched = await usageRoute.load().catch((error: unknown) => error);
+      expect(latched).toMatchObject({
+        payload: {
+          kind: 'unavailable',
+          code: 'worker.agent.providerUsage.daemonUnavailable',
+        },
+      });
+      expect(mockGet).not.toHaveBeenCalled();
+      expect(String(toIpcRejection('provider-usage:load', latched))).toContain(
+        'external.background_service_unavailable',
+      );
+
+      // The connection drops: typed unavailable, and the outage recorded.
+      mockLatched = false;
+      mockGet.mockRejectedValue(
+        markUnreachable(new Error('down'), 'connection_lost'),
+      );
+      await expect(usageRoute.load()).rejects.toMatchObject({
+        payload: { kind: 'unavailable' },
+      });
+      expect(mockNoteFallback).toHaveBeenCalledWith(
+        'observability_reads',
+        'connection_lost',
+      );
+
+      // The daemon holds no current snapshot even after a resend: its
+      // typed refusal reaches the caller unchanged.
+      const query = jest.fn(() =>
+        Promise.reject(
+          new CanopyClientError({
+            kind: 'unavailable',
+            code: 'worker.agent.providerUsageStale',
+            message:
+              'The provider usage snapshot is older than the latest one.',
+            retry: { kind: 'never' },
+          }),
+        ),
+      );
+      const instruction = jest.fn((_name: string, params: unknown) =>
+        Promise.resolve(params),
+      );
+      mockGet.mockResolvedValue({ client: client({ query, instruction }) });
+      const stale = await usageRoute.load().catch((error: unknown) => error);
+      expect(stale).toMatchObject({
+        payload: {
+          kind: 'unavailable',
+          code: 'worker.agent.providerUsageStale',
+        },
+      });
+      expect(String(toIpcRejection('provider-usage:load', stale))).toContain(
+        'external.background_service_unavailable',
+      );
+      expect(instruction).toHaveBeenCalledTimes(2);
+      expect(query).toHaveBeenCalledTimes(2);
+
+      // A failed publish refuses the load and is sent again by the next one.
+      instruction.mockImplementationOnce(() =>
+        Promise.reject(
+          new CanopyClientError({
+            kind: 'internal',
+            message: 'The provider usage snapshot could not be held.',
+            retry: { kind: 'never' },
+          }),
+        ),
+      );
+      overview = { updatedAt: '2026-12-17T21:00:00.000Z', providers: [] };
+      await expect(usageRoute.load()).rejects.toMatchObject({
+        payload: { kind: 'internal' },
+      });
+      expect(instruction).toHaveBeenCalledTimes(3);
+      expect(query).toHaveBeenCalledTimes(2);
+      await expect(usageRoute.load()).rejects.toMatchObject({
+        payload: { code: 'worker.agent.providerUsageStale' },
+      });
+      expect(instruction).toHaveBeenCalledTimes(5);
+    } finally {
+      usageRoute.dispose();
+    }
   });
 });
 

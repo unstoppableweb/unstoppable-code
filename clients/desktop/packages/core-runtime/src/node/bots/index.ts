@@ -114,6 +114,7 @@ export {
 } from './legacy-task-migration';
 export {
   createSharedBotCopySteps,
+  createSharedBotImporter,
   createSharedBotInspector,
   pendingImportKey,
   SHARED_BOT_ACCOUNT_CHANGED_MESSAGE,
@@ -136,6 +137,8 @@ export {
   type SharedBotCopyStepsDependencies,
   type SharedBotFetchFailureStatus,
   type SharedBotImportCopy,
+  type SharedBotImportDependencies,
+  type SharedBotImporter,
   type SharedBotInspectDependencies,
   type SharedBotInspector,
   type SharedBotPluginSelection,
@@ -143,6 +146,7 @@ export {
   type SharedBotRefusal,
 } from './share/inspect-import';
 export {
+  BOT_TEMPLATE_REVIEW_HOLD,
   isReviewHeld,
   isSharedBotWorkflowId,
   REVIEW_HOLD_ACTION_MESSAGE,
@@ -156,11 +160,15 @@ export {
   REVIEW_HOLD_UNFINISHED_MESSAGE,
   REVIEW_HOLD_WORKFLOW_ACTION_MESSAGE,
   REVIEW_HOLD_WORKFLOW_MESSAGE,
+  readReviewHold,
   reviewHoldRunMessage,
   reviewHoldUpdateRefusal,
   SHARED_BOT_REVIEW_HOLD,
   SHARED_BOT_WORKFLOW_ID_PREFIX,
   sharedBotUpdateAction,
+  TEMPLATE_HOLD_ACTION_MESSAGE,
+  TEMPLATE_HOLD_RUN_MESSAGE,
+  TEMPLATE_HOLD_TURN_ON_MESSAGE,
   type ReviewHoldAction,
   type ReviewHoldActivity,
   type ReviewHoldUpdateRequest,
@@ -191,4 +199,10 @@ export {
   type SharedRoutineRequestPorts,
   type SharedWorkflowRoutineCreateRequest,
   type StoredSharedWorkflow,
+} from './share/routine-install';
+export {
+  computeSharedBotUpdateDiff,
+  reviewedName,
+  type LocalBotCopy,
+  type ReviewedNamePorts,
 } from './share/routine-install';

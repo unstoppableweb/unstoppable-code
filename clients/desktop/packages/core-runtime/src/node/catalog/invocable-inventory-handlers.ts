@@ -1,6 +1,10 @@
 import {
   CORE_CATALOG_INVOCABLE_INVENTORY_INSTRUCTION_DEFINITIONS,
   CORE_CATALOG_INVOCABLE_INVENTORY_QUERY_DEFINITIONS,
+  type CatalogInvocableInventoryChatListParams,
+  type CatalogInvocableInventoryChatListResult,
+  type CatalogInvocableInventoryChatResolveParams,
+  type CatalogInvocableInventoryChatResolveResult,
   type CatalogInvocableInventoryLoadParams,
   type CatalogInvocableInventoryLoadResult,
   type CatalogInvocableInventoryRefreshParams,
@@ -19,6 +23,7 @@ import {
 import type { RuntimeService } from '../../kernel/service-container';
 import { CanopyOperationError } from '../../runtime/errors';
 import type {
+  CanopyHandlerContext,
   CanopyDispatcherHandlerMap,
   CanopyDispatcherInstructionHandlerMap,
 } from '../../runtime/types';
@@ -70,6 +75,28 @@ export interface CoreInvocableInventoryHost {
   readonly resolveSelection: (
     params: CatalogInvocableInventoryResolveParams,
   ) => Promise<CatalogInvocableInventoryResolveResult>;
+  /**
+   * One chat's composer menu (`chatList`, CAN-9911) over this inventory's own
+   * `load`; absent, the operation is declined.
+   */
+  readonly listForChat?: (
+    params: CatalogInvocableInventoryChatListParams,
+    load: (
+      params: CatalogInvocableInventoryLoadParams,
+    ) => Promise<CatalogInvocableInventoryLoadResult>,
+  ) => Promise<CatalogInvocableInventoryChatListResult>;
+  readonly resolveForChat?: (
+    params: CatalogInvocableInventoryChatResolveParams,
+    ops: {
+      load: (
+        params: CatalogInvocableInventoryLoadParams,
+      ) => Promise<CatalogInvocableInventoryLoadResult>;
+      resolve: (
+        params: CatalogInvocableInventoryResolveParams,
+      ) => Promise<CatalogInvocableInventoryResolveResult>;
+      context: CanopyHandlerContext;
+    },
+  ) => Promise<CatalogInvocableInventoryChatResolveResult>;
   readonly now?: () => number;
   readonly logWarn?: (message: string, error: unknown) => void;
 }
@@ -340,7 +367,7 @@ export function createCoreInvocableInventoryHandlers(
     },
   };
 
-  return {
+  const handlers: ReturnType<typeof createCoreInvocableInventoryHandlers> = {
     lifecycle,
     drain,
     queries: {
@@ -421,6 +448,57 @@ export function createCoreInvocableInventoryHandlers(
           throw asOperationError(error, host.logWarn);
         }
       },
+
+      'core.catalog.invocableInventory.chatList': async (
+        params: CatalogInvocableInventoryChatListParams,
+        context,
+      ): Promise<CatalogInvocableInventoryChatListResult> => {
+        if (!host.listForChat)
+          throw new CanopyOperationError({
+            kind: 'capability_unavailable',
+            code: 'core.catalog.invocableInventory.unavailable',
+            message: 'The chat inventory list is not served here.',
+            retry: { kind: 'never' },
+          });
+        try {
+          return await host.listForChat(params, async (load) =>
+            handlers.queries['core.catalog.invocableInventory.load'](
+              load,
+              context,
+            ),
+          );
+        } catch (error) {
+          throw asOperationError(error, host.logWarn);
+        }
+      },
+
+      'core.catalog.invocableInventory.chatResolve': async (
+        params: CatalogInvocableInventoryChatResolveParams,
+        context,
+      ): Promise<CatalogInvocableInventoryChatResolveResult> => {
+        if (!host.resolveForChat)
+          throw new CanopyOperationError({
+            kind: 'capability_unavailable',
+            code: 'core.catalog.invocableInventory.unavailable',
+            message: 'The chat inventory resolve is not served here.',
+            retry: { kind: 'never' },
+          });
+        const { queries } = handlers;
+        try {
+          return await host.resolveForChat(params, {
+            context,
+            load: async (load) =>
+              queries['core.catalog.invocableInventory.load'](load, context),
+            resolve: async (resolve) =>
+              queries['core.catalog.invocableInventory.resolve'](
+                resolve,
+                context,
+              ),
+          });
+        } catch (error) {
+          throw asOperationError(error, host.logWarn);
+        }
+      },
     },
 
     instructions: {
@@ -477,6 +555,7 @@ export function createCoreInvocableInventoryHandlers(
       },
     },
   };
+  return handlers;
 }
 
 export function createCoreInvocableInventoryRuntime(

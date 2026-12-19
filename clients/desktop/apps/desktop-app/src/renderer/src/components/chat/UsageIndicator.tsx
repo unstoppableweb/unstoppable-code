@@ -276,6 +276,20 @@ export function UsageIndicator({
     chatChoseAiCredits: aiCreditsRouted,
     subscriptionBillingOverride,
   });
+  // Where new work of this chat's harness goes by this device's settings,
+  // whatever its live session uses: a Claude chat on its own sign-in
+  // (CAN-10320) still lists the proxy's accounts, so it can choose again.
+  const deviceAccountSource = useChatAccountSource({
+    providerType: chatProviderType,
+    model: usageModel,
+    sessionAccountProxyRouted: undefined,
+    chatChoseAiCredits: aiCreditsRouted,
+    subscriptionBillingOverride,
+  });
+  const nativeSessionOffersProxy =
+    proxyHarness === 'claude' &&
+    accountSource === 'native' &&
+    deviceAccountSource === 'account-proxy';
   // The ring shows the weekly limit of the plan this chat runs on; a chat the
   // account proxy routes is bound by its accounts, and one billed to AI
   // Credits by its wallet, not the user's sign-in.
@@ -308,11 +322,20 @@ export function UsageIndicator({
       accountUsage={
         isCopilot ? (
           <CopilotAccountUsage />
-        ) : proxyHarness && accountSource === 'account-proxy' ? (
+        ) : proxyHarness &&
+          (accountSource === 'account-proxy' || nativeSessionOffersProxy) ? (
           <ProxyAccountUsage
             accounts={proxyAccounts ?? []}
             harness={proxyHarness}
             {...(contextTarget ? { chat: contextTarget } : {})}
+            {...(usageModel ? { model: usageModel } : {})}
+            sessionOnProxy={accountSource === 'account-proxy'}
+            {...(planProvider
+              ? {
+                  nativeFallback: <PlanAccountUsage provider={planProvider} />,
+                }
+              : {})}
+            turnActive={turnActive}
           />
         ) : cursor ? (
           <CursorAccountUsage />

@@ -7,10 +7,13 @@ import {
   type WorkerAgentHelperRunResult,
 } from '@canopy/protocol/canopy-core';
 import {
+  CONNECTOR_READ_HELPER_KINDS,
   HELPER_ON_DEVICE_UNAVAILABLE_REASON,
+  HelperConnectorReadRouteError,
   HelperPolicyBlockedError,
   HelperWorkerUnavailableError,
   helperLaunchUnavailableError,
+  isNativeClaudeHelperRoute,
   type CoreHelperRunResult,
   type CoreHelperRuns,
   type HelperAudit,
@@ -20,6 +23,7 @@ import {
   type HelperRouteLease,
   type StructuredHelperOutcome,
   type StructuredHelperRequest,
+  type StructuredHelperRoutingOptions,
   type StructuredHelperRunner,
   type StructuredHelperService,
 } from '@canopy/core-runtime/node/agent/helpers';
@@ -106,6 +110,18 @@ function ownerFields<T>(
     : {};
 }
 
+/**
+ * A connector read keeps the selected model on the person's own Claude
+ * sign-in: no gateway or Personal-gateway swap, and no AI Credits when signed
+ * out. Whatever routing the request names is replaced.
+ */
+const CONNECTOR_READ_ROUTING: StructuredHelperRoutingOptions = {
+  onDeviceOnly: false,
+  preserveModelSelection: true,
+  personalGatewaySwap: false,
+  allowNoNativeAuthFallback: false,
+};
+
 export function createStructuredHelperHost(
   options: StructuredHelperHostOptions,
 ): StructuredHelperHost {
@@ -188,8 +204,19 @@ export function createStructuredHelperHost(
 
   const service: StructuredHelperService = {
     async run<T>(
-      request: StructuredHelperRequest<T>,
+      given: StructuredHelperRequest<T>,
     ): Promise<StructuredHelperOutcome<T>> {
+      // A connector-read kind runs only as one, never isolated (that launch
+      // has no connector), and no other kind runs as one.
+      if (
+        CONNECTOR_READ_HELPER_KINDS.has(given.kind) !==
+          (given.connectorRead !== undefined) ||
+        (given.connectorRead && given.isolated)
+      )
+        throw new HelperConnectorReadRouteError();
+      const request: StructuredHelperRequest<T> = given.connectorRead
+        ? { ...given, routing: CONNECTOR_READ_ROUTING }
+        : given;
       if (
         await options.policy.isBlocked({
           model: request.model,
@@ -228,6 +255,11 @@ export function createStructuredHelperHost(
           await assertOnDeviceHelperRoute(route, abortController.signal);
           routeAdmitted = true;
         }
+        if (
+          request.connectorRead &&
+          !isNativeClaudeHelperRoute(route, request.model)
+        )
+          throw new HelperConnectorReadRouteError();
         if (request.auditTaskKey !== undefined)
           options.audit.routed(request.auditTaskKey, {
             aiCreditsRouted: route.aiCreditsRouted,

@@ -1,6 +1,6 @@
 import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
 import { useNavigationStore } from '../../navigationStore';
-import { isMainContentCoveredByAppAdvisorDock } from '../../appAdvisorDockCover';
+import { isMainContentCovered } from '../../mainContentCover';
 import { isWorktreeSurfaceCovered } from '@/lib/worktreeSurfaceCover';
 import { layoutFocusedChatIds } from '@/lib/chat-interest/layout-focused-chats';
 import { usePanelLayoutStore } from '@/stores/panelLayoutStore';
@@ -344,7 +344,7 @@ function shownChatSelection(
     !selected ||
     navigation.activePage !== 'main' ||
     navigation.settingsOpen ||
-    isMainContentCoveredByAppAdvisorDock() ||
+    isMainContentCovered() ||
     isWorktreeSurfaceCovered()
   ) {
     return null;

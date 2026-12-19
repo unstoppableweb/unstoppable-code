@@ -15,6 +15,7 @@ import {
   CORE_CATALOG_PLUGIN_WRITE_CODES,
   CORE_CATALOG_PLUGIN_WRITE_GRANTS,
   CORE_CATALOG_PLUGIN_WRITE_REQUIRED_REVISIONS,
+  CORE_CATALOG_PLUGIN_MARKETPLACE_ADD_SHARE_REVISION,
   withPluginMarketplaceRowRevision,
   type CORE_CATALOG_PLUGIN_WRITE_INSTRUCTION_DEFINITIONS,
   type CORE_CATALOG_SOURCE_INSTRUCTION_DEFINITIONS,
@@ -44,14 +45,18 @@ import { syncDaemonCatalogToken } from '../plugins/plugin-catalog-store';
 
 /**
  * Electron main's `core.catalog.*` plugin/marketplace write route (CAN-3166 S9).
- * Routes all 11 write instructions, and the catalog install alias (CAN-9911
+ * Routes all 12 write instructions, and the catalog install alias (CAN-9911
  * I3), on macOS, Linux, and Windows over main's proven
  * peer (`core.catalog.pluginWrite.local`). Validation/security refusals never fall
  * back; only pre-send unreachable/data-root mismatch, unadvertised ops on an
  * attached non-proven peer, `hostUnattached`, or a lapsed lease falls back in
  * process. Post-send lost connections throw `same_idempotency_key` unless the
  * session already declined `hostUnattached` for that same operation (CAN-9911
- * T06 D2: the daemon attaches hosts per operation).
+ * T06 D2: the daemon attaches hosts per operation). The harness install
+ * writes (`installForHarnesses`, `retryHarnessInstall`,
+ * `harnessRecords.update`) have no in-process path: their callers pass a
+ * fallback that refuses, so the daemon stays the records' one writer
+ * (CAN-9911).
  */
 
 /** Which hosts send plugin/marketplace writes to the daemon. macOS, Linux, and Windows. */
@@ -78,7 +83,9 @@ export interface DaemonPluginWriteClient {
 export interface DaemonPluginWriteRouteOptions {
   readonly platform?: PlatformOperatingSystem | null;
   readonly reachable?: () => boolean;
-  readonly session?: () => Promise<DaemonPluginWriteClient | InProcessSession>;
+  readonly session?: (
+    sameRootServes?: boolean,
+  ) => Promise<DaemonPluginWriteClient | InProcessSession>;
   readonly unreachableReason?: (
     error: unknown,
   ) => BackgroundServiceUnreachableReason | null;
@@ -151,6 +158,8 @@ export interface DaemonPluginWriteRoute {
   installBuiltIn: OpMethod<'core.catalog.plugin.installBuiltIn'>;
   installForHarnesses: OpMethod<'core.catalog.plugin.installForHarnesses'>;
   retryHarnessInstall: OpMethod<'core.catalog.plugin.retryHarnessInstall'>;
+  /** CAN-9911: every other plugin install record write; main has none. */
+  updateHarnessRecords: OpMethod<'core.catalog.plugin.harnessRecords.update'>;
   setCodexCompatDisabled: OpMethod<'core.catalog.plugin.codexCompat.setDisabled'>;
   prepareCodexCompatibility: OpMethod<'core.catalog.plugin.codexCompat.prepare'>;
   applyRecommendedPlugins: OpMethod<'core.catalog.recommendedPlugins.apply'>;
@@ -169,6 +178,16 @@ const PROGRESS_OPERATIONS: Partial<Record<PluginWriteOp, 'add' | 'refresh'>> = {
   'core.catalog.pluginMarketplace.add': 'add',
   'core.catalog.pluginMarketplace.refresh': 'refresh',
 };
+/**
+ * Writes that never touch the plugin catalog (CAN-9911: the per-harness
+ * install records), so main does not resync its catalog token after them and
+ * a scan already running is not made stale by one.
+ */
+const NO_CATALOG_EFFECT: ReadonlySet<PluginWriteOp> = new Set([
+  'core.catalog.plugin.installForHarnesses',
+  'core.catalog.plugin.retryHarnessInstall',
+  'core.catalog.plugin.harnessRecords.update',
+]);
 const UNKNOWN_OUTCOME_KINDS: ReadonlySet<string> = new Set([
   'cancelled',
   'deadline_exceeded',
@@ -212,9 +231,13 @@ function defaultNoteFallback(
   log('Catalog plugin write ran in process', { code, reason });
 }
 
-async function defaultAskSession(): Promise<
-  DaemonPluginWriteClient | InProcessSession
-> {
+async function defaultAskSession(
+  /**
+   * Whether a daemon on another spelling of this data folder still serves
+   * the write: the harness install writes, which have no in-process path.
+   */
+  sameRootServes = false,
+): Promise<DaemonPluginWriteClient | InProcessSession> {
   getElectronDaemonHealth().setConsumerEnabled('catalog_plugin_writes', true);
   let context: { authorityId: string; canonicalDataRoot: string };
   try {
@@ -227,11 +250,13 @@ async function defaultAskSession(): Promise<
     // CAN-9913: only another folder is an outage; another spelling of this
     // one stays the untagged hand-back it was for every caller.
     const same = await isSameDataRoot(context.canonicalDataRoot, dataDir);
-    defaultNoteFallback(
-      'data_root_mismatch',
-      same ? 'another data root spelling' : 'another data folder',
-    );
-    return same ? IN_PROCESS : OTHER_DATA_ROOT;
+    if (!(same && sameRootServes)) {
+      defaultNoteFallback(
+        'data_root_mismatch',
+        same ? 'another data root spelling' : 'another data folder',
+      );
+      return same ? IN_PROCESS : OTHER_DATA_ROOT;
+    }
   }
   const caller: CanopyCallerDescriptor = {
     principalId: 'local-desktop-user',
@@ -316,7 +341,7 @@ export function createDaemonPluginWriteRoute(
   const getUnreachableReason =
     options.unreachableReason ?? daemonUnreachableReason;
   const noteFallback = options.onFallback ?? defaultNoteFallback;
-  const afterSend =
+  const afterCatalogSend =
     options.afterSend ?? ((): Promise<void> => Promise.resolve());
   const hostless = createHostlessOperationLedger<DaemonPluginWriteClient>();
 
@@ -355,7 +380,9 @@ export function createDaemonPluginWriteRoute(
     }
     let client: DaemonPluginWriteClient | InProcessSession;
     try {
-      client = await getSession();
+      client = await getSession(
+        NO_CATALOG_EFFECT.has(operation as PluginWriteOp),
+      );
     } catch (error) {
       const reason = getUnreachableReason(error);
       if (reason === null) throw error;
@@ -389,6 +416,9 @@ export function createDaemonPluginWriteRoute(
     const client = await acquireSession(operation, prepared.minimumRevision);
     if (!('instruction' in client))
       return { routed: false, result: await inProcess(client) };
+    const afterSend = NO_CATALOG_EFFECT.has(operation)
+      ? (): Promise<void> => Promise.resolve()
+      : afterCatalogSend;
     // CAN-9911 T07: rows past 32 KiB only from a daemon that advertises them.
     const params = withPluginMarketplaceRowRevision(
       operation,
@@ -476,7 +506,14 @@ export function createDaemonPluginWriteRoute(
     addMarketplace: (req, fb, onProgress) =>
       send(
         'core.catalog.pluginMarketplace.add',
-        withMeta(req),
+        {
+          ...withMeta(req),
+          // CAN-9911 A2: an earlier daemon refuses `fromShare`; main adds it.
+          minimumRevision:
+            req.fromShare === undefined
+              ? undefined
+              : CORE_CATALOG_PLUGIN_MARKETPLACE_ADD_SHARE_REVISION,
+        },
         fb,
         ipcFailure,
         onProgress,
@@ -519,6 +556,8 @@ export function createDaemonPluginWriteRoute(
       send('core.catalog.plugin.installForHarnesses', withMeta(req), fb),
     retryHarnessInstall: (req, fb) =>
       send('core.catalog.plugin.retryHarnessInstall', withMeta(req), fb),
+    updateHarnessRecords: (req, fb) =>
+      send('core.catalog.plugin.harnessRecords.update', withMeta(req), fb),
     setCodexCompatDisabled: (req, fb) =>
       send(
         'core.catalog.plugin.codexCompat.setDisabled',

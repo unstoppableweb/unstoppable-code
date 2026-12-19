@@ -932,11 +932,11 @@ export function readLaunchArtifact(
 }
 
 /** One runner process: one launch of one scenario on one side. */
-function runSideOnce(plan, roots, { side, scenario, output, label }) {
+function runSideOnce(plan, roots, { side, scenario, output, label, progress }) {
   const sideEnvironment = interleavedSideEnvironment(plan, side);
   const loadAverage = os.loadavg().map((value) => roundMetric(value, 2));
   console.log(
-    `[interleave] ${label} ${scenario} ${side} (load average ${loadAverage.join(' ')})`,
+    `[interleave] ${label} ${scenario} ${side} (${progress}, load average ${loadAverage.join(' ')})`,
   );
   const artifact = readLaunchArtifact(
     output,
@@ -976,10 +976,28 @@ function runSideOnce(plan, roots, { side, scenario, output, label }) {
  * would otherwise land on whichever side runs first.
  */
 function collectInterleavedSamples(plan, roots, samplesDir, saveBaseline) {
+  const total =
+    (plan.warmup + plan.repeat) * plan.scenarios.length * SIDES.length;
+  const startedAt = performance.now();
+  let completed = 0;
+  const launch = (options) => {
+    // Include the launch about to start, using wall time including setup and teardown.
+    let eta = 'estimating time left';
+    if (completed > 0) {
+      const averageMs = (performance.now() - startedAt) / completed;
+      const minutes = Math.ceil((averageMs * (total - completed)) / 60_000);
+      eta = `~${minutes} min left`;
+    }
+    const progress = `launch ${completed + 1}/${total}, ${eta}`;
+    const result = runSideOnce(plan, roots, { ...options, progress });
+    completed += 1;
+    return result;
+  };
+
   for (let warmup = 0; warmup < plan.warmup; warmup += 1)
     for (const scenario of plan.scenarios)
       for (const side of SIDES)
-        runSideOnce(plan, roots, {
+        launch({
           side,
           scenario,
           output: path.join(
@@ -997,7 +1015,7 @@ function collectInterleavedSamples(plan, roots, samplesDir, saveBaseline) {
           side,
           sample,
           scenario,
-          ...runSideOnce(plan, roots, {
+          ...launch({
             side,
             scenario,
             output: path.join(
@@ -1092,6 +1110,7 @@ function runInterleavedComparison(plan) {
   writeJson(path.join(outputDir, 'comparison.json'), comparison);
   for (const line of formatRepeatedComparisonLines(comparison, {
     profile: plan.profile,
+    matchedGate: process.env.RETAINED_WORKTREES_MATCHED_GATE === 'true',
   }))
     console.log(line);
   for (const line of formatRunnerExitLines(runs)) console.log(line);
@@ -1132,7 +1151,7 @@ function formatMetricLine(record) {
  * observations but applies its separate acceptance policy. Sample numbers are
  * 1-based, as in the driver's log.
  */
-function formatNonOkSampleLines(result) {
+function formatNonOkSampleLines(result, matchedGate) {
   const named = SIDES.flatMap((side) =>
     (result.nonOkSamples?.[side] ?? []).map(
       (entry) =>
@@ -1142,15 +1161,21 @@ function formatNonOkSampleLines(result) {
   return named.length === 0
     ? []
     : [
-        `${result.acceptance ? 'OBSERVED' : 'FAILED'}: ${named.length} sample(s) did not run cleanly`,
+        `${result.acceptance || matchedGate ? 'OBSERVED' : 'FAILED'}: ${named.length} sample(s) did not run cleanly`,
         ...named,
       ];
 }
 
 /** Console report of a repeated-sample comparison. */
-export function formatRepeatedComparisonLines(result, { profile } = {}) {
+export function formatRepeatedComparisonLines(
+  result,
+  { profile, matchedGate = false } = {},
+) {
   if (!result.compatible)
     return [`Incompatible runs: ${result.incompatibilities.join(', ')}`];
+  const prefix = matchedGate
+    ? 'Timing diagnostic only (the Judge step decides the matched gate) | '
+    : '';
   const method = result.method;
   const lines = [
     `Noise-aware comparison: Mann-Whitney U with a Holm correction across each scenario's timing metrics (alpha ${method.alpha}). A verdict needs the p50 and p75 shifts past max(${method.minEffectPercent}%, ${method.minEffectMs} ms or the metric's own floor); p95 and max are diagnostic only. Shift intervals are ${Math.round(method.intervalLevel * 100)}% Hodges-Lehmann intervals.`,
@@ -1168,7 +1193,7 @@ export function formatRepeatedComparisonLines(result, { profile } = {}) {
   );
   for (const scenario of result.scenarios) {
     lines.push(
-      `${scenario.verdict.toUpperCase()} ${scenario.name}: ${scenario.tests} timing metric(s) tested with at least ${scenario.samplesPerSide} sample(s) per side; ${scenario.counts.improved} improved, ${scenario.counts.regressed} regressed`,
+      `${prefix}${scenario.verdict.toUpperCase()} ${scenario.name}: ${scenario.tests} timing metric(s) tested with at least ${scenario.samplesPerSide} sample(s) per side; ${scenario.counts.improved} improved, ${scenario.counts.regressed} regressed`,
     );
     for (const record of scenario.metrics.filter(
       (entry) => entry.verdict !== 'inconclusive',
@@ -1195,9 +1220,9 @@ export function formatRepeatedComparisonLines(result, { profile } = {}) {
       );
   }
   lines.push(...formatWorkComparisonLines(result, { limit: 10 }));
-  lines.push(...formatNonOkSampleLines(result));
+  lines.push(...formatNonOkSampleLines(result, matchedGate));
   lines.push(
-    `${result.verdict.toUpperCase()}: ${result.regressedScenarios.length} regressed, ${result.improvedScenarios.length} improved, ${result.inconclusiveScenarios.length} inconclusive scenario(s)`,
+    `${prefix}${result.verdict.toUpperCase()}: ${result.regressedScenarios.length} regressed, ${result.improvedScenarios.length} improved, ${result.inconclusiveScenarios.length} inconclusive scenario(s)`,
   );
   if (result.acceptance)
     lines.push(...formatSmokeAcceptance(result.acceptance));

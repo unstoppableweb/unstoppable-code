@@ -115,7 +115,10 @@ const DAEMON_OUTAGE_PRESENTATIONS: Readonly<
     | 'core.pullRequest.write.daemonUnavailable'
     | 'core.pullRequest.lifecycleWrite.daemonUnavailable'
     | 'worker.script.read.daemonUnavailable'
-    | 'core.script.definition.daemonUnavailable',
+    | 'core.script.definition.daemonUnavailable'
+    | 'worker.agent.providerUsage.daemonUnavailable'
+    | 'worker.agent.providerUsageUnavailable'
+    | 'worker.agent.providerUsageStale',
     OperationCodePresentation
   >
 > = Object.freeze({
@@ -149,6 +152,15 @@ const DAEMON_OUTAGE_PRESENTATIONS: Readonly<
     'same_request',
     'unknown',
   ),
+  // provider-usage:load (CAN-9909): main's refusal while the daemon is latched
+  // or unreachable, and the daemon's answer that it holds no current snapshot
+  // of this run even after main sent its facts again. A read changes nothing.
+  'worker.agent.providerUsage.daemonUnavailable': daemonOutage(
+    'same_request',
+    'unknown',
+  ),
+  'worker.agent.providerUsageUnavailable': daemonOutage('never', 'unknown'),
+  'worker.agent.providerUsageStale': daemonOutage('never', 'unknown'),
 });
 
 export const OPERATION_CODE_PRESENTATIONS: ReadonlyMap<
@@ -168,6 +180,18 @@ export const OPERATION_CODE_PRESENTATIONS: ReadonlyMap<
       effects: 'unknown',
       retry: 'after_refresh',
       appErrorCode: 'external.project_change_maybe_saved',
+    },
+  ],
+  // A branch rename main sent to the daemon without a definite answer
+  // (CAN-10399): the daemon may have renamed it, and the same key asks it
+  // again, so check the branch first.
+  [
+    'core.worktree.branchRename.outcomeUnknown',
+    {
+      status: 'unavailable',
+      effects: 'unknown',
+      retry: 'same_idempotency_key',
+      appErrorCode: 'external.worktree_branch_rename_maybe_done',
     },
   ],
   // The same save refused before the send because the attached daemon
@@ -223,6 +247,14 @@ export const OPERATION_CODE_PRESENTATIONS: ReadonlyMap<
       appErrorCode: 'external.service_unavailable',
     },
   ],
+  // Electron main's refusals of Settings' provider carry-over summary
+  // (CAN-9909): no daemon answered, or this host or daemon serves none.
+  // Nothing is read in process; a read, so asking again is always safe.
+  [
+    'core.config.providerCarryover.daemonUnavailable',
+    daemonOutage('same_request'),
+  ],
+  ['core.config.providerCarryover.unavailable', daemonOutage('same_request')],
   [
     'worker.git.keyedWrite.daemonUnavailable',
     daemonOutage('same_idempotency_key'),

@@ -80,8 +80,14 @@ import {
   isPipelineDefinitionClaimed,
   pipelineDefinitionRecoveryRefusal,
   recoverInterruptedPipelineInstalls,
+  RUN_START_RECOVERY_WAIT_MS,
   type PipelineInstallIntent,
 } from '../pipeline-install-intents';
+import { setRunStartRecoveryWaitForTests } from '@canopy/core-runtime/node/pipeline/store/install-journal';
+import {
+  GOLDEN_RUN_START_RECOVERY_WAIT_MS,
+  withGoldenRunStartRecoveryWait,
+} from '../../__tests__/pipeline-golden/world';
 import {
   daemonDefinitionStore,
   registerDaemonStoreDefinitionRoute,
@@ -1532,6 +1538,124 @@ describe('pipeline install crash qualification (CAN-5633)', () => {
         claimed: true,
         refusal: 'pipeline_definition_unconfirmed',
         records: 1,
+      });
+    });
+  });
+
+  describe("a run start's recovery wait (CAN-9907)", () => {
+    /** The waits a run start arms while it waits for its definition. */
+    async function armedWaits(id: string): Promise<number[]> {
+      const armed = jest.spyOn(global, 'setTimeout');
+      try {
+        expect(await pipelineDefinitionRecoveryRefusal(id)).toBeNull();
+        return armed.mock.calls.map(([, ms]) => ms ?? 0);
+      } finally {
+        armed.mockRestore();
+      }
+    }
+
+    afterEach(() => {
+      setRunStartRecoveryWaitForTests(undefined);
+    });
+
+    it('waits 60 s by default, and a test override only when one is set', async () => {
+      expect(RUN_START_RECOVERY_WAIT_MS).toBe(60_000);
+      expect(await armedWaits('default-wait')).toContain(60_000);
+
+      setRunStartRecoveryWaitForTests(1_234);
+      const overridden = await armedWaits('overridden-wait');
+      expect(overridden).toContain(1_234);
+      expect(overridden).not.toContain(60_000);
+
+      setRunStartRecoveryWaitForTests(undefined);
+      expect(await armedWaits('restored-wait')).toContain(60_000);
+    });
+
+    it('ignores and refuses the override outside Jest, so a packaged app keeps 60 s', async () => {
+      setRunStartRecoveryWaitForTests(1_234);
+      delete process.env.JEST_WORKER_ID;
+      try {
+        const waits = await armedWaits('outside-jest');
+        expect(waits).toContain(60_000);
+        expect(waits).not.toContain(1_234);
+        expect(() => setRunStartRecoveryWaitForTests(1_000)).toThrow(
+          'test-only',
+        );
+        expect(() => setRunStartRecoveryWaitForTests(undefined)).toThrow(
+          'test-only',
+        );
+      } finally {
+        process.env.JEST_WORKER_ID = processEnvironment.JEST_WORKER_ID;
+        setRunStartRecoveryWaitForTests(undefined);
+      }
+
+      for (const invalid of [0, -1, 1.5, Number.NaN])
+        expect(() => setRunStartRecoveryWaitForTests(invalid)).toThrow(
+          'Invalid run start recovery wait',
+        );
+    });
+
+    describe('a golden world holds the cap for its whole life', () => {
+      const GOLDEN = GOLDEN_RUN_START_RECOVERY_WAIT_MS;
+      const world = (): Promise<{ dispose(): Promise<void> }> =>
+        Promise.resolve({ dispose: (): Promise<void> => Promise.resolve() });
+
+      it('keeps the outer world capped when a nested world is disposed', async () => {
+        const outer = await withGoldenRunStartRecoveryWait(world);
+        const inner = await withGoldenRunStartRecoveryWait(world);
+        expect(await armedWaits('nested-both')).toContain(GOLDEN);
+
+        await inner.dispose();
+        const outerOnly = await armedWaits('nested-outer');
+        expect(outerOnly).toContain(GOLDEN);
+        expect(outerOnly).not.toContain(60_000);
+
+        await outer.dispose();
+        const none = await armedWaits('nested-none');
+        expect(none).toContain(60_000);
+        expect(none).not.toContain(GOLDEN);
+      });
+
+      it('puts back the override that was there before, even when dispose fails', async () => {
+        setRunStartRecoveryWaitForTests(1_234);
+        const failing = await withGoldenRunStartRecoveryWait(() =>
+          Promise.resolve({
+            dispose: (): Promise<void> =>
+              Promise.reject(new Error('dispose failed')),
+          }),
+        );
+        expect(await armedWaits('prior-held')).toContain(GOLDEN);
+
+        await expect(failing.dispose()).rejects.toThrow('dispose failed');
+        const restored = await armedWaits('prior-restored');
+        expect(restored).toContain(1_234);
+        expect(restored).not.toContain(GOLDEN);
+      });
+
+      it('leaves no cap behind when the world fails to build', async () => {
+        await expect(
+          withGoldenRunStartRecoveryWait(() =>
+            Promise.reject(new Error('setup failed')),
+          ),
+        ).rejects.toThrow('setup failed');
+        const waits = await armedWaits('failed-setup');
+        expect(waits).toContain(60_000);
+        expect(waits).not.toContain(GOLDEN);
+      });
+
+      it("keeps the outer world capped when a nested world's build fails", async () => {
+        const outer = await withGoldenRunStartRecoveryWait(world);
+        try {
+          await expect(
+            withGoldenRunStartRecoveryWait(() =>
+              Promise.reject(new Error('nested setup failed')),
+            ),
+          ).rejects.toThrow('nested setup failed');
+          expect(await armedWaits('failed-nested')).toContain(GOLDEN);
+        } finally {
+          await outer.dispose();
+        }
+        expect(await armedWaits('failed-nested-after')).toContain(60_000);
       });
     });
   });

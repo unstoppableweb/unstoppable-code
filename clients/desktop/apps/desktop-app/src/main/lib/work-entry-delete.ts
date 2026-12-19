@@ -31,6 +31,7 @@ import {
 } from '../canopy-runtime/daemon-chat-scope-queue-deletion';
 import { scheduleDesktopStructureChanged } from '../services/desktop-structure-signal';
 import { notifyLedgerContainerArchived } from '../ledger/lifecycle';
+import { endLiveShareOfRemovedEntry } from '../live-share/entry-removal';
 import { workEntryLedgerIncarnation } from '../ledger/lifecycle-containers';
 import { runAsLocalFenceHolder } from '../app-advisor/local-fence-holder';
 import { KeyedAsyncLock } from './keyed-async-lock';
@@ -474,6 +475,7 @@ export async function deleteWorkEntry({
       );
     }
     notifyLedgerOfWorkEntryDeletion(workspaceId, entry, retained);
+    endLiveShareOfRemovedEntry({ projectId: workspaceId, entryId });
     try {
       scheduleDesktopStructureChanged('structural.work-entry-delete');
     } catch (error) {

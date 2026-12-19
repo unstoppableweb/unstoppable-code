@@ -48,7 +48,7 @@ import {
   type WorkspaceSettingsDeepLink,
 } from '@/stores/navigationStore';
 import { useNavigationHistoryStore } from '@/stores/navigationHistoryStore';
-import { useSidebarStore } from '@/stores/sidebarStore';
+import { useDesktopSidebarSections } from '@/stores/sidebarSectionsStore';
 import { sortProjectsForSidebar } from '../sidebar/sidebarWorkspacesDerivation';
 import { isCoworkChatTarget } from '@/lib/cowork';
 import {
@@ -420,9 +420,8 @@ export function WorktreeManager(): JSX.Element {
   const [isTeardownRetrying, setIsTeardownRetrying] = useState(false);
   /**
    * Open `AddRepoToWorktreeModal` for a specific source worktree. Set by the
-   * worktree action menu's "Add repo" entry (forwarded by
-   * `WorktreeItemAdapter`), cleared on modal close or after a successful
-   * combine.
+   * worktree action menu's "Add repo" request, cleared on modal close or
+   * after a successful combine.
    */
   const [addRepoAdhocContext, setAddRepoAdhocContext] = useState<{
     workspaceId: string;
@@ -430,9 +429,8 @@ export function WorktreeManager(): JSX.Element {
   } | null>(null);
   /**
    * Open `SplitWorkspaceModal` for a specific temporary multi-repo worktree.
-   * Set by the worktree action menu's "Split workspace" entry (forwarded by
-   * `WorktreeItemAdapter`), cleared on modal close or after a successful
-   * split.
+   * Set by the worktree action menu's "Split workspace" request, cleared on
+   * modal close or after a successful split.
    */
   const [splitWorkspaceContext, setSplitWorkspaceContext] = useState<{
     workspaceId: string;
@@ -526,7 +524,9 @@ export function WorktreeManager(): JSX.Element {
 
   // CAN-1074: same pin + recency ordering the shared sidebar applies, so both
   // surfaces render the workspace list in one order.
-  const projectSortMode = useSidebarStore((state) => state.projectSortMode);
+  const projectSortMode = useDesktopSidebarSections(
+    (state) => state.rendered.sort.projects,
+  );
   const sortedProjects = useMemo(
     () => sortProjectsForSidebar(projects, { sortMode: projectSortMode }),
     [projects, projectSortMode],

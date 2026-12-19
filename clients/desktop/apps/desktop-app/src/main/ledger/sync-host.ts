@@ -23,7 +23,7 @@ import {
   readWorkspaceOwnership,
   type WorkspaceOwnershipRead,
 } from '../lib/workspace-persistence';
-import { getTelemetrySyncService } from '../services/telemetry-sync-service';
+import { getTelemetrySyncPort } from '../services/telemetry-sync-port';
 import { controlLedgerSyncOnDaemon } from './daemon-ledger-lifecycle-route';
 import { onLedgerHostChannelAttached } from './daemon-ledger-route';
 
@@ -102,7 +102,7 @@ async function readLedgerSyncFacts(): Promise<LedgerSyncFacts> {
     deviceId === null
       ? null
       : await readInstallationGeneration(deviceId).catch((): null => null);
-  const sharing = getTelemetrySyncService().getSummariesSharing();
+  const sharing = getTelemetrySyncPort().getSummariesSharing();
   const account = await readCanopyCloudAccountWithStatus().catch(() => null);
   const entry = account?.status === 'ok' ? account.entry : null;
   return {
@@ -259,7 +259,7 @@ export function setLedgerSyncEnabled(next: boolean): void {
   if (unsubscribers.length === 0) {
     unsubscribers = [
       subscribeCanopyCloudAccountChanges(sendFacts),
-      getTelemetrySyncService().subscribeSummariesSharing(sendFacts),
+      getTelemetrySyncPort().subscribeSummariesSharing(sendFacts),
       onLedgerHostChannelAttached(resendEnable),
     ];
   }

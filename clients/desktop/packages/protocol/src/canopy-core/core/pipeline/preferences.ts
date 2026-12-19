@@ -6,6 +6,7 @@ import {
   defineCanopyQuery,
   defineCanopyQueryRegistry,
 } from '../../definitions';
+import { CANOPY_OUTCOME_UNKNOWN_CODE } from '../../errors';
 import { boundedRecord } from '../../bounded-record';
 import { CanopyQueryRequestMetadataSchema } from '../../common';
 import {
@@ -97,6 +98,11 @@ export const PipelineModelAliasesSetParamsSchema = z.strictObject({
   preferences: ChoiceMapSchema,
   /** When non-empty, only these aliases are kept in the saved field. */
   aliasIds: z.array(AliasIdSchema).max(PIPELINE_MODEL_ALIAS_MAX).optional(),
+  /** Submitted values paired with a legacy reset that cannot fit in the map. */
+  explicitAliasIds: z
+    .array(AliasIdSchema)
+    .max(PIPELINE_MODEL_ALIAS_MAX)
+    .optional(),
   /** The stored choices the caller started from: a compare-and-set base. */
   base: ChoiceMapSchema.optional(),
 });
@@ -145,7 +151,10 @@ export const PIPELINE_PREFERENCE_INSTRUCTION_DEFINITIONS =
       placement: 'core-only',
       params: PipelineModelAliasesSetParamsSchema,
       result: PipelineModelAliasesSetResultSchema,
-      error: keyedOperationErrorSchema(PIPELINE_PREFERENCE_ERROR_CODES),
+      error: keyedOperationErrorSchema([
+        ...PIPELINE_PREFERENCE_ERROR_CODES,
+        CANOPY_OUTCOME_UNKNOWN_CODE,
+      ]),
       idempotency: 'keyed',
       requiredGrants: [PIPELINE_PREFERENCE_GRANTS.write],
     }),

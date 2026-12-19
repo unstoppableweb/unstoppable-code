@@ -362,6 +362,22 @@ export const CatalogMcpServerDeleteParamsSchema = z.strictObject({
 });
 export const CatalogMcpServerDeleteResultSchema = z.strictObject({});
 
+export const CatalogMcpServerConfigSetEnabledParamsSchema = z.strictObject({
+  serverId: SafeMcpServerIdSchema,
+  // Portal's 512, the ids main's toggle took: legacy stored ids can exceed
+  // the 256 that daemon saves, reads and removal still apply.
+  configId: z.string().min(1).max(512),
+  enabled: z.boolean(),
+  _meta: CanopyQueryRequestMetadataSchema.optional(),
+});
+/** `changed`: false when the config already had that state (only the index row is republished). */
+export const CatalogMcpServerConfigSetEnabledResultSchema = z.strictObject({
+  changed: z.boolean(),
+});
+export type CatalogMcpServerConfigSetEnabledResult = z.output<
+  typeof CatalogMcpServerConfigSetEnabledResultSchema
+>;
+
 export const CatalogMcpServerHealthCheckParamsSchema = z.strictObject({
   serverId: SafeMcpServerIdSchema,
   configId: SafeMcpServerIdSchema.optional(),

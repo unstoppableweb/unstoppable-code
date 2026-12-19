@@ -121,6 +121,8 @@ export function openLiveShare(grantId: string): void {
 }
 
 export function closeLiveShare(): void {
+  // Every navigation calls this: with no share open, notify no subscriber.
+  if (useLiveShareViewerStore.getState().openGrantId === null) return;
   useLiveShareViewerStore.setState({ openGrantId: null });
 }
 

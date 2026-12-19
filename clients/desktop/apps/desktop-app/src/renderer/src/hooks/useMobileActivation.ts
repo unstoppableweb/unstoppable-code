@@ -44,7 +44,7 @@ export interface UseMobileActivationOptions {
  * this hook keeps its last-known-good value, so a flaky network does not make
  * the promotion flicker back for an activated user.
  *
- * **Brand-gated.** `MobileAppCtaBanner` mounts in the always-mounted shell, so
+ * **Brand-gated.** `MobileAppPrompt` mounts in the always-mounted sidebar, so
  * an ungated probe would fire on mount and again — cache-bypassing — on every
  * `focus` and `visibilitychange`, forever. Under a brand that declares no
  * listings (the default `canopy` brand) no surface can ever render, so that

@@ -305,6 +305,20 @@ export function resolveCodexRuntimeEnvironmentProfile(
   };
 }
 
+/**
+ * The values an environment runtime slot marks secret, as the injector
+ * applies them (CAN-9909): a displaced workflow step masks each in its
+ * output. A config that can't be read applies no values, so none are owed.
+ */
+export function resolveRuntimeEnvironmentSecretValues(
+  request: ResolveEnvironmentRequest,
+): string[] {
+  return Object.values(
+    resolveEnvironmentForRuntime(getEnvironmentConfigForInjection(), request)
+      .secretApplied,
+  );
+}
+
 export function invalidateUserEnvironmentInjectionCache(): void {
   cachedConfig = null;
   cachedFileMtimeMs = null;

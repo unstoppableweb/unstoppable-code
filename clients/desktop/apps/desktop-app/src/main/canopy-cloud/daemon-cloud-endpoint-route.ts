@@ -2,8 +2,14 @@ import { hostPlatformOperatingSystem } from '@canopy/core-platform';
 import type { PlatformOperatingSystem } from '@canopy/core-runtime';
 import type { CanopyCloudSignInMethods } from '@canopy/desktop-shared/types';
 import {
+  CORE_INTEGRATION_CREDENTIAL_VALIDATE_SCHEMA_REVISION,
+  type CanopyCloudCredentialStatus,
+  type CoreIntegrationCredentialValidateResult,
+} from '@canopy/protocol/canopy-core';
+import {
   getElectronDaemonConnections,
   getElectronDaemonFilesContext,
+  isAdmittedAnotherBuildDaemon,
 } from '../canopy-runtime/electron-daemon-access';
 import type { ElectronDaemonClient } from '../canopy-runtime/electron-daemon-host';
 import { daemonUnreachableReason } from '../canopy-runtime/electron-daemon-connection';
@@ -232,4 +238,118 @@ export function getCanopyCloudSignInMethodsInDaemon(
     release();
   });
   return answer;
+}
+
+const VALIDATE_OP = 'core.integration.credential.validate';
+/** Covers attach, the endpoint read and the daemon's two 15 s Cloud requests. */
+export const DAEMON_CLOUD_KEY_VALIDATE_DEADLINE_MS = 40_000;
+
+/** A candidate key's verdict with the Settings status it maps back to. */
+export type DaemonCloudKeyVerdict = CoreIntegrationCredentialValidateResult & {
+  readonly cloudStatus: CanopyCloudCredentialStatus;
+};
+
+/**
+ * `settings:validate-canopy-cloud-api-key` and App Advisor's key check
+ * (CAN-9905): core-daemon probes a CANDIDATE key whenever its Cloud is main's
+ * own. Null means main probes as before: the route is off, the daemon is
+ * another Cloud's, does not offer the operation at revision 2, or cannot
+ * answer in time.
+ * A caller's cancellation rejects. The daemon stores nothing.
+ */
+export async function validateCanopyCloudApiKeyInDaemon(
+  expected: string | null,
+  secret: string,
+  signal: AbortSignal,
+): Promise<DaemonCloudKeyVerdict | null> {
+  if (expected === null || !selected()) return null;
+  signal.throwIfAborted();
+  const timeout = new AbortController();
+  const timer = setTimeout(
+    () => timeout.abort(),
+    DAEMON_CLOUD_KEY_VALIDATE_DEADLINE_MS,
+  );
+  const deadline = AbortSignal.any([signal, timeout.signal]);
+  try {
+    if (getElectronDaemonHealth().isLatched()) return null;
+    // The shared session keeps its own owner; only this wait is bounded.
+    const client = await untilAborted(attachForValidate(), deadline);
+    // Only this build's daemon carries the key: another build's may answer
+    // a refusal with the server's own text.
+    if (isAdmittedAnotherBuildDaemon(client.identity)) return null;
+    // The version stamp alone cannot tell a daemon built before the fixed
+    // refusal text: only a host advertising that revision gets the key.
+    if (
+      !client.manifest.has('operations', OP) ||
+      !client.manifest.has('operations', VALIDATE_OP) ||
+      (client.manifest.schemaRevisions?.get(VALIDATE_OP) ?? 1) <
+        CORE_INTEGRATION_CREDENTIAL_VALIDATE_SCHEMA_REVISION
+    )
+      return null;
+    const { baseUrl } = await client.query(OP, {}, { signal: deadline });
+    // Another Cloud's daemon never sees the key.
+    if (origin(baseUrl) !== origin(expected)) {
+      warn('endpoint_mismatch', baseUrl ? 'other_cloud' : 'no_cloud');
+      return null;
+    }
+    // The key leaves only for a caller still waiting.
+    deadline.throwIfAborted();
+    const verdict = await client.instruction(
+      VALIDATE_OP,
+      {
+        credentialKind: 'canopyCloud.apiKey',
+        secret,
+        includeCloudStatus: true,
+      },
+      { signal: deadline },
+    );
+    const { cloudStatus } = verdict;
+    // A success without its snapshot cannot rebuild main's status.
+    return cloudStatus && (!verdict.valid || cloudStatus.snapshot)
+      ? { ...verdict, cloudStatus }
+      : null;
+  } catch (error) {
+    signal.throwIfAborted();
+    logMainProcessWarn('Cloud key validate daemon read', {
+      code: 'daemon_unavailable',
+      reason: timeout.signal.aborted ? 'deadline_exceeded' : failure(error),
+    });
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** The key-check session; it outlives one caller's wait (owner signal). */
+async function attachForValidate(): Promise<ElectronDaemonClient> {
+  const { authorityId } = await getElectronDaemonFilesContext();
+  const session = await getElectronDaemonConnections().get(
+    {
+      principalId: 'local-desktop-user',
+      clientInstanceId: 'electron-main:cloud-key-validate',
+      authorityId,
+      interfaceKind: 'desktop',
+      grants: ['core.integration.read', 'core.integration.write'],
+    },
+    owner.signal,
+  );
+  return session.client;
+}
+
+/** `work`'s result, or a rejection as soon as `signal` aborts. */
+async function untilAborted<T>(
+  work: Promise<T>,
+  signal: AbortSignal,
+): Promise<T> {
+  let abort = (): void => undefined;
+  const aborted = new Promise<never>((_resolve, reject): void => {
+    abort = (): void => reject(signal.reason as Error);
+  });
+  if (signal.aborted) abort();
+  signal.addEventListener('abort', abort, { once: true });
+  try {
+    return await Promise.race([work, aborted]);
+  } finally {
+    signal.removeEventListener('abort', abort);
+  }
 }

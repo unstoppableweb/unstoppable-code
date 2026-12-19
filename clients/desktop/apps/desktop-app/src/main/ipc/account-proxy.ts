@@ -170,6 +170,20 @@ export function registerAccountProxyHandlers(): void {
       );
     },
   );
+  registerIpcHandler(
+    IPC_CHANNELS.accountProxyChatPin,
+    async (_event, request: unknown) => {
+      const { chatPins } = await import('../account-proxy/chat-pins-lazy');
+      return chatPins().getAccountProxyChatPinView(request);
+    },
+  );
+  registerIpcHandler(
+    IPC_CHANNELS.accountProxySetChatPin,
+    async (_event, request: unknown) => {
+      const { chatPins } = await import('../account-proxy/chat-pins-lazy');
+      return chatPins().setAccountProxyChatPin(request);
+    },
+  );
   registerIpcHandler(IPC_CHANNELS.accountProxySetUpLocal, async () => {
     const { setUpLocalAccountProxy } = await import('../account-proxy/service');
     return setUpLocalAccountProxy();

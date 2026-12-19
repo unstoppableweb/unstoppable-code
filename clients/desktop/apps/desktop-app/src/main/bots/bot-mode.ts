@@ -11,8 +11,10 @@
  * organization policy that cannot be read is `UNKNOWN_ORG_BOT_MODE_POLICY`.
  */
 import {
+  parseBotMode,
   resolveBotMode,
   UNKNOWN_ORG_BOT_MODE_POLICY,
+  type BotMode,
   type EffectiveBotMode,
   type OrgBotModePolicy,
 } from '@canopy/protocol/bots/bot-mode';
@@ -51,9 +53,21 @@ export async function readSignedInOrgBotModePolicy(
   return settingsClient.readOrgBotModePolicy(session, organizationId);
 }
 
-/** A built-in Bot has no settings file, so no mode of its own. */
+/**
+ * CAN-10427: the Orchestrator's own mode as stored; `undefined` when not
+ * set. It has no settings file, so it keeps it in the `appAdvisorBotMode`
+ * preference, which only `saveOrchestratorBotMode` writes.
+ */
+export async function readOrchestratorBotMode(): Promise<BotMode | undefined> {
+  return parseBotMode((await readPreferencesFile()).appAdvisorBotMode);
+}
+
+/**
+ * A custom Bot's mode is in its settings file; the Orchestrator, which has
+ * none, keeps its own in preferences (CAN-10427).
+ */
 async function readStoredBotMode(botId: BotId): Promise<unknown> {
-  if (botId === APP_ADVISOR_BOT_ID) return null;
+  if (botId === APP_ADVISOR_BOT_ID) return readOrchestratorBotMode();
   return (await readBotSettings(botId)).botMode;
 }
 

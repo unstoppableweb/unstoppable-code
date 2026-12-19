@@ -110,6 +110,19 @@ import {
   type CronPreset,
 } from '@canopy/ui-shared/lib/cron-presets';
 import {
+  cronForPreset,
+  describeSchedule,
+  presetForCron,
+  type SchedulePreset,
+} from '@canopy/ui-shared/lib/schedule-presets';
+import {
+  botScheduleRow,
+  botScheduleRows,
+  parseBotScheduleHold,
+  type BotScheduleSource,
+} from '@canopy/protocol/bots/bot-schedules';
+import type { ScheduledActivity } from '@canopy/desktop-shared/types';
+import {
   designerAgentHarness,
   routerModelProblem,
 } from '@/lib/designerAgentHarness';
@@ -895,6 +908,372 @@ describe('Trigger Setup: the cron presets round-trip (CAN-7836 phase 07)', () =>
         kind: 'custom',
         expression: text,
       });
+  });
+});
+
+/**
+ * CAN-10509: the rows a Bot's Schedules tab shows, on the desktop and on the
+ * Portal, read from real stored schedules at read time.
+ */
+describe('Bot schedule rows (CAN-10509)', () => {
+  const now = new Date('2026-12-18T09:00:00.000Z');
+  const later = '2026-12-19T09:00:00.000Z';
+  const earlier = '2026-12-17T09:00:00.000Z';
+
+  // A compile-time check: desktop's stored record is the rows' input, so a
+  // trigger kind or field type added there breaks this build.
+  const desktopRecordsFit: ScheduledActivity extends BotScheduleSource
+    ? true
+    : false = true;
+
+  /** A value as stored, which this build's types may not name. */
+  function asStored<T>(json: string): T {
+    const value: unknown = JSON.parse(json);
+    return value as T;
+  }
+
+  function activity(
+    fields: Partial<ScheduledActivity> = {},
+  ): ScheduledActivity {
+    return {
+      version: 1,
+      id: 'routine-1',
+      name: 'Morning summary',
+      enabled: true,
+      schedule: { kind: 'cron', expression: '0 9 * * 1-5', timezone: 'local' },
+      action: {
+        type: 'app_advisor_prompt',
+        botId: 'bot_desk',
+        prompt: 'Summarize yesterday SECRET-PROMPT',
+      },
+      createdAt: earlier,
+      updatedAt: earlier,
+      nextRunAt: later,
+      failureCount: 0,
+      ...fields,
+    };
+  }
+
+  it('reads a Bot routine, its status, next run and last result', () => {
+    expect(desktopRecordsFit).toBe(true);
+    expect(
+      botScheduleRow(
+        activity({
+          lastResult: {
+            status: 'failure',
+            completedAt: earlier,
+            message: 'SECRET-MESSAGE',
+          },
+        }),
+        now,
+      ),
+    ).toEqual({
+      id: 'routine-1',
+      name: 'Morning summary',
+      kind: 'chat',
+      schedule: { kind: 'cron', expression: '0 9 * * 1-5' },
+      status: { kind: 'on' },
+      nextRunAt: later,
+      lastResult: { status: 'failure', completedAt: earlier },
+      local: true,
+      switchable: true,
+    });
+    // Off: no next run; main's own reason shows.
+    const off = botScheduleRow(
+      activity({ enabled: false, disabledReason: 'Its Bot was deleted.' }),
+      now,
+    );
+    expect(off).toMatchObject({
+      status: { kind: 'off', reason: 'Its Bot was deleted.' },
+      switchable: true,
+    });
+    expect(off).not.toHaveProperty('nextRunAt');
+    // A prediction already in the past, or not a time, is left out.
+    for (const nextRunAt of [earlier, 'tomorrow'])
+      expect(botScheduleRow(activity({ nextRunAt }), now).nextRunAt).toBe(
+        undefined,
+      );
+    // Waiting only while the wait is for the run that is next.
+    const usageLimitWait = {
+      provider: 'claude' as const,
+      scheduledFor: later,
+      since: earlier,
+    };
+    expect(botScheduleRow(activity({ usageLimitWait }), now).status).toEqual({
+      kind: 'waiting-for-usage-limit',
+    });
+    expect(
+      botScheduleRow(
+        activity({
+          usageLimitWait: { ...usageLimitWait, scheduledFor: earlier },
+        }),
+        now,
+      ).status,
+    ).toEqual({ kind: 'on' });
+    // An unknown run status shows no last result rather than a wrong one.
+    expect(
+      botScheduleRow(
+        activity({
+          lastResult: asStored('{"status":"later","completedAt":"x"}'),
+        }),
+        now,
+      ).lastResult,
+    ).toBe(undefined);
+  });
+
+  it('holds every held routine, naming only the holds it knows', () => {
+    expect(parseBotScheduleHold(undefined)).toBe(null);
+    expect(parseBotScheduleHold('shared-bot')).toBe('shared-bot');
+    expect(parseBotScheduleHold('bot-template')).toBe('bot-template');
+    expect(parseBotScheduleHold('')).toBe('other');
+    expect(parseBotScheduleHold('from-the-future')).toBe('other');
+    // A stored string desktop's type doesn't name yet still holds.
+    const stored = asStored<ScheduledActivity[]>(
+      JSON.stringify(
+        ['shared-bot', 'bot-template', 'from-the-future'].map(
+          (hold, index) => ({
+            ...activity({ id: `held-${index}`, enabled: index === 2 }),
+            reviewHold: hold,
+          }),
+        ),
+      ),
+    );
+    expect(stored.map((record) => botScheduleRow(record, now))).toMatchObject([
+      { status: { kind: 'held', hold: 'shared-bot' }, switchable: false },
+      { status: { kind: 'held', hold: 'bot-template' }, switchable: false },
+      { status: { kind: 'held', hold: 'other' }, switchable: false },
+    ]);
+    expect(
+      stored.map((record) => botScheduleRow(record, now).nextRunAt),
+    ).toEqual([undefined, undefined, undefined]);
+  });
+
+  it('tells a chat routine from a workflow schedule by its projected action', () => {
+    const workflow: ScheduledActivity['action'] = {
+      type: 'worktree_pipeline',
+      target: { kind: 'global' },
+      pipelineId: 'pipeline-1',
+      inputs: { token: 'SECRET-INPUT' },
+    };
+    const workflowSchedule = {
+      pipelineId: 'pipeline-1',
+      owner: true,
+      agentOrigin: false,
+    };
+    const kinds = [
+      activity(),
+      // An owned chat routine carries workflowSchedule too.
+      activity({
+        workflowSchedule,
+        ownedPipeline: {
+          pipelineId: 'pipeline-1',
+          chatEditable: true,
+          storedAction: workflow,
+        },
+      }),
+      activity({
+        action: workflow,
+        workflowSchedule,
+        ownedPipeline: {
+          pipelineId: 'pipeline-1',
+          chatEditable: false,
+          storedAction: workflow,
+        },
+      }),
+      activity({ action: workflow, workflowSchedule }),
+      // A chat action whose pipeline was edited by hand is not deleted here.
+      activity({
+        ownedPipeline: {
+          pipelineId: 'pipeline-1',
+          chatEditable: false,
+          storedAction: workflow,
+        },
+      }),
+    ].map((record) => botScheduleRow(record, now).kind);
+    expect(kinds).toEqual(['chat', 'chat', 'workflow', 'workflow', 'workflow']);
+  });
+
+  it('shows what it cannot read as a read-only row', () => {
+    const rows = [
+      activity({
+        schedule: { kind: 'cron', expression: '61 9 * * *', timezone: 'local' },
+      }),
+      activity({
+        schedule: asStored(
+          '{"kind":"rrule","rule":"FREQ=DAILY","timezone":"local"}',
+        ),
+      }),
+      activity({
+        schedule: asStored(
+          '{"kind":"cron","expression":"0 9 * * *","timezone":"UTC"}',
+        ),
+      }),
+      activity({
+        schedule: { kind: 'one_time', runAt: 'soon', timezone: 'local' },
+      }),
+      activity({ executionLocation: 'cloud' }),
+      activity({ executionLocation: 'mars' }),
+      activity({
+        schedule: { kind: 'one_time', runAt: later, timezone: 'local' },
+      }),
+    ].map((record) => botScheduleRow(record, now));
+    expect(
+      rows.map(({ schedule, local, switchable }) => ({
+        schedule,
+        local,
+        switchable,
+      })),
+    ).toEqual([
+      { schedule: { kind: 'unknown' }, local: true, switchable: false },
+      { schedule: { kind: 'unknown' }, local: true, switchable: false },
+      { schedule: { kind: 'unknown' }, local: true, switchable: false },
+      { schedule: { kind: 'unknown' }, local: true, switchable: false },
+      {
+        schedule: { kind: 'cron', expression: '0 9 * * 1-5' },
+        local: false,
+        switchable: false,
+      },
+      {
+        schedule: { kind: 'cron', expression: '0 9 * * 1-5' },
+        local: false,
+        switchable: false,
+      },
+      {
+        schedule: { kind: 'once', runAt: later },
+        local: true,
+        switchable: true,
+      },
+    ]);
+  });
+
+  it("lists the Bot's own schedules by name, never a chat's sends, and nothing private", () => {
+    const rows = botScheduleRows(
+      [
+        activity({ id: 'b', name: 'Weekly report' }),
+        activity({ id: 'a', name: 'Daily digest' }),
+        activity({
+          id: 'send',
+          action: {
+            type: 'worktree_session_prompt',
+            workspaceId: 'bot_desk',
+            worktreeId: 'w',
+            chatId: 'c',
+            prompt: 'later',
+            purpose: 'scheduled_send',
+          },
+        }),
+        activity({
+          id: 'resume',
+          action: {
+            type: 'pipeline_execution_resume',
+            executionId: 'e',
+            statusReasonIds: [],
+            provider: 'claude',
+            purpose: 'usage_limit_resume',
+            pipelineName: 'p',
+          },
+        }),
+        activity({
+          id: 'home',
+          action: {
+            type: 'worktree_prompt',
+            workspaceId: 'w',
+            prompt: 'x',
+            purpose: 'scheduled_task',
+          },
+        }),
+        activity({
+          id: 'c',
+          name: 'Daily digest',
+          lastResult: {
+            status: 'success',
+            completedAt: earlier,
+            message: 'SECRET-MESSAGE',
+          },
+        }),
+      ],
+      now,
+    );
+    expect(rows.map((row) => row.id)).toEqual(['a', 'c', 'b']);
+    expect(JSON.stringify(rows)).not.toMatch(
+      /SECRET|prompt|message|inputs|botId/,
+    );
+  });
+
+  it('round trips its five presets exactly and keeps every other cron as written', () => {
+    const presets: SchedulePreset[] = [{ kind: 'hourly' }];
+    for (let hour = 0; hour < 24; hour++)
+      for (let minute = 0; minute < 60; minute++) {
+        presets.push(
+          { kind: 'daily', hour, minute },
+          { kind: 'weekdays', hour, minute },
+        );
+        for (let day = 0; day < 7; day++)
+          presets.push({ kind: 'weekly', day, hour, minute });
+      }
+    for (const preset of presets) {
+      const expression = cronForPreset(preset);
+      if (expression === null)
+        throw new Error(`no cron for ${JSON.stringify(preset)}`);
+      expect(presetForCron(expression)).toEqual(preset);
+      const description = describeSchedule({ kind: 'cron', expression });
+      if (
+        description.kind !== 'cron' ||
+        description.words === null ||
+        description.showCron
+      )
+        throw new Error(`no words for ${expression}`);
+    }
+    expect(cronForPreset({ kind: 'weekdays', hour: 9, minute: 0 })).toBe(
+      '0 9 * * 1-5',
+    );
+    expect(
+      describeSchedule({ kind: 'cron', expression: '0 9 * * 1-5' }),
+    ).toEqual({
+      kind: 'cron',
+      words: 'Every weekday at 09:00',
+      expression: '0 9 * * 1-5',
+      showCron: false,
+    });
+    for (const preset of [
+      { kind: 'daily', hour: 24, minute: 0 },
+      { kind: 'weekly', day: 7, hour: 9, minute: 0 },
+      { kind: 'weekdays', hour: 9, minute: 1.5 },
+    ] as const)
+      expect(cronForPreset(preset)).toBe(null);
+    for (const expression of [
+      '5 * * * *',
+      '*/7 * * * *',
+      '*/15 * * * *',
+      '0 9 1 * *',
+      '0 9 * * 1,3',
+      '0 9 * * 7',
+      '00 9 * * *',
+      '0  9 * * *',
+      ' 0 9 * * *',
+      '0 9 * 1 *',
+      'nonsense',
+    ]) {
+      expect(presetForCron(expression)).toEqual({ kind: 'custom', expression });
+      expect(cronForPreset(presetForCron(expression))).toBe(expression);
+    }
+    expect(
+      describeSchedule({ kind: 'cron', expression: '*/15 * * * *' }),
+    ).toMatchObject({
+      words: 'Every 15 minutes',
+      showCron: true,
+    });
+    expect(
+      describeSchedule({ kind: 'cron', expression: '*/7 * * * *' }),
+    ).toMatchObject({
+      words: null,
+      showCron: true,
+    });
+    expect(describeSchedule({ kind: 'once', runAt: later })).toEqual({
+      kind: 'once',
+      runAt: later,
+    });
+    expect(describeSchedule({ kind: 'unknown' })).toEqual({ kind: 'unknown' });
   });
 });
 

@@ -13,6 +13,7 @@ import { parseAgentRouteModelId } from '@canopy/protocol/agents';
 import { backgroundExecutionDeniedMessage } from '@canopy/execution-engine/lib/automation-context-copy';
 import type { SettingSource } from '@anthropic-ai/claude-agent-sdk';
 import {
+  claudeChildHome,
   effectiveClaudeConfigDir,
   isSameClaudePath,
   type ClaudeModAdmissionLaunch,
@@ -59,6 +60,12 @@ import {
 import { killChildProcessGroup } from '@canopy/execution-engine/node/lib/process-kill';
 import { getPipelineExecutionPluginRuntimeDir } from '@canopy/execution-engine/node/lib/paths';
 import { resolvePlugins } from '../../plugins/plugin-resolver';
+import {
+  DisplacedClaudeLaunchRefusedError,
+  type DisplacedClaudeAgentActionRoute,
+  type DisplacedClaudeLaunchEnv,
+  type DisplacedClaudeStepLaunch,
+} from '../../lib/displaced-claude-launch';
 import { validatePauseInputRequest } from '@canopy/execution-engine/pipelines/pause-input-validation';
 import { executionContextSatisfies } from '@canopy/execution-engine/pipelines/scope';
 import {
@@ -531,6 +538,114 @@ function buildBrandManagedEnv(
   return env;
 }
 
+/**
+ * Deletes every key a child process could read as one of `names`: any case
+ * (Windows env names are case-insensitive) and a malformed key whose part
+ * before `=` is the name (CAN-9909).
+ */
+function deleteEnvNamesAnyCase(
+  env: Record<string, string | undefined>,
+  names: readonly string[],
+): void {
+  const wanted = new Set(names.map((name) => name.toUpperCase()));
+  for (const key of Object.keys(env)) {
+    if (wanted.has((key.split('=')[0] ?? key).toUpperCase())) delete env[key];
+  }
+}
+
+/**
+ * A host value a displaced Claude worker step's launch pins (CAN-9909), read
+ * as a Windows child would: an exact key, else any case of it there.
+ */
+function pinnedHostEnvValue(
+  host: Readonly<Record<string, string | undefined>>,
+  name: string,
+): string | undefined {
+  const key =
+    host[name] === undefined && hostOperatingSystem() === 'win32'
+      ? Object.keys(host).find((candidate) => candidate.toUpperCase() === name)
+      : name;
+  return key === undefined ? undefined : host[key];
+}
+
+// A displaced action starts with the gate's managed terminal, never the
+// workflow, secrets or process environment. Add only the action launcher's
+// own process settings and model registry here. The executor supplies the
+// action protocol, selected model route and redaction list below.
+function displacedActionEnv(
+  launch: DisplacedClaudeLaunchEnv,
+  host: Readonly<Record<string, string>>,
+): Record<string, string> {
+  const env = { ...launch.env };
+  const names = ['NODE_OPTIONS', 'NODE_PATH', 'CLAUDE_CODE_EXECUTABLE'];
+  deleteEnvNamesAnyCase(env, names);
+  for (const name of names) {
+    const value = pinnedHostEnvValue(host, name);
+    if (value !== undefined) env[name] = value;
+  }
+  return { ...env, ...buildBrandManagedEnv(buildModelRegistrySnapshot()) };
+}
+
+// Only canonical action inputs may reach the displaced runner. In
+// particular, an alternate spelling must not replace the session, model,
+// settings or permissions after the host has checked them.
+function displacedAgentInputs(
+  inputs: Readonly<Record<string, string>>,
+): Record<string, string> {
+  const result: Record<string, string> = {};
+  for (const name of [
+    'model',
+    'prompt',
+    'prompt_file',
+    'system_prompt',
+    'setting_sources',
+    'thinking_effort',
+    'fast_mode',
+    'permission_preset',
+    'persist_session',
+    'structured_output_schema',
+    'max_turns',
+    'session_id',
+  ]) {
+    if (inputs[name] !== undefined) result[name] = inputs[name];
+  }
+  return result;
+}
+
+/**
+ * Applies a displaced step's host-owned projection after its managed env:
+ * Local Memory and the pipelines Global Instructions as the worker's host
+ * read them, and the strict launch-time credentials (CAN-9909). Every
+ * spelling of those names is removed first, so only the host's value runs.
+ */
+function applyDisplacedStepHostEnv(
+  env: Record<string, string>,
+  launch: DisplacedClaudeStepLaunch,
+  extra: { secretEnv: Readonly<Record<string, string>> },
+): void {
+  deleteEnvNamesAnyCase(env, [
+    ...brandEnvCandidates('PREF_LOCAL_MEMORY_ENABLED'),
+    ...brandEnvCandidates('PREF_GLOBAL_INSTRUCTIONS_PIPELINES'),
+    ...Object.keys(extra.secretEnv),
+  ]);
+  setBrandEnv(
+    env,
+    'PREF_LOCAL_MEMORY_ENABLED',
+    launch.hostPreferences.localMemoryEnabled ? '1' : '0',
+  );
+  if (launch.hostPreferences.pipelinesGlobalInstructions !== undefined) {
+    setBrandEnv(
+      env,
+      'PREF_GLOBAL_INSTRUCTIONS_PIPELINES',
+      launch.hostPreferences.pipelinesGlobalInstructions,
+    );
+  }
+  Object.assign(env, extra.secretEnv);
+}
+
+/** A displaced Claude step the host's gate refused (CAN-9909). */
+export { DisplacedClaudeLaunchRefusedError };
+
 function buildStepManagedEnv(
   values: Record<string, string>,
 ): Record<string, string> {
@@ -773,6 +888,12 @@ export interface RunStepOptions {
   childPipelineAuthorizations?: readonly ChildPipelineAuthorization[];
   allowUnverifiedForegroundChildren?: boolean;
   agentTerminalMode?: boolean;
+  /**
+   * Host-only; see ExecutionOptions.claudeWorkerStrictMcp (CAN-9909). Nested
+   * composite steps inherit it; child pipelines do not, as they never ran in
+   * the terminal worker.
+   */
+  claudeWorkerStrictMcp?: boolean;
   pipelineId?: string;
   pipelineName?: string;
   planId?: string;
@@ -3998,15 +4119,28 @@ function sameClaudeConfigDir(
   inspected: string | undefined,
   cwd: string,
 ): boolean {
+  // The child's home as admission read it: HOME, else USERPROFILE on
+  // Windows (CAN-9909), never this process's home.
+  const home = claudeChildHome(childEnv, hostOperatingSystem() === 'win32');
   return isSameClaudePath(
-    effectiveClaudeConfigDir(childEnv.CLAUDE_CONFIG_DIR, cwd, childEnv.HOME),
-    effectiveClaudeConfigDir(inspected, cwd, childEnv.HOME),
+    effectiveClaudeConfigDir(childEnv.CLAUDE_CONFIG_DIR, cwd, home),
+    effectiveClaudeConfigDir(inspected, cwd, home),
   );
 }
 
+/**
+ * The home a step's child resolves Claude's config folder from, over the
+ * same layers the child env merges (base, then `secretEnv`, then `env`), by
+ * the one resolver the final launch check uses (CAN-9909).
+ */
 function stepHome(options: RunStepOptions): string | undefined {
-  return (
-    options.env?.HOME ?? options.secretEnv?.HOME ?? stepBaseEnv(options).HOME
+  return claudeChildHome(
+    {
+      ...stepBaseEnv(options),
+      ...options.secretEnv,
+      ...options.env,
+    },
+    hostOperatingSystem() === 'win32',
   );
 }
 
@@ -4034,6 +4168,16 @@ async function materializePluginCollectionRuntime(
     pluginCollectionIds?: string[];
     syntheticSelectionsByCollectionId?: Record<string, ChatTabPluginSelections>;
     legacyExtraPluginSelections?: ChatTabPluginSelections;
+    /**
+     * The host gate's config folder, home and resume session for a step a
+     * turned-off Claude worker would have run: its launch pins them, and a
+     * resume re-checks the Mods its session recorded (CAN-9909).
+     */
+    hostClaudeConfig?: {
+      configDir?: string;
+      home?: string;
+      sessionId?: string;
+    };
   },
 ): Promise<{
   env: Record<string, string>;
@@ -4059,11 +4203,23 @@ async function materializePluginCollectionRuntime(
           settingSources: options.settingSources,
           // Always the folder the step child uses, so admission and the child
           // never resolve it from different environments.
-          claudeConfigDir: effectiveClaudeConfigDir(
-            stepClaudeConfigDir(options),
-            options.effectiveCwd,
-            stepHome(options),
-          ),
+          claudeConfigDir: options.hostClaudeConfig
+            ? effectiveClaudeConfigDir(
+                options.hostClaudeConfig.configDir,
+                options.effectiveCwd,
+                options.hostClaudeConfig.home,
+              )
+            : effectiveClaudeConfigDir(
+                stepClaudeConfigDir(options),
+                options.effectiveCwd,
+                stepHome(options),
+              ),
+          ...(options.hostClaudeConfig?.home !== undefined
+            ? { home: options.hostClaudeConfig.home }
+            : {}),
+          ...(options.hostClaudeConfig?.sessionId !== undefined
+            ? { sessionId: options.hostClaudeConfig.sessionId }
+            : {}),
         })
       : undefined;
   if (
@@ -7044,6 +7200,23 @@ async function openLedgerSubprocessTools(
 }
 
 /**
+ * A displaced step's agent action route from the gate, when the worker would
+ * have served it. A route that can't open leaves the step without the tools,
+ * as a Ledger route that can't open does.
+ */
+async function openDisplacedAgentActionTools(
+  launch: DisplacedClaudeStepLaunch | undefined,
+  cwd: string,
+): Promise<DisplacedClaudeAgentActionRoute | undefined> {
+  if (launch?.openAgentActionTools === undefined) return undefined;
+  try {
+    return await launch.openAgentActionTools(cwd);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
  * The runtime a step's action actually uses. A bundled host action with a
  * Node fallback runs as `node` when the runtime's host port doesn't take it:
  * there is no port, or the port doesn't declare the action (CAN-6082). With
@@ -7620,19 +7793,162 @@ async function runStepBody(
         "This workflow cannot load the Agent's selected MCP servers. Choose another model or run it with a terminal worker.",
       );
     }
-    const pluginCollectionRuntime = await materializePluginCollectionRuntime({
-      ...options,
-      effectiveCwd,
-      settingSources,
-      logFile,
-      agentProvider: logMetadata.agent_provider,
-      pluginCollectionIds: [
-        ...resolveStepPluginCollectionIds(options.step),
-        ...resolvedAgentInputs.aliasPluginCollectionIds,
-      ],
-      syntheticSelectionsByCollectionId:
-        resolvedAgentInputs.syntheticSelectionsByCollectionId,
-    });
+    // CAN-9909: a Claude step the turned-off terminal worker would have run
+    // (it skips local Claude plugins), decided from the host option alone.
+    const displacedWorkerCandidate =
+      options.claudeWorkerStrictMcp === true &&
+      !usesTerminalWorker &&
+      (options.step.uses === 'builtin/agent-prompt' ||
+        options.step.uses === 'builtin/agent-resume') &&
+      // A step with no model runs on Claude, as the worker takes it.
+      (recoveryCheckpoint?.harness ??
+        (resolvedAgentInputs.runtimeModel
+          ? getExecutionHarnessForModel(resolvedAgentInputs.runtimeModel)
+          : 'claude')) === 'claude';
+    const materializeStepPlugins = (
+      launch: DisplacedClaudeLaunchEnv | undefined,
+    ): ReturnType<typeof materializePluginCollectionRuntime> =>
+      materializePluginCollectionRuntime({
+        ...options,
+        effectiveCwd,
+        settingSources,
+        logFile,
+        // Recovery follows the saved harness, even if the current catalog
+        // now labels its model as Codex.
+        agentProvider: displacedWorkerCandidate
+          ? 'claude'
+          : logMetadata.agent_provider,
+        pluginCollectionIds: [
+          ...resolveStepPluginCollectionIds(options.step),
+          ...resolvedAgentInputs.aliasPluginCollectionIds,
+        ],
+        syntheticSelectionsByCollectionId:
+          resolvedAgentInputs.syntheticSelectionsByCollectionId,
+        ...(launch
+          ? {
+              hostClaudeConfig: {
+                ...(launch.claudeConfigDir !== undefined
+                  ? { configDir: launch.claudeConfigDir }
+                  : {}),
+                ...(launch.home !== undefined ? { home: launch.home } : {}),
+                ...(launch.admissionSessionId !== undefined
+                  ? { sessionId: launch.admissionSessionId }
+                  : {}),
+              },
+            }
+          : {}),
+      });
+    let pluginCollectionRuntime = await materializeStepPlugins(undefined);
+    // A candidate the worker would have run (it skips local Claude plugins)
+    // asks the host's one gate for the worker's launch: its config folder
+    // (the workspace terminal's), routing, resume session and approval
+    // posture, or is refused (CAN-9909). Mod admission and the launch then
+    // read that one answer.
+    let displacedWorkerStep: DisplacedClaudeStepLaunch | undefined;
+    if (
+      displacedWorkerCandidate &&
+      !pluginCollectionRuntime.hasLocalClaudePlugins
+    ) {
+      const displacedSite =
+        options.step.uses === 'builtin/agent-resume'
+          ? 'agent_resume'
+          : 'workflow_step';
+      const admitDisplaced = options.runtime.admitDisplacedClaudeLaunch;
+      if (!admitDisplaced) {
+        throw new DisplacedClaudeLaunchRefusedError(
+          'host_gate_unavailable',
+          displacedSite,
+        );
+      }
+      const preset = parsePermissionPreset(
+        resolvedAgentInputs.inputValues.permission_preset,
+      );
+      const resumeSessionId =
+        displacedSite === 'agent_resume'
+          ? resolvedAgentInputs.inputValues.session_id?.trim()
+          : undefined;
+      if (displacedSite === 'agent_resume') {
+        const inputs = resolvedAgentInputs.inputValues;
+        const aliases = Object.keys(inputs).filter(
+          (name) => inputsToEnv({ [name]: '' }).INPUT_SESSION_ID !== undefined,
+        );
+        const conflictingEnv = [options.env, options.secretEnv].some((layer) =>
+          Object.entries(layer ?? {}).some(
+            ([key, value]) =>
+              key.toUpperCase() === 'INPUT_SESSION_ID' &&
+              value.trim() !== resumeSessionId,
+          ),
+        );
+        if (
+          !resumeSessionId ||
+          conflictingEnv ||
+          aliases.length !== 1 ||
+          inputsToEnv(inputs).INPUT_SESSION_ID?.trim() !== resumeSessionId
+        ) {
+          throw new DisplacedClaudeLaunchRefusedError(
+            'session_id_ambiguous',
+            displacedSite,
+          );
+        }
+      }
+      displacedWorkerStep = await admitDisplaced({
+        site: displacedSite,
+        ...(options.projectId !== undefined
+          ? { projectId: options.projectId }
+          : {}),
+        ...(options.worktreeId !== undefined
+          ? { worktreeId: options.worktreeId }
+          : {}),
+        cwd: effectiveCwd,
+        fullAccess: preset === 'dangerous_all',
+        planMode: preset === 'plan',
+        // The SDK runs in the action's own process, out of the host's reach.
+        inProcessToolGuard: false,
+        trustedEnvOverride: ollamaEnv,
+        ...(resumeSessionId ? { sessionId: resumeSessionId } : {}),
+        executionId: options.executionId,
+      });
+      if (
+        resumeSessionId &&
+        !options.runtime.resolveClaudeModAdmissionContext
+      ) {
+        throw new DisplacedClaudeLaunchRefusedError(
+          'host_gate_unavailable',
+          displacedSite,
+        );
+      }
+      if (
+        resumeSessionId &&
+        displacedWorkerStep.admissionSessionId !== resumeSessionId
+      ) {
+        throw new DisplacedClaudeLaunchRefusedError(
+          'session_id_ambiguous',
+          displacedSite,
+        );
+      }
+      // Admission again, in the worker's folder and with the resumed
+      // session's own Mods. Local plugins it now finds can't run there.
+      if (options.runtime.resolveClaudeModAdmissionContext) {
+        pluginCollectionRuntime =
+          await materializeStepPlugins(displacedWorkerStep);
+        if (pluginCollectionRuntime.hasLocalClaudePlugins) {
+          throw new DisplacedClaudeLaunchRefusedError(
+            'claude_config_unresolved',
+            displacedSite,
+          );
+        }
+      }
+    }
+    // Only the worker loads a collection's standalone MCP servers; the SDK
+    // path would silently run without them.
+    if (
+      displacedWorkerStep &&
+      Object.keys(pluginCollectionRuntime.mcpServers).length > 0
+    ) {
+      throw new Error(
+        "This step's plugin collection needs MCP servers that only a Claude terminal worker loads, and Claude terminal workers are off on this build.",
+      );
+    }
     const selectedAgentModel = resolveExplicitAgentModel(
       resolvedAgentInputs.inputValues.model,
     );
@@ -7828,6 +8144,7 @@ async function runStepBody(
     const fallbackRouteSessionId = ownsRoute
       ? aiCreditsRoutingContext.routeSessionId
       : undefined;
+    let displacedActionRoute: DisplacedClaudeAgentActionRoute | undefined;
     try {
       // Same value set passed to `runSpawnedProcess`'s `secretValues` below
       // (which redacts this subprocess's stdout/stderr as they stream). The
@@ -7838,27 +8155,68 @@ async function runStepBody(
       // it back (`parseAgentSecretValuesEnv`) to redact the rawText/
       // structured/proposedPlan it writes directly to output files, which
       // bypass the stdout-level redaction entirely.
-      const ledgerSubprocess = await openLedgerSubprocessTools(
+      const ledgerRoute = await openLedgerSubprocessTools(
         ledger.attempt,
         effectiveCwd,
       );
+      // The worker served a full-access project step SearchActions and
+      // DispatchAction independently of the Ledger (CAN-9909): with Feed
+      // recording off, the gate's own action route stands in.
+      displacedActionRoute =
+        ledgerRoute === undefined
+          ? await openDisplacedAgentActionTools(
+              displacedWorkerStep,
+              effectiveCwd,
+            )
+          : undefined;
+      const ledgerSubprocess =
+        ledgerRoute ??
+        (displacedActionRoute
+          ? {
+              mcpServers: displacedActionRoute.mcpServers,
+              allowedTools: displacedActionRoute.allowedTools,
+              secretValues: displacedActionRoute.secretValues,
+              instructions: '',
+            }
+          : undefined);
+      // A displaced step's credentials come from the worker's strict
+      // launch-time read, never the best-effort spawn injector: a saved
+      // GitHub PAT that can't be read refuses the step (CAN-9909).
+      const displacedLaunchSecretEnv =
+        displacedWorkerStep?.readLaunchSecretEnv() ?? {};
       const stepSecretValues = [
         ...getSecretValues(options.secretEnv),
         ...aiCredits.secretValues,
         ...(ledgerSubprocess?.secretValues ?? []),
+        ...Object.values(displacedLaunchSecretEnv).filter(Boolean),
+        // The workspace terminal profile's secrets the gate's env carries,
+        // under the same length floor as the pipeline profile's.
+        ...getSecretValues(
+          Object.fromEntries(
+            Object.entries(displacedWorkerStep?.terminalSecretValues ?? []),
+          ),
+        ),
       ];
+      const processEnv = buildSafeProcessEnv(
+        options.runtime.processEnvironment,
+      );
+      const bundledEnv = buildBundledBinaryEnv();
+      const actionInputs = displacedWorkerStep
+        ? displacedAgentInputs(resolvedAgentInputs.inputValues)
+        : resolvedAgentInputs.inputValues;
       const runtimeEnv = {
-        ...buildSafeProcessEnv(options.runtime.processEnvironment),
-        ...ollamaEnv,
-        ...options.secretEnv,
-        ...options.env,
+        ...(displacedWorkerStep
+          ? displacedActionEnv(displacedWorkerStep, processEnv)
+          : {
+              ...processEnv,
+              ...ollamaEnv,
+              ...options.secretEnv,
+              ...options.env,
+            }),
         ...inputsToEnv(
           aiCredits.model && aiCredits.modelInput
-            ? {
-                ...resolvedAgentInputs.inputValues,
-                [aiCredits.modelInput]: aiCredits.model,
-              }
-            : resolvedAgentInputs.inputValues,
+            ? { ...actionInputs, [aiCredits.modelInput]: aiCredits.model }
+            : actionInputs,
         ),
         ...(logMetadata.agent_harness
           ? buildBrandManagedEnv({
@@ -7866,7 +8224,7 @@ async function runStepBody(
             })
           : {}),
         ...buildModelAliasDiagnosticEnv(resolvedAgentInputs),
-        ...pluginCollectionRuntime.env,
+        ...(displacedWorkerStep ? {} : pluginCollectionRuntime.env),
         // AI Credits routing carries a reusable credential. Apply its trusted
         // endpoint and token after every pipeline-controlled env layer so a
         // pipeline cannot redirect the token to an attacker-controlled host.
@@ -7878,18 +8236,6 @@ async function runStepBody(
           ACTION_PATH: action.actionDir,
           PIPELINE_AGENT_RECOVERY: 'true',
         }),
-        // After every pipeline-controlled layer, so a step cannot point its
-        // agent at another route. The action hands it to its Claude queries
-        // as MCP configuration and withholds it from their environment.
-        ...(ledgerSubprocess
-          ? buildBrandManagedEnv({
-              PIPELINE_LEDGER_TOOLS: JSON.stringify({
-                mcpServers: ledgerSubprocess.mcpServers,
-                allowedTools: ledgerSubprocess.allowedTools,
-                instructions: ledgerSubprocess.instructions,
-              }),
-            })
-          : {}),
         // `DIRECT_CLAUDE_PROVIDER_ACTIONS` also invoke the Claude SDK
         // directly in this same subprocess and write agent-authored text
         // straight to output files (bypassing the stdout-level
@@ -7915,7 +8261,7 @@ async function runStepBody(
               AGENT_SECRET_VALUES: JSON.stringify(stepSecretValues),
             })
           : {}),
-        ...buildBundledBinaryEnv(),
+        ...bundledEnv,
         ...buildExecutionMetadataEnv(options),
         ...getRtkManagedEnv(),
       };
@@ -7936,11 +8282,40 @@ async function runStepBody(
         );
       }
       // Only the host hands an action a Ledger route; a value a pipeline set
+      // itself never reaches the action, in any case (CAN-9909).
+      deleteEnvNamesAnyCase(
+        runtimeEnv,
+        brandEnvCandidates('PIPELINE_LEDGER_TOOLS'),
+      );
+      if (ledgerSubprocess) {
+        setBrandEnv(
+          runtimeEnv,
+          'PIPELINE_LEDGER_TOOLS',
+          JSON.stringify({
+            mcpServers: ledgerSubprocess.mcpServers,
+            allowedTools: ledgerSubprocess.allowedTools,
+            instructions: ledgerSubprocess.instructions,
+          }),
+        );
+      }
+      // Only the host keeps a turned-off terminal worker's strict MCP boundary
+      // (CAN-9909), from its own option and only on a step the worker would
+      // have run (it skips local Claude plugins); a value a pipeline set
       // itself never reaches the action.
-      if (!ledgerSubprocess) {
-        for (const name of brandEnvCandidates('PIPELINE_LEDGER_TOOLS')) {
-          delete runtimeEnv[name];
-        }
+      deleteEnvNamesAnyCase(
+        runtimeEnv,
+        brandEnvCandidates('PIPELINE_CLAUDE_STRICT_MCP'),
+      );
+      if (displacedWorkerStep) {
+        setBrandEnv(runtimeEnv, 'PIPELINE_CLAUDE_STRICT_MCP', '1');
+      }
+      // The worker's host-owned preferences reach a displaced step only
+      // through the gate's projection, applied after the managed env so no
+      // terminal or pipeline value stands in for them (CAN-9909).
+      if (displacedWorkerStep) {
+        applyDisplacedStepHostEnv(runtimeEnv, displacedWorkerStep, {
+          secretEnv: displacedLaunchSecretEnv,
+        });
       }
       if (options.runtime.resolveClaudeModAdmissionContext) {
         for (const name of brandEnvCandidates('CLAUDE_MOD_ADMISSION')) {
@@ -8135,6 +8510,7 @@ async function runStepBody(
         completed_at: new Date().toISOString(),
       });
     } finally {
+      displacedActionRoute?.close();
       if (fallbackRouteSessionId) {
         await options.runtime.releaseAiCreditsRouting?.(fallbackRouteSessionId);
       }
@@ -8149,6 +8525,7 @@ async function runStepBody(
     const engineFailure =
       !options.signal.aborted &&
       !isRunStateSaveError(error) &&
+      !(error instanceof DisplacedClaudeLaunchRefusedError) &&
       code !== 'Error';
     if (engineFailure)
       reportExecutionEngineError(options.runtime, error, 'step_runner');

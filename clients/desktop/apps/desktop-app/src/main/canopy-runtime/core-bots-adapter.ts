@@ -5,6 +5,7 @@ import {
 import {
   BotDefinitionVersionError,
   BotSettingsUnreadableError,
+  saveBotTemplateProvenance,
   toCoreBotOperationError,
 } from '@canopy/core-runtime/node/bots/bot-home';
 import {
@@ -424,6 +425,8 @@ export function createCoreBotsAdapter(
               botModeIntroSeenAt: stored.botModeIntroSeenAt,
               resumeAfterUsageLimits: stored.resumeAfterUsageLimits,
               triggers: stored.triggers,
+              answersTelegram: stored.answersTelegram,
+              createdFromTemplate: stored.createdFromTemplate,
             };
           };
           return routeLocalWrite(context, inProcess, (r) =>
@@ -782,6 +785,19 @@ export function createCoreBotsAdapter(
                     resumeAfterUsageLimits: saved.resumeAfterUsageLimits,
                   };
                 });
+              // CAN-10495: Answer Telegram messages; no settings_changed.
+              case 'answersTelegram':
+                return handleSettingsWriteRefusal(async () => {
+                  const saved = await getBotSettingsStore().update(
+                    botId,
+                    { answersTelegram: params.answersTelegram },
+                    { durable: true },
+                  );
+                  return {
+                    kind: 'answersTelegram',
+                    answersTelegram: saved.answersTelegram,
+                  };
+                });
               // CAN-10216: one change to the Bot's triggers; no
               // settings_changed (no Bot session reads them).
               case 'triggers':
@@ -800,6 +816,16 @@ export function createCoreBotsAdapter(
                   ...(await getBotSettingsStore().recordBotModeIntroSeen(
                     botId,
                   )),
+                }));
+              // CAN-10491: the template a new Bot came from; write-once.
+              case 'templateProvenance':
+                return handleSettingsWriteRefusal(async () => ({
+                  kind: 'templateProvenance',
+                  createdFromTemplate: await saveBotTemplateProvenance(
+                    getBotSettingsStore(),
+                    botId,
+                    params.template,
+                  ),
                 }));
             }
           };

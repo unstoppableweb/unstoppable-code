@@ -182,6 +182,14 @@ const nullableText = (max: number): z.ZodNullable<z.ZodString> =>
  */
 export const CORE_WORKSPACE_CREATE_SCHEMA_REVISION = 2;
 
+/**
+ * Revision 3 (CAN-9912) adds the `creationToken`: the caller's immutable
+ * identity for one creation, echoed in the result, so a retry can tell the
+ * project it created from one re-created later under the same id. It
+ * includes revision 2; a runtime may still refuse a field it does not serve.
+ */
+export const CORE_WORKSPACE_CREATE_CREATION_TOKEN_REVISION = 3;
+
 export const CoreWorkspaceCreateParamsSchema = z.strictObject({
   name: z.string().min(1).max(512),
   source: z.discriminatedUnion('kind', [
@@ -230,7 +238,15 @@ export const CoreWorkspaceCreateParamsSchema = z.strictObject({
   // `externalId`. A retry under any key with the same claim answers the same
   // project; a claim another request holds is refused, never a second one.
   workspaceId: id.optional(),
-  revision: z.literal(CORE_WORKSPACE_CREATE_SCHEMA_REVISION).optional(),
+  // Revision 3 (CAN-9912): the caller's creation token, sent with
+  // `revision: 3` only. The project keeps it, and the result echoes it.
+  creationToken: z.uuid().optional(),
+  revision: z
+    .literal([
+      CORE_WORKSPACE_CREATE_SCHEMA_REVISION,
+      CORE_WORKSPACE_CREATE_CREATION_TOKEN_REVISION,
+    ])
+    .optional(),
   _meta: keyedMeta,
 });
 export type CoreWorkspaceCreateParams = z.output<
@@ -264,6 +280,9 @@ export const CoreWorkspaceCreateResultSchema = z.strictObject({
       revision: revision.optional(),
       createdAt: timestamp.optional(),
       updatedAt: timestamp.optional(),
+      // Revision 3 (CAN-9912): the request's `creationToken`, unchanged,
+      // only to a caller that sent revision 3 and a token.
+      creationToken: z.uuid().optional(),
     })
     .nullable(),
   operation: z

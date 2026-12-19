@@ -35,6 +35,7 @@ import {
   wrapAdapterWithDaemonLiveTurnRoute,
 } from './daemon-chat-live-turns-route';
 import { routeChatSessionOperations } from './daemon-chat-sessions-route';
+import { publishCodexReconstructionSeedInDaemon } from './daemon-codex-seed-route';
 import { createCoreMemoryChatsAdapter } from './core-memory-chats-adapter';
 import { createCoworkFolderAdapter } from './cowork-folder-adapter';
 import { createDesktopWorktreeGitAdapter } from './worker-git-worktree-adapter';
@@ -703,7 +704,9 @@ export function installDesktopAgentSessionRuntime(): Promise<void> {
           configureCodexProviderHostPort(createDesktopCodexProviderHostPort());
         }
         if (!hasCodexProviderRuntime()) {
-          configureCodexProviderRuntime(createCodexProviderRuntime());
+          configureCodexProviderRuntime(
+            createCodexProviderRuntime(publishCodexReconstructionSeedInDaemon),
+          );
         }
       },
     )

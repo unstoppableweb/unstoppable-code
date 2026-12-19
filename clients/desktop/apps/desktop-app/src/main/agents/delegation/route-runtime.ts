@@ -536,8 +536,9 @@ export function liveSessionRuleApproval(
     botModeToolRefusal: (
       tool,
       input,
+      toolUseId,
     ): ReturnType<ApprovalSessionHandle['botModeToolRefusal']> =>
-      handle.botModeToolRefusal(tool, input),
+      handle.botModeToolRefusal(tool, input, toolUseId),
     dispose: (): void => handle.dispose(),
   };
 }

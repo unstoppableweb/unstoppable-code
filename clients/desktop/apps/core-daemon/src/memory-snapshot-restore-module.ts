@@ -14,6 +14,10 @@ import {
 } from '@canopy/protocol/canopy-core';
 import { runWithMemoryDataDir } from '@canopy/memory-store/bot-memory-paths';
 import {
+  beginLocalMemoryConsolidationRun,
+  endLocalMemoryConsolidationRun,
+} from '@canopy/memory-store/sync/consolidation-run-tracker';
+import {
   isNodeError,
   listMemoryReplacementFiles,
   memoryReplacementRevision,
@@ -199,8 +203,8 @@ export function createDaemonMemorySnapshotRestoreModule(
   // it and the key with other parameters is refused.
   const unwritten = new WeakSet<object>();
   const restores = new KeyedOutcomes<{
-    status: 'restored';
-    reason: null;
+    status: 'restored' | 'skipped';
+    reason: 'already-running' | null;
     previousSnapshotId: string | null;
   }>({
     reusedError: keyReused,
@@ -344,6 +348,15 @@ export function createDaemonMemorySnapshotRestoreModule(
             if (!isLocalMemorySnapshotId(snapshotId)) throw snapshotNotFound();
             if (target.scope === 'workspace')
               await assertWorkspaceKnown(target.workspaceId, context);
+            // The daemon's one run registry (CAN-9910 MS(b)): no consolidate,
+            // rebuild, first enable or other restore of this scope runs
+            // while it is restored. Busy is answered as main answered it.
+            if (!beginLocalMemoryConsolidationRun(scopeDir, 'restore'))
+              return {
+                status: 'skipped' as const,
+                reason: 'already-running' as const,
+                previousSnapshotId: null,
+              };
             try {
               // The data root is scoped to this call, never registered
               // process-wide, so other modules keep their own (CAN-9910).
@@ -395,6 +408,8 @@ export function createDaemonMemorySnapshotRestoreModule(
               const wrapped = wrapRestoreError(error);
               if (failedBeforeWrite(error)) unwritten.add(wrapped);
               throw wrapped;
+            } finally {
+              endLocalMemoryConsolidationRun(scopeDir);
             }
           });
           if (target.scope !== 'bot') return outcome;

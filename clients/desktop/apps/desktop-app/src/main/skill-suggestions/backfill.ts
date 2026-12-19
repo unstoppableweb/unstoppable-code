@@ -37,14 +37,14 @@ import {
   leadingSkillInvocation,
   MAX_PROMPT_INPUT_CHARS,
   toolShapeEntry,
-} from './normalize';
+} from '@canopy/core-runtime/node/catalog/skill-suggestions/normalize';
 import {
   resolveTurnPartition,
   type SkillSuggestionPartition,
 } from './partition';
 import { buildTurnFingerprint, extendChatChain } from './recording';
-import type { SkillSuggestionsRegistry } from './registry';
-import type { TimeSlicer } from './time-slicer';
+import type { SkillSuggestionStatePort } from './daemon-client';
+import type { TimeSlicer } from '@canopy/core-runtime/node/catalog/skill-suggestions/time-slicer';
 import { worktreeIdForStorageKey } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 
 /**
@@ -230,7 +230,8 @@ export async function extractChatTurns(
 
 export interface BackfillDeps {
   store: FingerprintStore;
-  registry: SkillSuggestionsRegistry;
+  /** Core-daemon's suggestion state: the cursor is written there (CAN-9911). */
+  state: SkillSuggestionStatePort;
   slicer: TimeSlicer;
   now: () => number;
   /** Re-checked before every write; a closed gate discards the result. */
@@ -250,7 +251,9 @@ export type BackfillResult = 'done' | 'cancelled';
 /** Runs or resumes the backfill from its persisted cursor. */
 export async function runBackfill(deps: BackfillDeps): Promise<BackfillResult> {
   const now = deps.now();
-  const state = await deps.registry.read();
+  // Every cursor write carries the gate epoch this run started under.
+  const epoch = deps.state.epoch();
+  const state = await deps.state.readScanState();
   if (state.backfill.done) return 'done';
   let snapshot = state.backfill.chatIdsSnapshot;
   let index = state.backfill.nextChatIndex;
@@ -259,15 +262,7 @@ export async function runBackfill(deps: BackfillDeps): Promise<BackfillResult> {
     if (!deps.isAllowed() || deps.slicer.stopped) return 'cancelled';
     snapshot = chats.map((ref) => chatKey(ref));
     index = 0;
-    const saved = snapshot;
-    await deps.registry.update((draft) => {
-      draft.backfill = {
-        done: false,
-        nextChatIndex: 0,
-        chatIdsSnapshot: saved,
-      };
-      return true;
-    });
+    if (!(await deps.state.backfillStart(epoch, snapshot))) return 'cancelled';
   }
   const cutoff = now - BACKFILL_WINDOW_MS;
   for (; index < snapshot.length; index += 1) {
@@ -277,25 +272,18 @@ export async function runBackfill(deps: BackfillDeps): Promise<BackfillResult> {
     if (rows === null) return 'cancelled';
     if (!deps.isAllowed()) return 'cancelled';
     if (rows.length > 0) await deps.store.append(rows);
-    const next = index + 1;
-    const advanced = await deps.registry.update((draft) => {
-      // A preference-off reset during the append must not be undone.
-      if (!deps.isAllowed()) return false;
-      draft.backfill = {
-        done: false,
-        nextChatIndex: next,
-        chatIdsSnapshot: draft.backfill.chatIdsSnapshot ?? snapshot,
-      };
-      return true;
-    });
-    if (advanced === false) return 'cancelled';
+    // A preference-off reset during the append must not be undone: the
+    // daemon refuses the advance once the gate moved.
+    if (!deps.isAllowed()) return 'cancelled';
+    const advanced = await deps.state.backfillAdvance(
+      epoch,
+      index + 1,
+      snapshot,
+    );
+    if (!advanced) return 'cancelled';
   }
   if (!deps.isAllowed()) return 'cancelled';
-  await deps.registry.update((draft) => {
-    draft.backfill = { done: true, nextChatIndex: 0 };
-    return true;
-  });
-  return 'done';
+  return (await deps.state.backfillComplete(epoch)) ? 'done' : 'cancelled';
 }
 
 async function backfillChat(

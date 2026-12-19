@@ -1890,6 +1890,7 @@ function executeState(
         ? {}
         : { executionContext: currentState.execution_context }),
       agentTerminalMode: options.agentTerminalMode,
+      claudeWorkerStrictMcp: options.claudeWorkerStrictMcp,
       pipelineId: currentState.pipeline_id,
       pipelineName: currentState.pipeline_snapshot.name,
       resolvedPluginCollections: currentState.resolved_plugin_collections,

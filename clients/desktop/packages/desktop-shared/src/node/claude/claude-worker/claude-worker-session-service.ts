@@ -2,6 +2,8 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import { BRAND } from '@canopy/brand/current';
 import { mkdir, rm } from 'node:fs/promises';
+import { hostPlatformOperatingSystem } from '@canopy/core-platform';
+import { assertClaudeWorkerRuntimeWriteAllowed } from '@canopy/core-runtime/node/agent/hosting';
 import {
   IPC_CHANNELS,
   TERMINAL_CANOPY_MANAGED_CLEANUP_SIGNAL,
@@ -65,17 +67,21 @@ import { getCachedClaudeAuthStatusObserved } from './claude-worker-host';
 import { claudeWorkerAuthRefusal } from './claude-terminal-auth';
 import {
   createApprovalSession,
-  type ApprovalOutcome,
   type ApprovalSessionHandle,
 } from './claude-worker-host';
-import {
-  approvalCheckForClaudeTool,
-  CLAUDE_PLAN_MODE_READ_ONLY_TOOLS,
-} from '@canopy/desktop-shared/node/claude/claude-approval-adapter';
+import { decideClaudeHostToolUse } from './claude-host-tool-guard';
 import {
   clearClaudeModAdmissionSessionRecords,
   replaceClaudeModAdmissionSessionRecords,
 } from '@canopy/desktop-shared/node/lib/claude-mod-admission-session';
+
+/** Electron main's one writer check for the worker runtime row (CAN-9909 U1-min). */
+function admitClaudeWorkerRuntimeWrite(): void {
+  assertClaudeWorkerRuntimeWriteAllowed(
+    undefined,
+    hostPlatformOperatingSystem(),
+  );
+}
 
 type EventSender = (
   channel:
@@ -277,16 +283,6 @@ const SETTLED_CARD_TTL_MS = 1500;
  * `request.timeoutMs`; `0` disables the backstop.
  */
 const DEFAULT_WORKER_TIMEOUT_MS = 600_000;
-
-function isUnknownRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function getStringField(value: unknown, field: string): string | undefined {
-  if (!isUnknownRecord(value)) return undefined;
-  const candidate = value[field];
-  return typeof candidate === 'string' ? candidate : undefined;
-}
 
 function usageFromTurnUsage(usage: ClaudeTerminalTurnUsage): HelperUsage {
   return {
@@ -553,6 +549,9 @@ export class DefaultClaudeWorkerSessionService {
   public async runWorker<T>(
     request: ClaudeWorkerRunRequest<T>,
   ): Promise<ClaudeWorkerRunResult<T>> {
+    // CAN-9909 U1-min: refused before any write once the row leaves main,
+    // with its typed refusal rather than the generic disabled error below.
+    admitClaudeWorkerRuntimeWrite();
     if (!isClaudeTuiWorkersEnabled()) {
       throw new Error('Claude terminal worker mode is disabled.');
     }
@@ -696,6 +695,7 @@ export class DefaultClaudeWorkerSessionService {
     const sdkSessionId = record.sdkSessionId;
     let routeRegistered = false;
     try {
+      admitClaudeWorkerRuntimeWrite();
       await mkdir(record.runtimeDir, { recursive: true });
       if (
         record.settled ||
@@ -1152,97 +1152,12 @@ export class DefaultClaudeWorkerSessionService {
       return undefined;
     }
     if (eventName === 'PreToolUse') {
-      if (!record.approvalSession || !isUnknownRecord(payload)) {
-        return {
-          hookSpecificOutput: {
-            hookEventName: 'PreToolUse',
-            permissionDecision: 'deny',
-            permissionDecisionReason: 'Approval session is unavailable.',
-          },
-        };
-      }
-      const toolName = getStringField(payload, 'tool_name');
-      const toolInput = payload.tool_input;
-      if (!toolName || !isUnknownRecord(toolInput)) {
-        return {
-          hookSpecificOutput: {
-            hookEventName: 'PreToolUse',
-            permissionDecision: 'deny',
-            permissionDecisionReason: 'Invalid tool name or input.',
-          },
-        };
-      }
-      if (
-        record.request.permission?.permissionMode === 'plan' &&
-        !CLAUDE_PLAN_MODE_READ_ONLY_TOOLS.has(toolName)
-      ) {
-        return {
-          hookSpecificOutput: {
-            hookEventName: 'PreToolUse',
-            permissionDecision: 'deny',
-            permissionDecisionReason: 'Plan mode permits read-only tools only.',
-          },
-        };
-      }
-      if (record.request.approvalMode === 'full-access') {
-        return {
-          hookSpecificOutput: {
-            hookEventName: 'PreToolUse',
-            permissionDecision: 'allow',
-          },
-        };
-      }
-      const approval = approvalCheckForClaudeTool(
-        toolName,
-        toolInput,
-        record.request.cwd,
-      );
-      if (approval.failClosedReason) {
-        return {
-          hookSpecificOutput: {
-            hookEventName: 'PreToolUse',
-            permissionDecision: 'deny',
-            permissionDecisionReason: approval.failClosedReason,
-          },
-        };
-      }
-      let outcome: ApprovalOutcome = { decision: 'allow' };
-      for (const requirement of [
-        approval,
-        ...(approval.additionalRequirements ?? []),
-      ]) {
-        outcome = await record.approvalSession.check(requirement.check, {
-          title: `Claude Code wants to use ${requirement.titleTool ?? toolName}`,
-          details: requirement.details,
-          suggestedTarget: requirement.suggestedTarget,
-          toolUseId: getStringField(payload, 'tool_use_id'),
-        });
-        if (outcome.decision !== 'allow') break;
-      }
-      if (outcome.decision !== 'allow') {
-        outcome = {
-          decision: 'deny',
-          message:
-            outcome.message ?? 'Approval check failed; denied by default.',
-          ...(outcome.stopTurn ? { stopTurn: true } : {}),
-        };
-      }
-      return {
-        ...(outcome.stopTurn
-          ? {
-              continue: false,
-              stopReason:
-                outcome.message ?? 'Tool use denied and turn stopped.',
-            }
-          : {}),
-        hookSpecificOutput: {
-          hookEventName: 'PreToolUse',
-          permissionDecision: outcome.decision,
-          ...(outcome.message
-            ? { permissionDecisionReason: outcome.message }
-            : {}),
-        },
-      };
+      // The same decision a displaced SDK launch gets from the host's gate.
+      return decideClaudeHostToolUse(record.approvalSession, payload, {
+        planMode: record.request.permission?.permissionMode === 'plan',
+        fullAccess: record.request.approvalMode === 'full-access',
+        cwd: record.request.cwd,
+      });
     }
     if (eventName === 'Stop') {
       record.stopSeen = true;

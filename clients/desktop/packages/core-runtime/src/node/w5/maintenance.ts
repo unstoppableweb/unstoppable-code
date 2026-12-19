@@ -41,8 +41,16 @@ export interface W5MaintenanceExclusion {
   isHeld(): Promise<boolean>;
   release(): Promise<void>;
 }
+/**
+ * Windows cold recovery's host fence (CAN-10396): the startup claim plus
+ * EXCLUSIVE root presence, which every current Windows host joins. Builds
+ * before root presence (before v1.22.0) are not detected.
+ */
+export type W5MaintenanceWindowsFence = 'root-presence';
 export interface W5MaintenanceDependencies {
   readonly os: 'darwin' | 'linux' | 'win32';
+  /** Trusted daemon recovery composition on win32 only; never the app host. */
+  readonly windowsFence?: W5MaintenanceWindowsFence;
   readonly backup: W5BackupPlatform;
   readonly claim: {
     readonly port: DaemonStartupClaimPort;
@@ -58,6 +66,7 @@ export interface W5MaintenanceDependencies {
     ) => ReturnType<PlatformServices['supervision']['inspectProcess']>;
     readonly secureFiles: PlatformServices['secureFiles'];
     readonly offlineMigration?: () => Promise<void>;
+    readonly windowsFence?: W5MaintenanceWindowsFence;
     readonly signal?: AbortSignal;
   }): Promise<W5MaintenanceExclusion>;
 }
@@ -230,9 +239,15 @@ async function runMaintenance(
   if (request.mode === 'resolve' && !decisions) refuse('invalid-request');
   // Windows has no general host registration. The offline migration window
   // requires native cold proof plus CAN-5786's startup guard, never resolve.
+  // Daemon recovery relies on root presence instead (CAN-10396); restore has
+  // no Windows caller, so it stays refused there.
   if (
     dependencies.os === 'win32' &&
-    (!context.offlineMigration || request.mode !== 'reopen')
+    !(context.offlineMigration && request.mode === 'reopen') &&
+    !(
+      dependencies.windowsFence === 'root-presence' &&
+      request.mode !== 'restore'
+    )
   )
     refuse('platform-unsupported');
   await context.offlineMigration?.();
@@ -391,6 +406,10 @@ async function runMaintenance(
           }),
         secureFiles: platform.secureFiles,
         offlineMigration: context.offlineMigration,
+        ...(dependencies.os === 'win32' &&
+          dependencies.windowsFence && {
+            windowsFence: dependencies.windowsFence,
+          }),
         signal,
       });
     } catch (error) {

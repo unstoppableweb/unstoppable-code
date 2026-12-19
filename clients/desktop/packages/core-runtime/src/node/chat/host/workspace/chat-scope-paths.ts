@@ -1,4 +1,12 @@
-import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path';
+import {
+  basename,
+  dirname,
+  isAbsolute,
+  join,
+  relative,
+  resolve,
+  sep,
+} from 'node:path';
 import {
   CODE_REVIEW_CHAT_PROJECT_ID,
   COWORK_HOME_WORKTREE_ID,
@@ -373,4 +381,103 @@ export function createChatScopePaths(
     resolveRegisteredChatWorktree: (projectId, worktreeId) =>
       resolveRegisteredChatWorktreeOver(registries, projectId, worktreeId),
   };
+}
+
+/** Electron main's legacy plan explore folder under the data root. */
+export const PLAN_EXPLORE_CHATS_DIR = 'plan-explore-chats';
+
+/**
+ * Whether a plan id names main's registry file itself as its tabs file
+ * (`plan-explore-chats/registry.json`, in any letter case, as a
+ * case-insensitive file system would): never a chat scope.
+ */
+export function isPlanExploreRegistryPlanId(planId: string): boolean {
+  return `${planId}.json`.toLowerCase() === 'registry.json';
+}
+
+/** What core-daemon would do to a data-root legacy chat path. */
+export type DataRootLegacyAccess = 'delete' | 'write';
+
+/**
+ * CAN-9908 G7 (OWNERSHIP ROW CHANGE, plan_explore_registry): the one
+ * data-root legacy chat path core-daemon may touch, and only to delete it:
+ * `<data>/plan-explore-chats/{planId}.json`, a served plan explore scope's
+ * legacy tabs file, removed when its chats are deleted or its format 4 copy
+ * has been read back. Electron main stays the only writer: a write or create
+ * there, main's `registry.json`, a backup, a nested path and every other
+ * data-root path are refused.
+ */
+export function daemonMayAccessDataRootLegacyPath(
+  dataRoot: string,
+  path: string,
+  access: DataRootLegacyAccess,
+): boolean {
+  if (access !== 'delete') return false;
+  const target = resolve(path);
+  if (dirname(target) !== resolve(dataRoot, PLAN_EXPLORE_CHATS_DIR))
+    return false;
+  const name = basename(target);
+  if (!name.endsWith('.json')) return false;
+  const planId = name.slice(0, -'.json'.length);
+  if (isPlanExploreRegistryPlanId(planId)) return false;
+  try {
+    validateChatWorktreeId(planId);
+  } catch {
+    return false;
+  }
+  return true;
+}
+
+/** A plan explore scope's legacy files, as its path family resolves them. */
+export interface PlanExploreLegacyPaths {
+  readonly tabs: string;
+  readonly archives: string;
+  readonly journal: string;
+  /** The scope's version 2 authority manifest. */
+  readonly manifest: string;
+}
+
+/**
+ * CAN-9908 G7: whether core-daemon may serve a plan explore scope, before
+ * any repository I/O; null when it may, else why not. The repository removes
+ * every legacy file of a scope it deletes, and migrates a scope with no
+ * version 2 manifest from its legacy files, which writes beside them and in
+ * the data root (a probe folder, a corrupt file set aside). So the daemon
+ * serves a plan explore scope only while each legacy file it holds is one
+ * the daemon may delete ({@link daemonMayAccessDataRootLegacyPath}), and a
+ * legacy tabs file only once the scope has its manifest. Electron main
+ * routes by the same answer (daemon-chat-scope-owner.ts), so a scope the
+ * daemon would refuse stays main's.
+ */
+export function planExploreLegacyFenceRefusal(
+  dataRoot: string,
+  paths: PlanExploreLegacyPaths,
+  present: (path: string) => boolean,
+): string | null {
+  for (const family of [paths.tabs, paths.archives, paths.journal])
+    for (const path of [family, `${family}.bak`])
+      if (
+        present(path) &&
+        !daemonMayAccessDataRootLegacyPath(dataRoot, path, 'delete')
+      )
+        return 'Plan explore chats with legacy files outside the plan explore folder are not served by the daemon.';
+  if (
+    present(paths.tabs) &&
+    !present(paths.manifest) &&
+    !daemonMayAccessDataRootLegacyPath(dataRoot, paths.tabs, 'write')
+  )
+    return 'Plan explore chats that still need migration are not served by the daemon.';
+  return null;
+}
+
+/** A plan explore scope's version 2 manifest (ChatStorageV2.fromLegacyPaths). */
+export function planExploreManifestPath(
+  dataRoot: string,
+  planId: string,
+): string {
+  return join(
+    dataRoot,
+    'chat-storage-manifests',
+    `${PLAN_EXPLORE_CHATS_DIR}-${planId}.json`,
+  );
 }

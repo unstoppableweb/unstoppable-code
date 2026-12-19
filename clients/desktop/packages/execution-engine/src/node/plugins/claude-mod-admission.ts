@@ -172,6 +172,32 @@ function compareBytewise(left: string, right: string): number {
  * literally (empty and whitespace included) against its cwd, else `.claude`
  * under the child's own HOME, as Claude Code 2.1.310 resolves it.
  */
+/**
+ * The home a Claude child resolves its default config folder from, read from
+ * the child's own environment (CAN-9909): HOME, else USERPROFILE on Windows.
+ * Windows names match in any case, and of several spellings the child gets
+ * the one Node's spawn keeps: the first in sorted key order, whatever its
+ * value. Admission and the final launch check use this one resolver, so they
+ * never inspect a profile other than the child's.
+ */
+export function claudeChildHome(
+  env: Readonly<Record<string, string | undefined>>,
+  windows: boolean,
+): string | undefined {
+  const read = (name: string): string | undefined => {
+    if (!windows) return env[name]?.trim() ? env[name] : undefined;
+    // Node sorts the keys with the default sort and drops every later
+    // spelling of a name (child_process normalizeSpawnArguments on win32).
+    const passed = Object.keys(env)
+      .filter((key) => key.toUpperCase() === name)
+      // UTF-16 code unit order, as the default sort compares strings.
+      .sort((left, right) => (left < right ? -1 : left > right ? 1 : 0))[0];
+    const value = passed === undefined ? undefined : env[passed];
+    return value?.trim() ? value : undefined;
+  };
+  return read('HOME') ?? (windows ? read('USERPROFILE') : undefined);
+}
+
 export function effectiveClaudeConfigDir(
   value: string | undefined,
   cwd: string,

@@ -12,6 +12,8 @@ import type {
 import { isProviderSignInLink } from '@canopy/desktop-shared/lib/provider-sign-in-links';
 import type { CodexAuthenticationSession } from '@canopy/execution-engine/node/codex-runtime';
 import { getCodexRuntimeService } from '../codex/runtime-service';
+import { peekObservabilityService } from '../observability';
+import { beginCodexAccountTransition } from './codex-account-transition';
 import { agentSessionRuntime } from '@canopy/core-runtime/node/agent/session';
 import { getActivePipelineExecutionHandles } from '../pipelines/pipeline-execution-registry';
 import {
@@ -80,6 +82,7 @@ export class CodexLoginManager {
   private cancelled = false;
   private verificationEpoch = 0;
   private committing = false;
+  private endUsageTransition: (() => void) | null = null;
   private abandoning: Promise<void> | null = null;
   private lastFailedAttemptId: string | null = null;
   private attemptTimedOut = false;
@@ -375,6 +378,12 @@ export class CodexLoginManager {
     this.cancelled = true;
     this.browserLoginUrl = null;
     if (!this.settling) {
+      // The dedicated worker can replace the account without notifying the
+      // shared connection. Fence before verification and grant recording.
+      if (outcome === 'success') {
+        this.endUsageTransition = beginCodexAccountTransition();
+        peekObservabilityService()?.noteCodexAccountTransition();
+      }
       this.publish({
         phase: 'verifying',
         outcome,
@@ -470,6 +479,13 @@ export class CodexLoginManager {
       return;
     }
     if (this.session === session) this.session = null;
+    // Abandonment closes the lease without a commit. Start a fresh read
+    // here too, since the worker may already have changed the account.
+    if (this.endUsageTransition) {
+      this.endUsageTransition();
+      this.endUsageTransition = null;
+      peekObservabilityService()?.noteCodexAccountTransition();
+    }
     this.releaseSessions?.();
     this.releaseSessions = null;
     this.publish({
@@ -515,6 +531,10 @@ export class CodexLoginManager {
       // sent to the owner. After dispatch, join the same result and keep the
       // recovery grant consistent with the account the owner can publish.
       this.committing = true;
+      // Only after lease close, hand off synchronously to the commit's
+      // post-cutover usage read. A failed verification keeps the fence.
+      this.endUsageTransition?.();
+      this.endUsageTransition = null;
       const committedAccount = await commitVerifiedCodexAccount(account);
       this.committing = false;
       if (!isCurrent()) return;

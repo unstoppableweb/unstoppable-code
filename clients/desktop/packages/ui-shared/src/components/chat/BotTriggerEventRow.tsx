@@ -6,7 +6,12 @@ import {
   type BotTriggerMessage,
   type BotTriggerSource,
 } from '@canopy/protocol/bots/bot-triggers';
-import { GitHubIcon, HookIcon, LinearIcon } from '../../icons/AppIcons';
+import {
+  GitHubIcon,
+  HookIcon,
+  LinearIcon,
+  MailIcon,
+} from '../../icons/AppIcons';
 import {
   AUTOCAPTURE_IGNORE_CLASS,
   REPLAY_BLOCK_CLASS,
@@ -28,6 +33,7 @@ export const BOT_TRIGGER_SOURCE_NAMES: Readonly<
   linear: 'Linear',
   github: 'GitHub',
   webhook: 'Webhook',
+  gmail: 'Gmail',
 };
 
 /**
@@ -51,6 +57,7 @@ export const BOT_TRIGGER_SOURCE_ICONS = {
   linear: LinearIcon,
   github: GitHubIcon,
   webhook: HookIcon,
+  gmail: MailIcon,
 } as const satisfies Readonly<Record<BotTriggerSource, typeof LinearIcon>>;
 
 /**

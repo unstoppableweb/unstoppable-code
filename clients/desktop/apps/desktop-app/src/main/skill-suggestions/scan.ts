@@ -13,7 +13,7 @@ import {
   meetsGroupThreshold,
   type ChainCandidate,
   type PromptCandidate,
-} from './clustering';
+} from '@canopy/core-runtime/node/catalog/skill-suggestions/clustering';
 import type {
   buildScanPrompt,
   chooseScanModel,
@@ -36,15 +36,11 @@ import { parsePartitionKey, type SkillSuggestionPartition } from './partition';
 import {
   isOpenSuggestion,
   MAX_SUGGESTION_MEMBERS,
-  resolveStoredSuggestion,
-  type SkillSuggestionsRegistry,
   type StoredSkillSuggestion,
-} from './registry';
-import {
-  expireStaleSuggestions,
-  SUGGESTION_IDLE_EXPIRY_MS,
-} from './surfacing-state';
-import type { TimeSlicer } from './time-slicer';
+} from '@canopy/core-runtime/node/catalog/skill-suggestions/registry';
+import { SUGGESTION_IDLE_EXPIRY_MS } from '@canopy/core-runtime/node/catalog/skill-suggestions/surfacing-state';
+import type { SkillSuggestionStatePort } from './daemon-client';
+import type { TimeSlicer } from '@canopy/core-runtime/node/catalog/skill-suggestions/time-slicer';
 
 /**
  * One idle scan pass over every partition (CAN-385). Each partition runs at
@@ -72,7 +68,11 @@ export interface ScanGenerator {
 
 export interface ScanDeps {
   store: FingerprintStore;
-  registry: SkillSuggestionsRegistry;
+  /**
+   * Core-daemon's suggestion state (CAN-9911): every write is a typed
+   * instruction there, refused once the gate moved since the pass started.
+   */
+  state: SkillSuggestionStatePort;
   slicer: TimeSlicer;
   now: () => number;
   /** The gate; re-checked before every write so a closed gate discards work. */
@@ -89,7 +89,6 @@ export interface ScanDeps {
     outcome: PartitionScanOutcome,
     candidateCount: number,
   ) => void;
-  notifyChanged: () => void;
 }
 
 export interface ScanPassOptions {
@@ -119,7 +118,7 @@ async function hasDuePartition(
 ): Promise<boolean> {
   const [rows, state] = await Promise.all([
     deps.store.read(),
-    deps.registry.read(),
+    deps.state.readScanState(),
   ]);
   const newTurns = new Map<string, number>();
   for (const row of rows) {
@@ -145,23 +144,13 @@ export async function runScanPass(
 ): Promise<'done' | 'cancelled'> {
   const now = deps.now();
   if (!deps.isAllowed()) return 'cancelled';
+  // Every write of this pass carries the gate epoch it started under.
+  const epoch = deps.state.epoch();
   const organizations = await deps.readOrganizations();
-  // Left organizations and stale suggestions expire before anything runs.
-  const expired = await deps.registry.update((draft) => {
-    const ids = expireStaleSuggestions(draft, now);
-    for (const suggestion of draft.suggestions) {
-      if (!isOpenSuggestion(suggestion)) continue;
-      const owner = parsePartitionKey(suggestion.partition)?.owner;
-      if (owner && isOwnerAvailable(owner, organizations)) continue;
-      // An empty membership read is unknown (rollout off, signed out, still
-      // loading), not a departure; list and getPending hide them meanwhile.
-      if (owner?.kind === 'organization' && organizations.size === 0) continue;
-      resolveStoredSuggestion(suggestion, 'expired', now);
-      ids.push(suggestion.id);
-    }
-    return ids.length > 0 ? ids : false;
-  });
-  if (expired !== false) deps.notifyChanged();
+  // Left organizations and stale suggestions expire before anything runs;
+  // the daemon applies it and tells open lists.
+  const expired = await deps.state.expireStale(epoch, now, organizations);
+  if (!expired.applied) return 'cancelled';
 
   // Compaction and chat enumeration only run when a partition will scan.
   if (!(await hasDuePartition(deps, now, options, organizations)))
@@ -183,7 +172,7 @@ export async function runScanPass(
     const partition = parsePartitionKey(key);
     if (!partition || !isOwnerAvailable(partition.owner, organizations))
       continue;
-    const state = await deps.registry.read();
+    const state = await deps.state.readScanState();
     const lastScan = state.lastScanAt[key] ?? 0;
     if (now - lastScan < SCAN_INTERVAL_MS) continue;
     const turns = partitionRows.filter(
@@ -202,6 +191,7 @@ export async function runScanPass(
     try {
       const result = await scanPartition(
         deps,
+        epoch,
         partition,
         turns,
         chains,
@@ -217,10 +207,7 @@ export async function runScanPass(
     deps.onPartitionScanned?.(outcome, candidateCount);
     if (!deps.isAllowed()) return 'cancelled';
     // Finished, skipped and failed scans wait a day; cancelled ones do not.
-    await deps.registry.update((draft) => {
-      draft.lastScanAt[key] = now;
-      return true;
-    });
+    if (!(await deps.state.markScanned(epoch, key, now))) return 'cancelled';
   }
   return 'done';
 }
@@ -303,6 +290,7 @@ function withoutDeletedWorkspaces(
 
 async function scanPartition(
   deps: ScanDeps,
+  epoch: number,
   partition: SkillSuggestionPartition,
   turns: readonly TurnFingerprint[],
   chains: readonly ChatChainFingerprint[],
@@ -416,36 +404,37 @@ async function scanPartition(
   let confirmed = 0;
   let gateClosed = false;
   try {
-    await deps.registry.update((draft) => {
-      // Checked again here: the inventory load above can span a gate change.
-      if (!deps.isAllowed()) {
-        gateClosed = true;
-        return false;
-      }
+    // Validated against the daemon's state as it is now, then committed
+    // there; the daemon re-checks each reused id and the gate epoch.
+    if (!deps.isAllowed()) {
+      gateClosed = true;
+    } else {
+      const current = await deps.state.readScanState();
       const validated = generator.validateScanOutput(run.output, {
         partition,
         prepared,
         inventoryNames,
-        existing: draft.suggestions.filter(
+        existing: current.suggestions.filter(
           (entry) => entry.partition === partition.key,
         ),
       });
       const kept = validated.flatMap((entry) => {
         const live = withoutDeletedWorkspaces(entry, partition, liveProjects);
-        return live ? [live] : [];
+        return live ? [newStoredSuggestion(live, partition, now)] : [];
       });
-      confirmed = kept.length;
-      if (kept.length === 0) return false;
-      for (const entry of kept) {
-        const stored = newStoredSuggestion(entry, partition, now);
-        const index = draft.suggestions.findIndex(
-          (candidate) => candidate.id === stored.id,
+      // Checked again here: the reads above can span a gate change.
+      if (!deps.isAllowed()) {
+        gateClosed = true;
+      } else if (kept.length > 0) {
+        const committed = await deps.state.commitScan(
+          epoch,
+          partition.key,
+          kept,
         );
-        if (index === -1) draft.suggestions.push(stored);
-        else draft.suggestions[index] = stored;
+        gateClosed = !committed.applied;
+        confirmed = committed.confirmed;
       }
-      return true;
-    });
+    }
   } catch (error) {
     run.finalize(
       'failure',
@@ -461,7 +450,6 @@ async function scanPartition(
     return { outcome: 'cancelled', candidateCount };
   }
   run.finalize('success');
-  if (confirmed > 0) deps.notifyChanged();
   return {
     outcome: confirmed > 0 ? 'confirmed' : 'none_confirmed',
     candidateCount,

@@ -1,71 +1,15 @@
-import type {
-  HarnessCompatibilityHarness,
-  ItemHarnessInstalls,
-} from '@canopy/protocol/plugins';
+import type { ItemHarnessInstalls } from '@canopy/protocol/plugins';
 import { logMainProcessWarn } from '../lib/main-process-logging';
-import type { ItemStandInHooks, StagedPlugin } from './harness-installs';
-import {
-  createPluginStandInStore,
-  pluginStandInToken,
-  refreshPluginStandIn,
-  removePluginStandIn,
-  servedStandIns,
-  type PluginStandInDeps,
-} from './stand-ins';
+import type { StagedPlugin } from './harness-installs';
+import { createPluginStandInStore, servedStandIns } from './stand-ins';
 
 // ---------------------------------------------------------------------------
-// Production wiring for the publisher's MCP server standing in for a
-// plugin's ChatGPT app (CAN-6818). Reads the plugin's record and installed
-// copy; writes only the link file. No MCP server, harness config, token or
-// credential is read or written.
+// The stand-ins served with plugin rows (CAN-6818). Reads the link file the
+// core daemon writes (CAN-9911) and each plugin's installed copy; writes
+// nothing. No MCP server, harness config, token or credential is read.
 // ---------------------------------------------------------------------------
 
-function log(message: string): void {
-  logMainProcessWarn('[plugin-stand-ins]', message);
-}
-
-const pluginStandInDeps: PluginStandInDeps = {
-  store: createPluginStandInStore(),
-  now: () => new Date().toISOString(),
-};
-
-async function refresh(
-  key: string,
-  record: ItemHarnessInstalls,
-  staged: StagedPlugin,
-  candidate: Parameters<ItemStandInHooks['afterInstall']>[3],
-  token: number,
-): Promise<void> {
-  try {
-    await refreshPluginStandIn(
-      pluginStandInDeps,
-      key,
-      record,
-      staged,
-      candidate,
-      token,
-    );
-  } catch (error) {
-    // The row then shows the plugin's own note for that harness.
-    log(
-      `Could not record a ChatGPT app's stand-in: ${error instanceof Error ? error.message : String(error)}`,
-    );
-  }
-}
-
-/** The hooks one Add, Try again and a sync call for a plugin (CAN-6818). */
-export const pluginStandInHooks: ItemStandInHooks = {
-  begin: pluginStandInToken,
-  afterInstall: (key, record, staged, candidate, _mode, token) =>
-    refresh(key, record, staged, candidate, token),
-  retry: (key, _harness: HarnessCompatibilityHarness, record, staged, token) =>
-    refresh(key, record, staged, undefined, token),
-};
-
-/** After a plugin is uninstalled: its link goes too. */
-export async function forgetPluginStandIn(key: string): Promise<void> {
-  await removePluginStandIn(pluginStandInDeps, key, log);
-}
+const links = createPluginStandInStore();
 
 /**
  * Each record with the stand-ins its plugin's link serves, checked against
@@ -78,16 +22,17 @@ export async function withServedStandIns(
   staged: ReadonlyMap<string, StagedPlugin>,
 ): Promise<Record<string, ItemHarnessInstalls>> {
   const served: Record<string, ItemHarnessInstalls> = { ...records };
-  let links: Awaited<ReturnType<PluginStandInDeps['store']['read']>>;
+  let read: Awaited<ReturnType<typeof links.read>>;
   try {
-    links = await pluginStandInDeps.store.read();
+    read = await links.read();
   } catch (error) {
-    log(
+    logMainProcessWarn(
+      '[plugin-stand-ins]',
       `Could not read the stand-in records: ${error instanceof Error ? error.message : String(error)}`,
     );
     return served;
   }
-  for (const [key, link] of Object.entries(links)) {
+  for (const [key, link] of Object.entries(read)) {
     const record = Object.prototype.hasOwnProperty.call(records, key)
       ? records[key]
       : undefined;

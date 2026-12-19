@@ -3,7 +3,7 @@ import type {
   CodeGraphQueueEntryStatus,
   CodeGraphReorderGenerationQueueRequest,
 } from '@canopy/desktop-shared/types';
-import { getCodeGraphWorktreeService } from '@canopy/desktop-shared/node/code-graph/service';
+import { getCodeGraphWorktreeLifecycle } from '@canopy/desktop-shared/node/code-graph/lifecycle';
 import { getWorktreeCodeGraphDbPath } from '@canopy/desktop-shared/node/code-graph/worktree-paths';
 import {
   getCodeGraphGenerationTimeoutMs,
@@ -113,7 +113,7 @@ const scheduler = createCodeGraphBuildScheduler({
   worktreeDbPath: (workspaceId, worktreeId) =>
     getWorktreeCodeGraphDbPath(workspaceId, worktreeId),
   withWorktreeClosed: (workspaceId, worktreeId, operation) =>
-    getCodeGraphWorktreeService().withWorktreeClosed(
+    getCodeGraphWorktreeLifecycle().withWorktreeClosed(
       workspaceId,
       worktreeId,
       operation,

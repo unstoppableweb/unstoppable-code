@@ -110,6 +110,7 @@ import {
   retireWorkEntryWorkspaceDurably,
 } from './cowork-work-entries';
 import { deleteCoworkWorkspace } from './cowork-workspace-crud';
+import { endLiveShareOfRemovedEntry } from '../live-share/entry-removal';
 import { recordWorkspaceCrudTelemetry } from './desktop-telemetry';
 import {
   w5RecordReadPaths,
@@ -1375,6 +1376,9 @@ async function deleteWorkspaceWithTerminalRetirement(
   // The deletion has committed: the index entry and the workspace directory,
   // with its Work Entries and archives, are gone.
   notifyLedgerOfWorkspaceDeletion(ledgerContents);
+  // Every live share of the project ends with it (CAN-10455): a Cowork
+  // project's entries go without an archive of their own.
+  endLiveShareOfRemovedEntry({ projectId: workspaceId });
   try {
     await completeSupersededChildArchives(workspaceId, 'workspace-delete');
   } catch (error) {

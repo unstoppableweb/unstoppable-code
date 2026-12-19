@@ -29,6 +29,10 @@ import {
 } from '@canopy/core-runtime/node/operations';
 import { parseSkillLock } from '@canopy/core-runtime/node/catalog/skill-lock-read';
 import {
+  CloudCopyConsentStore,
+  type CloudCopyConsent,
+} from '@canopy/core-runtime/node/catalog/skill-store/cloud-copy-consents';
+import {
   assertStoredSkillContext,
   configureSkillStoreHost,
   configureSkillStorePeer,
@@ -42,6 +46,7 @@ import {
 import { sanitizeName } from '@canopy/core-runtime/node/catalog/skill-store/installer';
 import * as lockFile from '@canopy/core-runtime/node/catalog/skill-store/lock-file';
 import * as skillPaths from '@canopy/core-runtime/node/catalog/skill-store/paths';
+import * as skillMutations from '@canopy/core-runtime/node/catalog/skill-store/skill-mutations';
 import * as skillService from '@canopy/core-runtime/node/catalog/skill-store/skill-service';
 import type { WriteRawSkillRequest } from '@canopy/core-runtime/node/catalog/skill-store/types';
 import {
@@ -58,11 +63,14 @@ import {
   CatalogSkillRawWriteResultSchema,
   SkillHostOriginPlanSchema,
   SkillHostRequestSchema,
+  skillHostFailureCode,
   type CanopyErrorKind,
+  type CanopyJsonValue,
   type CanopyOperationCode,
   type SkillHostReply,
 } from '@canopy/protocol/canopy-core';
 import { isInstallReceipt } from '@canopy/protocol/install-receipt';
+import type { ShareRemoteMetadata } from '@canopy/protocol/sharing';
 import * as atomicFile from '@canopy/execution-engine/node/lib/atomic-file';
 import { parseGitHubSource } from '@canopy/execution-engine/plugin-refs';
 import {
@@ -596,7 +604,8 @@ export function skillHostServicePorts(channel: SkillHostChannel): {
           return {};
         const local = toAppError(error);
         if (!local) return {};
-        const { code } = local;
+        // The stream is pinned at v1: a code newer than it goes as app.unexpected.
+        const code = skillHostFailureCode(local.code);
         const waits = getAppErrorDefinition(code).recovery === 'wait';
         const { appError } = await ask('reportInstallFailure', {
           source,
@@ -863,11 +872,15 @@ const AUTHORITATIVE_PEER_WRITES: ReadonlySet<SkillHostMethod> = new Set([
   'undoSharedSkillInstall',
 ]);
 
-/* CAN-9911 PR3a-2e-i: isolated ledger registration and unrouted raw.write handler. */
+/* CAN-9911 PR3a-2e: isolated ledger registration and unrouted store-write handlers. */
 
 export const DAEMON_SKILL_STORE_WRITE_DOMAIN = 'core.catalog.skillStore';
 export const DAEMON_SKILL_STORE_WRITE_KINDS = [
   'core.catalog.skill.raw.write',
+  'core.catalog.skill.remoteMetadata.write',
+  'core.catalog.skill.remoteMetadata.clear',
+  'core.catalog.skill.cloudConsent.set',
+  'core.catalog.skill.cloudConsent.clear',
 ] as const;
 export type DaemonSkillStoreWriteKind =
   (typeof DAEMON_SKILL_STORE_WRITE_KINDS)[number];
@@ -1023,10 +1036,49 @@ function throwIfAborted(context: CanopyHandlerContext): void {
     throw canopyDeadlineExceededError(undefined, retry);
 }
 
+function classifyLinkError(
+  error: unknown,
+  outcomeUnknown: boolean,
+): StoreErrSpec {
+  if (outcomeUnknown || error instanceof CanopyOperationError) return SAVE_ERR;
+  if (error instanceof SkillHostRefusedError)
+    return error.reason === 'unavailable' ? UNAVAIL_ERR : SAVE_ERR;
+  const msg = error instanceof Error ? error.message : '';
+  if (msg.startsWith('The skill store host has not bound ')) return UNAVAIL_ERR;
+  if (
+    msg ===
+    'A newer version of the app wrote this file, so it is left as it is.'
+  )
+    return [
+      'failed_precondition',
+      SAVE_ERR[1],
+      'A newer version of the app wrote the consents file.',
+      'newer-format',
+    ];
+  if (msg === "The consents file can't be read, so it is left as it is.")
+    return [
+      'unavailable',
+      SAVE_ERR[1],
+      'The consents file could not be read.',
+      'unreadable',
+    ];
+  return SAVE_ERR;
+}
+
+function assertSafeLocalId(localId: string): void {
+  if (!localId.trim() || PROTOTYPE_NAMES.has(localId))
+    throw new CanopyOperationError({
+      kind: 'invalid_argument',
+      message: 'This skill identifier is not valid.',
+      retry: { kind: 'never' },
+    });
+}
+
 /**
- * CAN-9911 PR3a-2d/2e-i: unrouted factory exposing the peer-gated skill
- * write instructions (the five catalog writes plus `core.catalog.skill.raw.write`)
- * over `createCoreSkillCatalogHandlers` and injected `runs`.
+ * CAN-9911 PR3a-2d/2e: unrouted factory exposing the ten peer-gated skill
+ * write instructions (the five catalog writes over `createCoreSkillCatalogHandlers`
+ * plus PR3a-1's five raw-write, share-link and cloud-consent handlers) over
+ * injected `runs`.
  */
 export function createDaemonSkillCatalogWrites(options: {
   readonly runs: CatalogMutationRuns<DaemonSkillCatalogMutationKind>;
@@ -1220,6 +1272,83 @@ export function createDaemonSkillCatalogWrites(options: {
       return active.run({ outcomeUnknown: false }, () => fn(params, ctx));
     };
 
+  const storeDefs = CORE_CATALOG_SKILL_STORE_WRITE_DEFINITIONS;
+  const emptyResult = storeDefs['core.catalog.skill.cloudConsent.clear'].result;
+  const linkRun = <Result extends CanopyJsonValue>(
+    kind: DaemonSkillStoreWriteKind,
+    context: CanopyHandlerContext,
+    params: { _meta: { idempotencyKey: string } } & Record<string, unknown>,
+    schema: { safeParse: (value: unknown) => { data?: Result } },
+    effect: (abort: {
+      readonly signal: AbortSignal;
+      readonly beforeCommit: () => void;
+    }) => Promise<Result>,
+  ): Promise<Result> => {
+    throwIfAborted(context);
+    return runs.run({
+      kind,
+      context,
+      params,
+      codes: [SAVE_ERR[1], UNAVAIL_ERR[1]],
+      keyReused: keyReusedConflict,
+      decode: (outcome) => schema.safeParse(outcome).data ?? null,
+      effect: async () => {
+        throwIfAborted(context);
+        const stop = new AbortController();
+        let committed = false;
+        const checkAbort = (): void => {
+          if (!committed) throwIfAborted(context);
+        };
+        const onAbort = (): void => {
+          if (!committed) stop.abort(context.signal.reason);
+        };
+        context.signal.addEventListener('abort', onAbort, { once: true });
+        const beforeCommit = (): void => {
+          if (committed) return;
+          throwIfAborted(context);
+          committed = true;
+          context.markDispatched?.();
+        };
+        try {
+          const result = await scoped(
+            () => effect({ signal: stop.signal, beforeCommit }),
+            stop.signal,
+            checkAbort,
+          );
+          checkAbort();
+          return result;
+        } catch (error) {
+          checkAbort();
+          throw buildStoreError(
+            error,
+            classifyLinkError(
+              error,
+              active.getStore()?.outcomeUnknown === true,
+            ),
+          );
+        } finally {
+          context.signal.removeEventListener('abort', onAbort);
+        }
+      },
+    });
+  };
+  const consentRun = (
+    kind: DaemonSkillStoreWriteKind,
+    context: CanopyHandlerContext,
+    params: { _meta: { idempotencyKey: string } } & Record<string, unknown>,
+    write: (store: CloudCopyConsentStore, beforeCommit: () => void) => void,
+  ): Promise<Record<string, never>> =>
+    linkRun(kind, context, params, emptyResult, (abort) =>
+      skillMutations.runSkillMutation(() => {
+        abort.signal.throwIfAborted();
+        write(
+          CloudCopyConsentStore.inSkillsRoot(skillPaths.getSkillsRootDir()),
+          abort.beforeCommit,
+        );
+        return Promise.resolve({});
+      }),
+    );
+
   return defineRuntimeModule({
     name: 'core.catalog.skill.write',
     plane: 'core',
@@ -1228,9 +1357,15 @@ export function createDaemonSkillCatalogWrites(options: {
       instructions: {
         ...CORE_CATALOG_SKILL_INSTRUCTION_DEFINITIONS,
         'core.catalog.skill.raw.write':
-          CORE_CATALOG_SKILL_STORE_WRITE_DEFINITIONS[
-            'core.catalog.skill.raw.write'
-          ],
+          storeDefs['core.catalog.skill.raw.write'],
+        'core.catalog.skill.remoteMetadata.write':
+          storeDefs['core.catalog.skill.remoteMetadata.write'],
+        'core.catalog.skill.remoteMetadata.clear':
+          storeDefs['core.catalog.skill.remoteMetadata.clear'],
+        'core.catalog.skill.cloudConsent.set':
+          storeDefs['core.catalog.skill.cloudConsent.set'],
+        'core.catalog.skill.cloudConsent.clear':
+          storeDefs['core.catalog.skill.cloudConsent.clear'],
       },
       streams: {},
     },
@@ -1333,6 +1468,74 @@ export function createDaemonSkillCatalogWrites(options: {
             },
           });
         }),
+        'core.catalog.skill.remoteMetadata.write': gate((params, context) => {
+          assertSafeLocalId(params.localId);
+          const { accountId, publicLink, ownerName, ...required } =
+            params.remote;
+          const remote: ShareRemoteMetadata = {
+            ...required,
+            ...(accountId !== null && { accountId }),
+            ...(publicLink !== null && { publicLink }),
+            ...(ownerName !== null && { ownerName }),
+          };
+          return linkRun(
+            'core.catalog.skill.remoteMetadata.write',
+            context,
+            params,
+            emptyResult,
+            async (abort) => {
+              await skillService.writeSkillRemoteMetadata(
+                params.localId,
+                remote,
+                params.linkSince,
+                { replaceOnly: params.replaceOnly, ...abort },
+              );
+              return {};
+            },
+          );
+        }),
+        'core.catalog.skill.remoteMetadata.clear': gate((params, context) =>
+          linkRun(
+            'core.catalog.skill.remoteMetadata.clear',
+            context,
+            params,
+            storeDefs['core.catalog.skill.remoteMetadata.clear'].result,
+            async (abort) => ({
+              cleared: Math.min(
+                await skillService.clearSkillRemoteMetadataByRemoteId(
+                  params.remoteId,
+                  abort,
+                ),
+                100_000,
+              ),
+            }),
+          ),
+        ),
+        'core.catalog.skill.cloudConsent.set': gate((params, context) => {
+          assertSafeLocalId(params.localId);
+          const { audience, sourceFingerprint, ...rest } = params.consent;
+          const consent: CloudCopyConsent = {
+            ...rest,
+            ...(audience !== null && { audience }),
+            ...(sourceFingerprint !== null && { sourceFingerprint }),
+          };
+          return consentRun(
+            'core.catalog.skill.cloudConsent.set',
+            context,
+            params,
+            (store, beforeCommit) =>
+              store.set(params.localId, consent, beforeCommit),
+          );
+        }),
+        'core.catalog.skill.cloudConsent.clear': gate((params, context) =>
+          consentRun(
+            'core.catalog.skill.cloudConsent.clear',
+            context,
+            params,
+            (store, beforeCommit) =>
+              store.clearByRemoteId(params.remoteId, beforeCommit),
+          ),
+        ),
       },
       streams: {},
     },

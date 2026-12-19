@@ -5,11 +5,13 @@ import {
   type BotId,
 } from '@canopy/protocol/chat-targets';
 import {
+  PhoneCustomBotSchema,
   PhoneOrchestratorIdentitySchema,
   REMOTE_CHAT_BOT_IDENTITY_FIELD,
   RemoteBotImageUrlSchema,
   RemoteChatBotIdentitySchema,
   type HelloResult,
+  type PhoneCustomBot,
   type PhoneOrchestratorIdentity,
   type RemoteChatBotIdentity,
 } from '@canopy/protocol/remote-control';
@@ -181,6 +183,60 @@ export async function phoneOrchestratorIdentity(
       : { imageUrl: identity.imageUrl }),
   });
   return parsed.success ? parsed.data : {};
+}
+
+/** An active custom Bot and the Primary chat a person's send may address. */
+export interface ControllerCustomBotPrimary {
+  readonly botId: BotId;
+  readonly primaryChatId: string | null;
+}
+
+/**
+ * Lists the custom Bots a phone's `bots:list` names: the Bots section's
+ * custom rows in its rule and order (`botsSectionRows`), leaving out a Bot
+ * still archiving. Read after the registry reload, so a new Bot shows.
+ */
+export type ControllerCustomBotsRead = () => Promise<
+  readonly ControllerCustomBotPrimary[]
+>;
+
+/**
+ * The custom Bots a phone's `bots:list` lists after the Orchestrator's entry:
+ * each active Bot with its Primary chat ID, name, glyph and picture URL, from
+ * the same identity read as its chats, so the Bots experiment gate and the
+ * image rule apply alike. A Bot whose identity can't be read is left out;
+ * a failed list read sends none, never a failed reply.
+ */
+export async function phoneCustomBots(
+  list: ControllerCustomBotsRead | undefined,
+  read: ControllerBotIdentityRead | undefined,
+  extras: ControllerBotIdentityExtras,
+): Promise<PhoneCustomBot[]> {
+  if (list === undefined || read === undefined) return [];
+  await refreshWithin(extras.refresh);
+  let bots: readonly ControllerCustomBotPrimary[];
+  try {
+    bots = await list();
+  } catch {
+    return [];
+  }
+  const entries = await Promise.all(
+    bots.map(async ({ botId, primaryChatId }) => {
+      const identity = readIdentity(botId, read);
+      if (identity === undefined || botId === APP_ADVISOR_BOT_ID)
+        return undefined;
+      const imageUrl = await readImageUrl(botId, extras.imageUrl);
+      const parsed = PhoneCustomBotSchema.safeParse({
+        botId,
+        primaryChatId,
+        name: identity.name,
+        ...(identity.glyph.kind === 'default' ? {} : { glyph: identity.glyph }),
+        ...(imageUrl === undefined ? {} : { imageUrl }),
+      });
+      return parsed.success ? parsed.data : undefined;
+    }),
+  );
+  return entries.filter((entry) => entry !== undefined);
 }
 
 /**

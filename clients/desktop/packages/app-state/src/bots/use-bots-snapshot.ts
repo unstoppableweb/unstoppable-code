@@ -9,6 +9,11 @@ export const UNAVAILABLE_BOTS_SNAPSHOT: BotsSnapshot = Object.freeze({
   status: 'unavailable',
 } as const);
 
+/** Bots are on but their first read failed. */
+const FAILED_BOTS_SNAPSHOT: BotsSnapshot = Object.freeze({
+  status: 'failed',
+} as const);
+
 function samePins(a: BotRecord, b: BotRecord): boolean {
   return (
     a.pins.length === b.pins.length &&
@@ -26,11 +31,21 @@ function samePins(a: BotRecord, b: BotRecord): boolean {
  * revision changes on every write to it; its visible pins can also change
  * when a saved project is removed or restored.
  */
+/** What a failed read leaves: the Bots last read, marked stale, or failed. */
+function staleOrFailed(previous: BotsSnapshot): BotsSnapshot {
+  return previous.status === 'ready'
+    ? previous.stale === true
+      ? previous
+      : { ...previous, stale: true }
+    : FAILED_BOTS_SNAPSHOT;
+}
+
 export function sameBotsSnapshot(a: BotsSnapshot, b: BotsSnapshot): boolean {
-  if (a.status === 'unavailable' || b.status === 'unavailable') {
+  if (a.status !== 'ready' || b.status !== 'ready') {
     return a.status === b.status;
   }
   return (
+    a.stale === b.stale &&
     a.writable === b.writable &&
     a.bots.length === b.bots.length &&
     a.bots.every((bot, index) => {
@@ -70,14 +85,31 @@ export function useBotsSnapshot(bots: BotsClient | undefined): BotsSnapshot {
       void bots.list().then(
         (snapshot) => {
           if (!live || current !== sequence) return;
-          setLoaded((previous) =>
-            previous?.bots === bots &&
-            sameBotsSnapshot(previous.snapshot, snapshot)
+          setLoaded((previous) => {
+            if (previous?.bots !== bots) return { bots, snapshot };
+            // A failed read keeps the Bots last read, marked stale: one
+            // failure is not an empty registry, but it is still said. The
+            // next notice reads again.
+            const next =
+              snapshot.status === 'failed'
+                ? staleOrFailed(previous.snapshot)
+                : snapshot;
+            return sameBotsSnapshot(previous.snapshot, next)
               ? previous
-              : { bots, snapshot },
-          );
+              : { bots, snapshot: next };
+          });
         },
-        () => undefined,
+        () => {
+          if (!live || current !== sequence) return;
+          setLoaded((previous) => {
+            if (previous?.bots !== bots)
+              return { bots, snapshot: FAILED_BOTS_SNAPSHOT };
+            const next = staleOrFailed(previous.snapshot);
+            return sameBotsSnapshot(previous.snapshot, next)
+              ? previous
+              : { bots, snapshot: next };
+          });
+        },
       );
     };
     const unsubscribe = bots.subscribe(read);

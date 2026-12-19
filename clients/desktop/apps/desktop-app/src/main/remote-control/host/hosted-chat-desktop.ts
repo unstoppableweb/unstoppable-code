@@ -39,13 +39,16 @@ import {
 } from './hosted-chat-dispatch';
 import {
   createHostedOrchestratorDesktop,
-  isConversationsChat,
+  channelChatReadProject,
   readConversationTurnStatus,
   readSlackTurnStatus,
   slackChatReadProject,
   type HostedOrchestratorChatReads,
 } from './hosted-orchestrator-desktop';
-import { routeSlackMessageOnDesktop } from './slack-agent-routing-desktop';
+import {
+  routeSlackMessageOnDesktop,
+  routeTelegramMessageOnDesktop,
+} from './slack-agent-routing-desktop';
 
 /**
  * The desktop wiring of the hosted chat dispatcher (CAN-5985): main's trusted
@@ -279,6 +282,7 @@ export const dispatchHostedChatCommandOnDesktop = createHostedChatDispatcher({
     dispatch,
     archiveIdleTab: archiveIdleChat,
     slackAgent: (message) => routeSlackMessageOnDesktop(message),
+    telegramAgent: (message) => routeTelegramMessageOnDesktop(message),
   }),
   sendDelivery: async (target, userMessageId) => {
     const { delivery } = await sendReceiptFields(target, userMessageId);
@@ -314,15 +318,22 @@ export const hostedSlackOrchestratorReads = {
 
 /**
  * A later messaging channel session's Orchestrator reads (CAN-9004), held to
- * that channel's own conversations entries and chats.
+ * that channel's own conversations entries and chats. A chat that channel
+ * recorded in a custom Bot's own entry (CAN-10497) is read from that Bot's
+ * home, though the session names the Orchestrator's project.
  */
-export function hostedMessagingOrchestratorReads(channel: MessagingChannelId): {
+export function hostedMessagingOrchestratorReads(
+  channel: Exclude<MessagingChannelId, 'slack'>,
+): {
   readsChat(entryId: string, chatId: string): Promise<boolean>;
+  readProject(entryId: string, chatId: string): Promise<string | null>;
   turnStatus(request: unknown): Promise<unknown>;
 } {
   return {
-    readsChat: (entryId, chatId) =>
-      isConversationsChat(channel, entryId, chatId),
+    readsChat: async (entryId, chatId) =>
+      (await channelChatReadProject(channel, entryId, chatId)) !== null,
+    readProject: (entryId, chatId) =>
+      channelChatReadProject(channel, entryId, chatId),
     turnStatus: async (request) =>
       readConversationTurnStatus(
         channel,

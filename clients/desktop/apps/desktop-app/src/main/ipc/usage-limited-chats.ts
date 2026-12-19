@@ -2222,6 +2222,10 @@ function configureUsageLimitResumeQueue(
     readInterrupted: (): Promise<UsageLimitedChatEntry[]> =>
       readUsageLimitedChats(true),
     readStatus: getAccountProxyStatus,
+    pinnedAuthIndex: async (entry): Promise<string | null> => {
+      const { chatPins } = await import('../account-proxy/chat-pins-lazy');
+      return chatPins().accountProxyChatPinnedAuthIndex(entry);
+    },
     readPipelines: (): Promise<AccountProxyPipelineInterruption[]> => {
       const lookupWorkspace = createResumeWorkspaceLookup();
       return readAccountProxyPipelineInterruptions(

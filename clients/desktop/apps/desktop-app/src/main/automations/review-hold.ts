@@ -4,6 +4,7 @@
  * keeps this path for its callers.
  */
 export {
+  BOT_TEMPLATE_REVIEW_HOLD,
   isReviewHeld,
   isSharedBotWorkflowId,
   REVIEW_HOLD_ACTION_MESSAGE,
@@ -17,9 +18,13 @@ export {
   REVIEW_HOLD_UNFINISHED_MESSAGE,
   REVIEW_HOLD_WORKFLOW_ACTION_MESSAGE,
   REVIEW_HOLD_WORKFLOW_MESSAGE,
+  readReviewHold,
   reviewHoldRunMessage,
   reviewHoldUpdateRefusal,
   SHARED_BOT_REVIEW_HOLD,
   SHARED_BOT_WORKFLOW_ID_PREFIX,
   sharedBotUpdateAction,
+  TEMPLATE_HOLD_ACTION_MESSAGE,
+  TEMPLATE_HOLD_RUN_MESSAGE,
+  TEMPLATE_HOLD_TURN_ON_MESSAGE,
 } from '@canopy/core-runtime/node/bots';

@@ -671,6 +671,9 @@ export function normalizePendingInstalledItemUninstalls(
       target: InstalledItemUninstallTargetSchema,
       refs: z.array(InstalledItemRefSchema),
       context: InstalledItemStatusContextSchema.optional(),
+      harnessKeep: z
+        .union([z.literal('all'), z.array(z.string().min(1)).max(64)])
+        .optional(),
       mcpRemoval: McpRemovalRecoverySchema.optional(),
     })
     .strict()

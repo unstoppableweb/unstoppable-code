@@ -5,10 +5,18 @@ import type {
   CanopyJsonRpcMessage,
 } from '@canopy/protocol/canopy-core';
 import { CanopyErrorPayloadSchema } from '@canopy/protocol/canopy-core';
+import {
+  createCipheriv,
+  createDecipheriv,
+  hkdfSync,
+  randomBytes,
+} from 'node:crypto';
 import { once } from 'node:events';
 import { duplexPair } from 'node:stream';
 
 import {
+  CANOPY_DESKTOP_PEER_PROOF_LABEL,
+  CANOPY_OWNER_PROOF_LABEL,
   CanopyFrameDecoder,
   CanopyTransportError,
   createCanopyAuthProof,
@@ -21,6 +29,16 @@ import {
   type CanopyFramedConnection,
   type CanopyFramedPair,
 } from '@canopy/core-transport';
+import {
+  migrationChannelDuplex,
+  type MigrationByteChannel,
+} from '@canopy/core-transport/node/migration-channel';
+import {
+  MIGRATION_RECORD_LABELS,
+  MIGRATION_RECORD_MAX_BYTES,
+  migrationChannelVersion,
+  openMigrationChannel,
+} from '@canopy/core-transport/node/migration-records';
 
 const pairs: CanopyFramedPair[] = [];
 
@@ -85,6 +103,104 @@ describe('in-memory framed pair', () => {
       expect(await server.receive()).toMatchObject({ id });
     for (const id of [3, 2, 1])
       expect(await client.receive()).toMatchObject({ id });
+  });
+
+  describe('request deadline at write', () => {
+    const deadlineAt = '2026-12-17T12:00:00.000Z';
+    const deadline = Date.parse(deadlineAt);
+    const withDeadline = (id: number, reply = ''): CanopyJsonRpcMessage => ({
+      jsonrpc: '2.0',
+      id,
+      method: 'core.runtime.health.get',
+      params: { reply, _meta: { deadlineAt } },
+    });
+
+    afterEach(() => {
+      jest.restoreAllMocks();
+    });
+
+    it('never writes a large request whose deadline passed while it was encoded', async () => {
+      const { client, server } = await pair({
+        maxFrameBytes: 1_024,
+        maxMessageBytes: 128 * 1_024,
+      });
+      const message = withDeadline(1, 'r'.repeat(100_000));
+      // A check before serialization would still see an on-time request.
+      const stringify = jest.spyOn(JSON, 'stringify');
+      jest
+        .spyOn(Date, 'now')
+        .mockImplementation(() =>
+          stringify.mock.calls.some(([value]) => value === message)
+            ? deadline + 5
+            : deadline - 1,
+        );
+      expect(await errorPayload(client.send(message))).toEqual({
+        kind: 'deadline_exceeded',
+        message: 'The request deadline passed.',
+        retry: { kind: 'same_request' },
+      });
+      // Nothing reached the peer and the connection stays open: the next
+      // envelope the server reads is the one sent after the refusal.
+      expect(client.signal.aborted).toBe(false);
+      await client.send(request(2));
+      expect(await server.receive()).toMatchObject({ id: 2 });
+    });
+
+    it('samples the clock after parsing the deadline', async () => {
+      const { client } = await pair();
+      const now = jest.spyOn(Date, 'now').mockReturnValue(deadline - 1);
+      const parse = Date.parse;
+      jest.spyOn(Date, 'parse').mockImplementation((value) => {
+        const parsed = parse(value);
+        if (value === deadlineAt) now.mockReturnValue(deadline);
+        return parsed;
+      });
+      expect(await errorKind(client.send(withDeadline(1)))).toBe(
+        'deadline_exceeded',
+      );
+    });
+
+    it('writes an on-time request unchanged', async () => {
+      const { client, server } = await pair();
+      jest.spyOn(Date, 'now').mockReturnValue(deadline - 1);
+      const message = withDeadline(1, 'on time');
+      await client.send(message);
+      expect(await server.receive()).toEqual(message);
+    });
+
+    it('treats the deadline instant itself as expired', async () => {
+      const { client, server } = await pair();
+      jest.spyOn(Date, 'now').mockReturnValue(deadline);
+      expect(await errorKind(client.send(withDeadline(1)))).toBe(
+        'deadline_exceeded',
+      );
+      // Server to client too: the check is not role-specific.
+      expect(await errorKind(server.send(withDeadline(2)))).toBe(
+        'deadline_exceeded',
+      );
+      await client.send(request(3));
+      expect(await server.receive()).toMatchObject({ id: 3 });
+    });
+
+    it('leaves responses, notifications and undated requests alone', async () => {
+      const { client, server } = await pair();
+      jest.spyOn(Date, 'now').mockReturnValue(deadline + 60_000);
+      const notification: CanopyJsonRpcMessage = {
+        jsonrpc: '2.0',
+        method: 'core.runtime.health.get',
+        params: { _meta: { deadlineAt } },
+      };
+      await client.send(notification);
+      await client.send(request(1));
+      await server.send({ jsonrpc: '2.0', id: 1, result: {} });
+      expect(await server.receive()).toEqual(notification);
+      expect(await server.receive()).toMatchObject({ id: 1 });
+      expect(await client.receive()).toEqual({
+        jsonrpc: '2.0',
+        id: 1,
+        result: {},
+      });
+    });
   });
 
   it('propagates close and drains already-delivered frames first', async () => {
@@ -1486,4 +1602,569 @@ it('rejects a data-root value that is not a SHA-256 digest before any I/O', asyn
   ).toBe('invalid_argument');
   await new Promise((resolve) => setImmediate(resolve));
   expect(written).toEqual([]);
+});
+
+/**
+ * CAN-5865 Unit B: the v2 migration channel's records, platform-neutral. The
+ * Windows attack rows over the real launcher channel are in
+ * windows-launcher-channel.test.ts.
+ */
+describe('migration channel records (CAN-5865 Unit B)', () => {
+  type Side = 'daemon' | 'launcher';
+  const RECORD_AUTH = { secret: 'a'.repeat(64), dataRootHash: 'b'.repeat(64) };
+  const V1 = Buffer.from('canopy-migration-channel-v1\n');
+  const V2 = Buffer.from('canopy-migration-channel-v2\n');
+  const other = (side: Side): Side =>
+    side === 'daemon' ? 'launcher' : 'daemon';
+
+  /**
+   * A stream socket pair whose writes pass `tap` (from the sender's side)
+   * once set; either close ends both directions, as a socket's does.
+   */
+  function migrationWire(): {
+    readonly daemon: MigrationByteChannel;
+    readonly launcher: MigrationByteChannel;
+    /** Every write each side made, in order. */
+    readonly wire: Record<Side, Buffer[]>;
+    /** Every chunk each side's reads returned, in order. */
+    readonly reads: Record<Side, Buffer[]>;
+    readonly closes: Record<Side, number>;
+    deliver(to: Side, bytes: Buffer): void;
+    tap: ((from: Side, bytes: Buffer) => Buffer[]) | undefined;
+  } {
+    const queues: Record<Side, Buffer[]> = { daemon: [], launcher: [] };
+    const wake: Record<Side, () => void> = {
+      daemon: (): void => undefined,
+      launcher: (): void => undefined,
+    };
+    let ended = false;
+    const state = {
+      wire: { daemon: [], launcher: [] },
+      reads: { daemon: [], launcher: [] },
+      closes: { daemon: 0, launcher: 0 },
+      deliver(to: Side, bytes: Buffer): void {
+        queues[to].push(bytes);
+        wake[to]();
+      },
+      tap: undefined,
+    } satisfies Omit<ReturnType<typeof migrationWire>, Side>;
+    const end = (side: Side): MigrationByteChannel => ({
+      read: (signal): Promise<Uint8Array | null> =>
+        new Promise((resolve, reject) => {
+          signal?.throwIfAborted();
+          const cleanup = (): void => {
+            wake[side] = (): void => undefined;
+            signal?.removeEventListener('abort', abort);
+          };
+          const abort = (): void => {
+            cleanup();
+            reject(new Error('cancelled'));
+          };
+          const settle = (): void => {
+            if (queues[side].length) {
+              cleanup();
+              const chunk = Buffer.concat(queues[side].splice(0));
+              result.reads[side].push(chunk);
+              resolve(chunk);
+            } else if (ended) {
+              cleanup();
+              resolve(null);
+            }
+          };
+          signal?.addEventListener('abort', abort, { once: true });
+          wake[side] = settle;
+          settle();
+        }),
+      write: async (bytes, signal): Promise<void> => {
+        await Promise.resolve();
+        signal?.throwIfAborted();
+        if (ended) throw new Error('closed');
+        const copy = Buffer.from(bytes);
+        result.wire[side].push(copy);
+        for (const each of result.tap?.(side, copy) ?? [copy])
+          result.deliver(other(side), each);
+      },
+      close: (): void => {
+        result.closes[side] += 1;
+        if (ended) return;
+        ended = true;
+        wake.daemon();
+        wake.launcher();
+      },
+    });
+    const result: ReturnType<typeof migrationWire> = {
+      ...state,
+      daemon: end('daemon'),
+      launcher: end('launcher'),
+    };
+    return result;
+  }
+
+  function open(
+    channel: MigrationByteChannel,
+    role: Side,
+    version: 'v1' | 'v2' = 'v2',
+    auth: {
+      readonly secret: string;
+      readonly dataRootHash: string;
+    } = RECORD_AUTH,
+  ): Promise<MigrationByteChannel> {
+    return openMigrationChannel(
+      channel,
+      role,
+      () => true,
+      AbortSignal.timeout(2000),
+      { version, auth },
+    );
+  }
+
+  async function opened(launcherAuth = RECORD_AUTH): Promise<
+    ReturnType<typeof migrationWire> & {
+      readonly ends: Record<Side, MigrationByteChannel>;
+    }
+  > {
+    const wire = migrationWire();
+    const [daemon, launcher] = await Promise.all([
+      open(wire.daemon, 'daemon'),
+      open(wire.launcher, 'launcher', 'v2', launcherAuth),
+    ]);
+    return Object.assign(wire, { ends: { daemon, launcher } });
+  }
+
+  /** A record's type, sequence and plaintext length, from its clear header. */
+  const header = (
+    record: Buffer,
+  ): { type: number; sequence: bigint; length: number } => ({
+    type: record.readUInt8(0),
+    sequence: record.readBigUInt64BE(1),
+    length: record.readUInt32BE(9),
+  });
+
+  async function readAll(
+    channel: MigrationByteChannel,
+    length: number,
+  ): Promise<Buffer> {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    while (total < length) {
+      const bytes = await channel.read();
+      if (bytes === null) throw new Error('Ended early.');
+      chunks.push(Buffer.from(bytes));
+      total += bytes.length;
+    }
+    return Buffer.concat(chunks);
+  }
+
+  /** The end is closed for good: reads and writes refuse, and its wire closed. */
+  async function expectRetired(
+    wire: ReturnType<typeof migrationWire>,
+    side: Side,
+    end: MigrationByteChannel,
+  ): Promise<void> {
+    await expect(end.read()).rejects.toThrow('Migration channel closed.');
+    await expect(end.write(Buffer.from('x'))).rejects.toThrow(
+      'Migration channel closed.',
+    );
+    expect(wire.closes[side]).toBeGreaterThan(0);
+  }
+
+  it('selects v2 records only on Windows', () => {
+    expect(migrationChannelVersion('win32')).toBe('v2');
+    expect(migrationChannelVersion('darwin')).toBe('v1');
+    expect(migrationChannelVersion('linux')).toBe('v1');
+  });
+
+  it('keeps v1 byte for byte: the v1 prelude, then the caller’s bytes in the clear', async () => {
+    const wire = migrationWire();
+    const [daemon, launcher] = await Promise.all([
+      open(wire.daemon, 'daemon', 'v1'),
+      open(wire.launcher, 'launcher', 'v1'),
+    ]);
+    expect(wire.wire.daemon).toEqual([V1]);
+    expect(wire.wire.launcher).toEqual([V1]);
+    await daemon.write(Buffer.from('plain'));
+    expect(Buffer.from((await launcher.read()) ?? [])).toEqual(
+      Buffer.from('plain'),
+    );
+    expect(wire.wire.daemon[1]).toEqual(Buffer.from('plain'));
+  });
+
+  it('carries bytes both ways in sealed records under strict sequence, after the v2 prelude', async () => {
+    const wire = await opened();
+    expect(wire.wire.daemon[0]).toEqual(V2);
+    expect(wire.wire.launcher[0]).toEqual(V2);
+    const payload = randomBytes(2 * MIGRATION_RECORD_MAX_BYTES + 100);
+    const [received] = await Promise.all([
+      readAll(wire.ends.launcher, payload.length),
+      wire.ends.daemon.write(payload),
+    ]);
+    expect(received).toEqual(payload);
+    const records = wire.wire.daemon.slice(1);
+    expect(records.map(header)).toEqual([
+      { type: 1, sequence: 0n, length: MIGRATION_RECORD_MAX_BYTES },
+      { type: 1, sequence: 1n, length: MIGRATION_RECORD_MAX_BYTES },
+      { type: 1, sequence: 2n, length: 100 },
+    ]);
+    // The wire never carries the plaintext.
+    const sent = Buffer.concat(records);
+    expect(sent.indexOf(payload.subarray(0, 32))).toBe(-1);
+    expect(sent.indexOf(payload.subarray(-32))).toBe(-1);
+    await wire.ends.launcher.write(Buffer.from('reply'));
+    expect(Buffer.from((await wire.ends.daemon.read()) ?? [])).toEqual(
+      Buffer.from('reply'),
+    );
+    // Each direction counts its own sequence.
+    expect(header(wire.wire.launcher[1])).toMatchObject({ sequence: 0n });
+  });
+
+  it('carries a D3 framed connection over its records', async () => {
+    const wire = await opened();
+    const [client, server] = await Promise.all([
+      createCanopyFramedConnection(migrationChannelDuplex(wire.ends.launcher), {
+        role: 'client',
+        auth: RECORD_AUTH,
+      }),
+      createCanopyFramedConnection(migrationChannelDuplex(wire.ends.daemon), {
+        role: 'server',
+        auth: RECORD_AUTH,
+      }),
+    ]);
+    try {
+      await client.send(request(7));
+      expect(await server.receive()).toMatchObject({ id: 7 });
+      await server.send(request(8));
+      expect(await client.receive()).toMatchObject({ id: 8 });
+    } finally {
+      client.close();
+      server.close();
+    }
+  });
+
+  it('ends a read only on the peer’s authenticated close', async () => {
+    const wire = await opened();
+    wire.ends.daemon.close();
+    expect(await wire.ends.launcher.read()).toBeNull();
+    expect(await wire.ends.launcher.read()).toBeNull();
+    expect(header(wire.wire.daemon[wire.wire.daemon.length - 1])).toEqual({
+      type: 2,
+      sequence: 0n,
+      length: 0,
+    });
+  });
+
+  it('refuses an end without an authenticated close as a truncation, and closes for good', async () => {
+    const wire = await opened();
+    wire.daemon.close();
+    await expect(wire.ends.launcher.read()).rejects.toThrow(
+      'Migration channel truncated.',
+    );
+    await expectRetired(wire, 'launcher', wire.ends.launcher);
+  });
+
+  const flip = (bytes: Buffer, at: number): Buffer => {
+    const copy = Buffer.from(bytes);
+    const index = at < 0 ? copy.length + at : at;
+    copy[index] ^= 0x01;
+    return copy;
+  };
+  const crafted = (type: number, sequence: bigint, length: number): Buffer => {
+    const bytes = Buffer.alloc(13 + 16);
+    bytes.writeUInt8(type, 0);
+    bytes.writeBigUInt64BE(sequence, 1);
+    bytes.writeUInt32BE(length, 9);
+    return bytes;
+  };
+  it.each<[string, (record: Buffer) => Buffer[]]>([
+    ['a flipped ciphertext byte', (record): Buffer[] => [flip(record, 13)]],
+    ['a flipped tag byte', (record): Buffer[] => [flip(record, -1)]],
+    ['a flipped type byte', (record): Buffer[] => [flip(record, 0)]],
+    ['a skipped sequence', (record): Buffer[] => [flip(record, 8)]],
+    ['a length grown past the cap', (): Buffer[] => [crafted(1, 0n, 65537)]],
+    ['an empty data record', (): Buffer[] => [crafted(1, 0n, 0)]],
+    ['an unknown record type', (): Buffer[] => [crafted(3, 0n, 0)]],
+    ['a close record with a body', (): Buffer[] => [crafted(2, 0n, 1)]],
+  ])('refuses %s and closes for good', async (_label, attack) => {
+    const wire = await opened();
+    wire.tap = (from, bytes): Buffer[] =>
+      from === 'daemon' ? attack(bytes) : [bytes];
+    await wire.ends.daemon.write(Buffer.from('payload'));
+    const writes = wire.wire.launcher.length;
+    await expect(wire.ends.launcher.read()).rejects.toThrow(
+      'Migration records refused.',
+    );
+    await expectRetired(wire, 'launcher', wire.ends.launcher);
+    // A refusal sends no authenticated close.
+    expect(wire.wire.launcher).toHaveLength(writes);
+  });
+
+  it.each<[string, (records: Buffer[]) => Buffer[]]>([
+    ['replayed', ([first]): Buffer[] => [first, first]],
+    ['reordered', ([first, second]): Buffer[] => [second, first]],
+    ['dropped', ([, second]): Buffer[] => [second]],
+  ])('refuses a %s record', async (_label, attack) => {
+    const wire = await opened();
+    const held: Buffer[] = [];
+    wire.tap = (from, bytes): Buffer[] => {
+      if (from !== 'daemon') return [bytes];
+      held.push(bytes);
+      return held.length === 2 ? attack(held) : [];
+    };
+    await wire.ends.daemon.write(Buffer.from('one'));
+    await wire.ends.daemon.write(Buffer.from('two'));
+    const reads: (Buffer | null)[] = [];
+    await expect(
+      (async (): Promise<void> => {
+        for (;;) {
+          const bytes = await wire.ends.launcher.read();
+          reads.push(bytes && Buffer.from(bytes));
+        }
+      })(),
+    ).rejects.toThrow('Migration records refused.');
+    // Only the first record, in order, is ever released.
+    expect(reads.length <= 1).toBe(true);
+    if (reads.length === 1) expect(reads[0]).toEqual(Buffer.from('one'));
+    await expectRetired(wire, 'launcher', wire.ends.launcher);
+  });
+
+  it('refuses its own records reflected back, so neither direction stands in for the other', async () => {
+    const wire = await opened();
+    wire.tap = (from, bytes): Buffer[] => {
+      if (from === 'daemon') wire.deliver('daemon', bytes);
+      return [];
+    };
+    await wire.ends.daemon.write(Buffer.from('reflected'));
+    await expect(wire.ends.daemon.read()).rejects.toThrow(
+      'Migration records refused.',
+    );
+    await expectRetired(wire, 'daemon', wire.ends.daemon);
+  });
+
+  it.each<[string, (close: Buffer) => Buffer[]]>([
+    [
+      'in the same read',
+      (close): Buffer[] => [Buffer.concat([close, Buffer.from('x')])],
+    ],
+    ['in a later read', (close): Buffer[] => [close, Buffer.from('x')]],
+  ])(
+    'refuses bytes after the peer’s authenticated close %s',
+    async (_label, attack) => {
+      const wire = await opened();
+      let chunks: Buffer[] = [];
+      wire.tap = (from, bytes): Buffer[] => {
+        if (from !== 'daemon' || header(bytes).type !== 2) return [bytes];
+        chunks = attack(bytes);
+        return chunks;
+      };
+      // Pending first, so each delivered chunk is its own underlying read.
+      const reading = wire.ends.launcher.read();
+      wire.ends.daemon.close();
+      await expect(reading).rejects.toThrow('Migration records refused.');
+      expect(chunks.length).toBeGreaterThan(0);
+      expect(wire.reads.launcher.slice(-chunks.length)).toEqual(chunks);
+      await expectRetired(wire, 'launcher', wire.ends.launcher);
+    },
+  );
+
+  it.each([
+    ['another secret', { ...RECORD_AUTH, secret: 'c'.repeat(64) }],
+    ['another data root', { ...RECORD_AUTH, dataRootHash: 'd'.repeat(64) }],
+  ])('refuses records sealed under %s', async (_label, launcherAuth) => {
+    const wire = await opened(launcherAuth);
+    await wire.ends.daemon.write(Buffer.from('payload'));
+    await expect(wire.ends.launcher.read()).rejects.toThrow(
+      'Migration records refused.',
+    );
+  });
+
+  it.each([
+    ['an empty secret', { ...RECORD_AUTH, secret: '' }],
+    ['a data root path', { ...RECORD_AUTH, dataRootHash: '/Users/alice' }],
+    [
+      'an uppercase data root',
+      { ...RECORD_AUTH, dataRootHash: 'B'.repeat(64) },
+    ],
+  ])('refuses %s before any I/O, writing no prelude', async (_label, auth) => {
+    const wire = migrationWire();
+    await expect(open(wire.daemon, 'daemon', 'v2', auth)).rejects.toThrow(
+      'Migration records refused.',
+    );
+    expect(wire.wire.daemon).toEqual([]);
+    expect(wire.closes.daemon).toBe(1);
+  });
+
+  it('keeps B3’s rule: a channel that ends before any v2 prelude byte declines', async () => {
+    const wire = migrationWire();
+    wire.daemon.close();
+    await expect(open(wire.launcher, 'launcher')).rejects.toMatchObject({
+      declined: true,
+    });
+  });
+
+  it.each([
+    ['v2', 'v1'],
+    ['v1', 'v2'],
+  ] as const)(
+    'refuses a %s launcher against a %s daemon without declining',
+    async (launcherVersion, daemonVersion) => {
+      const wire = migrationWire();
+      const daemon = open(wire.daemon, 'daemon', daemonVersion).catch(
+        (error: unknown) => error,
+      );
+      const refusal: unknown = await open(
+        wire.launcher,
+        'launcher',
+        launcherVersion,
+      ).catch((error: unknown) => error);
+      expect(refusal).toBeInstanceOf(Error);
+      expect(Reflect.get(Object(refusal), 'declined')).toBeUndefined();
+      wire.daemon.close();
+      await daemon;
+    },
+  );
+
+  // A cancelled read leaves the send direction intact, so its close is sealed:
+  // the framed transport's duplex and the daemon's stream both abort their
+  // pending read just before they close.
+  it.each([
+    ['mid-read', false],
+    ['before it starts', true],
+  ])(
+    'closes for good on a read cancelled %s, and still seals its close',
+    async (_label, early) => {
+      const wire = await opened();
+      const stop = new AbortController();
+      if (early) stop.abort();
+      const reading = wire.ends.launcher.read(stop.signal);
+      stop.abort();
+      await expect(reading).rejects.toThrow();
+      if (early)
+        await expect(reading).rejects.toMatchObject({ name: 'AbortError' });
+      await expectRetired(wire, 'launcher', wire.ends.launcher);
+      expect(await wire.ends.daemon.read()).toBeNull();
+    },
+  );
+
+  it('closes for good on a write cancelled before it starts, so the peer reads a truncation', async () => {
+    const wire = await opened();
+    const writes = wire.wire.launcher.length;
+    const stop = new AbortController();
+    stop.abort();
+    await expect(
+      wire.ends.launcher.write(Buffer.from('never'), stop.signal),
+    ).rejects.toMatchObject({ name: 'AbortError' });
+    await expectRetired(wire, 'launcher', wire.ends.launcher);
+    expect(wire.wire.launcher).toHaveLength(writes);
+    await expect(wire.ends.daemon.read()).rejects.toThrow(
+      'Migration channel truncated.',
+    );
+  });
+
+  it('seals the close when the framed duplex over it ends with a read pending', async () => {
+    const wire = await opened();
+    const records = wire.ends.launcher;
+    let pending: Promise<Uint8Array | null> | undefined;
+    let settled = false;
+    const duplex = migrationChannelDuplex({
+      read: (signal): Promise<Uint8Array | null> => {
+        pending = records.read(signal);
+        void pending.finally(() => (settled = true)).catch(() => undefined);
+        return pending;
+      },
+      write: (bytes, signal): Promise<void> => records.write(bytes, signal),
+      close: (): void => records.close(),
+    });
+    duplex.read(0);
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(pending).toBeDefined();
+    expect(settled).toBe(false);
+    duplex.end();
+    await expect(pending).rejects.toThrow('Migration channel closed.');
+    expect(await wire.ends.daemon.read()).toBeNull();
+    duplex.destroy();
+  });
+
+  it('closes for good after a failed write, so the peer reads a truncation', async () => {
+    const wire = await opened();
+    wire.tap = (from, bytes): Buffer[] => {
+      if (from === 'launcher') throw new Error('write failed');
+      return [bytes];
+    };
+    await expect(wire.ends.launcher.write(Buffer.from('lost'))).rejects.toThrow(
+      'write failed',
+    );
+    await expectRetired(wire, 'launcher', wire.ends.launcher);
+    await expect(wire.ends.daemon.read()).rejects.toThrow(
+      'Migration channel truncated.',
+    );
+  });
+
+  // Both ends share one implementation, so this pins the wire format against
+  // the design itself: keys, nonce and additional data derived here.
+  describe('against independently derived keys', () => {
+    const specKey = (sender: Side): Buffer =>
+      Buffer.from(
+        hkdfSync(
+          'sha256',
+          Buffer.from(RECORD_AUTH.secret, 'utf8'),
+          Buffer.from(RECORD_AUTH.dataRootHash, 'hex'),
+          MIGRATION_RECORD_LABELS[sender],
+          32,
+        ),
+      );
+    const specNonce = (sequence: bigint): Buffer => {
+      const nonce = Buffer.alloc(12);
+      nonce.writeBigUInt64BE(sequence, 4);
+      return nonce;
+    };
+
+    it('opens a record with HKDF keys, a counter nonce and the header as additional data', async () => {
+      const wire = await opened();
+      await wire.ends.daemon.write(Buffer.from('payload'));
+      const [record] = wire.wire.daemon.slice(1);
+      const decipher = createDecipheriv(
+        'aes-256-gcm',
+        specKey('daemon'),
+        specNonce(0n),
+      );
+      decipher.setAAD(record.subarray(0, 13));
+      decipher.setAuthTag(record.subarray(-16));
+      expect(
+        Buffer.concat([
+          decipher.update(record.subarray(13, -16)),
+          decipher.final(),
+        ]),
+      ).toEqual(Buffer.from('payload'));
+    });
+
+    it('refuses a record sealed under the right key without its header as additional data', async () => {
+      const wire = await opened();
+      const header = crafted(1, 0n, 7).subarray(0, 13);
+      const cipher = createCipheriv(
+        'aes-256-gcm',
+        specKey('daemon'),
+        specNonce(0n),
+      );
+      const body = Buffer.concat([
+        cipher.update(Buffer.from('payload')),
+        cipher.final(),
+      ]);
+      wire.deliver(
+        'launcher',
+        Buffer.concat([header, body, cipher.getAuthTag()]),
+      );
+      await expect(wire.ends.launcher.read()).rejects.toThrow(
+        'Migration records refused.',
+      );
+      await expectRetired(wire, 'launcher', wire.ends.launcher);
+    });
+  });
+
+  it('keeps its record keys apart from D3’s proof labels', () => {
+    const labels = Object.values(MIGRATION_RECORD_LABELS);
+    expect(new Set(labels).size).toBe(2);
+    for (const label of labels) {
+      expect(label).not.toBe(CANOPY_OWNER_PROOF_LABEL);
+      expect(label).not.toBe(CANOPY_DESKTOP_PEER_PROOF_LABEL);
+    }
+  });
 });

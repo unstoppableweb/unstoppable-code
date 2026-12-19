@@ -1,6 +1,7 @@
 /**
  * Bot triggers on desktop (CAN-10216): the release switch, and a custom
- * Bot's stored triggers with the one way to change them.
+ * Bot's stored triggers and Answer Telegram messages (CAN-10499) with the
+ * one way to change each.
  *
  * Every read is the stored value as main parsed it; nothing is cached across
  * launches. Each change is applied to the shown value at once (the same
@@ -14,10 +15,14 @@ import {
   type BotTriggerChange,
   type BotTriggerSettings,
 } from '@canopy/protocol/bots/bot-triggers';
+import type { BotTemplateProvenance } from '@canopy/protocol/bots/bot-templates';
 import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import { useFeatureFlagsStore } from '@/stores/featureFlagsStore';
-import { saveDesktopBotTriggerChange } from './desktop-bots-client';
+import {
+  saveDesktopBotAnswersTelegram,
+  saveDesktopBotTriggerChange,
+} from './desktop-bots-client';
 
 /** Whether Bot triggers are released (`canopy-desktop-bot-triggers`). */
 export function useDesktopBotTriggersEnabled(): boolean {
@@ -37,6 +42,14 @@ export interface DesktopBotTriggers {
   readonly failure: BotsWriteFailureReason | null;
   readonly retry: () => void;
   readonly change: (change: BotTriggerChange) => void;
+  /** Answer Telegram messages; `null` until read, as `triggers`. */
+  readonly answersTelegram: boolean | null;
+  readonly setAnswersTelegram: (answersTelegram: boolean) => void;
+  /**
+   * CAN-10493: the template the Bot was created from, as last read; `null`
+   * when none, or until read.
+   */
+  readonly createdFromTemplate: BotTemplateProvenance | null;
 }
 
 /**
@@ -85,6 +98,9 @@ function botSaves(botId: string): BotSaves {
 export function useDesktopBotTriggers(botId: string): DesktopBotTriggers {
   const saves = botSaves(botId);
   const [triggers, setTriggers] = useState<BotTriggerSettings | null>(null);
+  const [answersTelegram, setAnswers] = useState<boolean | null>(null);
+  const [createdFromTemplate, setCreatedFromTemplate] =
+    useState<BotTemplateProvenance | null>(null);
   const [loadFailed, setLoadFailed] = useState(false);
   const [failure, setFailure] = useState(saves.failure);
   const [readAttempt, setReadAttempt] = useState(0);
@@ -108,11 +124,14 @@ export function useDesktopBotTriggers(botId: string): DesktopBotTriggers {
         saves.guessed = false;
         setLoadFailed(false);
         setTriggers(settings.triggers);
+        setAnswers(settings.answersTelegram);
+        setCreatedFromTemplate(settings.createdFromTemplate);
       })
       .catch((error: unknown) => {
         reportClientAppError(error);
         if (!current() || (loaded.current && !saves.guessed)) return;
         setTriggers(null);
+        setAnswers(null);
         setLoadFailed(true);
       });
     return (): void => {
@@ -138,22 +157,22 @@ export function useDesktopBotTriggers(botId: string): DesktopBotTriggers {
     };
   }, [saves]);
 
-  const change = useCallback(
-    (next: BotTriggerChange): void => {
-      const save = ++saves.latest;
+  // Every save of the Bot's settings from this tab, ordered as one: only the
+  // latest answer is applied, and when the last settles every tab reads
+  // again.
+  const save = useCallback(
+    <T>(write: () => Promise<T>, apply: (saved: T) => void): void => {
+      const attempt = ++saves.latest;
       saves.inFlight += 1;
       saves.failure = null;
       setFailure(null);
-      setTriggers((current) =>
-        current === null ? current : applyBotTriggerChange(current, next),
-      );
-      void saveDesktopBotTriggerChange(botId, next)
+      void write()
         .then((saved) => {
-          if (save === saves.latest) setTriggers(saved);
+          if (attempt === saves.latest) apply(saved);
         })
         .catch((error: unknown) => {
           reportClientAppError(error);
-          if (save !== saves.latest) return;
+          if (attempt !== saves.latest) return;
           saves.failure =
             error instanceof BotsWriteRefusedError
               ? error.reason
@@ -167,7 +186,29 @@ export function useDesktopBotTriggers(botId: string): DesktopBotTriggers {
           for (const readAgain of saves.settled) readAgain();
         });
     },
-    [botId, saves],
+    [saves],
+  );
+
+  const change = useCallback(
+    (next: BotTriggerChange): void => {
+      // Gmail's `since` here is only a guess (never shown): main stamps the
+      // saved one, and its answer replaces this copy.
+      setTriggers((current) =>
+        current === null
+          ? current
+          : applyBotTriggerChange(current, next, new Date().toISOString()),
+      );
+      save(() => saveDesktopBotTriggerChange(botId, next), setTriggers);
+    },
+    [botId, save],
+  );
+
+  const setAnswersTelegram = useCallback(
+    (next: boolean): void => {
+      setAnswers(next);
+      save(() => saveDesktopBotAnswersTelegram(botId, next), setAnswers);
+    },
+    [botId, save],
   );
 
   return {
@@ -176,5 +217,8 @@ export function useDesktopBotTriggers(botId: string): DesktopBotTriggers {
     failure,
     retry: (): void => setReadAttempt((attempt) => attempt + 1),
     change,
+    answersTelegram,
+    setAnswersTelegram,
+    createdFromTemplate,
   };
 }

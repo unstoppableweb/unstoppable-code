@@ -2,7 +2,9 @@ import { types } from 'node:util';
 import type { PlatformOperatingSystem } from '../../platform/platform-services';
 import {
   isPortableSqliteStoreError,
+  isSqliteStoreErrorReason,
   type PortableSqliteStoreError,
+  type SqliteStoreErrorReason,
 } from './errors';
 import { isLosslessAbsolutePath } from './path-identity';
 import { isPlatformOperatingSystem } from './platform-gate';
@@ -120,6 +122,28 @@ export interface SqliteStoreWriteResult {
   readonly status: 'committed';
   readonly result: unknown;
   readonly replayed: boolean;
+}
+
+export interface SqliteStoreCoverageWindow {
+  readonly from: number;
+  readonly through: number;
+}
+
+export const COMMITTED_NOT_SYNCED = 'committedNotSynced';
+
+export interface SqliteStoreDurabilityCounts {
+  readonly failures: number;
+  readonly holes: number;
+  readonly lastFailureReason: SqliteStoreErrorReason | null;
+  readonly pendingSequences: number;
+  readonly retainedSequences: number;
+  readonly [COMMITTED_NOT_SYNCED]: number;
+}
+
+export interface SqliteStoreShutdownReport {
+  readonly pending: number;
+  readonly holes: number;
+  readonly unsynced: number;
 }
 
 function isRecord(value: unknown): value is object {
@@ -328,5 +352,50 @@ export function isSqliteStoreWriteResult(
     field(value, 'status') === 'committed' &&
     hasField(value, 'result') &&
     typeof field(value, 'replayed') === 'boolean'
+  );
+}
+
+export function isSqliteStoreCoverageWindow(
+  value: unknown,
+): value is SqliteStoreCoverageWindow {
+  if (!isRecord(value)) return false;
+  const from = field(value, 'from');
+  const through = field(value, 'through');
+  return (
+    isPositiveInteger(from) &&
+    isCount(through) &&
+    (through === 0 ? from === 1 : from <= through)
+  );
+}
+
+export function isSqliteStoreDurabilityCounts(
+  value: unknown,
+): value is SqliteStoreDurabilityCounts {
+  if (!isRecord(value)) return false;
+  const lastFailureReason = field(value, 'lastFailureReason');
+  const holes = field(value, 'holes');
+  const unsynced = field(value, COMMITTED_NOT_SYNCED);
+  const pending = field(value, 'pendingSequences');
+  const retained = field(value, 'retainedSequences');
+  return (
+    isCount(field(value, 'failures')) &&
+    isCount(holes) &&
+    isCount(unsynced) &&
+    unsynced <= holes &&
+    isCount(pending) &&
+    isCount(retained) &&
+    pending <= retained &&
+    (lastFailureReason === null || isSqliteStoreErrorReason(lastFailureReason))
+  );
+}
+
+export function isSqliteStoreShutdownReport(
+  value: unknown,
+): value is SqliteStoreShutdownReport {
+  return (
+    isRecord(value) &&
+    isCount(field(value, 'pending')) &&
+    isCount(field(value, 'holes')) &&
+    isCount(field(value, 'unsynced'))
   );
 }

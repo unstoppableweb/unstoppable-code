@@ -53,6 +53,32 @@ export function getBrandMobileApps(): BrandWebMobileApps | null {
 }
 
 /**
+ * Path of the web short link that sends a phone to its own store (iPhone and
+ * iPad to the App Store, Android to Google Play, anything else to the
+ * download page). Served by `apps/web/src/lib/mobile/store-short-links.ts`
+ * (`PHONE_APP_SHORT_LINK_PATH`), which `next.config.ts` loads without
+ * workspace packages, so the path is restated here.
+ */
+const PHONE_APP_SHORT_LINK_PATH = '/app';
+
+/**
+ * The one link a QR code for both phones carries: the brand marketing site's
+ * `/app` short link, or `null` when the brand lists no mobile app or has no
+ * marketing origin (callers then show a code per store).
+ */
+export function getBrandMobileAppShortLink(): string | null {
+  const origin = brand.web.marketing?.canonicalOrigin;
+  if (
+    !origin ||
+    getBrandMobileApps() === null ||
+    !URL.canParse(PHONE_APP_SHORT_LINK_PATH, origin)
+  ) {
+    return null;
+  }
+  return new URL(PHONE_APP_SHORT_LINK_PATH, origin).href;
+}
+
+/**
  * The current brand's public github.com source repository, or `null` when
  * the brand declares none or its URL is not a github.com repository. The
  * GitHub star prompt (CAN-5604) never counts or shows when this is `null`,

@@ -561,9 +561,11 @@ import {
 import type { OwnedPipelineReplacement } from './chat-automation-conversion';
 import { refusesNativeChatDispatch } from './native-chat-dispatch';
 import {
+  type BOT_TEMPLATE_REVIEW_HOLD,
   isReviewHeld,
   REVIEW_HOLD_DELETE_MESSAGE,
   REVIEW_HOLD_MOVE_MESSAGE,
+  readReviewHold,
   reviewHoldRunMessage,
   reviewHoldUpdateRefusal,
   SHARED_BOT_REVIEW_HOLD,
@@ -1199,6 +1201,8 @@ export interface AutomationTrustedCreate extends AutomationTrustedWrite {
     importKey: string;
     sharedRoutineId: string;
     turnOn?: true;
+    /** CAN-10492: a template's routine is held as one; default a share's. */
+    hold?: typeof BOT_TEMPLATE_REVIEW_HOLD;
   };
   /** Rechecked inside the queue, so an owner change while waiting is seen. */
   authorize?: () => Promise<boolean>;
@@ -2029,8 +2033,10 @@ function isPersistedActivity(value: unknown): value is ScheduledActivity {
   // CAN-6183: an unknown location is kept and never fired here.
   normalizePersistedLocation(value);
   // CAN-9833: any stored review hold stays a hold (fails closed); a key this
-  // version can't read is dropped, the routine itself stays.
-  if (value.reviewHold !== undefined) value.reviewHold = SHARED_BOT_REVIEW_HOLD;
+  // version can't read is dropped, the routine itself stays. CAN-10492: a
+  // template's hold keeps its kind.
+  if (value.reviewHold !== undefined)
+    value.reviewHold = readReviewHold(value.reviewHold);
   if (
     value.sharedBotImport !== undefined &&
     !(
@@ -6157,7 +6163,9 @@ export class AutomationsService {
                     },
                     ...(importKey.turnOn === true
                       ? {}
-                      : { reviewHold: SHARED_BOT_REVIEW_HOLD }),
+                      : {
+                          reviewHold: importKey.hold ?? SHARED_BOT_REVIEW_HOLD,
+                        }),
                   }
                 : {}),
             };

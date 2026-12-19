@@ -16,6 +16,7 @@ import {
   type PreferencesData,
 } from '../../types';
 import { clampUiScale } from '../../lib/ui-scale';
+import { normalizeSidebarSectionLayout } from '@canopy/protocol/sidebar';
 import { DEFAULT_CLIENT_LOCAL_PREFERENCES } from './defaults';
 import {
   isColorMode,
@@ -49,6 +50,9 @@ export function normalizeClientLocalPreferences(
 ): ClientLocalPreferences {
   const layout = normalizeLayoutPreferences(data);
   const workflowEditChatWidthPercent = data?.workflowEditChatWidthPercent;
+  const sidebarSectionLayout = normalizeSidebarSectionLayout(
+    data?.sidebarSectionLayout,
+  );
   return {
     windowBounds: normalizeWindowBounds(data?.windowBounds),
     windowMaximized:
@@ -106,6 +110,9 @@ export function normalizeClientLocalPreferences(
     ...(typeof data?.appAdvisorNavCollapsed === 'boolean'
       ? { appAdvisorNavCollapsed: data.appAdvisorNavCollapsed }
       : {}),
+    // Optional: only persisted once the user customizes the sections
+    // (absent = the default order with every section shown).
+    ...(sidebarSectionLayout === null ? {} : { sidebarSectionLayout }),
     worktreePanelPercent: layout.worktreePanelPercent,
     kanbanWorktreePanelPercent: layout.kanbanWorktreePanelPercent,
     activityPanelExpanded:

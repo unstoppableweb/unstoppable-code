@@ -1,6 +1,5 @@
 import type { JSX } from 'react';
 import { Button } from '@canopy/ui-shared/components';
-import { Surface } from '@canopy/ui-shared/components';
 
 export interface SidebarGuestProjectsCardProps {
   /** Where the account action goes. The host builds it, return path included. */
@@ -26,30 +25,29 @@ export function SidebarGuestProjectsCard({
   testId = 'remote-control-sidebar-guest-projects-card',
 }: SidebarGuestProjectsCardProps): JSX.Element {
   return (
-    <div className="px-1 empty:hidden">
-      <Surface variant="subtle" corner="8" data-testid={testId}>
-        <div className="flex flex-col items-start gap-2 px-3 py-2.5">
-          <p className="text-s fg-secondary">
-            Run agents on your own repos and keep every chat across your
-            devices.
-          </p>
-          <Button
-            href={signInHref}
-            data-testid={`${testId}-action`}
-            onClick={onActivate}
-            onAuxClick={(event): void => {
-              // Middle-click opens the link in a new tab; right-click only opens
-              // the context menu and follows nothing.
-              if (event.button === 1) onActivate?.();
-            }}
-            variant="secondary"
-            size="sm"
-            className="max-w-full"
-          >
-            Create an account
-          </Button>
-        </div>
-      </Surface>
+    // No frame: an empty section's call to action sits in the list's own
+    // inset, as every other empty state in the rail does (DESIGN feedback).
+    <div className="px-1 empty:hidden" data-testid={testId}>
+      <div className="flex flex-col items-start gap-2 px-3 py-2.5">
+        <p className="text-s fg-secondary">
+          Run agents on your own repos and keep every chat across your devices.
+        </p>
+        <Button
+          href={signInHref}
+          data-testid={`${testId}-action`}
+          onClick={onActivate}
+          onAuxClick={(event): void => {
+            // Middle-click opens the link in a new tab; right-click only opens
+            // the context menu and follows nothing.
+            if (event.button === 1) onActivate?.();
+          }}
+          variant="secondary"
+          size="sm"
+          className="max-w-full"
+        >
+          Create an account
+        </Button>
+      </div>
     </div>
   );
 }

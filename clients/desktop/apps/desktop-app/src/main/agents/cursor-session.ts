@@ -121,8 +121,8 @@ import {
   discoverInheritedCursorCapabilities,
   emptyInheritedCursorCapabilities,
 } from '@canopy/desktop-shared/node/cursor/inherited-capabilities';
-import { resolveInheritedCursorRoots } from '../cursor/inherited-roots';
-import { inheritedClaudePluginRefs } from '../plugins/inherited-cursor-plugins';
+import { resolveInheritedCursorRoots } from '@canopy/desktop-shared/node/cursor/inherited-roots';
+import { inheritedClaudePluginRefs } from '@canopy/desktop-shared/node/cursor/inherited-cursor-plugins';
 import { readClaudeEnabledPlugins } from '@canopy/execution-engine/node/claude/claude-enabled-plugins';
 import { loadMarketplacesCacheOnly } from '../plugins/plugin-service';
 import { refreshInvocableInventoryAfterMutation } from '../plugins/invocable-inventory-service';

@@ -19,6 +19,12 @@ const PENDING_TTL_MS = BOT_APPROVAL_LIMITS.ttlMs;
 const GRANT_TTL_MS = BOT_APPROVAL_LIMITS.ttlMs;
 /** A Decline is repeated, and a claimed row kept for its replay, this long. */
 const RECENT_MS = BOT_APPROVAL_LIMITS.ttlMs;
+/**
+ * CAN-10415: how long a native grant's tool use is admitted again by the
+ * same id, so every check of that one call (a hook, `canUseTool`, the check
+ * after a card, which may stay open for hours) agrees.
+ */
+const NATIVE_RECHECK_MS = RECENT_MS;
 const CLOSED_RETENTION_MS = BOT_APPROVAL_LIMITS.closedRetentionMs;
 const MAX_CLOSED = BOT_APPROVAL_LIMITS.closedKept;
 
@@ -96,9 +102,11 @@ export type BotApprovalResolution =
 
 /**
  * The gate's one write per `needs_approval` decision (D0 §4). A native call
- * claims a live grant for the identical call in the same chat and context;
- * an app action is told to run its grant; otherwise the same open request is
- * reused, a recent Decline is repeated, or a new pending row is created.
+ * claims a live grant for the identical call in the same chat and context,
+ * and the tool use that claimed it is admitted again for a short while
+ * (CAN-10415 R3); an app action is told to run its grant; otherwise the same
+ * open request is reused, a recent Decline is repeated, or a new pending row
+ * is created.
  */
 export function resolveApproval(
   rows: readonly BotApprovalRow[],
@@ -119,10 +127,29 @@ export function resolveApproval(
         row.state === state,
     );
   if (request.surface === 'native') {
-    if (options.toolUseId === null || options.toolUseId === '')
+    const toolUseId = options.toolUseId;
+    if (toolUseId === null || toolUseId === '')
       return {
         rows: next,
         result: { kind: 'cannot_queue', reason: 'no_tool_use_id' },
+      };
+    // By id and tool, not fingerprint: between one call's checks only
+    // Canopy's own hooks change its input (a rewritten Bash command); the
+    // model can't.
+    const own = next.find(
+      (row) =>
+        sameChat(row, request) &&
+        row.surface === 'native' &&
+        row.toolKey === request.toolKey &&
+        row.contextKey === request.contextKey &&
+        row.state === 'claimed' &&
+        row.claimedBy?.toolUseId === toolUseId &&
+        within(row.claimedBy.at, NATIVE_RECHECK_MS, now),
+    );
+    if (own)
+      return {
+        rows: next,
+        result: { kind: 'claimed', approvalId: own.approvalId },
       };
     // A grant asked for in another context never carries over (R4).
     next = next.map((row) =>
@@ -139,7 +166,7 @@ export function resolveApproval(
     );
     const grant = match('approved');
     if (grant) {
-      const claimed = claimRow(grant, options.toolUseId, now);
+      const claimed = claimRow(grant, toolUseId, now);
       return {
         rows: next.map((row) =>
           row.approvalId === grant.approvalId ? claimed : row,

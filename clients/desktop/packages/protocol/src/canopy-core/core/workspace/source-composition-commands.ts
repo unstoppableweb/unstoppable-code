@@ -10,6 +10,7 @@ import {
   CanopyKeyedRetryDirectiveSchema,
 } from '../../errors';
 import { boundedRecord } from '../../bounded-record';
+import { CORE_WORKTREE_TRACKED_REPO_BRANCHES_MAX } from '../worktree/operations';
 import { CoreWorkspaceScriptValueSchema } from './metadata-commands';
 import {
   CORE_WORKSPACE_DESTRUCTIVE_APPROVALS_MAX_ITEMS,
@@ -441,6 +442,57 @@ export const CoreWorktreeBranchRenameErrorSchema =
     retry: CanopyKeyedRetryDirectiveSchema,
   });
 
+// --- core.worktree.repair (CAN-10303) ---------------------------------------
+
+export const CoreWorktreeRepairParamsSchema = z.strictObject({
+  workspaceId: slug,
+  worktreeId: slug,
+  /** The branch the repaired checkouts take. */
+  branchName: z.string().min(1).max(512),
+  /** The existing local or origin branch repair follows, when it follows one. */
+  existingBranch: z.string().min(1).max(512).optional(),
+  /** Restore the root's instruction files from the source repository. */
+  restoreClaudeMd: z.boolean().optional(),
+  /** A member's base branch by repository id, for a member made anew. */
+  trackedRepoBaseBranches: boundedRecord(
+    z.record(slug, z.string().min(1).max(512)),
+    CORE_WORKTREE_TRACKED_REPO_BRANCHES_MAX,
+  ).optional(),
+  _meta: keyedMeta,
+});
+export type CoreWorktreeRepairParams = z.output<
+  typeof CoreWorktreeRepairParamsSchema
+>;
+
+export const CoreWorktreeRepairResultSchema = openResult({
+  workspaceId: slug,
+  worktreeId: slug,
+  branchName: z.string().min(1).max(512),
+  /** Set when the repair completed a retained creation: that row's incarnation. */
+  createdAt: z.string().min(1).optional(),
+  /** Set with `createdAt`: the completed row's branch, which its ready event names. */
+  completedBranchName: z.string().min(1).max(512).optional(),
+});
+export type CoreWorktreeRepairResult = z.output<
+  typeof CoreWorktreeRepairResultSchema
+>;
+
+export const CoreWorktreeRepairErrorSchema = CanopyErrorPayloadSchema.extend({
+  code: z
+    .enum([
+      'core.worktree.readOnly',
+      'core.worktree.notFound',
+      'core.worktree.configurationUnavailable',
+      'core.worktree.invalidState',
+      'core.worktree.idempotencyKeyReused',
+      'core.worktree.requestInProgress',
+      'core.worktree.recoveryRequired',
+      'core.worktree.outcomeExpired',
+    ])
+    .optional(),
+  retry: CanopyKeyedRetryDirectiveSchema,
+});
+
 const lifecycle = {
   plane: 'core',
   version: 1,
@@ -513,5 +565,22 @@ export const CORE_SOURCE_COMPOSITION_INSTRUCTION_DEFINITIONS =
       params: CoreWorktreeBranchRenameParamsSchema,
       result: CoreWorktreeBranchRenameResultSchema,
       error: CoreWorktreeBranchRenameErrorSchema,
+    }),
+  });
+
+/**
+ * `core.worktree.repair` (CAN-10303): the daemon's W5 host serves it to the
+ * launching desktop's proven peer only. Its own registry, because the desktop
+ * dispatcher's in-process lifecycle projection does not register it.
+ */
+export const CORE_WORKTREE_REPAIR_INSTRUCTION_DEFINITIONS =
+  defineCanopyInstructionRegistry('core', {
+    'core.worktree.repair': defineCanopyInstruction({
+      ...lifecycle,
+      domain: 'worktree',
+      requiredGrants: ['core.worktree.write'],
+      params: CoreWorktreeRepairParamsSchema,
+      result: CoreWorktreeRepairResultSchema,
+      error: CoreWorktreeRepairErrorSchema,
     }),
   });

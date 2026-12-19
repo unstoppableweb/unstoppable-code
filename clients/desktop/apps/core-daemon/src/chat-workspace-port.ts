@@ -15,6 +15,8 @@ import type {
 import {
   ChatScopePathEscapeError,
   createChatScopePaths,
+  PLAN_EXPLORE_CHATS_DIR,
+  planExploreManifestPath,
   validateChatWorktreeId,
   type ChatScopeRealPaths,
 } from '@canopy/core-runtime/node/chat/host/workspace/chat-scope-paths';
@@ -37,12 +39,18 @@ import {
   chatScopeKindOfWorkspaceType,
   classifyChatScopeProject,
   isDaemonServedChatScopeKind,
+  PLAN_EXPLORE_CHAT_PROJECT_ID,
   type DaemonServedChatScopeKind,
 } from '@canopy/protocol/chat-targets';
 import {
   readDaemonCodeReviewScope,
   type DaemonCodeReviewScope,
 } from './chat-code-review-registry';
+import {
+  planExploreFenceRefusal,
+  readDaemonPlanExploreScope,
+  type DaemonPlanExploreScope,
+} from './chat-plan-explore-registry';
 
 /** Typed refusal codes for chat scopes the v1 daemon chat host does not serve (CAN-9199 Q2). */
 export type DaemonWorkspaceScopeUnservedCode =
@@ -285,6 +293,18 @@ const CODE_REVIEW_REFUSALS: Record<
     'Code review chat scopes are served by the daemon only for a registered review.',
 };
 
+const PLAN_EXPLORE_REFUSALS: Record<
+  Extract<DaemonPlanExploreScope, { served: false }>['reason'],
+  string
+> = {
+  indexed:
+    'Plan explore chats indexed as a user workspace are not served by the daemon.',
+  unreadable:
+    'Plan explore chats are not served by the daemon while their registry cannot be read.',
+  unregistered:
+    'Plan explore chat scopes are served by the daemon only for a registered plan.',
+};
+
 /**
  * Fail-closed workspace scope gate: only `single-repo` and `multi-repo`
  * workspaces with a clean `workspace.json` are served, and, for the chat path
@@ -364,6 +384,48 @@ export function createDaemonWorkspacePortS3Members(
       CODE_REVIEW_REFUSALS[scope.reason],
     );
   };
+  // CAN-9908 G7: a plan explore scope keeps no W5 manifest either: main's
+  // plan explore registry must hold its plan id (chat-plan-explore-registry.ts).
+  const planScope = (
+    planId: string,
+  ): Extract<DaemonPlanExploreScope, { served: true }> => {
+    const scope = readDaemonPlanExploreScope(
+      options.dataRoot,
+      planId,
+      readSync,
+    );
+    if (scope.served) return scope;
+    throw new DaemonWorkspaceScopeUnservedError(
+      'plan_explore_scope_unserved',
+      PLAN_EXPLORE_REFUSALS[scope.reason],
+    );
+  };
+  // ...and its legacy files stay main's: the daemon may only delete its
+  // `<data>/plan-explore-chats/{planId}.json`, never write it.
+  const assertPlanExploreFence = (planId: string): void => {
+    const refusal = runWithTransientPathTracking(() =>
+      planExploreFenceRefusal(options.dataRoot, {
+        tabs: paths.resolveChatTabsFilePath(
+          PLAN_EXPLORE_CHAT_PROJECT_ID,
+          planId,
+        ),
+        archives: paths.resolveChatArchivesFilePath(
+          PLAN_EXPLORE_CHAT_PROJECT_ID,
+          planId,
+        ),
+        journal: paths.resolveChatJournalFilePath(
+          PLAN_EXPLORE_CHAT_PROJECT_ID,
+          planId,
+        ),
+        manifest: planExploreManifestPath(options.dataRoot, planId),
+      }),
+    );
+    if (refusal !== null)
+      throw new DaemonWorkspaceScopeUnservedError(
+        'plan_explore_scope_unserved',
+        refusal,
+      );
+  };
   const assertServedChatScope = (
     projectId: string,
     worktreeId: string,
@@ -374,6 +436,11 @@ export function createDaemonWorkspacePortS3Members(
     if (kind === 'bot') return kind;
     if (kind === 'code_review') {
       reviewScope(worktreeId);
+      return kind;
+    }
+    if (kind === 'plan_explore') {
+      planScope(worktreeId);
+      assertPlanExploreFence(worktreeId);
       return kind;
     }
     const manifestPath = w5ManifestImagePath(root, projectId);
@@ -441,8 +508,15 @@ export function createDaemonWorkspacePortS3Members(
   ): void => {
     const tabsParent = dirname(tabsPath);
     const workspaceRoot =
-      basename(tabsParent) === 'chats' ? dirname(tabsParent) : tabsParent;
-    const scopeId = basename(tabsPath, '.json');
+      basename(tabsParent) === 'chats' || kind === 'plan_explore'
+        ? dirname(tabsParent)
+        : tabsParent;
+    // ChatStorageV2.fromLegacyPaths: a plan explore scope's store is
+    // `<data>/chat-storage-v2/plan-explore-chats-{planId}` (CAN-9908 G7).
+    const scopeId =
+      kind === 'plan_explore'
+        ? `${PLAN_EXPLORE_CHATS_DIR}-${basename(tabsPath, '.json')}`
+        : basename(tabsPath, '.json');
     const workspacesDir = join(
       options.dataRoot,
       kind === 'bot' || kind === 'code_review'
@@ -450,8 +524,9 @@ export function createDaemonWorkspacePortS3Members(
         : 'workspaces',
     );
     const pathsToCheck = [
-      workspacesDir,
-      join(workspacesDir, projectId),
+      ...(kind === 'plan_explore'
+        ? [tabsParent]
+        : [workspacesDir, join(workspacesDir, projectId)]),
       join(workspaceRoot, 'chat-storage-v2'),
       join(workspaceRoot, 'chat-storage-v2', scopeId),
       join(workspaceRoot, 'chat-storage-manifests'),
@@ -513,11 +588,17 @@ export function createDaemonWorkspacePortS3Members(
     dataRoot: () => options.dataRoot,
     realPaths: trackedRealPaths,
     registries: {
-      isRegisteredWorkspace: (projectId) =>
-        classifyChatScopeProject(projectId) !== 'code_review',
+      isRegisteredWorkspace: (projectId) => {
+        const kind = classifyChatScopeProject(projectId);
+        return kind !== 'code_review' && kind !== 'plan_explore';
+      },
+      // main's `isAppManagedChatWorkspace`: a plan explore scope's archives
+      // sit in its app-managed folder, its tabs in the data root.
       isAppManagedChatWorkspace: (workspaceId) => {
         const kind = classifyChatScopeProject(workspaceId);
-        return kind === 'bot' || kind === 'code_review';
+        return (
+          kind === 'bot' || kind === 'code_review' || kind === 'plan_explore'
+        );
       },
       worktreeStorageKey: (workspaceId, worktreeId) =>
         worktreeStorageKey(workspaceId, worktreeId),
@@ -526,7 +607,17 @@ export function createDaemonWorkspacePortS3Members(
       // id is its own (cowork-migration-map.ts stays Electron main's).
       coworkWorkspaceId: (workspaceId) => workspaceId,
       isWorkflowAssistantChatScope: () => false,
-      planExploreTarget: () => null,
+      // main's `getPlanExploreTargetSync`: the row, by its current id.
+      planExploreTarget: (planId) => {
+        const scope = planScope(planId);
+        return {
+          projectId: scope.projectId,
+          worktreeId: worktreeIdForSavedReference(
+            scope.projectId,
+            scope.worktreeId,
+          ),
+        };
+      },
       // main's `getCodeReviewTargetSync`: a live row only, by its current id.
       codeReviewTarget: (scopeKey) => {
         const scope = reviewScope(scopeKey);

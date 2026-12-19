@@ -11,10 +11,8 @@
  */
 import { z } from 'zod';
 import {
-  BOT_TRIGGER_EVENT_KINDS,
   BOT_TRIGGER_SOURCES,
   type BotTriggerEvent,
-  type BotTriggerSettings,
 } from '@canopy/protocol/bots/bot-triggers';
 
 const DAY_MS = 24 * 60 * 60_000;
@@ -115,21 +113,6 @@ export function serializeBotTriggerLedger(
 
 export function isTooOld(occurredAt: string, now: number): boolean {
   return Date.parse(occurredAt) < now - BOT_TRIGGER_WINDOW_MS;
-}
-
-/** Whether the Bot's stored triggers start it on this event now. */
-export function isBotTriggerEventOn(
-  settings: BotTriggerSettings,
-  source: BotTriggerEvent['source'],
-  kind: string,
-): boolean {
-  const stored = settings[source];
-  if (stored === null) return false;
-  const events: Readonly<Record<string, boolean>> = stored.events;
-  return (
-    BOT_TRIGGER_EVENT_KINDS[source].some((known) => known === kind) &&
-    events[kind] === true
-  );
 }
 
 function newer(a: BotTriggerEvent, b: BotTriggerEvent): boolean {

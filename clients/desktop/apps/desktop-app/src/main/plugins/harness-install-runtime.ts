@@ -1,240 +1,201 @@
-import { pluginHarnessCompatibility } from '@canopy/plugin-interop/harness-compatibility';
+import { randomUUID } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
+import { forgetHarnessCopyFingerprints } from '@canopy/core-runtime/node/catalog/harness-copy-fingerprint';
+import {
+  retryNeedsRestore,
+  type StagedItem,
+  type StagedPlugin,
+} from '@canopy/core-runtime/node/catalog/plugin-harness-install';
+import {
+  readHarnessCopyFacts,
+  stagedItemFrom,
+  stagedPluginFrom,
+  type SkillFolders,
+} from '@canopy/execution-engine/node/plugins/plugin-harness-staging';
+import {
+  PLUGIN_HARNESS_RESYNC_ITEMS_MAX,
+  type CatalogPluginHarnessRecordsUpdateResult,
+  type PluginHarnessRecordChange,
+} from '@canopy/protocol/canopy-core';
 import {
   companionKeysLinkedElsewhere,
   harnessInstallItemKey,
+  ITEM_INSTALL_HARNESSES,
+  type HarnessCompatibilityHarness,
   type HarnessInstallItemRef,
   type ItemCompanionLinks,
   type ItemHarnessCompanion,
   type ItemHarnessInstalls,
   type MarketplaceInfo,
-  type PluginInfo,
   UNINSTALL_REMOVES_COMPANIONS,
 } from '@canopy/protocol/plugins';
 import type { WorkspaceContext } from '@canopy/protocol/workspace-context';
+import type { RecordOnlyCompanionCleanup } from '../installed-items/installed-item-status-service';
 import { confirmSetUpHarnesses } from '../lib/confirm-set-up-harnesses';
 import {
-  forgetHarnessCopyFingerprints,
-  harnessCopyFingerprint,
-} from '../lib/harness-copy-fingerprint';
+  daemonPluginWriteRoute,
+  type InProcessFallback,
+} from '../lib/daemon-plugin-write-route';
 import { logMainProcessWarn } from '../lib/main-process-logging';
+import { readPreferencesFileDetailed } from '../lib/preferences-store';
+import { getBundledSkillsDir } from '../pipelines/config-paths';
 import {
-  createItemHarnessInstallStore,
-  createItemHarnessStagers,
-  pluginSessionFacts,
-  noteItemUninstalled,
-  resyncItemHarnessInstalls,
+  getSkillDir,
+  getSkillsRootDir,
+  isBuiltinSourceId,
+} from '../skills/paths';
+import {
+  createPendingAwareHarnessInstallReader,
+  pendingHarnessReleases,
   servedItemHarnessInstalls,
-  skillFolderOrNull,
-  type HarnessCopy,
-  type HarnessCopyFacts,
-  type ItemHarnessInstallDeps,
-  type ItemHarnessInstallStore,
-  type PluginMemberCounter,
-  type StagedItem,
-  type StagedPlugin,
   withPluginHarnessInstalls,
 } from './harness-installs';
+
+export { withPluginHarnessInstalls };
 import {
   AUTOMATIC_COMPANION_INSTALLS,
   companionDecisionFromCatalog,
   companionRelatedKeys,
   type CompanionDecision,
 } from './plugin-companions';
-import {
-  cursorSkillSourceDir,
-  discoverCursorPluginMembers,
-  loadPluginManifest,
-  readPluginMcpConfigObjects,
-  resolvePluginInfoPath,
-  resolveSelectedSkillDirectory,
-} from './plugin-resolver';
-import { discoverPluginSkills } from './plugin-members';
-import { sessionHttpMcpHost } from './stand-ins';
-import {
-  forgetPluginStandIn,
-  pluginStandInHooks,
-  withServedStandIns,
-} from './stand-in-runtime';
+import { resolvePluginInfoPath } from './plugin-resolver';
+import { withServedStandIns } from './stand-in-runtime';
 import { loadMarketplacesCacheOnly } from './plugin-service';
-import { enqueueDetachedPluginMutation } from './plugin-mutation-queue';
+import {
+  enqueueDetachedPluginMutation,
+  runSerializedPluginMutation,
+} from './plugin-mutation-queue';
+import { pluginWriteOutageError } from './plugin-write-outage';
 
 // ---------------------------------------------------------------------------
-// Production wiring for one Add for every harness, for plugins and skills
-// (CAN-6816): reads an installed item the way each harness's session reads
-// it. Nothing here installs, downloads or writes anything but the record.
+// Electron main's side of one Add for every harness, for plugins and skills
+// (CAN-6816). Since CAN-9911 the core daemon checks each harness and is the
+// one writer of the install records and stand-in links: every record change
+// main used to make in process is a `core.catalog.plugin.*` instruction, and
+// main keeps no write path to either file. Main keeps:
+// - the reads: the rows it serves (outside changes, stand-ins) and the
+//   companion rule over them (CAN-9832);
+// - what only it can work out, sent with each request: the set-up checks over
+//   its harness probes, and the harnesses a native copy serves;
+// - the provider effects only it may run: fetching and uninstalling native
+//   copies (skill plugins and credentialed sources install here, CAN-7733),
+//   and putting back a copy removed outside the app before Try again.
 // ---------------------------------------------------------------------------
 
-export { withPluginHarnessInstalls };
+/**
+ * Shared by the IPC handlers and the Claude session resolver: read only, with
+ * the record writes the daemon has not confirmed yet applied
+ * (`withPendingHarnessWrites`).
+ */
+export const itemHarnessInstallStore = createPendingAwareHarnessInstallReader();
 
-/** Shared by the IPC handlers and the Claude session resolver. */
-export const itemHarnessInstallStore: ItemHarnessInstallStore =
-  createItemHarnessInstallStore();
-
-const countPluginMembers: PluginMemberCounter = (
-  pluginPath,
-  provider,
-  target,
-) => {
-  const manifest = loadPluginManifest(pluginPath, provider);
-  const mcpServers = Object.keys(
-    readPluginMcpConfigObjects(pluginPath, manifest),
-  ).length;
-  const members =
-    target === 'claude'
-      ? discoverPluginSkills(pluginPath, manifest).length
-      : discoverCursorPluginMembers(pluginPath, provider).length;
-  return members + mcpServers;
+const skillFolders: SkillFolders = {
+  get skillsRoot() {
+    return getSkillsRootDir();
+  },
+  get bundledSkillsRoot() {
+    return getBundledSkillsDir();
+  },
+  isBuiltinSourceId,
+  skillDir: getSkillDir,
 };
 
-/**
- * The hosts of the http MCP servers an installed copy bundles, read from its
- * own manifest and MCP table the way a session reads them (CAN-6818). A copy
- * that is missing, or whose table can't be read, loads none in a session
- * either (the resolver reads it the same way), so none stands in.
- */
-function installedMcpHosts(
-  folder: string | null,
-  provider: 'claude' | 'codex',
-): string[] {
-  if (folder === null) return [];
-  try {
-    const servers = readPluginMcpConfigObjects(
-      folder,
-      loadPluginManifest(folder, provider),
-    );
-    return Object.values(servers).flatMap((server) => {
-      const host = sessionHttpMcpHost(server);
-      return host === undefined ? [] : [host];
-    });
-  } catch {
-    return [];
-  }
-}
-
-function loadStagedSkill(item: {
-  sourceId: string;
-  skillName: string;
-}): StagedItem | undefined {
-  const warnings: string[] = [];
-  const dir = resolveSelectedSkillDirectory(item, warnings);
-  const folder = dir === null ? null : skillFolderOrNull(dir);
-  if (folder === null) return undefined;
-  return {
-    kind: 'skill',
-    dir: folder,
-    cursorDir: cursorSkillSourceDir(item, warnings),
-  };
-}
-
-/**
- * A plugin row as each harness's session finds it on disk. `install` lets
- * the resolver put back an external plugin's missing copy, as a session
- * does; otherwise nothing is installed and a missing copy stays missing.
- */
-async function stagedPluginFrom(
-  plugin: PluginInfo,
-  marketplace: MarketplaceInfo,
-  install = false,
-  /**
-   * Serving rows (CAN-6817): a plugin whose every copy is gone is still
-   * staged, with no folders, so its harnesses read as removed. Installing
-   * and checking treat it as not installed.
-   */
-  keepWithoutCopies = false,
-): Promise<StagedPlugin | undefined> {
-  const folder = async (
-    provider: 'claude' | 'codex',
-  ): Promise<string | null> =>
-    plugin.facets[provider]
-      ? resolvePluginInfoPath(plugin, marketplace, [], install, provider)
-      : null;
-  const [claudePath, codexPath] = await Promise.all([
-    folder('claude'),
-    folder('codex'),
-  ]);
-  if (claudePath === null && codexPath === null && !keepWithoutCopies)
-    return undefined;
-  return {
-    kind: 'plugin',
-    claudePath,
-    codexPath,
-    codexCompatDisabled: plugin.codexCompatDisabled === true,
-    ...pluginSessionFacts(plugin),
-    mcpHosts: {
-      claude: installedMcpHosts(claudePath, 'claude'),
-      codex: installedMcpHosts(codexPath, 'codex'),
-    },
-    compatibility: pluginHarnessCompatibility(plugin),
-  };
-}
-
-async function findPluginRow(item: {
-  marketplaceId: string;
-  pluginName: string;
-}): Promise<{ plugin: PluginInfo; marketplace: MarketplaceInfo } | undefined> {
+async function cachedCatalogRows(): Promise<
+  readonly MarketplaceInfo[] | undefined
+> {
   const result = await loadMarketplacesCacheOnly();
-  const marketplace = result.success
-    ? result.data?.marketplaces.find((entry) => entry.id === item.marketplaceId)
-    : undefined;
-  const plugin = marketplace?.plugins.find(
-    (entry) => entry.name.toLowerCase() === item.pluginName.toLowerCase(),
-  );
-  return marketplace && plugin ? { plugin, marketplace } : undefined;
+  return result.success ? (result.data?.marketplaces ?? []) : undefined;
 }
 
-async function loadStagedItem(
+/** An item as each harness's session finds it now (read only). */
+export function loadStagedItem(
   item: HarnessInstallItemRef,
 ): Promise<StagedItem | undefined> {
-  if (item.kind === 'skill') return loadStagedSkill(item);
-  const row = await findPluginRow(item);
-  return row === undefined
-    ? undefined
-    : stagedPluginFrom(row.plugin, row.marketplace);
+  return stagedItemFrom(item, cachedCatalogRows, skillFolders);
+}
+
+// ---------------------------------------------------------------------------
+// The daemon is the records' one writer.
+// ---------------------------------------------------------------------------
+
+/**
+ * Why a harness install write could not reach the daemon. Nothing ran: main
+ * has no in-process writer, so an outage, an earlier daemon or one without
+ * the host fails the write closed.
+ */
+export function harnessRecordsUnavailable(
+  fallback?: InProcessFallback,
+): CanopyOperationError {
+  if (fallback?.outage !== undefined)
+    return pluginWriteOutageError(fallback.outage);
+  return new CanopyOperationError({
+    kind: 'failed_precondition',
+    code: 'core.catalog.pluginWrite.hostUnattached',
+    message:
+      "The background service can't save this install right now. Restart the app and try again.",
+    retry: { kind: 'never' },
+  });
+}
+
+/** One change to the records, on the daemon; throws when it can't be made. */
+export async function updateHarnessRecords(
+  change: PluginHarnessRecordChange,
+): Promise<CatalogPluginHarnessRecordsUpdateResult> {
+  // A write the daemon has not confirmed lands first.
+  await flushPendingHarnessWrites();
+  return sendHarnessRecords(change);
+}
+
+async function sendHarnessRecords(
+  change: PluginHarnessRecordChange,
+  /** Kept across retries of one write, so the daemon replays a done one. */
+  idempotencyKey?: string,
+): Promise<CatalogPluginHarnessRecordsUpdateResult> {
+  const outcome = await daemonPluginWriteRoute.updateHarnessRecords(
+    {
+      change,
+      ...(idempotencyKey !== undefined ? { idempotencyKey } : {}),
+    },
+    (fallback): Promise<never> =>
+      Promise.reject(harnessRecordsUnavailable(fallback)),
+  );
+  return outcome.result;
 }
 
 /**
- * The version a copy's manifest names, and its digest (CAN-6817). `fresh`
- * for a digest that is saved; serving rows may reuse a recent one.
+ * The harnesses main confirms set up itself (CAN-6815), joined to the ones
+ * the renderer sent: a confirmed harness is a target, one whose check did
+ * not answer is pending. Only main reaches every harness's probe.
  */
-function readCopyFacts(
-  copy: HarnessCopy,
-  fresh: boolean,
-): HarnessCopyFacts | undefined {
-  const fingerprint = harnessCopyFingerprint(copy.folder, { fresh });
-  if (fingerprint === undefined) return undefined;
-  if (copy.provider === 'skill') return { fingerprint };
-  let version: string | undefined;
-  try {
-    const named = loadPluginManifest(copy.folder, copy.provider)?.version;
-    version = typeof named === 'string' && named.trim() ? named : undefined;
-  } catch {
-    version = undefined;
-  }
-  return { fingerprint, ...(version !== undefined ? { version } : {}) };
+export async function withConfirmedSetUp<
+  T extends {
+    readonly harnesses: readonly HarnessCompatibilityHarness[];
+    readonly pendingHarnesses?: readonly HarnessCompatibilityHarness[];
+  },
+>(request: T): Promise<T> {
+  const checked = await confirmSetUpHarnesses();
+  const harnesses = ITEM_INSTALL_HARNESSES.filter(
+    (harness) =>
+      request.harnesses.includes(harness) ||
+      checked.confirmed.includes(harness),
+  );
+  const pending = ITEM_INSTALL_HARNESSES.filter(
+    (harness) =>
+      !harnesses.includes(harness) &&
+      ((request.pendingHarnesses ?? []).includes(harness) ||
+        checked.pending.includes(harness)),
+  );
+  return {
+    ...request,
+    harnesses,
+    ...(pending.length > 0 ? { pendingHarnesses: pending } : {}),
+  };
 }
 
-const describeCopy = (copy: HarnessCopy): HarnessCopyFacts | undefined =>
-  readCopyFacts(copy, true);
-const describeServedCopy = (copy: HarnessCopy): HarnessCopyFacts | undefined =>
-  readCopyFacts(copy, false);
-
-/** Try again's repair: an external plugin's copy, put back (CAN-6817). */
-async function restoreItem(item: HarnessInstallItemRef): Promise<void> {
-  if (item.kind !== 'plugin') return;
-  try {
-    const row = await findPluginRow(item);
-    if (row !== undefined)
-      await stagedPluginFrom(row.plugin, row.marketplace, true);
-  } catch (error) {
-    // The check after this records what is still missing.
-    logMainProcessWarn(
-      '[harness-installs]',
-      `Could not restore a plugin's files: ${error instanceof Error ? error.message : String(error)}`,
-    );
-  } finally {
-    forgetHarnessCopyFingerprints();
-  }
-}
+// ---------------------------------------------------------------------------
+// The companion rule (CAN-9832), read here and sent with each request.
+// ---------------------------------------------------------------------------
 
 /**
  * Main's companion decision for one plugin (CAN-9832), from the served
@@ -277,21 +238,16 @@ export async function companionDecision(
   }
 }
 
-export const itemHarnessInstallDeps: ItemHarnessInstallDeps = {
-  store: itemHarnessInstallStore,
-  loadItem: loadStagedItem,
-  stagers: createItemHarnessStagers(countPluginMembers),
-  now: () => new Date().toISOString(),
-  confirmedSetUpHarnesses: confirmSetUpHarnesses,
-  describeCopy,
-  restoreItem,
-  standIns: pluginStandInHooks,
-  companionServed: async (item) =>
-    (await companionDecision(item))?.served ?? new Set(),
-};
+/** The harnesses a native copy serves for `item`, for the wire. */
+export async function companionServedHarnesses(
+  item: HarnessInstallItemRef,
+): Promise<HarnessCompatibilityHarness[] | undefined> {
+  const served = (await companionDecision(item))?.served;
+  return served === undefined ? undefined : [...served];
+}
 
 // ---------------------------------------------------------------------------
-// Keeping records in sync (CAN-6817).
+// Serving (CAN-6817, CAN-6818).
 // ---------------------------------------------------------------------------
 
 /**
@@ -318,17 +274,12 @@ export async function servedPluginHarnessInstalls(
         : undefined;
       if (record === undefined) continue;
       try {
-        const current = await stagedPluginFrom(
-          plugin,
-          marketplace,
-          false,
-          true,
-        );
+        const current = await stagedPluginFrom(plugin, marketplace, true);
         if (current !== undefined) staged.set(key, current);
-        served[key] = servedItemHarnessInstalls(
+        served[key] = await servedItemHarnessInstalls(
           record,
           current,
-          describeServedCopy,
+          readHarnessCopyFacts,
         );
       } catch (error) {
         // Unknown is not changed: the record goes as saved.
@@ -343,11 +294,67 @@ export async function servedPluginHarnessInstalls(
   return withServedStandIns(served, staged);
 }
 
+// ---------------------------------------------------------------------------
+// Try again's repair (CAN-6817): a provider effect, so main's.
+// ---------------------------------------------------------------------------
+
 /**
- * After an update the user started (CAN-6817): every recorded harness of
- * these items is checked against the version now installed. `plugins` picks
- * the installed plugins to sync by marketplace (`undefined` for every
- * marketplace). Errors are logged, never thrown: the update itself already
+ * Puts back the copy a recorded harness read when it was removed outside the
+ * app, the way a session restores it, before Try again goes to the daemon.
+ * Only for a local caller: a remote one never fetches a plugin's source.
+ * Never throws; the daemon's check after it records what is still missing.
+ */
+export async function restoreForRetry(
+  item: HarnessInstallItemRef,
+  harness: HarnessCompatibilityHarness,
+): Promise<void> {
+  if (item.kind !== 'plugin') return;
+  try {
+    const records = await itemHarnessInstallStore.read();
+    if (
+      !retryNeedsRestore(
+        records[harnessInstallItemKey(item)],
+        harness,
+        await loadStagedItem(item),
+      )
+    )
+      return;
+    const marketplaces = await cachedCatalogRows();
+    const marketplace = marketplaces?.find(
+      (entry) => entry.id === item.marketplaceId,
+    );
+    const plugin = marketplace?.plugins.find(
+      (entry) => entry.name.toLowerCase() === item.pluginName.toLowerCase(),
+    );
+    if (marketplace === undefined || plugin === undefined) return;
+    await Promise.all(
+      (['claude', 'codex'] as const).map((provider) =>
+        plugin.facets[provider]
+          ? resolvePluginInfoPath(plugin, marketplace, [], true, provider)
+          : Promise.resolve(null),
+      ),
+    );
+  } catch (error) {
+    logMainProcessWarn(
+      '[harness-installs]',
+      `Could not restore a plugin's files: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  } finally {
+    forgetHarnessCopyFingerprints();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Keeping records in sync (CAN-6817).
+// ---------------------------------------------------------------------------
+
+/**
+ * After an update the user started (CAN-6817): the daemon checks every
+ * recorded harness of these items against the version now installed.
+ * `plugins` picks the installed plugins to sync by marketplace (`undefined`
+ * for every marketplace). Only items with a record are sent, each with the
+ * harnesses a native copy serves when its record has a harness the rule may
+ * hand to one. Errors are logged, never thrown: the update itself already
  * succeeded, and the row shows any copy left out of date with Try again.
  */
 export async function resyncHarnessInstallsAfterUpdate(target: {
@@ -360,22 +367,22 @@ export async function resyncHarnessInstallsAfterUpdate(target: {
   try {
     // Rows served next read the updated copies, not a digest from before.
     forgetHarnessCopyFingerprints();
+    const records = await itemHarnessInstallStore.read();
+    if (Object.keys(records).length === 0) return;
     const items: HarnessInstallItemRef[] = (target.skills ?? []).map(
       (skill) => ({ kind: 'skill', ...skill }),
     );
     if (target.plugins !== undefined) {
       const { marketplaceId, name } = target.plugins;
-      const result = await loadMarketplacesCacheOnly();
+      const marketplaces = await cachedCatalogRows();
       // Unreadable is not empty: say so, and leave the records as they are
       // (the rows show any copy left out of date).
-      if (!result.success || result.data === undefined)
+      if (marketplaces === undefined)
         logMainProcessWarn(
           '[harness-installs]',
           'Could not read the plugin catalog to update install records.',
         );
-      for (const marketplace of result.success
-        ? (result.data?.marketplaces ?? [])
-        : [])
+      for (const marketplace of marketplaces ?? [])
         if (marketplaceId === undefined || marketplace.id === marketplaceId)
           for (const plugin of marketplace.plugins)
             if (
@@ -388,21 +395,66 @@ export async function resyncHarnessInstallsAfterUpdate(target: {
                 pluginName: plugin.name,
               });
     }
-    for (const item of items)
-      await resyncItemHarnessInstalls(itemHarnessInstallDeps, item).catch(
-        (error: unknown) => {
-          logMainProcessWarn(
-            '[harness-installs]',
-            `Could not update an install record: ${error instanceof Error ? error.message : String(error)}`,
-          );
-        },
+    const entries: Extract<
+      PluginHarnessRecordChange,
+      { kind: 'resync' }
+    >['items'][number][] = [];
+    for (const item of items) {
+      const record = records[harnessInstallItemKey(item)];
+      if (record === undefined) continue;
+      // Only a harness whose row reads Not supported can be a copy's, and an
+      // installed state never does: the rule is read only when one is not.
+      const mayBeCopy = ITEM_INSTALL_HARNESSES.some(
+        (harness) =>
+          record.harnesses[harness] !== undefined &&
+          record.harnesses[harness]?.status !== 'installed',
       );
+      const companionServed =
+        mayBeCopy && item.kind === 'plugin'
+          ? await companionServedHarnesses(item)
+          : undefined;
+      entries.push({
+        item,
+        ...(companionServed !== undefined ? { companionServed } : {}),
+      });
+    }
+    for (
+      let start = 0;
+      start < entries.length;
+      start += PLUGIN_HARNESS_RESYNC_ITEMS_MAX
+    )
+      await updateHarnessRecords({
+        kind: 'resync',
+        items: entries.slice(start, start + PLUGIN_HARNESS_RESYNC_ITEMS_MAX),
+      });
   } catch (error) {
     logMainProcessWarn(
       '[harness-installs]',
       `Could not update install records after an update: ${error instanceof Error ? error.message : String(error)}`,
     );
   }
+}
+
+// ---------------------------------------------------------------------------
+// Uninstalls and companion copies (CAN-9832). The provider effects run here;
+// each record change they end with goes to the daemon.
+// ---------------------------------------------------------------------------
+
+// Uninstalls this process has seen, per record key. Main's own companion
+// work (an Add still installing copies) checks it; the daemon keeps its own
+// marks for the record writes.
+const uninstallGenerations = new Map<string, number>();
+
+/**
+ * How many uninstalls of this record key this process has seen, so work
+ * that outlives one (a companion copy still installing) can tell.
+ */
+export function itemUninstallGeneration(key: string): number {
+  return uninstallGenerations.get(key) ?? 0;
+}
+
+function noteItemUninstalled(key: string): void {
+  uninstallGenerations.set(key, itemUninstallGeneration(key) + 1);
 }
 
 /** What one item's uninstall did with the copies its Add linked (CAN-9832). */
@@ -423,6 +475,7 @@ export interface CompanionRemovalAdmission {
    * own uninstall.
    */
   readonly companions?: readonly ItemHarnessCompanion['item'][];
+  readonly recordOnly?: RecordOnlyCompanionCleanup;
 }
 
 const NO_COMPANION_REMOVALS: CompanionRemovalReport = {
@@ -436,73 +489,311 @@ const NO_COMPANION_REMOVALS: CompanionRemovalReport = {
 const forgettingItems = new Set<string>();
 
 /**
+ * The record write that ends an uninstall, on the daemon: the item's checks
+ * still running discard their results, its stand-in goes, a plugin stops
+ * being any item's copy, and its record goes or keeps only `keep`'s links.
+ * Never throws; resolves whether the daemon took the record off the disk,
+ * and the key a later retry of it sends.
+ */
+const FORGET_ATTEMPTS = 3;
+
+// Uninstalls outside the installed-item journal (a skill's own removal) whose
+// record write the daemon never confirmed, by record key. The next harness
+// write sends each first. An Add of the same item waits for confirmation.
+const queuedForgets = new Map<
+  string,
+  {
+    readonly item: HarnessInstallItemRef;
+    readonly keep: readonly string[] | 'all';
+    readonly idempotencyKey: string;
+  }
+>();
+
+// Always take the installed-item mutation slot first. A provider uninstall
+// already owns it through receipt creation, prune and receipt removal. The
+// keyed tail also orders operations composed inside that reentrant slot.
+// Never hold a key while waiting to enter the provider queue.
+const harnessOperations = new Map<string, Promise<void>>();
+
+function runHarnessMutation<T>(
+  key: string,
+  work: () => Promise<T>,
+): Promise<T> {
+  return runSerializedPluginMutation(() => {
+    const result = (harnessOperations.get(key) ?? Promise.resolve()).then(work);
+    const settled = (): void => {
+      if (harnessOperations.get(key) === tail) harnessOperations.delete(key);
+    };
+    const tail = result.then(settled, settled);
+    harnessOperations.set(key, tail);
+    return result;
+  });
+}
+
+export function harnessForgetQueued(item: HarnessInstallItemRef): boolean {
+  const key = harnessInstallItemKey(item);
+  return queuedForgets.has(key) || forgettingItems.has(key);
+}
+
+/** Called only inside the mutation slot, including for automatic copies. */
+export async function assertHarnessAddAllowed(
+  item: HarnessInstallItemRef,
+): Promise<void> {
+  const key = harnessInstallItemKey(item);
+  const { authority, preferences } = await readPreferencesFileDetailed();
+  const journaled = preferences.pendingInstalledItemUninstalls?.some(
+    ({ target, refs }) =>
+      [target, ...refs].some(
+        (ref) =>
+          (ref.kind === 'plugin' || ref.kind === 'skill') &&
+          harnessInstallItemKey(ref) === key,
+      ),
+  );
+  if (authority === 'unreadable' || journaled || harnessForgetQueued(item))
+    throw harnessRecordsUnavailable({
+      daemonDeclined: false,
+      outage: 'latched',
+    });
+}
+
+/**
+ * Setup is speculative. It holds no slot while probing harnesses or flushing
+ * unrelated releases. An intervening uninstall can therefore finish, or
+ * leave a receipt even if its forget never reached a daemon. Only the commit
+ * may dispatch record writes, keeping the slot until the reply settles.
+ */
+export async function runHarnessAdd<T>(
+  item: HarnessInstallItemRef,
+  prepare: () => Promise<T>,
+  commit: (
+    prepared: T,
+    startedAt: string,
+  ) => Promise<ItemHarnessInstalls | null>,
+  repair?: () => Promise<void>,
+): Promise<ItemHarnessInstalls | null> {
+  const key = harnessInstallItemKey(item);
+  const admission = await runHarnessMutation(key, async () => {
+    await retryQueuedForget(key);
+    await assertHarnessAddAllowed(item);
+    return {
+      generation: itemUninstallGeneration(key),
+      startedAt: new Date().toISOString(),
+    };
+  });
+  await flushPendingHarnessWrites();
+  const stillAllowed = async (): Promise<boolean> => {
+    await assertHarnessAddAllowed(item);
+    return itemUninstallGeneration(key) === admission.generation;
+  };
+  // Repair can fetch a copy. Do not start it after a removal during the
+  // flush, or let a provider removal race the fetch.
+  if (repair) {
+    const repaired = await runHarnessMutation(key, async () => {
+      if (!(await stillAllowed())) return false;
+      await repair();
+      return true;
+    });
+    if (!repaired) return null;
+  }
+  const prepared = await prepare();
+  return runHarnessMutation(key, async () => {
+    if (!(await stillAllowed())) return null;
+    return commit(prepared, admission.startedAt);
+  });
+}
+
+async function sendForget(
+  item: HarnessInstallItemRef,
+  keep: readonly string[] | 'all',
+  key: string,
+): Promise<boolean> {
+  const result = await sendHarnessRecords(
+    { kind: 'forget', item, keep: keep === 'all' ? 'all' : [...keep] },
+    key,
+  );
+  if (result.removed !== true) return false;
+  // The daemon cancels Adds stamped in the same millisecond as a forget.
+  // Keep the barrier until the next clock tick before admitting a reinstall.
+  await delay(1);
+  return true;
+}
+
+/**
+ * Sends one uninstall's record write. Confirmed only when the daemon took
+ * the record off its disk: `removed: false` (its disk refused) is not, since
+ * the daemon's own retry does not survive its restart.
+ */
+async function forgetOnDaemon(
+  item: HarnessInstallItemRef,
+  keep: readonly string[] | 'all',
+  /** Kept while replies are lost, so a forget that landed is replayed, never applied again. */
+  idempotencyKey: string = randomUUID(),
+): Promise<{ readonly removed: boolean; readonly idempotencyKey: string }> {
+  let key = idempotencyKey;
+  for (let attempt = 1; attempt <= FORGET_ATTEMPTS; attempt += 1) {
+    try {
+      if (await sendForget(item, keep, key))
+        return { removed: true, idempotencyKey: key };
+      // A settled `removed: false` is the daemon's recorded answer for this
+      // key: the same key would only replay it, so the next try is a new write.
+      key = randomUUID();
+      if (attempt === FORGET_ATTEMPTS)
+        logMainProcessWarn(
+          '[harness-installs]',
+          'The daemon could not remove an install record from disk yet.',
+        );
+    } catch (error) {
+      if (attempt === FORGET_ATTEMPTS)
+        logMainProcessWarn(
+          '[harness-installs]',
+          `Could not remove an install record: ${error instanceof Error ? error.message : String(error)}`,
+        );
+    }
+  }
+  return { removed: false, idempotencyKey: key };
+}
+
+/** The daemon never confirmed an uninstall's record write. */
+export class HarnessRecordForgetUnconfirmedError extends Error {
+  constructor() {
+    super(
+      'The background service could not finish removing this item. Try again.',
+    );
+    this.name = 'HarnessRecordForgetUnconfirmedError';
+  }
+}
+
+async function retryQueuedForget(key: string): Promise<void> {
+  const queued = queuedForgets.get(key);
+  if (!queued) return;
+  try {
+    if (await sendForget(queued.item, queued.keep, queued.idempotencyKey)) {
+      queuedForgets.delete(key);
+    } else {
+      // A settled refusal would replay forever under this key.
+      queuedForgets.set(key, { ...queued, idempotencyKey: randomUUID() });
+    }
+  } catch {
+    // Still unreachable: it stays queued for the next write.
+  }
+}
+
+/** Retry pending removals and link releases before the next harness write. */
+export async function flushPendingHarnessWrites(): Promise<void> {
+  for (const key of [...queuedForgets.keys()]) {
+    await runHarnessMutation(key, () => retryQueuedForget(key));
+  }
+  for (const [key, item] of [...pendingHarnessReleases]) {
+    try {
+      await sendHarnessRecords({ kind: 'releaseLinks', item });
+      if (pendingHarnessReleases.get(key) === item)
+        pendingHarnessReleases.delete(key);
+    } catch {
+      // Still unreachable: the mark stays and the next write tries again.
+    }
+  }
+}
+
+/**
  * An uninstalled plugin or skill is uninstalled for every harness, so its
- * record goes too (CAN-6817). Checks still running for it discard their
- * results; a removal the disk refuses is retried, and until it lands every
- * read in this process leaves the record out. With
- * `UNINSTALL_REMOVES_COMPANIONS` on, the linked copies the confirmation
- * listed (`admission.companions`) are removed in this same serialized slot
- * (CAN-9832) and the report says which ones went and which stayed. Never
- * throws: the uninstall itself already happened.
+ * record goes too (CAN-6817). With `UNINSTALL_REMOVES_COMPANIONS` on, the
+ * linked copies the confirmation listed (`admission.companions`) are removed
+ * in this same serialized slot (CAN-9832) and the report says which ones
+ * went and which stayed; then the daemon ends the uninstall's record write.
+ * Journaled removals throw on unconfirmed cleanup so recovery can retry.
  */
 export async function forgetItemHarnessInstalls(
   item: HarnessInstallItemRef,
   admission: CompanionRemovalAdmission = {},
+  /**
+   * `required`: throw `HarnessRecordForgetUnconfirmedError` when the daemon
+   * never confirmed the record write, so a journaled uninstall keeps its
+   * recovery receipt and its retry sends the write again (installed-item
+   * prune). Otherwise the failure is logged.
+   */
+  options: { readonly required?: boolean } = {},
 ): Promise<CompanionRemovalReport> {
   const key = harnessInstallItemKey(item);
-  // Taken before the record is read: a copy the user adds on its own, or an
-  // Add claims again, after this point keeps its install when the copies
-  // are removed.
-  const ownership = snapshotCompanionOwnership();
-  const records = await itemHarnessInstallStore
-    .read()
-    .catch((): undefined => undefined);
-  const cascades = UNINSTALL_REMOVES_COMPANIONS && item.kind === 'plugin';
-  const confirmed = new Set(
-    (cascades ? (admission.companions ?? []) : []).map(harnessInstallItemKey),
-  );
-  const links = (records?.[key]?.companions ?? []).filter((entry) =>
-    confirmed.has(harnessInstallItemKey(entry.item)),
-  );
-  noteItemUninstalled(key);
-  // Only an MCP server the plugin added for its ChatGPT app goes with it.
-  if (item.kind === 'plugin') await forgetPluginStandIn(key);
-  let report = NO_COMPANION_REMOVALS;
-  if (records === undefined) {
-    logMainProcessWarn(
-      '[harness-installs]',
-      'Could not read install records; linked copies stay installed.',
-    );
-    // Unknown links: every confirmed copy stays and is reported, and the
-    // record keeps all its links.
-    if (cascades) {
-      report = { removed: [], failed: admission.companions ?? [] };
-      await settleCompanionRemovals(key, 'all');
-      return report;
+  return runHarnessMutation(key, async () => {
+    noteItemUninstalled(key);
+    // Taken before the record is read: a copy the user adds on its own, or an
+    // Add claims again, after this point keeps its install when the copies
+    // are removed.
+    const ownership = snapshotCompanionOwnership();
+    // These copies passed confirmation and ownership checks before the
+    // original dispatch. Their links may already be gone after a partial
+    // forget. Replay only the record cleanup, never a provider uninstall.
+    const pending = admission.recordOnly?.pending ?? [];
+    for (const copy of pending) {
+      await admission.validateCurrent?.();
+      await forgetItemHarnessInstalls(copy, {}, { required: true });
     }
-  }
-  forgettingItems.add(key);
-  try {
-    if (links.length > 0)
-      report = await removeItemCompanions(key, links, ownership, admission);
-  } finally {
-    forgettingItems.delete(key);
-  }
-  // A plugin that was another item's copy is gone, so no item links it.
-  if (item.kind === 'plugin')
-    for (const [recordKey, record] of Object.entries(records ?? {}))
-      if (
-        recordKey !== key &&
-        (record.companions ?? []).some(
-          (entry) => harnessInstallItemKey(entry.item) === key,
-        )
-      )
-        await settleCompanionLinks(recordKey, (link) => link !== key);
-  await settleCompanionRemovals(
-    key,
-    new Set(report.failed.map(harnessInstallItemKey)),
-  );
-  return report;
+    // Recovery may have no confirmation list. Replay the original parent
+    // decision without re-admitting any copies or dropping preserved links.
+    const savedKeep = admission.recordOnly?.keep;
+    if (savedKeep !== undefined) {
+      await admission.validateCurrent?.();
+      await settleForget(item, savedKeep, options.required === true);
+      return { removed: pending, failed: [] };
+    }
+    const records = await itemHarnessInstallStore
+      .read()
+      .catch((): undefined => undefined);
+    const cascades = UNINSTALL_REMOVES_COMPANIONS && item.kind === 'plugin';
+    const confirmed = new Set(
+      (cascades ? (admission.companions ?? []) : []).map(harnessInstallItemKey),
+    );
+    const links = (records?.[key]?.companions ?? []).filter((entry) =>
+      confirmed.has(harnessInstallItemKey(entry.item)),
+    );
+    if (records === undefined) {
+      logMainProcessWarn(
+        '[harness-installs]',
+        'Could not read install records; linked copies stay installed.',
+      );
+      // Unknown links: every confirmed copy stays and is reported, and the
+      // record keeps all its links.
+      if (cascades) {
+        await admission.recordOnly?.saveKeep('all');
+        await settleForget(item, 'all', options.required === true);
+        return { removed: pending, failed: admission.companions ?? [] };
+      }
+    }
+    let report = NO_COMPANION_REMOVALS;
+    forgettingItems.add(key);
+    try {
+      if (links.length > 0)
+        report = await removeItemCompanions(key, links, ownership, admission);
+    } finally {
+      forgettingItems.delete(key);
+    }
+    const keep = report.failed.map(harnessInstallItemKey);
+    if (links.length > 0) await admission.recordOnly?.saveKeep(keep);
+    await settleForget(item, keep, options.required === true);
+    return { removed: [...pending, ...report.removed], failed: report.failed };
+  });
+}
+
+/**
+ * Ends an uninstall's record write: a journaled one that the daemon never
+ * confirmed throws (its receipt retries it); any other is queued for the
+ * next harness write.
+ */
+async function settleForget(
+  item: HarnessInstallItemRef,
+  keep: readonly string[] | 'all',
+  required: boolean,
+): Promise<void> {
+  const key = harnessInstallItemKey(item);
+  queuedForgets.delete(key);
+  const outcome = await forgetOnDaemon(item, keep);
+  if (outcome.removed) return;
+  if (required) throw new HarnessRecordForgetUnconfirmedError();
+  queuedForgets.set(key, {
+    item,
+    keep,
+    idempotencyKey: outcome.idempotencyKey,
+  });
 }
 
 /**
@@ -577,12 +868,6 @@ async function removeItemCompanions(
 ): Promise<CompanionRemovalReport> {
   const { installedItemService, listInstalledPluginRefs } =
     await import('../installed-items/installed-item-service');
-  const own: CompanionRemovalAdmission = {
-    ...(admission.context !== undefined ? { context: admission.context } : {}),
-    ...(admission.validateCurrent !== undefined
-      ? { validateCurrent: admission.validateCurrent }
-      : {}),
-  };
   const copies = new Map(
     links.map((entry) => [harnessInstallItemKey(entry.item), entry.item]),
   );
@@ -627,14 +912,14 @@ async function removeItemCompanions(
           failed.push(copy);
           continue;
         }
-        await forgetItemHarnessInstalls(copy, own);
-        const after = await itemHarnessInstallStore
-          .read()
-          .catch((): undefined => undefined);
-        (after !== undefined && after[key] === undefined
-          ? removed
-          : failed
-        ).push(copy);
+        // From admission onward a refusal must keep the parent receipt.
+        // A kept-copy report would let prune clear the only recovery key.
+        if (!admission.recordOnly)
+          throw new HarnessRecordForgetUnconfirmedError();
+        await admission.recordOnly.admit(copy);
+        await admission.validateCurrent?.();
+        await forgetItemHarnessInstalls(copy, {}, { required: true });
+        removed.push(copy);
         continue;
       }
       // Already gone: nothing to uninstall (a scoped uninstall refuses an
@@ -696,75 +981,28 @@ function companionLinksOf(
 }
 
 /**
- * The one write that ends an item's uninstall: its record goes, unless it
- * must keep links (`kept`: copies that could not be removed, or `'all'`
- * when the records could not be read). Then the record keeps only those
- * links, and no harness (the item serves nothing now), so each copy's own
- * uninstall or a new Add of the item can still settle it.
+ * Links the native copies one Add installed on the item's record, on the
+ * daemon. Resolves the item's record with the links, or `undefined` when
+ * the daemon linked nothing (no record, an uninstalled item's leftover, or
+ * a write it refused); throws when it could not be asked.
  */
-async function settleCompanionRemovals(
-  key: string,
-  kept: ReadonlySet<string> | 'all',
-): Promise<void> {
-  // A refused write would leave the item's harnesses readable, so the item
-  // would read as installed: drop the record then (the copies stay as their
-  // own items), with `remove`'s retry and in-process mask.
-  if (
-    (kept === 'all' || kept.size > 0) &&
-    (await settleCompanionLinks(
-      key,
-      (link) => kept === 'all' || kept.has(link),
-      true,
-    ))
-  )
-    return;
-  const removed = await itemHarnessInstallStore
-    .remove(key)
-    .catch((): boolean => false);
-  if (!removed)
-    logMainProcessWarn(
-      '[harness-installs]',
-      'Could not remove an install record from disk; it is ignored until a later write removes it.',
-    );
-}
-
-/**
- * The one writer that lets go of companion links: keeps the record's links
- * `keep` accepts. A record that then has no harness and no link says
- * nothing, so it goes. Recomputed from the current record, so a repeat is
- * harmless. Never throws: resolves whether the write landed; a refused write
- * leaves the links (the safe side).
- */
-async function settleCompanionLinks(
-  recordKey: string,
-  keep: (companionKey: string) => boolean,
-  itemUninstalled = false,
-): Promise<boolean> {
-  return itemHarnessInstallStore
-    .update(recordKey, (existing) => {
-      if (existing === undefined) return undefined;
-      const companions = (existing.companions ?? []).filter((entry) =>
-        keep(harnessInstallItemKey(entry.item)),
-      );
-      const harnesses = itemUninstalled ? {} : existing.harnesses;
-      if (companions.length === 0 && Object.keys(harnesses).length === 0)
-        return undefined;
-      return {
-        ...existing,
-        harnesses,
-        companions: companions.length > 0 ? companions : undefined,
-      };
-    })
-    .then(
-      (): boolean => true,
-      (): boolean => {
-        logMainProcessWarn(
-          '[harness-installs]',
-          'Could not update the links of an install record.',
-        );
-        return false;
-      },
-    );
+export async function linkItemCompanions(
+  item: Extract<HarnessInstallItemRef, { kind: 'plugin' }>,
+  companions: readonly ItemHarnessCompanion[],
+  /** When the Add began: the daemon links nothing to a later reinstall. */
+  startedAt?: string,
+): Promise<ItemHarnessInstalls | undefined> {
+  const result = await updateHarnessRecords({
+    kind: 'linkCompanions',
+    item,
+    ...(startedAt !== undefined ? { startedAt } : {}),
+    companions: companions.map((companion) => ({
+      item: companion.item,
+      harnesses: [...companion.harnesses],
+    })),
+  });
+  const record = result.record as unknown as ItemHarnessInstalls | null;
+  return record === null || record === undefined ? undefined : record;
 }
 
 // Direct Adds this process has seen, per plugin key (Sergii's QA): a plugin
@@ -914,26 +1152,44 @@ export function uninstallItemCompanions(
 }
 
 /**
+ * Lets every item go of `copy` on the daemon, without marking a direct Add.
+ * Resolves whether the daemon took it; never throws.
+ */
+export async function releaseCompanionLinksOnDaemon(
+  copy: Extract<HarnessInstallItemRef, { kind: 'plugin' }>,
+): Promise<boolean> {
+  // Applied to every read here until the daemon confirms it.
+  const key = harnessInstallItemKey(copy);
+  pendingHarnessReleases.set(key, copy);
+  try {
+    await updateHarnessRecords({ kind: 'releaseLinks', item: copy });
+    if (pendingHarnessReleases.get(key) === copy)
+      pendingHarnessReleases.delete(key);
+    return true;
+  } catch (error) {
+    logMainProcessWarn(
+      '[harness-installs]',
+      `Could not update the links of an install record: ${error instanceof Error ? error.message : String(error)}`,
+    );
+    return false;
+  }
+}
+
+/**
  * A plugin the user adds on its own is theirs: every other item that
- * brought it along as a copy lets go of it, so removing that item no longer
- * removes this one. A catch-up for a newly set-up harness isn't such an Add.
+ * brought it along as a copy lets go of it (on the daemon), so removing that
+ * item no longer removes this one. A catch-up for a newly set-up harness
+ * isn't such an Add. Never throws: the install itself already happened.
  */
 export async function releasePluginCompanionLinks(
   item: HarnessInstallItemRef,
 ): Promise<void> {
-  const key = harnessInstallItemKey(item);
   // Bumped first, so an Add whose copies were already installing when this
   // one landed doesn't link this plugin afterwards.
-  noteDirectPluginAdd(key);
-  const records = await itemHarnessInstallStore
-    .read()
-    .catch((): Readonly<Record<string, ItemHarnessInstalls>> => ({}));
-  for (const [parentKey, record] of Object.entries(records))
-    if (
-      parentKey !== key &&
-      (record.companions ?? []).some(
-        (entry) => harnessInstallItemKey(entry.item) === key,
-      )
-    )
-      await settleCompanionLinks(parentKey, (link) => link !== key);
+  noteDirectPluginAdd(harnessInstallItemKey(item));
+  if (item.kind !== 'plugin') return;
+  // Always asked: the daemon reads every link under its own lock, so a link
+  // another Add is writing right now is released too. One it can't take is
+  // applied here and sent again before the next write.
+  await releaseCompanionLinksOnDaemon(item);
 }

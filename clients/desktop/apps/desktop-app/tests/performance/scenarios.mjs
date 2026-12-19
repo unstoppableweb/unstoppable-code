@@ -2785,10 +2785,13 @@ async function runMenuSurfaces({ page, app, config, tasks, fixture }) {
     );
     await task('menu_file_palette_results', async () => {
       await page.keyboard.type(query.at(-1));
-      await expect(fileResults.first()).toHaveAttribute(
-        'data-path',
-        /file-0007\.ts$/,
-        { timeout: 30_000 },
+      await page.waitForFunction(
+        ([selector, pattern]) =>
+          new RegExp(pattern).test(
+            document.querySelector(selector)?.getAttribute('data-path') ?? '',
+          ),
+        ['[data-testid="file-search-palette-result"]', 'file-0007\\.ts$'],
+        { timeout: 30_000, polling: 'raf' },
       );
       await nextPaint(page);
     });

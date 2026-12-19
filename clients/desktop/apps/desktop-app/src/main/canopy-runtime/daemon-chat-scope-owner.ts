@@ -1,14 +1,27 @@
+import { existsSync } from 'node:fs';
 import { CanopyOperationError } from '@canopy/core-runtime';
+import {
+  planExploreLegacyFenceRefusal,
+  planExploreManifestPath,
+} from '@canopy/core-runtime/node/chat/host/workspace/chat-scope-paths';
 import {
   chatScopeDecided,
   isWorkflowChatScope,
 } from '@canopy/desktop-shared/node/agent-host-route/chat-lifecycle';
 import {
   classifyChatScopeProject,
+  PLAN_EXPLORE_CHAT_PROJECT_ID,
   STANDALONE_CHAT_PROJECT_ID,
 } from '@canopy/protocol/chat-targets';
 import type { WorkspaceType } from '@canopy/protocol/workspace-type';
 import { hasCodeReviewTargetRowSync } from '../lib/code-review-registry';
+import { getDataDir } from '../lib/paths';
+import { hasPlanExploreTargetRowSync } from '../lib/plan-explore-registry';
+import {
+  resolveChatArchivesFilePath,
+  resolveChatJournalFilePath,
+  resolveChatTabsFilePath,
+} from '../lib/resolve-worktree';
 import {
   getWorkspaceType,
   hasCompleteWorkspaceRegistryIndex,
@@ -26,6 +39,39 @@ import {
  */
 
 type ScopeKey = { readonly projectId: string; readonly worktreeId: string };
+
+/**
+ * CAN-9908 G7: whether the daemon serves this plan's chats: main's registry
+ * holds the plan id and the daemon's legacy fence admits its files
+ * (chat-scope-paths.ts `planExploreLegacyFenceRefusal`, the same rule the
+ * daemon's gate applies). A plan the daemon would refuse (a tabs file still
+ * to migrate, a backup, a journal or archives) stays main's.
+ */
+export function planExploreServedByDaemonSync(planId: string): boolean {
+  if (!hasPlanExploreTargetRowSync(planId)) return false;
+  try {
+    return (
+      planExploreLegacyFenceRefusal(
+        getDataDir(),
+        {
+          tabs: resolveChatTabsFilePath(PLAN_EXPLORE_CHAT_PROJECT_ID, planId),
+          archives: resolveChatArchivesFilePath(
+            PLAN_EXPLORE_CHAT_PROJECT_ID,
+            planId,
+          ),
+          journal: resolveChatJournalFilePath(
+            PLAN_EXPLORE_CHAT_PROJECT_ID,
+            planId,
+          ),
+          manifest: planExploreManifestPath(getDataDir(), planId),
+        },
+        existsSync,
+      ) === null
+    );
+  } catch {
+    return false;
+  }
+}
 
 /** The workspace types whose chat scopes the daemon serves. */
 const DAEMON_SERVED_WORKSPACE_TYPES: ReadonlySet<WorkspaceType> = new Set([
@@ -46,8 +92,13 @@ const DAEMON_SERVED_WORKSPACE_TYPES: ReadonlySet<WorkspaceType> = new Set([
  * same folder on a case-insensitive file system under a second key, so it
  * stays in process. A code review scope is served under the daemon's own
  * rule (chat-code-review-registry.ts): the app-managed root only, and a key
- * with a row in main's registry, in any state, exact. Pipeline editor, plan
- * explore and app scopes have no registered type. A legacy
+ * with a row in main's registry, in any state, exact. A plan explore scope
+ * likewise (CAN-9908 G7, chat-plan-explore-registry.ts): a plan id with a
+ * row in main's legacy plan explore registry, exact, while
+ * `plan-explore-chat` is not indexed as a user workspace, and whose legacy
+ * files the daemon's fence admits ({@link planExploreServedByDaemonSync});
+ * the daemon only ever deletes its legacy tabs file. Pipeline editor and app scopes have no
+ * registered type. A legacy
  * `(standalone-chat, legacyId)` scope names its cowork workspace's `home`
  * store (Electron main's cowork id-map), which its routed reads and
  * commands address on the daemon, so its flush and fences pick that same
@@ -66,6 +117,9 @@ export function daemonServesChatScope(
   scope: ScopeKey,
   workspaceType: (projectId: string) => WorkspaceType | null = getWorkspaceType,
   hasCodeReviewRow: (scopeKey: string) => boolean = hasCodeReviewTargetRowSync,
+  hasPlanExploreRow: (
+    planId: string,
+  ) => boolean = planExploreServedByDaemonSync,
 ): boolean {
   if (isWorkflowChatScope(scope.worktreeId)) return false;
   const standalone = scope.projectId === STANDALONE_CHAT_PROJECT_ID;
@@ -76,6 +130,11 @@ export function daemonServesChatScope(
       return (
         workspaceType(scope.projectId) === null &&
         hasCodeReviewRow(scope.worktreeId)
+      );
+    if (kind === 'plan_explore')
+      return (
+        workspaceType(scope.projectId) === null &&
+        hasPlanExploreRow(scope.worktreeId)
       );
   }
   // The workspace whose store the daemon serves for this scope: one owner
@@ -169,8 +228,18 @@ export function daemonOwnsChatScope(
   workspaceType: (projectId: string) => WorkspaceType | null,
   registryComplete: () => boolean,
   hasCodeReviewRow: (scopeKey: string) => boolean = hasCodeReviewTargetRowSync,
+  hasPlanExploreRow: (
+    planId: string,
+  ) => boolean = planExploreServedByDaemonSync,
 ): boolean {
-  if (daemonServesChatScope(scope, workspaceType, hasCodeReviewRow))
+  if (
+    daemonServesChatScope(
+      scope,
+      workspaceType,
+      hasCodeReviewRow,
+      hasPlanExploreRow,
+    )
+  )
     return true;
   // Run 4 I1: one owner decision with the reads, which never wait for
   // main's registry. Only a workspace scope can still become served;

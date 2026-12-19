@@ -1,9 +1,5 @@
-import { createHash } from 'node:crypto';
-import {
-  CanopyOperationError,
-  canopyCancelledError,
-  canopyUnavailableError,
-} from '@canopy/core-runtime/runtime/errors';
+import { createHash, randomUUID } from 'node:crypto';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import {
   type CanopyDispatcherHandlerMap,
   type CanopyDispatcherInstructionHandlerMap,
@@ -13,7 +9,6 @@ import { KeyedOutcomes } from '@canopy/core-runtime/node/operations/keyed-outcom
 import { sharedRunCommentState } from '@canopy/core-runtime/node/publication/run-comment-state';
 import {
   PUBLICATION_COMMENT_ERROR_CODES,
-  PUBLICATION_SHARE_ERROR_CODES,
   type CanopyRetryDirective,
   type SharedRunCommentState,
 } from '@canopy/protocol/canopy-core';
@@ -22,12 +17,10 @@ import type { SharedRunDetail } from '@canopy/protocol/runs';
 import { CanopyCloudClientError } from '../canopy-cloud/client';
 import { readSharedRunMetadata } from '../lib/chat-tabs-reader';
 import {
-  markSharedRunCommentsSeen,
-  readSharedRunCommentEntry,
-  registerSharedRunForComments,
-} from '../lib/shared-run-comments-registry';
+  listPublicationComments,
+  markPublicationCommentsSeen,
+} from '../lib/daemon-publication-comment-route';
 import {
-  assertRunCommentsCapability,
   createRunCommentThread,
   getSharedRun,
   replyToRunCommentThread,
@@ -38,8 +31,10 @@ import type { DesktopQueryDefinitions } from './desktop-query-definitions';
 
 /*
  * Registers `core.publication.comment.*` on the desktop dispatcher (CAN-4169):
- * markSeen (PR 2) over the shared-run comments registry, and list, create,
- * reply and update (PR 3b) over the hosted runs routes. A shared run's
+ * create, reply and update (PR 3b) over the hosted runs routes, which main
+ * runs in process only signed out (CAN-10301 A1), and list and markSeen,
+ * which forward to core-daemon, the comments registry's single writer
+ * (CAN-10301 A2). A shared run's
  * `publicationId` is its `clientLocalRunId`; the comment threads name the
  * shared chat, whose share metadata gives the hosted run. The runs:comments
  * channels, and Remote Control through them, reach comments only through here.
@@ -57,27 +52,12 @@ export interface CorePublicationAdapter {
     | 'core.publication.comment.reply'
     | 'core.publication.comment.update'
   >;
-  /**
-   * Cancels every write still queued, a timed-out one included, and waits
-   * for the ones already running.
-   */
+  /** Cancels any write or mark not yet sent. */
   close(): Promise<void>;
 }
 
-/** markSeen writes one adapter holds at once, timed-out ones included. */
-export const MAX_PENDING_MARKS = 512;
-
 /** Settled comment-thread write keys kept for replay. */
 const MAX_KEYED_COMMENT_WRITES = 512;
-
-function notWatched(): CanopyOperationError {
-  return new CanopyOperationError({
-    kind: 'not_found',
-    code: PUBLICATION_SHARE_ERROR_CODES.NOT_FOUND,
-    message: 'This shared run is not watched for comments.',
-    retry: { kind: 'never' },
-  });
-}
 
 function keyReused(): CanopyOperationError {
   return new CanopyOperationError({
@@ -218,26 +198,6 @@ function writeError(error: unknown, sent: boolean): unknown {
   );
 }
 
-async function runCommentsSupported(): Promise<boolean> {
-  try {
-    await assertRunCommentsCapability();
-    return true;
-  } catch (error) {
-    if (!(error instanceof CanopyCloudClientError)) throw error;
-    if (
-      error.code === 'unsupported-capability' ||
-      error.code === 'missing-api-key' ||
-      error.code === 'cloud-not-configured'
-    )
-      return false;
-    if (validated(error) && error.status === 401)
-      throw operationError('unauthenticated', error.message, REFRESH);
-    throw operationError('unavailable', error.message, {
-      kind: 'same_request',
-    });
-  }
-}
-
 /** The run's current comment state, read and checked as one hosted read. */
 function readComments(
   externalId: string,
@@ -250,7 +210,18 @@ function readComments(
     });
 }
 
-export function createCorePublicationAdapter(): CorePublicationAdapter {
+/** The daemon routes list and markSeen forward to; tests replace them. */
+export interface CorePublicationAdapterRoutes {
+  readonly list: typeof listPublicationComments;
+  readonly markSeen: typeof markPublicationCommentsSeen;
+}
+
+export function createCorePublicationAdapter(
+  routes: CorePublicationAdapterRoutes = {
+    list: listPublicationComments,
+    markSeen: markPublicationCommentsSeen,
+  },
+): CorePublicationAdapter {
   const closing = new AbortController();
   // Only a failure that offers a retry may run again under its key. Terminal
   // ones stay, so the key keeps refusing other parameters: not_found, and a
@@ -354,47 +325,23 @@ export function createCorePublicationAdapter(): CorePublicationAdapter {
     };
   };
 
-  const marks = new KeyedOutcomes<{
-    seenRevision: number;
-    unreadCount: number;
-  }>({
-    reusedError: keyReused,
-    forget,
-    // Room for settled replays even while the pending cap is full.
-    max: 2 * MAX_PENDING_MARKS,
-  });
-  // Every accepted write counts toward the cap; close waits only for the
-  // ones already writing, since a queued one cancels on its turn.
-  const pending = new Set<Promise<unknown>>();
-  const writing = new Set<Promise<unknown>>();
   return {
-    close: async (): Promise<void> => {
+    close: (): Promise<void> => {
       closing.abort('shutdown');
-      await Promise.allSettled(writing);
+      return Promise.resolve();
     },
     queries: {
-      'core.publication.comment.list': async (params) => {
-        const entry = await readSharedRunCommentEntry(params);
-        const lastSeenCommentRevision = entry?.lastSeenCommentRevision ?? 0;
-        const externalId = await sharedRunExternalId(params);
-        // Not shared, signed out, or a Cloud without comment routes: degrade
-        // to "no comments", so an older server never breaks the chat UI. A
-        // probe that fails is an outage, not an answer.
-        if (!externalId || !(await runCommentsSupported()))
-          return { comments: null, lastSeenCommentRevision };
-        // Backfill: a run shared before comments shipped was never
-        // registered, so it would never be polled and markSeen would miss
-        // it. Best-effort: a failed write on this read must never turn "show
-        // me the comments" into an error; the next read retries it.
-        if (!entry)
-          await registerSharedRunForComments({ ...params, externalId }).catch(
-            () => undefined,
-          );
-        return {
-          comments: await readComments(externalId, { kind: 'same_request' }),
-          lastSeenCommentRevision,
-        };
-      },
+      // The daemon reads the chat's comments and its registry's seen marker.
+      // An agent's read (shared_run.comment.list) comes here too, so the
+      // early poll is asked for by the comments window's channel instead
+      // (ipc/runs.ts, CAN-10301 A3).
+      'core.publication.comment.list': (params, context) =>
+        routes.list(params, {
+          signal: context.signal,
+          ...(context.metadata.deadlineAt
+            ? { deadlineAt: context.metadata.deadlineAt }
+            : {}),
+        }),
     },
     instructions: {
       'core.publication.comment.create': (params, context) =>
@@ -419,65 +366,28 @@ export function createCorePublicationAdapter(): CorePublicationAdapter {
             init,
           ),
         ),
-      'core.publication.comment.markSeen': (params, context) =>
-        marks.run(context, params, () => {
-          // A deadline frees the dispatcher's call but not its queued write,
-          // so the writes are bounded here; a same-key retry joins first.
-          if (pending.size >= MAX_PENDING_MARKS)
-            return Promise.reject(
-              canopyUnavailableError(undefined, {
-                kind: 'same_idempotency_key',
-              }),
-            );
-          const write = (async (): Promise<{
-            seenRevision: number;
-            unreadCount: number;
-          }> => {
-            // A deadline means the caller stopped waiting, so the write still
-            // lands and its key stays bound; a cancel or shutdown stops it.
-            const cancel = new AbortController();
-            const onAbort = (): void => {
-              const reason: unknown = closing.signal.aborted
-                ? closing.signal.reason
-                : context.signal.reason;
-              if (reason !== 'deadline') cancel.abort(reason);
-            };
-            const signals = [context.signal, closing.signal];
-            for (const signal of signals) {
-              if (signal.aborted) onAbort();
-              else signal.addEventListener('abort', onAbort, { once: true });
-            }
-            try {
-              const updated = await markSharedRunCommentsSeen(
-                params.publicationId,
-                params.throughRevision,
-                cancel.signal,
-                () => writing.add(write),
-              ).catch((error: unknown) => {
-                // Only the cancel itself; a write that failed for its own
-                // reason stays internal.
-                if (cancel.signal.aborted && error === cancel.signal.reason)
-                  throw canopyCancelledError();
-                throw error;
-              });
-              if (!updated) throw notWatched();
-              return {
-                seenRevision: updated.lastSeenCommentRevision,
-                unreadCount: updated.unreadCommentCount,
-              };
-            } finally {
-              for (const signal of signals)
-                signal.removeEventListener('abort', onAbort);
-            }
-          })();
-          pending.add(write);
-          const drop = (): void => {
-            pending.delete(write);
-            writing.delete(write);
-          };
-          write.then(drop, drop);
-          return write;
-        }),
+      // The daemon's registry, under the caller's key. A cancelled call
+      // sends nothing; a deadline only means the caller stopped waiting, so
+      // the mark still goes, as it did in process.
+      'core.publication.comment.markSeen': (params, context) => {
+        const cancelled = (): CanopyOperationError | null =>
+          (context.signal.aborted && context.signal.reason !== 'deadline') ||
+          closing.signal.aborted
+            ? operationError('cancelled', 'The mark was cancelled.', {
+                kind: 'never',
+              })
+            : null;
+        const refused = cancelled();
+        if (refused) return Promise.reject(refused);
+        // Checked again once the session is held, just before it is sent.
+        return routes.markSeen(params, {
+          idempotencyKey: context.metadata.idempotencyKey ?? randomUUID(),
+          beforeSend: () => {
+            const late = cancelled();
+            if (late) throw late;
+          },
+        });
+      },
     },
   };
 }

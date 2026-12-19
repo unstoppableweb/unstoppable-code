@@ -111,8 +111,14 @@ import {
   ToggleSwitch,
   FieldError,
   toIsoDateValue,
+  type SelectOption,
 } from '@canopy/ui-shared/components';
 import { buildTimeSlotOptions, passedTimeOn } from '@/lib/timeSlotOptions';
+import { BotSchedulePresetPicker } from '@canopy/ui-app/bots';
+import {
+  scheduleTimeZoneNote,
+  type ScheduleRunsIn,
+} from '@/lib/scheduleRunsIn';
 import { WORKFLOW_ITEM_LABEL } from '@canopy/ui-shared/lib/workflow-labels';
 import { automationDestinationExecutionScope } from '@canopy/pipeline-interop/automation-target';
 import type { AutomationTargetResolution } from '@canopy/pipeline-interop/automation-target';
@@ -248,6 +254,11 @@ export interface ActivityFormBodyProps {
    * (CAN-8150). A one-time time in the past still says so.
    */
   hideNextRun?: boolean;
+  /**
+   * Where the schedule runs, which its times' zone follows: this computer
+   * unless the host says otherwise (a workflow schedule moved to the cloud).
+   */
+  runsIn?: ScheduleRunsIn;
 }
 
 /**
@@ -259,6 +270,13 @@ interface WorkspaceActionModeControlProps {
   value: WorkspaceActionMode;
   onChange: (value: WorkspaceActionMode) => void;
   disabled?: boolean;
+}
+
+const RUNS_ON_THIS_COMPUTER: ScheduleRunsIn = { kind: 'local' };
+
+/** A repeating schedule's times: every quarter hour, plus the one it has. */
+function botScheduleTimeOptions(keep: string): SelectOption[] {
+  return buildTimeSlotOptions({ keep: [keep] });
 }
 
 function WorkspaceActionModeControl({
@@ -406,6 +424,7 @@ export function ActivityFormBody({
   onUncommittedPromptChange,
   renderFrame,
   hideNextRun = false,
+  runsIn = RUNS_ON_THIS_COMPUTER,
 }: ActivityFormBodyProps): JSX.Element {
   // CAN-8014: an action change that leaves the artifact option unavailable
   // also drops its choice, so the disabled option holds no selection. A
@@ -1213,6 +1232,100 @@ export function ActivityFormBody({
     onDropCapture: markUserInteraction,
   };
 
+  // Which zone a repeating schedule's times are in: this computer's, named.
+  const cronTimeZoneNote = scheduleTimeZoneNote(
+    runsIn,
+    Intl.DateTimeFormat().resolvedOptions().timeZone,
+  );
+
+  // Today's cron field and its generator: the whole schedule with Bots
+  // off, and Custom in the Bot preset picker with Bots on (CAN-10511).
+  const cronField = (
+    <Stack gap={cronGenerating ? 'tight' : 'inline'}>
+      <FormField label="Cron expression">
+        {(control) => (
+          <TextInput
+            {...control}
+            type="text"
+            mono
+            value={state.cronExpression}
+            onChange={(event): void =>
+              update('cronExpression', event.target.value)
+            }
+            disabled={cronGenerating}
+            aria-busy={cronGenerating}
+            spellCheck={false}
+            data-testid="automations-form-cron"
+            trailing={
+              <FieldButton
+                tone="ghost"
+                aria-label="Generate cron expression"
+                disabled={cronGenerating}
+                onClick={(): void => {
+                  setCronAssistantOpen((open) => !open);
+                  setCronGenerationWarning(null);
+                }}
+                data-testid="automations-form-cron-assistant"
+                icon={<AppAdvisorIcon size="sm" />}
+              />
+            }
+          />
+        )}
+      </FormField>
+      {cronAssistantOpen && !cronGenerating && (
+        <div className="flex items-center gap-2">
+          <TextInput
+            type="text"
+            aria-label="Describe schedule"
+            value={cronAssistantText}
+            onChange={(event): void => setCronAssistantText(event.target.value)}
+            onKeyDown={(event): void => {
+              if (event.key !== 'Enter') return;
+              event.preventDefault();
+              void handleGenerateCron(event.currentTarget);
+            }}
+            placeholder="Describe schedule in natural language"
+            data-testid="automations-form-cron-natural-language"
+            className="min-w-0 flex-1"
+          />
+          <Button
+            size="compact"
+            disabled={cronAssistantText.trim().length === 0}
+            onClick={(event) => void handleGenerateCron(event.currentTarget)}
+            data-testid="automations-form-cron-generate"
+          >
+            Generate
+          </Button>
+        </div>
+      )}
+      {cronGenerating && (
+        <div className="text-xs fg-secondary">Generating…</div>
+      )}
+      {cronGenerationWarning && !cronGenerating && (
+        <Notice
+          errorSource="automations-form-cron-generation-warning"
+          className=""
+          intent="destructive"
+          data-testid="automations-form-cron-generation-warning"
+          actions={
+            <NoticeButton
+              variant="primary"
+              onClick={(): void => {
+                setCronGenerationWarning(null);
+                setCronAssistantOpen(true);
+              }}
+              data-testid="automations-form-cron-generation-try-again"
+            >
+              Try again
+            </NoticeButton>
+          }
+        >
+          {cronGenerationWarning}
+        </Notice>
+      )}
+    </Stack>
+  );
+
   const content = (
     <>
       <div
@@ -1315,93 +1428,21 @@ export function ActivityFormBody({
             )}
             {!formReadOnly && state.triggerKind === 'cron' ? (
               <Stack gap="tight">
-                <Stack gap={cronGenerating ? 'tight' : 'inline'}>
-                  <FormField label="Cron expression">
-                    {(control) => (
-                      <TextInput
-                        {...control}
-                        type="text"
-                        mono
-                        value={state.cronExpression}
-                        onChange={(event): void =>
-                          update('cronExpression', event.target.value)
-                        }
-                        disabled={cronGenerating}
-                        aria-busy={cronGenerating}
-                        spellCheck={false}
-                        data-testid="automations-form-cron"
-                        trailing={
-                          <FieldButton
-                            tone="ghost"
-                            aria-label="Generate cron expression"
-                            disabled={cronGenerating}
-                            onClick={(): void => {
-                              setCronAssistantOpen((open) => !open);
-                              setCronGenerationWarning(null);
-                            }}
-                            data-testid="automations-form-cron-assistant"
-                            icon={<AppAdvisorIcon size="sm" />}
-                          />
-                        }
-                      />
-                    )}
-                  </FormField>
-                  {cronAssistantOpen && !cronGenerating && (
-                    <div className="flex items-center gap-2">
-                      <TextInput
-                        type="text"
-                        aria-label="Describe schedule"
-                        value={cronAssistantText}
-                        onChange={(event): void =>
-                          setCronAssistantText(event.target.value)
-                        }
-                        onKeyDown={(event): void => {
-                          if (event.key !== 'Enter') return;
-                          event.preventDefault();
-                          void handleGenerateCron(event.currentTarget);
-                        }}
-                        placeholder="Describe schedule in natural language"
-                        data-testid="automations-form-cron-natural-language"
-                        className="min-w-0 flex-1"
-                      />
-                      <Button
-                        size="compact"
-                        disabled={cronAssistantText.trim().length === 0}
-                        onClick={(event) =>
-                          void handleGenerateCron(event.currentTarget)
-                        }
-                        data-testid="automations-form-cron-generate"
-                      >
-                        Generate
-                      </Button>
-                    </div>
-                  )}
-                  {cronGenerating && (
-                    <div className="text-xs fg-secondary">Generating…</div>
-                  )}
-                  {cronGenerationWarning && !cronGenerating && (
-                    <Notice
-                      errorSource="automations-form-cron-generation-warning"
-                      className=""
-                      intent="destructive"
-                      data-testid="automations-form-cron-generation-warning"
-                      actions={
-                        <NoticeButton
-                          variant="primary"
-                          onClick={(): void => {
-                            setCronGenerationWarning(null);
-                            setCronAssistantOpen(true);
-                          }}
-                          data-testid="automations-form-cron-generation-try-again"
-                        >
-                          Try again
-                        </NoticeButton>
-                      }
-                    >
-                      {cronGenerationWarning}
-                    </Notice>
-                  )}
-                </Stack>
+                {botsOn ? (
+                  <BotSchedulePresetPicker
+                    expression={state.cronExpression}
+                    onExpressionChange={(next): void =>
+                      update('cronExpression', next)
+                    }
+                    timeOptions={botScheduleTimeOptions}
+                    timeZoneNote={cronTimeZoneNote}
+                    disabled={cronGenerating}
+                    testIdPrefix="automations-form-schedule-preset"
+                    custom={cronField}
+                  />
+                ) : (
+                  cronField
+                )}
                 {cronError ? (
                   <FieldError id="automations-form-cron-error">
                     {cronError}

@@ -203,6 +203,9 @@ export function createDesktopStructuredHelperPorts(): DesktopStructuredHelperPor
           waitForQuotaRecovery: route.waitForQuotaRecovery,
           permission: structuredHelperReportOnlyPermission(),
           ...(request.isolated ? { isolated: true } : {}),
+          ...(request.connectorRead
+            ? { connectorRead: request.connectorRead }
+            : {}),
           abortController,
           timeoutMs: request.timeoutMs,
         });

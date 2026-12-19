@@ -57,6 +57,18 @@ export interface InstalledItemRecord {
   codex?: Omit<ParkedCodexPlugin, 'state' | 'key'>;
   codexEnabled?: boolean;
 }
+
+type PluginRef = Extract<InstalledItemRef, { kind: 'plugin' }>;
+
+/** Extra plugin refs on a plugin receipt are admitted record-only cleanups.
+ * They never authorize provider removal or selection pruning. */
+export interface RecordOnlyCompanionCleanup {
+  readonly pending: readonly PluginRef[];
+  readonly keep?: 'all' | readonly string[];
+  saveKeep(this: void, keep: 'all' | string[]): Promise<void>;
+  admit(this: void, copy: PluginRef): Promise<void>;
+}
+
 export interface InstalledItemStatusPort {
   hostScope?(this: void): WorkspaceContext | null;
   readPreferences(this: void): Promise<PreferencesData>;
@@ -65,6 +77,8 @@ export interface InstalledItemStatusPort {
     update: (
       current: PreferencesData,
     ) => Partial<PreferencesData> | Promise<Partial<PreferencesData>>,
+    observer?: undefined,
+    options?: { route: 'internal'; conditional: true },
   ): Promise<PreferencesData>;
   list(
     this: void,
@@ -101,6 +115,7 @@ export interface InstalledItemStatusPort {
     ref: InstalledItemRef,
     enabled: boolean,
     validateCurrent?: () => Promise<void>,
+    options?: { readonly windowCall?: boolean },
   ): Promise<void>;
   remove(
     this: void,
@@ -153,6 +168,7 @@ export interface InstalledItemStatusPort {
     context?: WorkspaceContext,
     /** The copies the confirmation listed; only these may go (CAN-9832). */
     companions?: UninstallInstalledItemRequest['companions'],
+    recordOnly?: RecordOnlyCompanionCleanup,
   ): Promise<InstalledItemPruneReport>;
   publish(this: void, target: InstalledItemTarget): Promise<void>;
   /** Records a provider step's underlying error; never throws. */
@@ -174,6 +190,12 @@ const COMPANION_NOT_REMOVED_MESSAGE =
 export interface InstalledItemMutationAdmission {
   /** `null` means the request was admitted while workspace scoping was off. */
   readonly requestedScope?: WorkspaceContext | null;
+  /**
+   * This computer's own window asked: a device MCP toggle refuses the
+   * background service's outage instead of writing in process (CAN-9913
+   * 7.11ap). Absent for Remote Control, agents and main.
+   */
+  readonly windowCall?: boolean;
   validateCurrent(this: void): Promise<void>;
 }
 
@@ -745,16 +767,21 @@ export function createInstalledItemStatusService(
     update: (
       current: PreferencesData,
     ) => Partial<PreferencesData> | Promise<Partial<PreferencesData>>,
+    conditional = false,
   ): Promise<PreferencesData> {
     return authorizedEffect(admission, () =>
-      port.updatePreferences(async (current) => {
-        const next = await update(current);
-        // This callback's return is the persistence boundary. A request that
-        // lost its account epoch or membership while preparing the update
-        // must not hand bytes to the preferences writer.
-        await admission?.validateCurrent();
-        return next;
-      }),
+      port.updatePreferences(
+        async (current) => {
+          const next = await update(current);
+          // This callback's return is the persistence boundary. A request that
+          // lost its account epoch or membership while preparing the update
+          // must not hand bytes to the preferences writer.
+          await admission?.validateCurrent();
+          return next;
+        },
+        undefined,
+        conditional ? { route: 'internal', conditional: true } : undefined,
+      ),
     );
   }
 
@@ -839,6 +866,7 @@ export function createInstalledItemStatusService(
           ref,
           status !== 'disabled',
           admission?.validateCurrent,
+          admission?.windowCall ? { windowCall: true } : undefined,
         ),
       );
       await updateSelections(record, status, accounts, admission);
@@ -1482,34 +1510,58 @@ export function createInstalledItemStatusService(
           if (record.ref.kind === 'account-mcp' && record.selectionRef)
             refs.push({ kind: 'mcp-config', ...record.selectionRef });
         let receipt: PendingInstalledItemUninstall = {
+          ...(saved?.harnessKeep !== undefined
+            ? { harnessKeep: saved.harnessKeep }
+            : {}),
           target,
           refs,
           ...(receiptScope ? { context: receiptScope } : {}),
         };
         let receiptPersisted = saved !== undefined;
-        if (target.kind !== 'mcp-server') {
-          await authorizedPreferencesUpdate(admission, (current) => {
-            const entries = current.pendingInstalledItemUninstalls ?? [];
-            const matching = entries.filter((entry) =>
-              receiptInScope(entry, target, receiptScope),
-            );
-            if (
-              (saved === undefined && matching.length > 0) ||
-              (saved !== undefined &&
-                (matching.length !== 1 || !sameReceipt(matching[0], saved)))
+        const saveReceipt = async (
+          previous: PendingInstalledItemUninstall | undefined,
+          next: PendingInstalledItemUninstall,
+        ): Promise<void> => {
+          // A companion admission or a retry must be compared at the
+          // authority. An outbox patch would replay the whole list blindly.
+          const conditional =
+            target.kind === 'plugin' && previous !== undefined;
+          const committed = await authorizedPreferencesUpdate(
+            admission,
+            (current) => {
+              const entries = current.pendingInstalledItemUninstalls ?? [];
+              const matching = entries.filter((entry) =>
+                receiptInScope(entry, target, receiptScope),
+              );
+              if (
+                (previous === undefined && matching.length > 0) ||
+                (previous !== undefined &&
+                  (matching.length !== 1 ||
+                    !sameReceipt(matching[0], previous)))
+              )
+                throw new Error('Installed item uninstall recovery changed.');
+              return {
+                pendingInstalledItemUninstalls: [
+                  ...entries.filter(
+                    (entry) => !receiptInScope(entry, target, receiptScope),
+                  ),
+                  next,
+                ],
+              };
+            },
+            conditional,
+          );
+          if (
+            conditional &&
+            !committed.pendingInstalledItemUninstalls?.some((entry) =>
+              sameReceipt(entry, next),
             )
-              throw new Error('Installed item uninstall recovery changed.');
-            return {
-              pendingInstalledItemUninstalls: [
-                ...entries.filter(
-                  (entry) => !receiptInScope(entry, target, receiptScope),
-                ),
-                receipt,
-              ],
-            };
-          });
+          )
+            throw new Error('Installed item uninstall recovery changed.');
+          receipt = next;
           receiptPersisted = true;
-        }
+        };
+        if (target.kind !== 'mcp-server') await saveReceipt(saved, receipt);
         if (target.kind === 'mcp-server') {
           const reconcileAbsentDeviceServer = port.reconcileAbsentDeviceServer;
           const reconciledAbsent =
@@ -1615,36 +1667,54 @@ export function createInstalledItemStatusService(
         // An absent target is an idempotent retry, including cleanup after a crash.
         // Kept before the post-write check, which can still throw.
         await authorizedEffect(admission, async () => {
-          pruned.report = await (admission
-            ? port.prune(
-                refs,
-                target,
-                admission.validateCurrent,
-                receiptScope,
-                request.companions,
-              )
-            : port.prune(
-                refs,
-                target,
-                undefined,
-                receiptScope,
-                request.companions,
-              ));
+          // Keep the admitted copy on the scoped parent receipt even if the
+          // daemon deletes both its record and the link before it can reply.
+          const recordOnly: RecordOnlyCompanionCleanup | undefined =
+            target.kind === 'plugin'
+              ? {
+                  keep: receipt.harnessKeep,
+                  saveKeep: (keep) =>
+                    saveReceipt(receipt, { ...receipt, harnessKeep: keep }),
+                  pending: refs.filter(
+                    (ref): ref is PluginRef =>
+                      ref.kind === 'plugin' &&
+                      installedItemKey(ref) !== installedItemKey(target),
+                  ),
+                  admit: (copy) =>
+                    saveReceipt(receipt, {
+                      ...receipt,
+                      refs: [...receipt.refs, copy],
+                    }),
+                }
+              : undefined;
+          pruned.report = await port.prune(
+            target.kind === 'plugin' ? [target] : refs,
+            target,
+            admission?.validateCurrent,
+            receiptScope,
+            request.companions,
+            recordOnly,
+          );
         });
         if (receiptPersisted)
-          await authorizedPreferencesUpdate(admission, (current) => {
-            const entries = current.pendingInstalledItemUninstalls ?? [];
-            const matching = entries.filter((entry) =>
-              receiptInScope(entry, target, receiptScope),
-            );
-            if (matching.length !== 1 || !sameReceipt(matching[0], receipt))
-              throw new Error('Installed item uninstall recovery changed.');
-            return {
-              pendingInstalledItemUninstalls: entries.filter(
-                (entry) => !receiptInScope(entry, target, receiptScope),
-              ),
-            };
-          });
+          await authorizedPreferencesUpdate(
+            admission,
+            (current) => {
+              const entries = current.pendingInstalledItemUninstalls ?? [];
+              const matching = entries.filter((entry) =>
+                receiptInScope(entry, target, receiptScope),
+              );
+              if (matching.length !== 1 || !sameReceipt(matching[0], receipt))
+                throw new Error('Installed item uninstall recovery changed.');
+              return {
+                pendingInstalledItemUninstalls: entries.filter(
+                  (entry) => !receiptInScope(entry, target, receiptScope),
+                ),
+              };
+            },
+            target.kind === 'plugin' &&
+              (receipt.harnessKeep !== undefined || receipt.refs.length > 1),
+          );
         removed.push(target);
       } catch (error) {
         if (ordinaryDeviceRemovalSucceeded && target.kind === 'mcp-server') {

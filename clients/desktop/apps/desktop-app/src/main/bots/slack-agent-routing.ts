@@ -27,13 +27,20 @@
 //   turn runs in.
 // - A person with no Bots (or Bots off) skips all of this: the Orchestrator
 //   answers with no added read, write or delay.
+// - Telegram (CAN-10498) shares these rules under its own policy: only a
+//   message that addresses a Bot (its whole name, or its name leading the
+//   person's words) picks one for a new tab, never a word in passing and
+//   never the helper model; any other new tab records the Orchestrator.
 //
 // Logs carry the routing reason only: never the message text, sender,
 // channel, thread or a Bot's name.
 // ---------------------------------------------------------------------------
 
 import { APP_ADVISOR_BOT_ID, type BotId } from '@canopy/protocol/chat-targets';
-import { SLACK_FOLLOW_UP_NOTE_PREFIX } from '@canopy/protocol/remote-control/channels';
+import {
+  SLACK_FOLLOW_UP_NOTE_PREFIX,
+  TELEGRAM_NOTE_PREFIX,
+} from '@canopy/protocol/remote-control/channels';
 import { botNameKey, botNamesFor } from '@canopy/protocol/ui-labels';
 
 /**
@@ -82,6 +89,8 @@ export type SlackRoutingReason =
   | 'triage'
   | 'triage_below_cutoff'
   | 'triage_unavailable'
+  /** A new conversation under `addressedOnly` that addresses no Bot. */
+  | 'not_addressed'
   /** The chosen Bot's home can't take a turn now. */
   | 'unavailable';
 
@@ -123,15 +132,16 @@ export interface SlackAgentRoutingDeps {
 
 /**
  * The person's own words: the text without the bracketed notes the web puts
- * ahead of it (`[Slack follow-up: …]`, `[Slack thread reply: …]`), each its
- * own paragraph, so a note's wording never matches a Bot's name.
+ * ahead of it, each its own paragraph starting with the channel's
+ * `notePrefix` (`[Slack follow-up: …]`, `[Telegram group: …]`), so a note's
+ * wording never matches a Bot's name.
  */
-export function slackRequestText(text: string): string {
+function channelRequestText(text: string, notePrefix: string): string {
   const paragraphs = text.split('\n\n');
   let start = 0;
   while (start < paragraphs.length) {
     const paragraph = (paragraphs[start] ?? '').trim();
-    if (!(paragraph.startsWith('[Slack ') && paragraph.endsWith(']'))) break;
+    if (!(paragraph.startsWith(notePrefix) && paragraph.endsWith(']'))) break;
     start += 1;
   }
   return paragraphs.slice(start).join('\n\n').trim();
@@ -349,13 +359,61 @@ export function pickByScore(
 }
 
 /**
- * The agent that answers a Slack message; see the module comment. The
- * caller runs it one at a time per chat, so two deliveries of one message
- * pick the same agent: the first records it before the second reads it.
+ * How one channel routes (CAN-10498): the same thread rules everywhere, with
+ * what differs per channel here, so Slack's routing stays as it shipped.
  */
-export async function chooseSlackAgent(
+export interface ChannelRoutingPolicy {
+  /** The person's own words in the text the computer received. */
+  requestText(text: string): string;
+  /** A follow-up the web marks as such never moves its thread. */
+  isFollowUp(text: string): boolean;
+  /**
+   * A new conversation goes to a Bot only when it addresses one; anything
+   * else records the Orchestrator, with no helper call. Telegram's rule: its
+   * direct message is one tab forever, so a word in passing must not bind it.
+   */
+  readonly addressedOnly: boolean;
+}
+
+export const SLACK_ROUTING_POLICY: ChannelRoutingPolicy = {
+  requestText: (text) => channelRequestText(text, '[Slack '),
+  isFollowUp: isSlackFollowUpText,
+  addressedOnly: false,
+};
+
+/**
+ * Telegram's routing (CAN-10498): only a message that addresses a Bot or the
+ * Orchestrator picks or moves the tab, past the web's `[Telegram …]` notes.
+ * A Telegram handle (`@design_lead`, `/cmd@somebot`) reads as nothing, so a
+ * person's or another bot's username never names a Bot.
+ */
+export const TELEGRAM_ROUTING_POLICY: ChannelRoutingPolicy = {
+  requestText: (text) =>
+    channelRequestText(text, TELEGRAM_NOTE_PREFIX).replace(
+      /@[A-Za-z0-9_]+/g,
+      ' ',
+    ),
+  isFollowUp: () => false,
+  addressedOnly: true,
+};
+
+/** The agent that answers a Slack message; see the module comment. */
+export function chooseSlackAgent(
   message: SlackRoutingMessage,
   deps: SlackAgentRoutingDeps,
+): Promise<SlackAgentChoice> {
+  return chooseChannelAgent(message, deps, SLACK_ROUTING_POLICY);
+}
+
+/**
+ * The agent that answers a channel's message under its policy. The caller
+ * runs it one at a time per chat, so two deliveries of one message pick the
+ * same agent: the first records it before the second reads it.
+ */
+export async function chooseChannelAgent(
+  message: SlackRoutingMessage,
+  deps: SlackAgentRoutingDeps,
+  policy: ChannelRoutingPolicy,
 ): Promise<SlackAgentChoice> {
   const bots = await deps.bots();
   if (bots.length === 0)
@@ -373,19 +431,21 @@ export async function chooseSlackAgent(
     if (thread === null) await deps.markUnrouted(message.chatId);
     return { botId: thread ?? APP_ADVISOR_BOT_ID, reason: 'ambient' };
   }
-  const request = slackRequestText(message.text);
+  const request = policy.requestText(message.text);
   const orchestratorNames = botNamesFor({
     botId: APP_ADVISOR_BOT_ID,
     name: (await deps.orchestratorName().catch(() => null)) ?? '',
   });
   const named = matchSlackAgentByName(request, bots, orchestratorNames);
-  // A new conversation goes to any Bot it names; a thread moves only on a
-  // new mention that addresses another Bot.
+  // A new conversation goes to any Bot it names (only one it addresses,
+  // under `addressedOnly`); a thread moves only on a new mention that
+  // addresses another Bot.
   if (
     named.kind === 'match' &&
-    (thread === null ||
-      named.botId === thread ||
-      (named.addressed && !isSlackFollowUpText(message.text)))
+    (thread === null
+      ? named.addressed || !policy.addressedOnly
+      : named.botId === thread ||
+        (named.addressed && !policy.isFollowUp(message.text)))
   ) {
     if (named.botId === thread) return { botId: thread, reason: 'name' };
     // The Orchestrator has no Bot home to check.
@@ -402,6 +462,10 @@ export async function chooseSlackAgent(
     return { botId: APP_ADVISOR_BOT_ID, reason: 'unavailable' };
   }
   if (thread !== null) return { botId: thread, reason: 'thread' };
+  if (policy.addressedOnly) {
+    await deps.recordThreadAgent(message.chatId, APP_ADVISOR_BOT_ID);
+    return { botId: APP_ADVISOR_BOT_ID, reason: 'not_addressed' };
+  }
   const scores = await deps.score(request, bots).catch(() => null);
   const picked = scores === null ? null : pickByScore(scores, bots);
   // A helper that couldn't score, or a Bot that can't take a turn now,

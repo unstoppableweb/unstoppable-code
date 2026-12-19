@@ -1,22 +1,41 @@
 'use client';
 
 import { createContext, useContext, useRef, useState } from 'react';
+import type { SidebarSectionsStore } from '@canopy/app-state';
 
 const PROJECT_PAGE_SIZE = 10;
+
+/** Where each sidebar list's page is remembered. A `Map` qualifies. */
+export interface SidebarListMemory {
+  get(key: string): number | undefined;
+  set(key: string, limit: number): unknown;
+}
 
 /**
  * Remembers how far each sidebar list was opened up, for a host whose sidebar
  * unmounts while the app stays on screen (the web's phone drawer closes on
- * every navigation). The host keeps one map above the part that unmounts and
- * provides it here; without one, a list starts collapsed to its first page on
- * every mount. A project list stores the page it reached under its own key
- * and its Personal or organization scope; the Chats section stores 1 while
- * it shows every chat.
+ * every navigation). `SidebarSurface` provides its sections store's pages
+ * here, so the paging lives with the rest of the rail's layout; without a
+ * provider, a list starts collapsed to its first page on every mount. A
+ * project list stores the page it reached under its own key and its Personal
+ * or organization scope; the Chats section stores 1 while it shows every
+ * chat.
  */
-export const SidebarListMemoryContext = createContext<Map<
-  string,
-  number
-> | null>(null);
+export const SidebarListMemoryContext = createContext<SidebarListMemory | null>(
+  null,
+);
+
+/** The sections store's project pages, as list memory. */
+export function sidebarSectionsListMemory(
+  store: SidebarSectionsStore,
+): SidebarListMemory {
+  return {
+    get: (key) => store.getState().pages[key],
+    set: (key, limit) => {
+      store.setPage(key, limit);
+    },
+  };
+}
 
 /** Limits mounted project rows without changing their order or stored visibility. */
 export function useProjectListPagination<T>(
@@ -39,7 +58,7 @@ export function useProjectListPagination<T>(
   // one, this component's own map still keeps each scope's page while it is
   // mounted, so switching away and back returns to it.
   const hostMemory = useContext(SidebarListMemoryContext);
-  const localMemory = useRef(new Map<string, number>());
+  const localMemory = useRef<SidebarListMemory>(new Map<string, number>());
   const memory = hostMemory ?? localMemory.current;
   const savedLimit = (scope: string): number =>
     memory.get(`${memoryKey}:${scope}`) ?? PROJECT_PAGE_SIZE;

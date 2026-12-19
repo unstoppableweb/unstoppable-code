@@ -1,5 +1,6 @@
 import { LEDGER_E2E_INSTRUCTION_DEFINITIONS } from '@canopy/protocol/canopy-core/core/ledger/e2e-operations';
 import { prepareCanopySecureStorage } from '@canopy/desktop-shared/node/build-storage-startup';
+import { resolveInheritedProviderHomes } from '@canopy/desktop-shared/node/cursor/inherited-roots';
 import { onInternalRootTrusteesAccepted } from '@canopy/core-platform/build-storage-startup';
 import { processUserDefaultOwner } from '@canopy/core-platform/default-owner';
 import {
@@ -106,6 +107,8 @@ import {
   CORE_AGENT_PROCESS_PIDS_QUERY_DEFINITIONS,
   CORE_AGENT_PROCESS_PIDS_INSTRUCTION_DEFINITIONS,
   WORKER_AGENT_PROVIDER_QUERY_DEFINITIONS,
+  WORKER_AGENT_PROVIDER_USAGE_QUERY_DEFINITIONS,
+  WORKER_AGENT_PROVIDER_USAGE_INSTRUCTION_DEFINITIONS,
   CORE_WORKSPACE_REPO_RULES_INSTRUCTIONS,
   CORE_WORKSPACE_REPO_RULES_QUERIES,
   CORE_PULL_REQUEST_REFERENCE_PREVIEW_QUERY_DEFINITIONS,
@@ -179,7 +182,8 @@ export const ELECTRON_DAEMON_DEFINITIONS: {
     typeof CORE_WORKSPACE_REPO_RULES_QUERIES &
     typeof CORE_PULL_REQUEST_REFERENCE_PREVIEW_QUERY_DEFINITIONS &
     ElectronDaemonMemoryToolsDefinitions['queries'] &
-    typeof ELECTRON_DAEMON_AGENT_PROVIDER_QUERIES;
+    typeof ELECTRON_DAEMON_AGENT_PROVIDER_QUERIES &
+    typeof WORKER_AGENT_PROVIDER_USAGE_QUERY_DEFINITIONS;
   readonly instructions: ElectronDaemonBaseDefinitions['instructions'] &
     typeof CORE_AGENT_SHARING_INSTRUCTION_DEFINITIONS &
     typeof CORE_AGENT_DEFERRED_TOOLS_INSTRUCTION_DEFINITIONS &
@@ -201,7 +205,8 @@ export const ELECTRON_DAEMON_DEFINITIONS: {
     typeof CORE_SEARCH_INSTRUCTION_DEFINITIONS &
     typeof CORE_WORKSPACE_REPO_RULES_INSTRUCTIONS &
     typeof CORE_PANEL_LAYOUT_INSTRUCTION_DEFINITIONS &
-    typeof LEDGER_E2E_INSTRUCTION_DEFINITIONS;
+    typeof LEDGER_E2E_INSTRUCTION_DEFINITIONS &
+    typeof WORKER_AGENT_PROVIDER_USAGE_INSTRUCTION_DEFINITIONS;
   readonly streams: ElectronDaemonBaseStreams &
     typeof CORE_AGENT_SHARING_STREAM_DEFINITIONS &
     typeof CORE_AGENT_DEFERRED_TOOLS_HOST_STREAM_DEFINITIONS &
@@ -243,6 +248,8 @@ export const ELECTRON_DAEMON_DEFINITIONS: {
     ...CORE_PULL_REQUEST_REFERENCE_PREVIEW_QUERY_DEFINITIONS,
     ...ELECTRON_DAEMON_MEMORY_TOOLS_DEFINITIONS.queries,
     ...ELECTRON_DAEMON_AGENT_PROVIDER_QUERIES,
+    // The provider usage snapshot behind provider-usage:load (CAN-9909).
+    ...WORKER_AGENT_PROVIDER_USAGE_QUERY_DEFINITIONS,
   },
   instructions: {
     ...ELECTRON_DAEMON_BASE_DEFINITIONS.instructions,
@@ -275,6 +282,8 @@ export const ELECTRON_DAEMON_DEFINITIONS: {
     // The Ledger E2E seeder's hand-back (CAN-9905 LG-3b2); only an E2E
     // daemon serves it, and the protocol barrel does not carry it.
     ...LEDGER_E2E_INSTRUCTION_DEFINITIONS,
+    // Main publishes the provider usage snapshot (CAN-9909).
+    ...WORKER_AGENT_PROVIDER_USAGE_INSTRUCTION_DEFINITIONS,
   },
   streams: {
     ...ELECTRON_DAEMON_BASE_STREAMS,
@@ -928,6 +937,8 @@ export async function createElectronDaemonHost(
         environment: false,
       }),
     },
+    // CAN-9909: the daemon reads exactly the provider folders main reads.
+    providerHomes: resolveInheritedProviderHomes(),
     prepareRuntime,
     expectedEndpoint: {
       kind: address.kind === 'unix-socket' ? 'socket' : 'pipe',

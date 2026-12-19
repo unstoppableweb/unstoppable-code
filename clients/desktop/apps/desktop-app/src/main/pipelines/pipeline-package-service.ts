@@ -21,6 +21,8 @@ import {
   pipelineResourceContextEnabled,
 } from './resource-lanes';
 import type { BrowserWindow } from 'electron';
+import { CLOUD_ACCOUNT_AUTHORITY_COMPOSITION_SELECTED as daemonSharing } from '@canopy/core-runtime/node/cloud-account/activation';
+import { sharedPipelineDaemon } from './daemon-shared-route';
 import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import {
   PipelineDefinitionSourceError,
@@ -4838,7 +4840,34 @@ export function assertSharedPipelineMatchesAutomationInstallPin(
   }
 }
 
+/**
+ * CAN-9910: the daemon reads the shared workflow and decides the pin on its
+ * Cloud account; main keeps the caller's resource context check on the
+ * owner it reports. An E2E build without daemon Cloud custody reads it here.
+ */
 export async function getSharedPipelineAutomationInstallPin(
+  remoteId: string,
+): Promise<{ installPin: PipelineShareInstallPin; rawPipeline: string }> {
+  if (!daemonSharing) return resolveInstallPinInMain(remoteId);
+  const snapshot = pipelineResourceContextEnabled()
+    ? await pipelineContextSnapshot()
+    : undefined;
+  const result = await sharedPipelineDaemon.resolveInstallPin(
+    remoteId,
+    snapshot,
+  );
+  if (snapshot !== undefined) {
+    await assertPipelineContext({ owner: result.owner });
+    await assertPipelineContextSnapshot(snapshot);
+  }
+  if (result.status === 'unpinnable')
+    throw new Error(
+      `The current version of "${result.name}" could not be pinned. Refresh and try again.`,
+    );
+  return { installPin: result.installPin, rawPipeline: result.rawPipeline };
+}
+
+async function resolveInstallPinInMain(
   remoteId: string,
 ): Promise<{ installPin: PipelineShareInstallPin; rawPipeline: string }> {
   const detail = await getSharedPipeline(remoteId);
@@ -4868,7 +4897,45 @@ export async function getSharedPipelineAutomationInstallPin(
   };
 }
 
+/**
+ * CAN-9910: the daemon compares the pin with the shared workflow and, for a
+ * package, with the manifest the Cloud serves for it. Nothing is cached
+ * here: the run that uses the package downloads and checks its files.
+ */
 export async function verifySharedPipelineAutomationInstallPin(
+  remoteId: string,
+  expected: PipelineShareInstallPin,
+): Promise<PipelineShareInstallPin> {
+  if (!daemonSharing) return verifyInstallPinInMain(remoteId, expected);
+  const snapshot = pipelineResourceContextEnabled()
+    ? await pipelineContextSnapshot()
+    : undefined;
+  const result = await sharedPipelineDaemon.verifyInstallPin(
+    remoteId,
+    expected,
+    snapshot,
+  );
+  if (snapshot !== undefined) {
+    await assertPipelineContext({ owner: result.owner });
+    await assertPipelineContextSnapshot(snapshot);
+  }
+  switch (result.status) {
+    case 'verified':
+      return expected;
+    case 'mismatch':
+      throw new SharedPipelinePinMismatchError(remoteId, result.name);
+    case 'unverifiable':
+      throw new Error(
+        `The pinned version of "${result.name}" could not be verified. Refresh and try again.`,
+      );
+    case 'packageMismatch':
+      throw new Error(
+        'Shared workflow package does not match its workflow YAML',
+      );
+  }
+}
+
+async function verifyInstallPinInMain(
   remoteId: string,
   expected: PipelineShareInstallPin,
 ): Promise<PipelineShareInstallPin> {

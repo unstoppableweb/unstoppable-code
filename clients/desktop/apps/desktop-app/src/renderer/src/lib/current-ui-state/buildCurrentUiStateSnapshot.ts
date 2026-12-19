@@ -61,6 +61,8 @@ import { useNavigationStore } from '@/stores/navigationStore';
 import { usePipelineRunsStore } from '@/stores/pipelineRunsStore';
 import { useProjectsStore } from '@/stores/projectsStore';
 import { useSidebarStore } from '@/stores/sidebarStore';
+import { desktopSidebarSectionsStore } from '@/stores/sidebarSectionsStore';
+import { sidebarSectionCollapseKey } from '@canopy/app-state';
 import { useSidebarPageHandoffStore } from '@/stores/sidebarPageHandoffStore';
 import { useTerminalStore } from '@/stores/terminalStore';
 import {
@@ -3117,6 +3119,8 @@ export function buildCurrentUiStateSnapshot(
   // -- Unified left sidebar (compact — see the `sidebar` field doc comment
   // in AppAdvisorUiStateSnapshot for why this stays small).
   const sidebar = useSidebarStore.getState();
+  const sectionsCollapsed =
+    desktopSidebarSectionsStore.getState().rendered.collapsed;
   const customizeSidebarModalSlice = readObject(
     slices['sidebar.customizeModal'],
   );
@@ -3128,8 +3132,10 @@ export function buildCurrentUiStateSnapshot(
     previewing: sidebar.previewing,
     previewVisible: sidebar.previewing || sidebar.previewPresented,
     width: sidebar.width,
-    codeSectionCollapsed: sidebar.codeSectionCollapsed,
-    chatsSectionCollapsed: sidebar.chatsSectionCollapsed,
+    codeSectionCollapsed:
+      sectionsCollapsed[sidebarSectionCollapseKey('projects')] === true,
+    chatsSectionCollapsed:
+      sectionsCollapsed[sidebarSectionCollapseKey('chats')] === true,
     ...(customizeSidebarModalSlice
       ? {
           customizeModal: {

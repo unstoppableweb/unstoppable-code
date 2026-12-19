@@ -7,7 +7,27 @@ import {
 import type {
   SidebarItemGroup,
   SidebarItemGroupMoveItemRequest,
+  SidebarItemGroupMoveRequest,
 } from '@canopy/protocol/sidebar';
+
+/**
+ * The one sortable-list move every sidebar list makes: `activeId` takes
+ * `overId`'s index, the rows between shifting by one. `null` when either is
+ * missing or they are the same row.
+ */
+export function moveInOrder(
+  order: readonly string[],
+  activeId: string,
+  overId: string,
+): string[] | null {
+  const from = order.indexOf(activeId);
+  const to = order.indexOf(overId);
+  if (from < 0 || to < 0 || from === to) return null;
+  const result = [...order];
+  result.splice(from, 1);
+  result.splice(to, 0, activeId);
+  return result;
+}
 
 /** Membership projection shared by hosts; validation and collapse policy stay with the caller. */
 export function moveSidebarItemMembership<T extends SidebarItemGroup>(
@@ -28,6 +48,11 @@ export interface SidebarPlacementSnapshot {
   readonly order: readonly string[];
   readonly groups: readonly SidebarItemGroup[];
   readonly movableItemIds: ReadonlySet<string>;
+  /**
+   * A code project's branch stacks, root first, as the writer groups them:
+   * a stack's rows move with its root. Omitted: every row stands alone.
+   */
+  readonly stackUnits?: readonly (readonly string[])[];
 }
 export interface SidebarPlacementIntent {
   readonly id: number;
@@ -103,9 +128,11 @@ export function projectPlacements(
   confirmed: SidebarPlacementSnapshot,
   pending: readonly SidebarPlacementIntent[],
 ): SidebarPlacementSnapshot {
+  const stackUnits = confirmed.stackUnits;
   let order = [...confirmed.order];
   let groups = anchorKeptSidebarItemGroups(confirmed.groups, order, {
     ineligibleItemIds: order.filter((id) => !confirmed.movableItemIds.has(id)),
+    stackUnits,
   })
     .map((group) => ({
       ...group,
@@ -131,14 +158,180 @@ export function projectPlacements(
       order = normalizeGroupedOrder(
         placeManualItem(order, before, request),
         groups,
+        { stackUnits },
       );
     groups = anchorKeptSidebarItemGroups(groups, order, {
       ineligibleItemIds: order.filter(
         (id) => !confirmed.movableItemIds.has(id),
       ),
+      stackUnits,
     });
   }
-  return { order, groups, movableItemIds: confirmed.movableItemIds };
+  return {
+    order,
+    groups,
+    movableItemIds: confirmed.movableItemIds,
+    ...(stackUnits === undefined ? {} : { stackUnits }),
+  };
+}
+
+/** Rows a group's block holds now, in `order`. */
+function blockRows(
+  order: readonly string[],
+  group: SidebarItemGroup,
+): string[] {
+  const members = new Set(group.memberIds);
+  return order.filter((id) => members.has(id));
+}
+
+/** A group move needs its group and an anchor beside another block. */
+export function validSidebarGroupMove(
+  snapshot: SidebarPlacementSnapshot,
+  request: Pick<SidebarItemGroupMoveRequest, 'groupId' | 'before' | 'after'>,
+): boolean {
+  const group = snapshot.groups.find((entry) => entry.id === request.groupId);
+  const anchor = request.before ?? request.after;
+  if (!group || anchor === undefined || anchor === group.id) return false;
+  if (snapshot.groups.some((entry) => entry.id === anchor)) return true;
+  return (
+    snapshot.movableItemIds.has(anchor) &&
+    snapshot.order.includes(anchor) &&
+    !group.memberIds.includes(anchor)
+  );
+}
+
+/**
+ * Where a moved group lands before its writer answers, as the writer places
+ * it: the group's block, in its own order, beside the anchor's block. An
+ * empty kept group has no rows; its anchor row is its slot.
+ */
+export function projectSidebarGroupMove(
+  snapshot: SidebarPlacementSnapshot,
+  request: Pick<SidebarItemGroupMoveRequest, 'groupId' | 'before' | 'after'>,
+): SidebarPlacementSnapshot {
+  if (!validSidebarGroupMove(snapshot, request)) return snapshot;
+  const { order, groups } = snapshot;
+  const group = groups.find((entry) => entry.id === request.groupId);
+  const anchor = request.before ?? request.after;
+  if (!group || anchor === undefined) return snapshot;
+  const anchorGroup = groups.find((entry) => entry.id === anchor);
+  const anchorRows = anchorGroup ? blockRows(order, anchorGroup) : [anchor];
+  const ineligibleItemIds = order.filter(
+    (id) => !snapshot.movableItemIds.has(id),
+  );
+  const moving = blockRows(order, group);
+  if (moving.length === 0) {
+    const ineligible = new Set(ineligibleItemIds);
+    let emptyAnchorId: string | undefined;
+    if (request.before !== undefined)
+      emptyAnchorId = anchorRows[0] ?? anchorGroup?.emptyAnchorId;
+    else {
+      const last = anchorRows[anchorRows.length - 1];
+      const taken = new Set(anchorRows);
+      emptyAnchorId =
+        last === undefined
+          ? anchorGroup?.emptyAnchorId
+          : order
+              .slice(order.indexOf(last) + 1)
+              .find((id) => !ineligible.has(id) && !taken.has(id));
+    }
+    return {
+      ...snapshot,
+      groups: groups.map((entry) => {
+        if (entry.id !== group.id) return entry;
+        const moved = { ...entry };
+        delete moved.emptyAnchorId;
+        return emptyAnchorId === undefined
+          ? moved
+          : { ...moved, emptyAnchorId };
+      }),
+    };
+  }
+  // Kept empty groups hold a slot in the order, as the writer moves blocks
+  // around them: an empty anchor group is that slot.
+  const emptyGroups = groups.filter(
+    (entry) =>
+      entry.id !== group.id &&
+      entry.keepWhenEmpty === true &&
+      blockRows(order, entry).length === 0,
+  );
+  const emptyIds = new Set(emptyGroups.map((entry) => entry.id));
+  const movingIds = new Set(moving);
+  const rest = withEmptyGroupSlots(order, groups, emptyGroups).filter(
+    (id) => !movingIds.has(id),
+  );
+  const targets =
+    anchorGroup && emptyIds.has(anchorGroup.id) ? [anchorGroup.id] : anchorRows;
+  const positions = targets
+    .map((id) => rest.indexOf(id))
+    .filter((index) => index >= 0);
+  if (positions.length === 0) return snapshot;
+  const slot =
+    request.before !== undefined
+      ? Math.min(...positions)
+      : Math.max(...positions) + 1;
+  rest.splice(slot, 0, ...moving);
+  // Each empty group now sits above the first movable row after its slot.
+  const emptyAnchors = new Map(
+    emptyGroups.map((entry) => [
+      entry.id,
+      rest
+        .slice(rest.indexOf(entry.id) + 1)
+        .find((id) => !emptyIds.has(id) && snapshot.movableItemIds.has(id)),
+    ]),
+  );
+  // A stack's rows follow its root wherever the move put it.
+  const placed = normalizeGroupedOrder(
+    rest.filter((id) => !emptyIds.has(id)),
+    groups,
+    { stackUnits: snapshot.stackUnits },
+  );
+  const reanchored = groups.map((entry) => {
+    if (!emptyAnchors.has(entry.id)) return entry;
+    const anchored = { ...entry };
+    delete anchored.emptyAnchorId;
+    const emptyAnchorId = emptyAnchors.get(entry.id);
+    return emptyAnchorId === undefined
+      ? anchored
+      : { ...anchored, emptyAnchorId };
+  });
+  return {
+    ...snapshot,
+    order: placed,
+    groups: anchorKeptSidebarItemGroups(reanchored, placed, {
+      ineligibleItemIds,
+      stackUnits: snapshot.stackUnits,
+    }),
+  };
+}
+
+/**
+ * The order with each kept empty group's id at its slot: above the first row
+ * of the block holding its anchor, or last without one.
+ */
+function withEmptyGroupSlots(
+  order: readonly string[],
+  groups: readonly SidebarItemGroup[],
+  emptyGroups: readonly SidebarItemGroup[],
+): string[] {
+  if (emptyGroups.length === 0) return [...order];
+  const slots = new Map<number, string[]>();
+  for (const entry of emptyGroups) {
+    const anchor = entry.emptyAnchorId;
+    const owner =
+      anchor === undefined
+        ? undefined
+        : groups.find((candidate) => candidate.memberIds.includes(anchor));
+    const block = new Set(
+      owner ? owner.memberIds : anchor === undefined ? [] : [anchor],
+    );
+    const found = order.findIndex((id) => block.has(id));
+    const index = found < 0 ? order.length : found;
+    slots.set(index, [...(slots.get(index) ?? []), entry.id]);
+  }
+  return order
+    .flatMap((id, index) => [...(slots.get(index) ?? []), id])
+    .concat(slots.get(order.length) ?? []);
 }
 
 /** The desktop shell and Remote Control project the same Work Entry indices. */
@@ -148,8 +341,23 @@ export interface SidebarPlacementChat {
   readonly workEntryOrder?: number;
 }
 
+/** A code project's row as the shells list it; `order` sorts it. */
+export interface SidebarPlacementWorktree {
+  readonly localId: string;
+  readonly workspaceLocalId: string;
+  readonly order?: number;
+}
+
+/**
+ * Shows each scope's placed order: a Cowork chat takes its index, and a code
+ * project's rows take the order slots they already hold, in placed order, so
+ * rows the order does not list keep their places among them.
+ */
 export function projectSidebarPlacementOrders<
-  T extends { readonly standaloneChats: readonly SidebarPlacementChat[] },
+  T extends {
+    readonly standaloneChats: readonly SidebarPlacementChat[];
+    readonly worktrees?: readonly SidebarPlacementWorktree[];
+  },
 >(snapshot: T, orders: Readonly<Record<string, readonly string[]>>): T {
   if (Object.keys(orders).length === 0) return snapshot;
   const ranks = new Map(
@@ -170,5 +378,38 @@ export function projectSidebarPlacementOrders<
     changed = true;
     return { ...chat, workEntryOrder: index };
   });
-  return changed ? { ...snapshot, standaloneChats } : snapshot;
+  const slots = new Map<string, number>();
+  const placed = new Map<string, SidebarPlacementWorktree[]>();
+  for (const worktree of snapshot.worktrees ?? []) {
+    const rank = ranks.get(`workspace:${worktree.workspaceLocalId}`);
+    if (rank?.has(worktree.localId) !== true) continue;
+    const rows = placed.get(worktree.workspaceLocalId) ?? [];
+    rows.push(worktree);
+    placed.set(worktree.workspaceLocalId, rows);
+  }
+  for (const [workspaceLocalId, rows] of placed) {
+    const rank = ranks.get(`workspace:${workspaceLocalId}`);
+    const order = rows.map((row, index) => row.order ?? index);
+    order.sort((left, right) => left - right);
+    [...rows]
+      .sort(
+        (left, right) =>
+          (rank?.get(left.localId) ?? 0) - (rank?.get(right.localId) ?? 0),
+      )
+      .forEach((row, index) => {
+        const slot = order[index];
+        if (slot !== undefined)
+          slots.set(`${workspaceLocalId}/${row.localId}`, slot);
+      });
+  }
+  const worktrees = snapshot.worktrees?.map((worktree) => {
+    const slot = slots.get(`${worktree.workspaceLocalId}/${worktree.localId}`);
+    if (slot === undefined || slot === worktree.order) return worktree;
+    changed = true;
+    return { ...worktree, order: slot };
+  });
+  if (!changed) return snapshot;
+  return worktrees === undefined
+    ? { ...snapshot, standaloneChats }
+    : { ...snapshot, standaloneChats, worktrees };
 }

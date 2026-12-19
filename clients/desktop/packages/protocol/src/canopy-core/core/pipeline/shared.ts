@@ -70,6 +70,9 @@ export const CORE_PIPELINE_SHARED_OPERATIONS = [
   'core.pipeline.shared.revokePublic',
   // CAN-9910: reads the curated catalog under the same cloud account lease.
   'core.pipeline.curated.list',
+  // CAN-9910: a schedule's pin of a shared workflow, read and checked here.
+  'core.pipeline.installPin.resolve',
+  'core.pipeline.installPin.verify',
 ] as const;
 
 const IdSchema = z.string().min(1).max(512);
@@ -442,6 +445,81 @@ export const PipelineSharedDetailSchema = SummarySchema.extend({
   rawPipeline: text,
   contentHash: text,
 });
+export type PipelineSharedDetail = z.output<typeof PipelineSharedDetailSchema>;
+/*
+ * CAN-9910: a schedule's install pin of a shared workflow: the hash of its
+ * YAML, its distribution mode and, for a package, the package digest. The
+ * daemon reads the shared workflow (and, for a package, its manifest) under
+ * its cloud account and answers with the owner, so main checks the caller's
+ * resource context against it as it does for `core.pipeline.shared.get`.
+ */
+const ContentHashSchema = z.string().regex(/^[a-f0-9]{64}$/);
+const PackageDigestSchema = z
+  .string()
+  .min(1)
+  .max(256)
+  .regex(/^[!-~]+$/);
+export const PipelineSharedInstallPinSchema = z.strictObject({
+  pipelineContentHash: ContentHashSchema,
+  distributionMode: DistributionModeSchema,
+  packageDigest: PackageDigestSchema.optional(),
+});
+export const PipelineSharedInstallPinResolveParamsSchema = z.strictObject({
+  remoteId: RemoteIdSchema,
+  credentialGeneration: generation,
+  _meta: CanopyQueryRequestMetadataSchema.optional(),
+});
+export type PipelineSharedInstallPinResolveParams = z.output<
+  typeof PipelineSharedInstallPinResolveParamsSchema
+>;
+const pinTarget = { name: text, owner: OwnerSchema.optional() };
+/** `unpinnable`: a package share without a digest to pin. */
+export const PipelineSharedInstallPinResolveResultSchema = z.discriminatedUnion(
+  'status',
+  [
+    z.strictObject({
+      status: z.literal('pinned'),
+      ...pinTarget,
+      installPin: PipelineSharedInstallPinSchema,
+      rawPipeline: text,
+    }),
+    z.strictObject({ status: z.literal('unpinnable'), ...pinTarget }),
+  ],
+);
+export type PipelineSharedInstallPinResolveResult = z.output<
+  typeof PipelineSharedInstallPinResolveResultSchema
+>;
+export const PipelineSharedInstallPinVerifyParamsSchema = z.strictObject({
+  remoteId: RemoteIdSchema,
+  installPin: PipelineSharedInstallPinSchema,
+  credentialGeneration: generation,
+  _meta: CanopyQueryRequestMetadataSchema.optional(),
+});
+export type PipelineSharedInstallPinVerifyParams = z.output<
+  typeof PipelineSharedInstallPinVerifyParamsSchema
+>;
+/**
+ * `verified`: the shared workflow (and, for a package, a manifest whose
+ * digest and workflow hash match) is still the pinned version. `mismatch`:
+ * it moved. `unverifiable`: a package pin without a digest.
+ * `packageMismatch`: the package the cloud serves is not that workflow's.
+ */
+export const PipelineSharedInstallPinVerifyResultSchema = z.discriminatedUnion(
+  'status',
+  [
+    z.strictObject({
+      status: z.literal('verified'),
+      ...pinTarget,
+      installPin: PipelineSharedInstallPinSchema,
+    }),
+    z.strictObject({ status: z.literal('mismatch'), ...pinTarget }),
+    z.strictObject({ status: z.literal('unverifiable'), ...pinTarget }),
+    z.strictObject({ status: z.literal('packageMismatch'), ...pinTarget }),
+  ],
+);
+export type PipelineSharedInstallPinVerifyResult = z.output<
+  typeof PipelineSharedInstallPinVerifyResultSchema
+>;
 /** One hosted list page, as the cloud serializes it. */
 export const PipelineSharedListResultSchema = z.object({
   data: z.array(SummarySchema),
@@ -526,6 +604,14 @@ export const CORE_PIPELINE_SHARED_QUERY_DEFINITIONS = defineCanopyQueryRegistry(
     'core.pipeline.curated.list': sharedQuery(
       PipelineCuratedListParamsSchema,
       PipelineCuratedListResultSchema,
+    ),
+    'core.pipeline.installPin.resolve': sharedQuery(
+      PipelineSharedInstallPinResolveParamsSchema,
+      PipelineSharedInstallPinResolveResultSchema,
+    ),
+    'core.pipeline.installPin.verify': sharedQuery(
+      PipelineSharedInstallPinVerifyParamsSchema,
+      PipelineSharedInstallPinVerifyResultSchema,
     ),
   },
 );

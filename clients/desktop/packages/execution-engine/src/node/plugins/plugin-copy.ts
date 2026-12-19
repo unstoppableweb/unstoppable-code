@@ -228,11 +228,12 @@ async function readTextAsync(filePath: string): Promise<string | null> {
 export async function isUsablePluginCopyAsync(
   cachePath: string,
   provenance: PluginCopyProvenance | undefined,
+  readText: (file: string) => Promise<string | null> = readTextAsync,
 ): Promise<boolean> {
   if (!provenance?.commit) return true;
   const files = new Map<string, string | null>();
   const read = async (file: string): Promise<string | null> => {
-    const text = await readTextAsync(file);
+    const text = await readText(file);
     files.set(file, text);
     return text;
   };

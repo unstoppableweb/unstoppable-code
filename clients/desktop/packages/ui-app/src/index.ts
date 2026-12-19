@@ -720,6 +720,12 @@ export {
   type SidebarRowFrameVariant,
   type SidebarSectionProps,
 } from './code/shell/sidebar';
+// Customize sidebar: the nav rows and the sections (desktop and web).
+export {
+  CustomizeSidebarModal,
+  type CustomizeSidebarLayout,
+  type CustomizeSidebarModalProps,
+} from './code/shell/sidebar';
 // Bulk selection and removal of sidebar rows (CAN-3975).
 export {
   batchActionAvailability,

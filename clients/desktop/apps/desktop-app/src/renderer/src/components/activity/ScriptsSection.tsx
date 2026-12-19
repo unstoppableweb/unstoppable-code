@@ -38,6 +38,7 @@ import { useProjectsStore } from '@/stores/projectsStore';
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import { DesktopErrorBanner } from '@/components/shared/DesktopErrorBanner';
 import { DesktopRestartAppAction } from '@/components/shared/DesktopRestartAppAction';
+import { refusesTryAgain } from '@/lib/inline-app-error';
 import {
   clearScriptRun,
   stopOrphanedScriptRun,
@@ -705,15 +706,21 @@ export function useScriptsSectionHostModel({
             historyError.error.code ===
               'external.background_service_unavailable'
               ? {
-                  secondaryAction: (
-                    <NoticeButton
-                      onClick={retryHistory}
-                      busy={loadingHistory}
-                      busyLabel={TRYING_AGAIN_LABEL}
-                    >
-                      {TRY_AGAIN_LABEL}
-                    </NoticeButton>
-                  ),
+                  // The catalog's fix_first hides onRetry's Try again here, so
+                  // this one applies the operation's retry advice itself.
+                  ...(refusesTryAgain(historyError.error)
+                    ? {}
+                    : {
+                        secondaryAction: (
+                          <NoticeButton
+                            onClick={retryHistory}
+                            busy={loadingHistory}
+                            busyLabel={TRYING_AGAIN_LABEL}
+                          >
+                            {TRY_AGAIN_LABEL}
+                          </NoticeButton>
+                        ),
+                      }),
                   primaryAction: <DesktopRestartAppAction />,
                 }
               : {

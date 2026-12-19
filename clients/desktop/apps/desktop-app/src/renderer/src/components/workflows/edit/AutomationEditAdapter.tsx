@@ -464,6 +464,7 @@ function AutomationEditor({
         hideNextRun={
           activity !== null && workflowScheduleStop(activity) !== undefined
         }
+        runsIn={scheduleRunsIn(activity)}
         {...(id === 'definition'
           ? {
               handleRef: definitionRef,

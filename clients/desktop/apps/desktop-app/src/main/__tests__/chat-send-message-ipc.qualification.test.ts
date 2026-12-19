@@ -11335,6 +11335,76 @@ describe('the Ollama IPC handlers on core-daemon (CAN-9909 P1)', () => {
     }
   });
 
+  it('forwards ollama:set-configuration and ollama:redetect-installation and ends sessions only on the daemon item (CAN-9909)', async () => {
+    const sessions = await import('@canopy/core-runtime/node/agent/session');
+    const byProvider = jest
+      .spyOn(sessions, 'destroySessionsByProvider')
+      .mockResolvedValue(undefined);
+    const fetchProbe = jest
+      .spyOn(globalThis, 'fetch')
+      .mockRejectedValue(new Error('connect ECONNREFUSED'));
+    const saved = { ...mockOllamaDaemon.preferences };
+    try {
+      registerOllamaHandlers(() => null);
+      const event = { sender: { id: 89 } };
+      await getHandler(IPC_CHANNELS.ollamaSetConfiguration)(event, {
+        mode: 'manual',
+        port: 11537,
+      });
+      await getHandler(IPC_CHANNELS.ollamaRedetectInstallation)(event);
+      expect(mockOllamaDaemon.calls).toEqual(
+        expect.arrayContaining([
+          'core.ollama.configuration.set',
+          'core.ollama.installation.detect',
+        ]),
+      );
+      expect(byProvider).not.toHaveBeenCalled();
+      mockOllamaDaemon.onItem?.({ kind: 'providerModelsChanged' });
+      await Promise.resolve();
+      expect(byProvider).toHaveBeenCalledTimes(1);
+      expect(byProvider).toHaveBeenCalledWith('ollama');
+    } finally {
+      Object.assign(mockOllamaDaemon.preferences, saved);
+      initOllamaModels(SEEDED_OLLAMA_MODELS);
+      fetchProbe.mockRestore();
+      byProvider.mockRestore();
+    }
+  });
+
+  it('keeps only the picker for ollama:browse-installation: the raw pick goes to the daemon, and sessions end only on core.ollama.events (CAN-9909)', async () => {
+    const electron = await import('electron');
+    const sessions = await import('@canopy/core-runtime/node/agent/session');
+    const byProvider = jest
+      .spyOn(sessions, 'destroySessionsByProvider')
+      .mockResolvedValue(undefined);
+    const picker = jest
+      .spyOn(electron.dialog, 'showOpenDialog')
+      .mockResolvedValue({
+        canceled: false,
+        filePaths: ['/nonexistent/Ollama.app'],
+      });
+    try {
+      registerOllamaHandlers(() => null);
+      await Promise.resolve(
+        getHandler(IPC_CHANNELS.ollamaBrowseInstallation)({
+          sender: { id: 89 },
+        }),
+      ).catch(() => undefined);
+      expect(picker).toHaveBeenCalledTimes(1);
+      const picks = mockOllamaDaemon.sent
+        .filter(
+          ({ operation }) => operation === 'core.ollama.executablePath.set',
+        )
+        .map(({ params }) => (params as { path?: unknown }).path);
+      expect(picks).toEqual(['/nonexistent/Ollama.app']);
+      expect(byProvider).not.toHaveBeenCalled();
+    } finally {
+      initOllamaModels(SEEDED_OLLAMA_MODELS);
+      picker.mockRestore();
+      byProvider.mockRestore();
+    }
+  });
+
   it("rethrows the daemon's unreachable-server refusal as main's server-unavailable error", async () => {
     const fetchProbe = jest
       .spyOn(globalThis, 'fetch')

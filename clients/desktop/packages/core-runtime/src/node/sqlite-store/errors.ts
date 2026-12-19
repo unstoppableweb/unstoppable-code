@@ -18,7 +18,7 @@ export const SQLITE_STORE_ERROR_REASONS = [
   'STORE_WRITE_REFUSED',
   /** The database has a newer schema, so writes are refused. */
   'STORE_READ_ONLY',
-  /** A read failed on a database with a newer schema. */
+  /** A newer schema prevents a read, or a fence blocks a required upgrade. */
   'STORE_UNSUPPORTED_SCHEMA',
   /** A migration step failed. The earlier version stays. */
   'STORE_MIGRATION_FAILED',
@@ -99,6 +99,10 @@ const STEP_MESSAGES: ReadonlyMap<string, string> = new Map([
   [
     'STORE_UNAVAILABLE:create_check',
     'The SQLite store could not create its file safely; a stray empty file may exist outside the store folder',
+  ],
+  [
+    'STORE_UNSUPPORTED_SCHEMA:older_schema',
+    'The SQLite store has an older schema, but the write fence blocks the required upgrade',
   ],
 ]);
 
@@ -216,6 +220,7 @@ const DETAIL_STEPS: ReadonlySet<string> = new Set([
   'authorizer',
   'commit',
   'context_revoked',
+  'copy_child_failed',
   'copy_disk_reserve',
   'copy_folder_changed',
   'copy_image_mismatch',
@@ -240,6 +245,7 @@ const DETAIL_STEPS: ReadonlySet<string> = new Set([
   'method_kind',
   'migration_result',
   'not_allowed',
+  'older_schema',
   'path',
   'platform_unsupported',
   'receipt',

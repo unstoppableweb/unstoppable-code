@@ -1,9 +1,22 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { describe, it } from 'node:test';
 import yaml from 'js-yaml';
 import picomatch from 'picomatch';
 import ts from 'typescript';
+import { micromark } from 'micromark';
+import { gfm, gfmHtml } from 'micromark-extension-gfm';
 import {
   assertStorageWriteAllowed,
   evaluateAdmittedWriter,
@@ -19,6 +32,12 @@ import {
   judgeGate,
   judgeMatched,
   matchedDriverArgs,
+  logLine,
+  logSink,
+  matchedVerdictLines,
+  MAX_CODE_FENCE,
+  runCli,
+  summaryText,
   MATCHED_SIGNALS,
   readGateConfig,
   validateGateConfig,
@@ -1116,6 +1135,263 @@ describe('retained-worktrees matched gate (CAN-7148)', () => {
     ]);
   });
 
+  it('prints the verdict and the ::error annotation, with artifact and config text kept to one line', () => {
+    const judge = (baseline, candidate, overrides) =>
+      judgeMatched({
+        baseline: side(baseline),
+        candidate: side(candidate),
+        config: matchedConfig(overrides),
+        pr: 1,
+      });
+    assert.deepEqual(matchedVerdictLines(judge(cpus(STEADY), cpus(STEADY))), [
+      'Retained worktrees matched gate: PASS',
+      '  mainCpuIdlePercent INCONCLUSIVE | p50 4 -> 4 % of one core | adjusted p 1.0',
+      '  w5MetadataReadsAndCapturesPerSecond INCONCLUSIVE | p50 1.5 -> 1.5 /s | adjusted p -',
+      '  worktreeListCommitsPerMinute INCONCLUSIVE | p50 0 -> 0 /min | adjusted p -',
+    ]);
+    const hot = matchedVerdictLines(judge(cpus(STEADY), cpus(HOT)));
+    assert.equal(hot[0], 'Retained worktrees matched gate: FAIL');
+    assert.match(hot[1], /^ {2}mainCpuIdlePercent REGRESSED \| p50 4 -> 6 /);
+    assert.equal(
+      hot.at(-1),
+      '::error title=Retained worktrees matched gate::Regressed signals: mainCpuIdlePercent',
+    );
+    const reported = matchedVerdictLines(
+      judge(cpus(STEADY), cpus(HOT), { gate: 'report' }),
+    );
+    assert.equal(
+      reported[0],
+      'Retained worktrees matched gate: PASS (report only)',
+    );
+    assert.ok(!reported.some((line) => line.startsWith('::')));
+
+    // A sample error from a result artifact cannot start a workflow command.
+    const crashed = side(cpus(STEADY));
+    crashed.scenarios[0] = {
+      ...crashed.scenarios[0],
+      status: 'error',
+      error: 'boom\n::error::forged\r\n::add-mask::x',
+    };
+    const report = judgeMatched({
+      baseline: side(cpus(STEADY)),
+      candidate: crashed,
+      config: matchedConfig(),
+      pr: 1,
+    });
+    const lines = matchedVerdictLines(report).join('\n').split('\n');
+    assert.ok(
+      lines.every((line) => !/^\s*::(?!error title=Retained)/.test(line)),
+    );
+    assert.ok(
+      lines.includes(
+        '  Error: candidate sample 1: retained-worktrees-idle failed: boom : :error: :forged : :add-mask: :x',
+      ),
+    );
+    assert.ok(
+      formatMatchedSummary(report)
+        .split('\n')
+        .every((line) => !line.startsWith('::')),
+    );
+    // An id, unit or label with a line break or other control character is
+    // refused.
+    const withSignal = (field, value) =>
+      matchedConfig({
+        signals: config().matched.signals.map((signal, index) =>
+          index === 1 ? { ...signal, [field]: value } : signal,
+        ),
+      });
+    for (const unit of ['/s\n::error::x', '/s\r', '/s\u0007'])
+      assert.throws(
+        () => validateGateConfig(withSignal('unit', unit)),
+        /must not hold control characters/,
+      );
+    assert.throws(
+      () => validateGateConfig(withSignal('label', 'Reads\n##[error]x')),
+      /must not hold control characters/,
+    );
+    const ids = config().matched.signals.map((signal) => signal.id);
+    const withIds = (badIds) => {
+      const gate = config();
+      gate.matched.signals = gate.matched.signals.map((signal, index) => ({
+        ...signal,
+        id: badIds[index],
+      }));
+      return gate;
+    };
+    assert.throws(
+      () =>
+        validateGateConfig(
+          withIds(ids.map((id, index) => (index === 1 ? `${id}\n` : id))),
+        ),
+      /control characters|must list exactly/,
+    );
+  });
+
+  it('flattened text forms no workflow command, modern or legacy, even from split fragments', () => {
+    // Each fragment is harmless alone; joined onto one line they would spell
+    // a command, so neutralizing happens after the join.
+    const forged = [
+      ':\n:error::forged',
+      '#\r\n#[error]forged',
+      '#\u0000##[warning]x',
+      ':\u0007::set-output name=x::y',
+      'tail:',
+      ':add-mask::secret',
+      ':::stop-commands::t',
+      '###[group]z',
+    ];
+    const isCommand = (line) =>
+      /^\s*(::|##\[)/.test(line) || line.includes('::') || line.includes('##[');
+    for (const text of forged) {
+      const line = logLine(text);
+      assert.ok(!line.includes('\n') && !line.includes('\r'), line);
+      assert.ok(!isCommand(line), line);
+    }
+    // Split across two errors that the log would print side by side.
+    assert.ok(!isCommand(logLine(`${forged[4]}${forged[5]}`)));
+    const crashed = side(cpus(STEADY));
+    forged.forEach((error, index) => {
+      if (index >= crashed.scenarios.length) return;
+      crashed.scenarios[index] = {
+        ...crashed.scenarios[index],
+        status: 'error',
+        error,
+      };
+    });
+    const report = judgeMatched({
+      baseline: side(cpus(STEADY)),
+      candidate: crashed,
+      config: matchedConfig(),
+      pr: 1,
+    });
+    assert.equal(report.passed, false);
+    const lines = matchedVerdictLines(report);
+    assert.equal(lines[0], 'Retained worktrees matched gate: FAIL');
+    for (const line of lines.slice(1)) {
+      assert.ok(line.startsWith('  '), line);
+      assert.ok(!isCommand(line), line);
+    }
+  });
+
+  it('escapes Markdown and HTML in the step summary', () => {
+    assert.equal(
+      summaryText('a|b <img src=x> `c`\nd \\| e'),
+      'a\\|b &lt;img src=x&gt; \\`c\\` d \\\\\\| e',
+    );
+    const crashed = side(cpus(STEADY));
+    crashed.scenarios[0] = {
+      ...crashed.scenarios[0],
+      status: 'error',
+      error: 'x | y\n<script>`z`</script>',
+    };
+    const gate = matchedConfig({
+      signals: config().matched.signals.map((signal, index) =>
+        index === 0 ? { ...signal, label: 'CPU | <b>', unit: '`%`' } : signal,
+      ),
+    });
+    const summary = formatMatchedSummary(
+      judgeMatched({
+        baseline: side(cpus(STEADY)),
+        candidate: crashed,
+        config: gate,
+        pr: 1,
+      }),
+    );
+    assert.match(
+      summary,
+      /^- Error: candidate sample 1: retained-worktrees-idle failed: x \\| y &lt;script&gt;\\`z\\`&lt;\/script&gt;$/m,
+    );
+    assert.ok(!summary.includes('<script>'));
+    // A clean run shows the table; a regression names the signal in text.
+    const table = formatMatchedSummary(
+      judgeMatched({
+        baseline: side(cpus(STEADY)),
+        candidate: side(cpus(HOT)),
+        config: gate,
+        pr: 1,
+      }),
+    );
+    assert.match(table, /^\| CPU \\\| &lt;b&gt; \(\\`%\\`\) \| REGRESSED \| /m);
+    assert.match(
+      table,
+      /^- Failed: CPU \\\| &lt;b&gt; REGRESSED \(p50 4 -> 6 \\`%\\`\)\./m,
+    );
+    assert.ok(!table.includes('<b>'));
+  });
+
+  it('a run that never created its output dir still prints FAIL, writes the report and exits non-zero', () => {
+    const gateScript = fileURLToPath(
+      new URL('./retained-worktrees-gate.mjs', import.meta.url),
+    );
+    const root = mkdtempSync(path.join(tmpdir(), 'retained-matched-'));
+    try {
+      const configPath = path.join(root, 'gate.json');
+      writeFileSync(configPath, JSON.stringify(matchedConfig()));
+      const out = path.join(root, 'missing-out');
+      const run = (output, extra = []) =>
+        spawnSync(
+          process.execPath,
+          [
+            gateScript,
+            'matched',
+            '--dir',
+            out,
+            '--config',
+            configPath,
+            '--pr',
+            '1',
+            '--output',
+            output,
+            ...extra,
+          ],
+          {
+            encoding: 'utf8',
+            // Never the runner's own step files.
+            env: {
+              ...process.env,
+              GITHUB_SERVER_URL: '',
+              GITHUB_OUTPUT: path.join(root, 'github-output'),
+              GITHUB_STEP_SUMMARY: path.join(root, 'step-summary'),
+            },
+          },
+        );
+      // compare.mjs's build preflight exits before creating $OUT.
+      const missing = run(path.join(out, 'gate-report.json'));
+      assert.equal(missing.status, 1, missing.stderr);
+      assert.match(missing.stdout, /^Retained worktrees matched gate: FAIL$/m);
+      assert.match(missing.stdout, /^ {2}Error: baseline: no result$/m);
+      assert.equal(
+        JSON.parse(readFileSync(path.join(out, 'gate-report.json'), 'utf8'))
+          .passed,
+        false,
+      );
+      // A write that still throws comes after the verdict.
+      const blocker = path.join(root, 'file');
+      writeFileSync(blocker, '');
+      const unwritable = run(path.join(blocker, 'gate-report.json'));
+      assert.equal(unwritable.status, 2);
+      assert.match(
+        unwritable.stdout,
+        /^Retained worktrees matched gate: FAIL$/m,
+      );
+      assert.ok(!existsSync(path.join(blocker, 'gate-report.json')));
+      // A bad flag combination is refused before any verdict is printed.
+      for (const extra of [
+        ['--note', 'x'],
+        ['--side', 'candidate'],
+        ['--record-baseline', '--run', '1'],
+      ]) {
+        const refused = run(path.join(out, 'refused.json'), extra);
+        assert.equal(refused.status, 2, refused.stdout);
+        assert.match(refused.stderr, /add --(record-baseline|side)/);
+        assert.doesNotMatch(refused.stdout, /matched gate:|::error/);
+        assert.ok(!existsSync(path.join(out, 'refused.json')));
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it('records the develop baseline only from a clean A/A run of one commit', () => {
     const run = (candidate = side(cpus(STEADY))) => {
       const sides = { baseline: side(cpus(STEADY)), candidate };
@@ -1788,5 +2064,986 @@ describe('workspace-state filter: when the matched gate runs (CAN-9913)', () => 
         const reread = [...rowReads].filter(([, reads]) => reads > 1);
         assert.deepEqual(reread, [], `${at}: reads each row at most once`);
       }
+  });
+});
+
+// CAN-9907: everything the gate prints goes through one log sink, and
+// everything it writes to the step summary through one escaping builder, so
+// no artifact, config or argv text can become a workflow command, a link, an
+// image or a tag.
+describe('retained-worktrees gate output is inert (CAN-9907)', () => {
+  const ANNOTATIONS = [
+    '::warning title=Retained-worktrees watched count::',
+    '::error title=Retained worktrees matched gate::',
+  ];
+  const EVIL = '::error::forged\n##[error]legacy\r\n::add-mask::x';
+  /** A line that the runner could read as a command it was not meant to. */
+  const assertInert = (lines) => {
+    for (const { line } of lines) {
+      assert.ok(!/[\r\n]/.test(line), line);
+      const annotation = ANNOTATIONS.find((prefix) => line.startsWith(prefix));
+      if (annotation) continue;
+      assert.ok(!line.includes('::') && !line.includes('##['), line);
+    }
+  };
+  /**
+   * Runs the CLI in process with the runner's step files pointed at a temp
+   * dir, never the real ones, and returns what it printed and appended.
+   */
+  const capture = (argv) => {
+    const lines = [];
+    const write = logSink.write;
+    const env = {
+      GITHUB_OUTPUT: process.env.GITHUB_OUTPUT,
+      GITHUB_STEP_SUMMARY: process.env.GITHUB_STEP_SUMMARY,
+    };
+    const stepDir = mkdtempSync(path.join(tmpdir(), 'retained-step-'));
+    const githubOutput = path.join(stepDir, 'github-output');
+    process.env.GITHUB_OUTPUT = githubOutput;
+    process.env.GITHUB_STEP_SUMMARY = path.join(stepDir, 'step-summary');
+    logSink.write = (stream, line) => lines.push({ stream, line });
+    try {
+      const status = runCli(argv);
+      return {
+        status,
+        lines,
+        githubOutput: existsSync(githubOutput)
+          ? readFileSync(githubOutput, 'utf8')
+          : null,
+      };
+    } finally {
+      logSink.write = write;
+      for (const [name, value] of Object.entries(env))
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
+      rmSync(stepDir, { recursive: true, force: true });
+    }
+  };
+  const withRoot = (body) => {
+    const root = mkdtempSync(path.join(tmpdir(), 'retained-inert-'));
+    try {
+      return body(root);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  };
+  const writeRun = (root, name, value) => {
+    const file = path.join(root, name);
+    writeFileSync(file, JSON.stringify(value));
+    return file;
+  };
+
+  it('every byte printed goes through logSink, and a summary file takes the summary instead of the log', () =>
+    withRoot((root) => {
+      // Real stdout/stderr, with logSink's own writer left in place: whatever
+      // reaches the streams must be exactly what logSink was asked to write.
+      const streams = { out: [], err: [] };
+      const sunk = [];
+      const write = logSink.write;
+      const writes = {
+        out: process.stdout.write,
+        err: process.stderr.write,
+      };
+      const runCaptured = (argv) => {
+        streams.out.length = 0;
+        streams.err.length = 0;
+        sunk.length = 0;
+        const env = {
+          GITHUB_OUTPUT: process.env.GITHUB_OUTPUT,
+          GITHUB_STEP_SUMMARY: process.env.GITHUB_STEP_SUMMARY,
+        };
+        // Never the runner's own step files.
+        process.env.GITHUB_OUTPUT = path.join(root, 'github-output');
+        process.env.GITHUB_STEP_SUMMARY = path.join(root, 'step-summary');
+        logSink.write = (stream, line) => {
+          sunk.push({ stream, line });
+          write(stream, line);
+        };
+        process.stdout.write = (chunk) => streams.out.push(String(chunk));
+        process.stderr.write = (chunk) => streams.err.push(String(chunk));
+        try {
+          return runCli(argv);
+        } finally {
+          process.stdout.write = writes.out;
+          process.stderr.write = writes.err;
+          logSink.write = write;
+          for (const [name, value] of Object.entries(env))
+            if (value === undefined) delete process.env[name];
+            else process.env[name] = value;
+        }
+      };
+      const printed = (stream) =>
+        sunk
+          .filter((entry) => entry.stream === stream)
+          .map(({ line }) => `${line}\n`)
+          .join('');
+      const assertAllSunk = (label) => {
+        assert.equal(streams.out.join(''), printed('out'), label);
+        assert.equal(streams.err.join(''), printed('err'), label);
+        assertInert(sunk);
+      };
+
+      const gate = config();
+      gate.flags = gate.flags.map((flag) => ({
+        ...flag,
+        reason: `${flag.reason} ${EVIL}`,
+      }));
+      const configPath = writeRun(root, 'gate.json', gate);
+      const counts = [1, 1, 2].map((idleListCommits, index) =>
+        writeRun(
+          root,
+          `counts-${index}.json`,
+          run(withStaleSignal(phases({ idleListCommits }))),
+        ),
+      );
+      const judge = ['judge', '--config', configPath, '--counts', ...counts];
+      assert.ok([0, 1].includes(runCaptured(judge)));
+      assertAllSunk('judge');
+      assert.ok(sunk.some(({ line }) => line.startsWith(ANNOTATIONS[0])));
+      assert.ok(
+        sunk.some(({ line }) => line.startsWith('## Retained-worktrees gate:')),
+      );
+      // With --summary the summary goes to the file, not the log.
+      const summaryPath = path.join(root, 'summary.md');
+      runCaptured([...judge, '--summary', summaryPath]);
+      assertAllSunk('judge --summary');
+      assert.ok(!sunk.some(({ line }) => line.startsWith('## ')));
+      assert.match(
+        readFileSync(summaryPath, 'utf8'),
+        /^## Retained-worktrees gate: /,
+      );
+
+      const matchedConfigPath = writeRun(root, 'matched.json', matchedConfig());
+      const crashed = side(cpus(STEADY));
+      crashed.scenarios[0] = {
+        ...crashed.scenarios[0],
+        status: 'error',
+        error: EVIL,
+      };
+      const dir = path.join(root, 'matched');
+      mkdirSync(dir);
+      writeRun(dir, 'baseline.json', side(cpus(STEADY)));
+      writeRun(dir, 'candidate.json', crashed);
+      const matched = ['matched', '--dir', dir, '--config', matchedConfigPath];
+      // A clean run with a regression: the verdict and its ::error annotation.
+      const regressedDir = path.join(root, 'regressed');
+      mkdirSync(regressedDir);
+      writeRun(regressedDir, 'baseline.json', side(cpus(STEADY)));
+      writeRun(regressedDir, 'candidate.json', side(cpus(HOT)));
+      assert.equal(
+        runCaptured([
+          'matched',
+          '--dir',
+          regressedDir,
+          '--config',
+          matchedConfigPath,
+          '--pr',
+          '1',
+        ]),
+        1,
+      );
+      assertAllSunk('matched regression');
+      assert.deepEqual(
+        sunk.filter(({ line }) => line.startsWith('::')),
+        [
+          {
+            stream: 'out',
+            line: '::error title=Retained worktrees matched gate::Regressed signals: mainCpuIdlePercent',
+          },
+        ],
+      );
+      assert.ok(
+        sunk.some(
+          ({ line }) => line === 'Retained worktrees matched gate: FAIL',
+        ),
+      );
+      for (const argv of [
+        matched,
+        [...matched, '--record-baseline'],
+        [...matched, '--note', EVIL],
+        ['matched-args', '--config', matchedConfigPath],
+        ['calibrate'],
+        [`nope${EVIL}`],
+      ]) {
+        runCaptured(argv);
+        assertAllSunk(argv.join(' '));
+        assert.ok(sunk.length > 0, argv.join(' '));
+      }
+
+      // The successful calibrate and baseline-recording paths print too.
+      const calibration = path.join(root, 'calibration.json');
+      assert.equal(runCaptured(['calibrate', '--output', calibration]), 0);
+      assertAllSunk('calibrate --output');
+      assert.match(sunk.at(-1).line, /^\[perf\] calibration: [\d.]+ ms$/);
+      assert.ok(existsSync(calibration));
+      const cleanDir = path.join(root, 'clean');
+      mkdirSync(cleanDir);
+      writeRun(cleanDir, 'baseline.json', side(cpus(STEADY)));
+      writeRun(cleanDir, 'candidate.json', side(cpus(STEADY)));
+      const recordConfig = writeRun(root, 'record.json', matchedConfig());
+      assert.equal(
+        runCaptured([
+          'matched',
+          '--dir',
+          cleanDir,
+          '--config',
+          recordConfig,
+          '--record-baseline',
+          '--note',
+          `quiet host ${EVIL.replaceAll(/[\r\n]/g, ' ')}`,
+        ]),
+        0,
+      );
+      assertAllSunk('matched --record-baseline');
+      assert.match(
+        sunk.at(-1).line,
+        /^\[perf\] recorded the develop baseline in /,
+      );
+      assert.equal(
+        JSON.parse(readFileSync(recordConfig, 'utf8')).matched.baseline.commit,
+        'a'.repeat(40),
+      );
+    }));
+
+  it('a flag reason in the judge warning and the fallback summary is inert', () =>
+    withRoot((root) => {
+      const gate = config();
+      gate.flags = gate.flags.map((flag) => ({
+        ...flag,
+        reason: `${flag.reason} ${EVIL} [x](https://e.example) <b>`,
+      }));
+      const configPath = writeRun(root, 'gate.json', gate);
+      const counts = [1, 1, 2].map((idleListCommits, index) =>
+        writeRun(
+          root,
+          `counts-${index}.json`,
+          run(withStaleSignal(phases({ idleListCommits }))),
+        ),
+      );
+      const { status, lines, githubOutput } = capture([
+        'judge',
+        '--config',
+        configPath,
+        '--counts',
+        ...counts,
+      ]);
+      // Written to the temp step output, never the runner's real file.
+      assert.equal(githubOutput, 'flagged=true\n');
+      assert.ok([0, 1].includes(status), String(status));
+      assertInert(lines);
+      const warning = lines.find(({ line }) => line.startsWith(ANNOTATIONS[0]));
+      assert.ok(warning, 'the flagged count warns');
+      assert.match(
+        warning.line,
+        /::error::forged%0A##\[error\]legacy%0D%0A::add-mask::x/,
+      );
+      // The fallback summary went to the log as plain lines.
+      assert.ok(
+        lines.some(({ line }) => line === '## Retained-worktrees gate: pass') ||
+          lines.some(({ line }) => line === '## Retained-worktrees gate: FAIL'),
+      );
+      assert.ok(lines.some(({ line }) => line.includes(': :error: :forged')));
+    }));
+
+  it('a thrown artifact error and the matched fallback summary are inert, and the CLI exits 2', () =>
+    withRoot((root) => {
+      const configPath = writeRun(root, 'gate.json', matchedConfig());
+      const before = readFileSync(configPath, 'utf8');
+      const crashed = side(cpus(STEADY));
+      crashed.scenarios[0] = {
+        ...crashed.scenarios[0],
+        status: 'error',
+        error: `${EVIL} ![i](https://e.example/i.png)`,
+      };
+      writeRun(root, 'baseline.json', side(cpus(STEADY)));
+      writeRun(root, 'candidate.json', crashed);
+      // Recording from a run with errors throws with the artifact's text.
+      const recorded = capture([
+        'matched',
+        '--dir',
+        root,
+        '--config',
+        configPath,
+        '--record-baseline',
+      ]);
+      assert.equal(recorded.status, 2);
+      assertInert(recorded.lines);
+      const thrown = recorded.lines.filter(({ stream }) => stream === 'err');
+      assert.equal(thrown.length, 1);
+      assert.match(
+        thrown[0].line,
+        /^Not a clean run: .*: :error: :forged # #\[error\]legacy : :add-mask: :x/,
+      );
+      assert.equal(readFileSync(configPath, 'utf8'), before);
+      // Judged without a summary file, the summary is printed, inert.
+      const judged = capture([
+        'matched',
+        '--dir',
+        root,
+        '--config',
+        configPath,
+        '--pr',
+        '1',
+      ]);
+      assert.equal(judged.status, 1);
+      assertInert(judged.lines);
+      assert.ok(
+        judged.lines.some(({ line }) =>
+          line.startsWith('- Error: candidate sample 1:'),
+        ),
+      );
+    }));
+
+  it('refuses every bad --record-baseline combination before judging, printing or writing', () =>
+    withRoot((root) => {
+      const configPath = writeRun(root, 'gate.json', matchedConfig());
+      const before = readFileSync(configPath, 'utf8');
+      writeRun(root, 'baseline.json', side(cpus(STEADY)));
+      writeRun(root, 'candidate.json', side(cpus(STEADY)));
+      const output = path.join(root, 'out', 'report.json');
+      const summary = path.join(root, 'summary.md');
+      const refusals = [
+        [['--note', 'quiet host'], /add --record-baseline/],
+        [['--side', 'candidate'], /add --record-baseline/],
+        [['--run', '1'], /add --record-baseline/],
+        [['--record-baseline', '--run', '1'], /add --side/],
+        [
+          ['--record-baseline', '--side', 'left', '--run', '1', '--note', 'h'],
+          /--side must be one of/,
+        ],
+        [
+          ['--record-baseline', '--side', 'candidate', '--note', 'h'],
+          /--side needs --run/,
+        ],
+        [
+          [
+            '--record-baseline',
+            '--side',
+            'candidate',
+            '--run',
+            '0',
+            '--note',
+            'h',
+          ],
+          /--side needs --run/,
+        ],
+        [
+          ['--record-baseline', '--side', 'candidate', '--run', 'x1'],
+          /--side needs --run/,
+        ],
+        [
+          ['--record-baseline', '--side', 'candidate', '--run', '12'],
+          /--side needs --note/,
+        ],
+        [['--record-baseline', '--note', 'tbd'], /not a placeholder/],
+        [['--record-baseline', '--note', 'quiet\nhost'], /control characters/],
+        [['--pr', '0'], /--pr needs a PR number/],
+      ];
+      for (const [extra, pattern] of refusals) {
+        const { status, lines } = capture([
+          'matched',
+          '--dir',
+          root,
+          '--config',
+          configPath,
+          '--output',
+          output,
+          '--summary',
+          summary,
+          ...extra,
+        ]);
+        assert.equal(status, 2, extra.join(' '));
+        assert.deepEqual(
+          lines.map(({ stream }) => stream),
+          ['err'],
+          extra.join(' '),
+        );
+        assert.match(lines[0].line, pattern);
+        assert.ok(!existsSync(output) && !existsSync(summary), extra.join(' '));
+        assert.equal(readFileSync(configPath, 'utf8'), before);
+      }
+    }));
+
+  // Rendered with GFM (tables, autolink literals, strikethrough), as
+  // GitHub renders the step summary.
+  const render = (markdown) =>
+    micromark(markdown, {
+      allowDangerousHtml: true,
+      extensions: [gfm()],
+      htmlExtensions: [gfmHtml()],
+    });
+  const decode = (html) =>
+    html
+      .replace(/<\/?code>/g, '')
+      .replaceAll('&lt;', '<')
+      .replaceAll('&gt;', '>')
+      .replaceAll('&quot;', '"')
+      .replaceAll('&amp;', '&');
+  const RENDERED = /<(a|em|strong|del|img|i|b)\b/;
+
+  const watchedSummary = (root, flags, name = 'summary.md') => {
+    const gate = { ...config(), flags };
+    const configPath = writeRun(root, 'gate.json', gate);
+    const counts = [1, 1, 2].map((idleListCommits, index) =>
+      writeRun(
+        root,
+        `counts-${index}.json`,
+        run(withStaleSignal(phases({ idleListCommits }))),
+      ),
+    );
+    const summaryPath = path.join(root, name);
+    const judged = capture([
+      'judge',
+      '--config',
+      configPath,
+      '--counts',
+      ...counts,
+      '--summary',
+      summaryPath,
+    ]);
+    assert.equal(judged.status, 0);
+    return readFileSync(summaryPath, 'utf8');
+  };
+
+  it('code in the step summary shows as typed, renders nothing, and never needs a fence the renderer rejects', () =>
+    withRoot((root) => {
+      // cmark-gfm reads a backtick string longer than 80 as text.
+      const longestRun = (text) =>
+        (text.match(/`+/g) ?? []).reduce(
+          (max, run) => Math.max(max, run.length),
+          0,
+        );
+      const ticks = (count) => '`'.repeat(count);
+      const values = [
+        'plain.key',
+        'a|b',
+        'a\\|b',
+        '\\\\|x',
+        '\\|',
+        'end\\',
+        '|',
+        'one ` tick',
+        'two `` ticks ``` three',
+        '`leading',
+        'trailing`',
+        '`both`',
+        ' padded ',
+        '   ',
+        '\u00a0edge\u3000',
+        // CommonMark removes one ASCII space at each end even when
+        // everything between them is another kind of whitespace.
+        ...Array.from(
+          '\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff',
+          (space) => ` ${space} `,
+        ),
+        ' lead|trail ',
+        '``|`',
+        '[x](https://e.example) <b> &amp;',
+        '*click*|https://example.test',
+        'www.example.com | *label*',
+        '~~x~~|y',
+        '__b__ **s** _e_ ~t~ <i>h</i> http://x.test/a|b',
+        ...[15, 16, 79, 80, 200].map(
+          (count) => `*x* ${ticks(count)} https://example.test ~~y~~`,
+        ),
+        `${ticks(80)}*x*${ticks(80)}`,
+        `a${ticks(100_000)}b`,
+      ];
+
+      // Table cells: each value is a watched count's metric in the nightly
+      // judge's summary.
+      const summary = watchedSummary(
+        root,
+        values.map((metric, index) => ({
+          metric,
+          above: 1,
+          reason: `reason ${index}`,
+        })),
+      );
+      assert.ok(
+        longestRun(summary) <= MAX_CODE_FENCE && MAX_CODE_FENCE < 80,
+        `fence ${longestRun(summary)}`,
+      );
+      const html = render(summary);
+      const watched = html.slice(html.indexOf('<h3>Watched counts</h3>'));
+      const table = watched.slice(0, watched.indexOf('</table>'));
+      const rows = Array.from(
+        table.slice(table.indexOf('<tbody>')).matchAll(/<tr>([\s\S]*?)<\/tr>/g),
+        ([, row]) =>
+          Array.from(row.matchAll(/<td>([\s\S]*?)<\/td>/g), ([, cell]) => cell),
+      );
+      assert.equal(rows.length, values.length);
+      rows.forEach((cells, index) => {
+        const label = `value ${index}`;
+        // No pipe ended the code cell early.
+        assert.equal(cells.length, 5, label);
+        assert.doesNotMatch(cells[0], /<(?!\/?code>)/, label);
+        assert.ok(decode(cells[0]) === values[index], label);
+        assert.equal(cells[4], `reason ${index}`, label);
+      });
+      assert.doesNotMatch(table, RENDERED);
+
+      // Text: each value is the scenario, in the matched summary's first line.
+      for (const [index, scenario] of values.entries()) {
+        const gateConfig = matchedConfig();
+        gateConfig.scenario = scenario;
+        const matchedSummary = path.join(root, `matched-${index}.md`);
+        capture([
+          'matched',
+          '--dir',
+          path.join(root, 'none'),
+          '--config',
+          writeRun(root, `matched-${index}.json`, gateConfig),
+          '--summary',
+          matchedSummary,
+        ]);
+        const text = readFileSync(matchedSummary, 'utf8');
+        assert.ok(longestRun(text) <= MAX_CODE_FENCE, `text ${index}`);
+        const paragraph = render(text).match(/<p>([\s\S]*?), profile /)?.[1];
+        assert.ok(paragraph !== undefined, `text ${index}`);
+        assert.doesNotMatch(paragraph, RENDERED, `text ${index}`);
+        assert.doesNotMatch(paragraph, /<(?!\/?code>)/, `text ${index}`);
+        assert.ok(decode(paragraph) === scenario, `text ${index}`);
+      }
+    }));
+
+  it('keeps the step summary under 1 MiB across watched counts and marks truncation', () =>
+    withRoot((root) => {
+      const flags = [1, 2, 3].map((index) => ({
+        metric: `metric ${index} ${'`'.repeat(100_000)} *end* https://example.test`,
+        above: 1,
+        reason: 'watch',
+      }));
+      const summary = watchedSummary(root, flags);
+      const limit = 1024 * 1024;
+      assert.ok(
+        Buffer.byteLength(summary) < limit,
+        `${Buffer.byteLength(summary)} bytes`,
+      );
+      const html = render(summary);
+      assert.doesNotMatch(html, RENDERED);
+      const text = decode(html);
+      for (const { metric } of flags) assert.ok(text.includes(metric));
+
+      // Keep the verdict and complete rows even when the UTF-8 bytes of
+      // the reasons push the document over the limit.
+      const large = watchedSummary(
+        root,
+        flags.map((flag) => ({
+          ...flag,
+          reason: '界'.repeat(100_000),
+        })),
+        'large.md',
+      );
+      assert.ok(
+        Buffer.byteLength(large) < limit,
+        `${Buffer.byteLength(large)} bytes`,
+      );
+      assert.equal(large.split('\n', 1)[0], summary.split('\n', 1)[0]);
+      const truncated = render(large);
+      assert.doesNotMatch(truncated, RENDERED);
+      assert.match(truncated, /<p>[^<]*truncated/i);
+    }));
+
+  it('marks a truncated value and keeps the following watched count', () =>
+    withRoot((root) => {
+      const summary = watchedSummary(root, [
+        { metric: '`'.repeat(600_000), above: 1, reason: 'large' },
+        { metric: 'next', above: 1, reason: 'still here' },
+      ]);
+      assert.ok(Buffer.byteLength(summary) < 1024 * 1024);
+      const html = render(summary);
+      assert.match(html, /truncated/i);
+      assert.ok(decode(html).includes('<td>next</td>'));
+    }));
+
+  it('the step summary shows artifact errors and flag reasons as inert text', () =>
+    withRoot((root) => {
+      const value =
+        'https://example.test/a www.example.test me@example.test *italic* _also_ **bold** __strong__ ~~gone~~ <b> ![i](https://example.test) &amp; | `code`';
+      const reason = render(
+        watchedSummary(root, [
+          { metric: 'idle.listCommits', above: 0, reason: value },
+        ]),
+      );
+
+      const crashed = side(cpus(STEADY));
+      crashed.scenarios[0] = {
+        ...crashed.scenarios[0],
+        status: 'error',
+        error: value,
+      };
+      writeRun(root, 'baseline.json', side(cpus(STEADY)));
+      writeRun(root, 'candidate.json', crashed);
+      const summaryPath = path.join(root, 'matched.md');
+      const judged = capture([
+        'matched',
+        '--dir',
+        root,
+        '--pr',
+        '1',
+        '--config',
+        writeRun(root, 'matched.json', matchedConfig()),
+        '--summary',
+        summaryPath,
+      ]);
+      assert.equal(judged.status, 1);
+      const error = render(readFileSync(summaryPath, 'utf8'));
+      assert.doesNotMatch(reason + error, RENDERED);
+      assert.ok(decode(reason).includes(`<td>${value}</td>`));
+      assert.ok(decode(reason).includes(`above 0: ${value}</li>`));
+      assert.ok(decode(error).includes(`failed: ${value}</li>`));
+    }));
+
+  // GitHub's cmark-gfm autolinks a URL or www. run even after `\:` or
+  // `www\.`; only a code span keeps it from becoming a link.
+  const URL_LIKE = /[a-z]+:\/\/|www\./i;
+  const assertNoBareUrl = (html, label) =>
+    assert.doesNotMatch(
+      decode(html.replace(/<code>[\s\S]*?<\/code>/g, ' ')),
+      URL_LIKE,
+      label,
+    );
+
+  it('URL-like text in the step summary sits in code spans, so GitHub cannot autolink it', () =>
+    withRoot((root) => {
+      const value =
+        'see https://a.test/x, http://b.test HTTPS://C.TEST/Y www.d.test Www.e.test [l](https://f.test) <https://g.test> ftp://h.test/p|q xhttps://u@i.test `t`https://j.test~ wwww.k.test';
+      const reason = render(
+        watchedSummary(root, [
+          { metric: 'idle.listCommits', above: 0, reason: value },
+        ]),
+      );
+      const crashed = side(cpus(STEADY));
+      crashed.scenarios[0] = {
+        ...crashed.scenarios[0],
+        status: 'error',
+        error: value,
+      };
+      writeRun(root, 'baseline.json', side(cpus(STEADY)));
+      writeRun(root, 'candidate.json', crashed);
+      const summaryPath = path.join(root, 'matched.md');
+      const judged = capture([
+        'matched',
+        '--dir',
+        root,
+        '--pr',
+        '1',
+        '--config',
+        writeRun(root, 'matched.json', matchedConfig()),
+        '--summary',
+        summaryPath,
+      ]);
+      assert.equal(judged.status, 1);
+      const error = render(readFileSync(summaryPath, 'utf8'));
+      assertNoBareUrl(reason, 'table cell');
+      assertNoBareUrl(error, 'list item');
+      assert.doesNotMatch(reason + error, RENDERED);
+      // Still shown exactly as typed, and the pipe did not split the cell.
+      assert.ok(decode(reason).includes(`<td>${value}</td>`));
+      assert.ok(decode(reason).includes(`above 0: ${value}</li>`));
+      assert.ok(decode(error).includes(`failed: ${value}</li>`));
+    }));
+
+  it('a value cut at the cap never splits a surrogate pair into U+FFFD', () =>
+    withRoot((root) => {
+      const cap = 128 * 1024;
+      // The emoji straddles the cap, so it is dropped whole; the second
+      // value's emoji ends exactly at the cap, so it is kept whole.
+      const straddles = `${'a'.repeat(cap - 1)}😀tail`;
+      const fits = `${'b'.repeat(cap - 2)}😀tail`;
+      const summary = watchedSummary(root, [
+        { metric: straddles, above: 1, reason: straddles },
+        { metric: fits, above: 1, reason: fits },
+      ]);
+      assert.ok(!summary.includes('�'), 'no replacement character');
+      const text = decode(render(summary));
+      assert.ok(!text.includes('�'), 'no replacement character');
+      assert.ok(text.includes(`${'a'.repeat(cap - 1)}… (value truncated)`));
+      assert.ok(!text.includes(`${'a'.repeat(cap - 1)}😀`));
+      assert.ok(text.includes(`${'b'.repeat(cap - 2)}😀… (value truncated)`));
+    }));
+
+  const MIB = 1024 * 1024;
+  const NOTICE = '\nSummary truncated to fit the 1 MiB step limit.\n';
+  /** A summary file that earlier steps already filled to `bytes`. */
+  const prefilled = (root, name, bytes) => {
+    const file = path.join(root, name);
+    const line = `${'x'.repeat(1023)}\n`;
+    writeFileSync(
+      file,
+      line.repeat(Math.floor(bytes / 1024)) + 'y'.repeat(bytes % 1024),
+    );
+    return file;
+  };
+  const judgeInto = (root, summaryPath, extra = []) => {
+    const flags = [1, 2, 3].map((index) => ({
+      metric: `metric ${index}`,
+      above: 1,
+      reason: `${index} ${'界'.repeat(60_000)}`,
+    }));
+    const configPath = writeRun(root, 'gate.json', { ...config(), flags });
+    const counts = [1, 1, 2].map((idleListCommits, index) =>
+      writeRun(
+        root,
+        `counts-${index}.json`,
+        run(withStaleSignal(phases({ idleListCommits }))),
+      ),
+    );
+    return capture([
+      'judge',
+      '--config',
+      configPath,
+      '--counts',
+      ...counts,
+      '--summary',
+      summaryPath,
+      ...extra,
+    ]);
+  };
+  const crashedMatched = (root, summaryPath, extra = []) => {
+    const crashed = side(cpus(STEADY));
+    crashed.scenarios[0] = {
+      ...crashed.scenarios[0],
+      status: 'error',
+      error: 'crashed',
+    };
+    writeRun(root, 'baseline.json', side(cpus(STEADY)));
+    writeRun(root, 'candidate.json', crashed);
+    return capture([
+      'matched',
+      '--dir',
+      root,
+      '--pr',
+      '1',
+      '--config',
+      writeRun(root, 'matched.json', matchedConfig()),
+      '--summary',
+      summaryPath,
+      ...extra,
+    ]);
+  };
+
+  it('counts the bytes already in the step summary file against the 1 MiB limit', () =>
+    withRoot((root) => {
+      // Some room: the file stays within 1 MiB, verdict first, then whole
+      // lines and the notice.
+      const before = MIB - 200_000;
+      const partial = prefilled(root, 'partial.md', before);
+      assert.equal(judgeInto(root, partial).status, 0);
+      const total = readFileSync(partial);
+      assert.ok(total.length <= MIB, `${total.length} bytes`);
+      const appended = total.subarray(before).toString('utf8');
+      assert.match(
+        appended.split('\n', 1)[0],
+        /^## Retained-worktrees gate: pass$/,
+      );
+      assert.ok(appended.endsWith(NOTICE), 'truncation notice');
+      assert.ok(!appended.includes('�'), 'no character was split');
+
+      // Near full: the file never passes 1 MiB. The verdict line goes in
+      // with the notice when both fit, alone when only it fits, and when
+      // not even the verdict fits the file is left exactly as it was and
+      // the verdict goes to the log.
+      const commands = [
+        {
+          name: 'judge',
+          verdict: '## Retained-worktrees gate: pass',
+          status: 0,
+          into: judgeInto,
+        },
+        {
+          name: 'matched',
+          verdict: '## Retained-worktrees matched gate: FAIL',
+          status: 1,
+          into: crashedMatched,
+        },
+      ];
+      for (const { name, verdict, status, into } of commands) {
+        const verdictBytes = Buffer.byteLength(`${verdict}\n`);
+        const noticeBytes = Buffer.byteLength(NOTICE);
+        const cases = [
+          { left: 10, appended: '' },
+          { left: 0, appended: '' },
+          { left: -5, appended: '' },
+          { left: verdictBytes - 1, appended: '' },
+          { left: verdictBytes, appended: `${verdict}\n` },
+          {
+            left: verdictBytes + noticeBytes - 1,
+            appended: `${verdict}\n`,
+          },
+          {
+            left: verdictBytes + noticeBytes,
+            appended: `${verdict}\n${NOTICE}`,
+          },
+        ];
+        for (const { left, appended } of cases) {
+          const label = `${name}, ${left} bytes left`;
+          const before = MIB - left;
+          const file = prefilled(root, `${name}-${left}.md`, before);
+          const original = readFileSync(file);
+          const result = into(root, file);
+          assert.equal(result.status, status, label);
+          const total = readFileSync(file);
+          assert.ok(
+            total.length <= Math.max(MIB, before),
+            `${label}: ${total.length} bytes`,
+          );
+          assert.ok(total.subarray(0, before).equals(original), label);
+          assert.equal(
+            total.subarray(before).toString('utf8'),
+            appended,
+            label,
+          );
+          if (appended === '') {
+            // The verdict reaches the log instead, with a warning.
+            assert.ok(
+              result.lines.some(
+                ({ stream, line }) => stream === 'out' && line === verdict,
+              ),
+              label,
+            );
+            assert.ok(
+              result.lines.some(
+                ({ stream, line }) =>
+                  stream === 'err' &&
+                  line.startsWith(
+                    '::warning title=Retained-worktrees step summary::',
+                  ),
+              ),
+              label,
+            );
+          }
+        }
+      }
+
+      // A missing file has no bytes yet; the whole summary fits.
+      const fresh = path.join(root, 'fresh.md');
+      assert.equal(judgeInto(root, fresh).status, 0);
+      assert.ok(!readFileSync(fresh, 'utf8').includes('truncated'));
+    }));
+
+  it('a step summary that cannot be appended is a warning: the verdict, report, output and exit code stand', () =>
+    withRoot((root) => {
+      const unwritable = path.join(root, 'missing-dir', 'summary.md');
+      const judged = judgeInto(root, unwritable, [
+        '--output',
+        path.join(root, 'judge.json'),
+      ]);
+      assert.equal(judged.status, 0);
+      assert.equal(
+        JSON.parse(readFileSync(path.join(root, 'judge.json'), 'utf8')).passed,
+        true,
+      );
+      // GITHUB_OUTPUT is still set (these made-up metrics flag nothing).
+      assert.equal(judged.githubOutput, 'flagged=false\n');
+      const warning = judged.lines.filter(
+        ({ stream, line }) =>
+          stream === 'err' &&
+          line.startsWith('::warning title=Retained-worktrees step summary::'),
+      );
+      assert.equal(warning.length, 1);
+      assert.ok(warning[0].line.includes('missing-dir'));
+      // The verdict still reaches the log.
+      assert.ok(
+        judged.lines.some(
+          ({ stream, line }) =>
+            stream === 'out' && line === '## Retained-worktrees gate: pass',
+        ),
+      );
+
+      const matched = crashedMatched(root, unwritable, [
+        '--output',
+        path.join(root, 'matched-report.json'),
+      ]);
+      assert.equal(matched.status, 1);
+      assert.equal(
+        JSON.parse(readFileSync(path.join(root, 'matched-report.json'), 'utf8'))
+          .passed,
+        false,
+      );
+      assert.ok(
+        matched.lines.some(
+          ({ stream, line }) =>
+            stream === 'err' &&
+            line.startsWith(
+              '::warning title=Retained-worktrees step summary::',
+            ),
+        ),
+      );
+    }));
+
+  it('escapes links, images, entities, pipes and backticks in every summary value', () => {
+    const evil =
+      'a [x](https://e.example) ![i](https://e.example/i.png) &lt; | `c` <b>';
+    const inert = (summary) => {
+      assert.ok(!summary.includes('[x](') && !summary.includes('![i]('));
+      assert.ok(!summary.includes('&lt; |') && !summary.includes('<b>'));
+      assert.ok(!summary.includes('`c`'));
+      // An unescaped [text](target) or HTML tag would render.
+      assert.doesNotMatch(summary, /(?<!\\)\[[^\]]*(?<!\\)\]\(/);
+      assert.doesNotMatch(summary, /<[a-z]/i);
+    };
+    // URLs are code spans: GitHub autolinks them even with `\\:` escaped.
+    const escaped =
+      'a \\[x\\]\\(`https://e.example`\\) \\!\\[i\\]\\(`https://e.example/i.png`\\) &amp;lt; \\| \\`c\\` &lt;b&gt;';
+    assert.equal(summaryText(evil), escaped);
+
+    // Matched: scenario, profile, commit text, baseline verdict, follow-up.
+    const report = judgeMatched({
+      baseline: side(cpus(STEADY)),
+      candidate: side(cpus(HOT)),
+      config: matchedConfig({ acceptedRegressions: [accepted({ pr: 1 })] }),
+      pr: 1,
+    });
+    assert.ok(report.signals[0].accepted);
+    report.scenario = evil;
+    report.profile = evil;
+    report.builds.candidate = evil;
+    report.signals[0].accepted = {
+      ...report.signals[0].accepted,
+      followUp: { ticket: evil, due: evil },
+    };
+    report.developBaseline = { ...report.developBaseline, verdict: evil };
+    report.notes = [evil];
+    const matchedSummary = formatMatchedSummary(report, {
+      repositoryUrl: 'https://github.com/o/r',
+    });
+    // The scenario is a code span, where nothing renders: its fence is
+    // longer than the backtick run inside, and outside a table a pipe needs
+    // no escape.
+    const scenarioSpan = `\`\`${evil}\`\``;
+    assert.ok(matchedSummary.includes(`${scenarioSpan}, profile`));
+    inert(matchedSummary.replace(scenarioSpan, '`scenario`'));
+    assert.match(matchedSummary, /profile a \\\[x/);
+    assert.match(matchedSummary, /follow-up a \\\[x.* due a \\\[x/);
+    assert.match(matchedSummary, /samples per side, a \\\[x/);
+    assert.match(matchedSummary, /^- Note: a \\\[x/m);
+
+    // Nightly judge: errors, failures, flag reasons and CPU run errors.
+    const counts = [1, 1, 2].map((idleListCommits) =>
+      run(withStaleSignal(phases({ idleListCommits }))),
+    );
+    const nightly = judgeGate({
+      counts,
+      config: config(),
+      inputs: inputsFor(counts[0]),
+    });
+    nightly.errors = [evil];
+    nightly.failures = [evil];
+    nightly.flags = nightly.flags.map((flag) => ({ ...flag, reason: evil }));
+    nightly.cpu = {
+      ...nightly.cpu,
+      outcome: 'reported',
+      gate: evil,
+      phase: evil,
+      phases: { [evil]: { median: 1, min: 1, max: 1 } },
+      errors: [evil],
+    };
+    const gateSummary = formatGateSummary(nightly);
+    inert(gateSummary);
+    assert.match(gateSummary, /^- Failed: a \\\[x/m);
+    assert.match(gateSummary, /^- CPU run error: a \\\[x/m);
+    assert.ok(gateSummary.includes(`- Error: ${escaped}`));
   });
 });

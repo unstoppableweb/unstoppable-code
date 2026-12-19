@@ -11,7 +11,11 @@ import { inspect } from 'node:util';
 import type * as DesktopRouteMock from '../../pipelines/__tests__/fixtures/daemon-store-desktop-route-mock';
 import log from 'electron-log/main.js';
 import { brandEnvName } from '@canopy/execution-engine/brand/env';
-import { IPC_CHANNELS, initClaudeModels } from '@canopy/desktop-shared/types';
+import {
+  IPC_CHANNELS,
+  initClaudeModels,
+  initCodexModels,
+} from '@canopy/desktop-shared/types';
 import { PIPELINE_CHANNELS } from '@canopy/desktop-shared/constants/ipc-channels';
 import * as executionStore from '@canopy/execution-engine/node/pipelines/executor/execution-state';
 import { useFakeSplitLockKeys } from '../split-lock-key-fixture';
@@ -103,6 +107,7 @@ import { setDesktopCanopyRuntime } from '../../canopy-runtime/desktop-runtime-ac
 import { resetDesktopExecutionSecretsForTests } from '../../execution-secrets/owner';
 import * as host from '../../pipelines/pipeline-worker-host';
 import * as daemonOwner from '../../canopy-runtime/electron-daemon-owner';
+import type * as claudeTuiWorkers from '../../lib/claude-tui-workers';
 import { getCoworkWorkspaceRootDir } from '../../lib/paths';
 import {
   getWorkspaceType,
@@ -115,6 +120,17 @@ import * as pipelineOwner from '../../pipelines/daemon-pipeline-owner';
 import * as definitionOwner from '../../pipelines/daemon-definition-owner-requests';
 import * as modelOwner from '../../pipelines/daemon-pipeline-model-owner';
 import type { PipelineOwnerRun } from '../../pipelines/pipeline-owner-requests';
+import {
+  classifyDaemonPipeline,
+  type DaemonClassifiedPipeline,
+  type DaemonPipelineClassification,
+  type DaemonPipelineClassifierContext,
+} from '@canopy/execution-engine/node/pipelines/daemon-eligibility';
+import {
+  classifyWithDesktopNodeRuntime,
+  type DesktopNodeRuntime,
+} from '../../pipelines/daemon-pipeline-classification';
+import { DAEMON_WORKER_CONTROL_REFUSED_MESSAGE } from '../../pipelines/daemon-pipeline-worker-control';
 
 jest.setTimeout(120_000);
 const canaries = [
@@ -500,7 +516,7 @@ describe('a run the app sent to the daemon (CAN-9910 S3)', () => {
     mkdirSync(join(executionsDir, executionId, 'host'), { recursive: true });
     writeFileSync(
       join(executionsDir, executionId, 'host', 'daemon-run.json'),
-      '{"version":1}\n',
+      '{"version":1,"ownerBound":false,"modelSteps":false,"commitHooks":false}\n',
     );
   }
   function rewrite(
@@ -538,6 +554,9 @@ describe('a run the app sent to the daemon (CAN-9910 S3)', () => {
     });
   }
   let selected = true;
+  let stagedRuntime:
+    | jest.SpiedFunction<typeof nodeRuntime.getDesktopNodeRuntime>
+    | undefined;
   const send = jest.fn<
     ReturnType<typeof daemonRoute.controlPipelineInDaemon>,
     Parameters<typeof daemonRoute.controlPipelineInDaemon>
@@ -545,6 +564,13 @@ describe('a run the app sent to the daemon (CAN-9910 S3)', () => {
   beforeEach(() => {
     selected = true;
     send.mockReset();
+    // A build stages the desktop runtime the app runs Node steps with.
+    stagedRuntime = jest
+      .spyOn(nodeRuntime, 'getDesktopNodeRuntime')
+      .mockResolvedValue({
+        nodeProcess: { command: process.execPath },
+        tsxCli: join(world.root, 'tsx-cli.mjs'),
+      });
     jest
       .spyOn(daemonRouteContext, 'resolvePipelineDaemonRoute')
       .mockResolvedValue({
@@ -557,6 +583,7 @@ describe('a run the app sent to the daemon (CAN-9910 S3)', () => {
   });
   afterEach(() => {
     jest.mocked(daemonRouteContext.resolvePipelineDaemonRoute).mockRestore();
+    stagedRuntime?.mockRestore();
   });
 
   it('is controlled in the daemon from its durable mark, with the secrets core redeemed for that control', async () => {
@@ -626,6 +653,238 @@ describe('a run the app sent to the daemon (CAN-9910 S3)', () => {
       process.env.CANOPY_BUNDLED_RESOURCES_DIR = bundled;
       read.mockRestore();
     }
+  });
+
+  describe("a turned-off Claude worker's strict MCP (CAN-9909)", () => {
+    // A plan or task event binds the model owner even for a shell-only run.
+    function markOwnerRun(id: string): void {
+      markDaemonRun(id);
+      writeFileSync(
+        join(executionsDir, id, 'host', 'daemon-run.json'),
+        '{"version":1,"ownerBound":false,"modelSteps":true,"commitHooks":false,"desktopNodeRuntime":true}\n',
+      );
+    }
+
+    async function withStrictMcp(body: () => Promise<void>): Promise<void> {
+      const workers = await import('../../lib/claude-tui-workers');
+      const strict = jest
+        .spyOn(workers, 'isClaudePipelineWorkerTurnedOff')
+        .mockReturnValue(true);
+      try {
+        await body();
+        expect(strict).toHaveBeenCalled();
+      } finally {
+        strict.mockRestore();
+      }
+    }
+
+    it('leaves a shell-only run in the daemon, as a fresh launch goes there', async () => {
+      const state = await run('strict-mcp-shell', true);
+      markOwnerRun(state.id);
+      send.mockResolvedValue({ outcome: 'updated', state });
+      await withStrictMcp(() => resume(state).then(() => undefined));
+      expect(send).toHaveBeenCalledTimes(1);
+      expect(
+        await daemonRoute.readDaemonRunMark(executionsDir, state.id),
+      ).not.toBeNull();
+    });
+
+    it.each([true, false])(
+      'keeps a model-free TSX run marked (runtime available: %s)',
+      async (available) => {
+        const state = await run(
+          'strict-mcp-tsx',
+          true,
+          yaml(true) +
+            `
+        - id: ts
+          if: failure()
+          shell: tsx
+          run: console.log(1)
+`,
+        );
+        markOwnerRun(state.id);
+        send.mockResolvedValue({ outcome: 'updated', state });
+        const lookup = jest
+          .spyOn(nodeRuntime, 'getDesktopNodeRuntime')
+          .mockResolvedValue({
+            nodeProcess: { command: process.execPath },
+            tsxCli: available ? join(world.root, 'tsx-cli.mjs') : '',
+          });
+        try {
+          await withStrictMcp(async () => {
+            if (available) await resume(state);
+            else
+              await expect(resume(state)).rejects.toThrow(
+                DAEMON_WORKER_CONTROL_REFUSED_MESSAGE,
+              );
+          });
+          expect(send).toHaveBeenCalledTimes(available ? 1 : 0);
+          expect(lookup).toHaveBeenCalledTimes(1);
+          expect(
+            await daemonRoute.readDaemonRunMark(executionsDir, state.id),
+          ).not.toBeNull();
+        } finally {
+          lookup.mockRestore();
+        }
+      },
+    );
+
+    it.each(['launch', 'resume'])(
+      'keeps a Codex-only %s in the daemon',
+      async (operation) => {
+        const bundled = process.env.CANOPY_BUNDLED_RESOURCES_DIR;
+        process.env.CANOPY_BUNDLED_RESOURCES_DIR = join(
+          process.cwd(),
+          'packages/desktop-shared/resources',
+        );
+        const owner = jest
+          .spyOn(daemonOwner, 'isDaemonPipelineOwnerPossible')
+          .mockReturnValue(true);
+        const lookup = jest
+          .spyOn(nodeRuntime, 'getDesktopNodeRuntime')
+          .mockResolvedValue({
+            nodeProcess: { command: process.execPath },
+            tsxCli: join(world.root, 'tsx-cli.mjs'),
+          });
+        initCodexModels([{ id: 'gpt-5.5', label: 'GPT 5.5' }]);
+        try {
+          const source =
+            yaml(true).replace(
+              '  jobs:',
+              `  model_aliases:
+    - id: fixed
+      name: Fixed
+      defaults:
+        base: gpt-5.5
+  jobs:`,
+            ) +
+            `
+        - id: agent
+          if: failure()
+          uses: builtin/agent-prompt
+          with:
+            prompt: hi
+            model: gpt-5.5
+        - id: alias
+          if: failure()
+          uses: builtin/agent-prompt
+          with:
+            prompt: hi
+            model: fixed
+`;
+          if (operation === 'launch') {
+            const { createElectronExecutionRuntime } =
+              await import('../../pipelines/execution-runtime');
+            const built = await daemonRoute.buildDaemonPipelineLaunch(
+              parsePipelineText(source),
+              {
+                pipelineId: 'strict-codex',
+                runtime: createElectronExecutionRuntime(),
+                cwd: world.worktreePath,
+                scope: 'worktree',
+                projectId: GOLDEN_WORKSPACE_ID,
+                worktreeId: GOLDEN_WORKTREE_ID,
+                claudeWorkerStrictMcp: true,
+              },
+            );
+            expect(
+              built.ok ? built.launch.nativeModelSelections : built.reason,
+            ).toEqual([
+              expect.objectContaining({ harness: 'codex' }),
+              expect.objectContaining({ harness: 'codex', aliasId: 'fixed' }),
+            ]);
+          } else {
+            const state = await run('strict-codex', true, source);
+            markOwnerRun(state.id);
+            // The app saves the launch's catalog beside the mark on a start.
+            await (
+              await import('../../pipelines/daemon-pipeline-launch-catalog')
+            ).recordDaemonLaunchCatalog(
+              executionsDir,
+              state.id,
+              (
+                await import('../../models/fresh-pin-harness')
+              ).freshPinModelRegistrySnapshot('pipeline-launch'),
+            );
+            send.mockResolvedValue({ outcome: 'updated', state });
+            await withStrictMcp(() => resume(state).then(() => undefined));
+            expect(send).toHaveBeenCalledTimes(1);
+            expect(
+              await daemonRoute.readDaemonRunMark(executionsDir, state.id),
+            ).not.toBeNull();
+          }
+        } finally {
+          initCodexModels([]);
+          owner.mockRestore();
+          lookup.mockRestore();
+          if (bundled === undefined)
+            delete process.env.CANOPY_BUNDLED_RESOURCES_DIR;
+          else process.env.CANOPY_BUNDLED_RESOURCES_DIR = bundled;
+        }
+      },
+    );
+
+    it('takes a run with model steps over before dispatch, as a fresh launch stays in the app', async () => {
+      const bundled = process.env.CANOPY_BUNDLED_RESOURCES_DIR;
+      process.env.CANOPY_BUNDLED_RESOURCES_DIR = join(
+        process.cwd(),
+        'packages/desktop-shared/resources',
+      );
+      const owner = jest
+        .spyOn(daemonOwner, 'isDaemonPipelineOwnerPossible')
+        .mockReturnValue(true);
+      const lookup = jest
+        .spyOn(nodeRuntime, 'getDesktopNodeRuntime')
+        .mockResolvedValue({
+          nodeProcess: { command: process.execPath },
+          tsxCli: join(world.root, 'tsx-cli.mjs'),
+        });
+      try {
+        // Classification walks even a skipped step. Do not call a model.
+        const source =
+          yaml(true) +
+          `
+        - id: agent
+          if: failure()
+          uses: builtin/agent-prompt
+          with:
+            prompt: hi
+`;
+        const { createElectronExecutionRuntime } =
+          await import('../../pipelines/execution-runtime');
+        const built = await daemonRoute.buildDaemonPipelineLaunch(
+          parsePipelineText(source),
+          {
+            pipelineId: 'strict-mcp-model',
+            runtime: createElectronExecutionRuntime(),
+            cwd: world.worktreePath,
+            scope: 'worktree',
+            projectId: GOLDEN_WORKSPACE_ID,
+            worktreeId: GOLDEN_WORKTREE_ID,
+            claudeWorkerStrictMcp: true,
+          },
+        );
+        expect(built).toEqual({ ok: false, reason: 'terminal_mode' });
+        const state = await run('strict-mcp-model', true, source);
+        markOwnerRun(state.id);
+        send.mockResolvedValue({ outcome: 'updated', state });
+        await withStrictMcp(async () => {
+          await resume(state);
+          expect(send).not.toHaveBeenCalled();
+          await waitForExecution(executionsDir, state.id, ['success']);
+        });
+        expect(
+          await daemonRoute.readDaemonRunMark(executionsDir, state.id),
+        ).toBeNull();
+      } finally {
+        lookup.mockRestore();
+        owner.mockRestore();
+        if (bundled === undefined)
+          delete process.env.CANOPY_BUNDLED_RESOURCES_DIR;
+        else process.env.CANOPY_BUNDLED_RESOURCES_DIR = bundled;
+      }
+    });
   });
 
   it("takes one control at a time, so an overlapping one never touches the first one's run", async () => {
@@ -1020,6 +1279,106 @@ ${extraSteps}`;
     expect(carry?.env).toBeUndefined();
   });
 
+  it('keeps the mark of a worker run whose variant cancel leaves it paused, when the daemon no longer holds it (CAN-9909)', async () => {
+    const state = await matrixRun('daemon-cancel-keep-mark', ['one', 'two']);
+    markDaemonRun(state.id);
+    const [first] = state.job_groups.check?.variant_job_ids ?? [];
+    // The daemon restarted since and lost the run.
+    send.mockResolvedValue(null);
+    await cancelVariant(state, first ?? '');
+    // The other variant still blocks: the cancel went out held, unchecked.
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(send.mock.calls[0]?.[1]?.holdPaused).toBe(true);
+    // The app recorded the cancel, but the run stays marked, so its next
+    // control is checked before it goes on.
+    expect(
+      await daemonRoute.readDaemonRunMark(executionsDir, state.id),
+    ).not.toBeNull();
+  });
+
+  it('keeps a worker run whose check refuses a variant cancel, even when the daemon no longer holds it (CAN-9909)', async () => {
+    const state = await matrixRun('daemon-cancel-strict', ['only']);
+    markDaemonRun(state.id);
+    const [only] = state.job_groups.check?.variant_job_ids ?? [];
+    const after = state.pipeline_snapshot.jobs.after;
+    if (!after) throw new Error('Missing job');
+    // The run goes on with a tsx step, and this desktop has no runtime.
+    rewrite(state.id, {
+      pipeline_snapshot: {
+        ...state.pipeline_snapshot,
+        jobs: {
+          ...state.pipeline_snapshot.jobs,
+          after: {
+            ...after,
+            steps: [
+              ...after.steps,
+              { id: 'tsx', run: 'console.log(1)', shell: 'tsx' },
+            ],
+          },
+        },
+      },
+    });
+    const missing = jest
+      .spyOn(nodeRuntime, 'getDesktopNodeRuntime')
+      .mockRejectedValue(new Error('Bundled Node/TSX runtime is unavailable'));
+    // The daemon restarted since and lost the run.
+    send.mockResolvedValue(null);
+    const before = readFileSync(join(executionsDir, `${state.id}.json`));
+    try {
+      await expect(cancelVariant(state, only ?? '')).rejects.toThrow(
+        DAEMON_WORKER_CONTROL_REFUSED_MESSAGE,
+      );
+    } finally {
+      missing.mockRestore();
+    }
+    // Only the held cancel went out; the app took nothing over.
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(send.mock.calls[0]?.[1]?.holdPaused).toBe(true);
+    expect(readFileSync(join(executionsDir, `${state.id}.json`))).toEqual(
+      before,
+    );
+    expect(
+      await daemonRoute.readDaemonRunMark(executionsDir, state.id),
+    ).not.toBeNull();
+  });
+
+  it('keeps the mark of a checked variant cancel a gate stops when the daemon no longer holds it, until a Resume takes the run over (CAN-9909)', async () => {
+    const state = await matrixRun('daemon-cancel-gated', ['only']);
+    markDaemonRun(state.id);
+    const [only] = state.job_groups.check?.variant_job_ids ?? [];
+    // The check admits the run, then capacity stops its resume, and the
+    // daemon restarted since and lost the run.
+    send.mockResolvedValue(null);
+    const reserve = await atCapacity();
+    try {
+      // The app's own Resume after the recorded cancel hits capacity too.
+      await expect(cancelVariant(state, only ?? '')).rejects.toThrow(
+        'Too many workflows are running.',
+      );
+    } finally {
+      reserve.mockRestore();
+    }
+    // Saved paused, and still marked: its next control is checked.
+    const saved = await waitForExecution(executionsDir, state.id, ['paused']);
+    expect(saved.jobs[only ?? '']?.status).toBe('cancelled');
+    expect(
+      await daemonRoute.readDaemonRunMark(executionsDir, state.id),
+    ).not.toBeNull();
+
+    // Admitted, the cancel's Resume takes the run over and only then the
+    // mark goes.
+    const next = await matrixRun('daemon-cancel-takeover', ['only']);
+    markDaemonRun(next.id);
+    const [variant] = next.job_groups.check?.variant_job_ids ?? [];
+    send.mockReset();
+    send.mockResolvedValue(null);
+    await cancelVariant(next, variant ?? '');
+    await waitForExecution(executionsDir, next.id, ['success', 'cancelled']);
+    expect(
+      await daemonRoute.readDaemonRunMark(executionsDir, next.id),
+    ).toBeNull();
+  });
+
   it("holds the worktree's start reservation while a daemon retry or resume is sent, and refuses one at capacity", async () => {
     const state = await run('daemon-retry-reserved', true);
     markDaemonRun(state.id);
@@ -1134,7 +1493,11 @@ ${extraSteps}`;
       await waitForSettled(state.id);
       // A run with model steps gets the profile resolved now, with the
       // current secret value, never one kept from its launch.
-      writeFileSync(mark, '{"version":1,"modelSteps":true}\n');
+      // The complete mark the app writes; a partial one is damaged.
+      writeFileSync(
+        mark,
+        '{"version":1,"ownerBound":false,"modelSteps":true,"commitHooks":false}\n',
+      );
       await control('advisor-model');
       expect(sent[1]).toMatchObject({
         execution: {
@@ -2659,6 +3022,1407 @@ describe('global and cowork runs go to the daemon (CAN-9910 P1-G1)', () => {
   });
 });
 
+describe('a control of a run the daemon took as a worker (CAN-9909)', () => {
+  /** The layout getDesktopNodeRuntime returns for a development build. */
+  function desktopRuntimeFor(
+    os: 'darwin' | 'win32',
+    arch: 'arm64' | 'x64',
+  ): Awaited<ReturnType<typeof nodeRuntime.getDesktopNodeRuntime>> {
+    const directory = join(
+      process.cwd(),
+      '.cache',
+      'desktop-node',
+      `${os}-${arch}`,
+    );
+    return {
+      nodeProcess: {
+        command: join(directory, os === 'win32' ? 'node.exe' : 'node'),
+      },
+      tsxCli: join(directory, 'node_modules', 'tsx', 'dist', 'cli.mjs'),
+    };
+  }
+  const bash = { id: 'case-bash', run: 'echo ok', shell: 'bash' };
+  const tsx = { id: 'case-tsx', run: 'console.log(1)', shell: 'tsx' };
+  const model = {
+    id: 'case-model',
+    uses: 'builtin/agent-prompt',
+    with: { prompt: 'hi' },
+  };
+  const send = jest.fn<
+    ReturnType<typeof daemonRoute.controlPipelineInDaemon>,
+    Parameters<typeof daemonRoute.controlPipelineInDaemon>
+  >();
+  let bundled: string | undefined;
+  beforeEach(() => {
+    send.mockReset();
+    bundled = process.env.CANOPY_BUNDLED_RESOURCES_DIR;
+    process.env.CANOPY_BUNDLED_RESOURCES_DIR = join(
+      process.cwd(),
+      'packages/desktop-shared/resources',
+    );
+    jest
+      .spyOn(daemonRouteContext, 'resolvePipelineDaemonRoute')
+      .mockResolvedValue({
+        ...daemonRoute,
+        selectDaemonPipeline: () => false,
+        selectDaemonPipelineControl: () => true,
+        controlPipelineInDaemon: send,
+      });
+  });
+  afterEach(() => {
+    jest.mocked(daemonRouteContext.resolvePipelineDaemonRoute).mockRestore();
+    if (bundled === undefined) delete process.env.CANOPY_BUNDLED_RESOURCES_DIR;
+    else process.env.CANOPY_BUNDLED_RESOURCES_DIR = bundled;
+  });
+
+  describe.each([
+    ['darwin', 'arm64'],
+    ['win32', 'x64'],
+  ] as const)('with a %s-%s desktop runtime', (os, arch) => {
+    const desktopRuntime = desktopRuntimeFor(os, arch);
+    let paused: ExecutionState | undefined;
+    let getRuntime: jest.SpiedFunction<
+      typeof nodeRuntime.getDesktopNodeRuntime
+    >;
+    beforeEach(() => {
+      getRuntime = jest
+        .spyOn(nodeRuntime, 'getDesktopNodeRuntime')
+        .mockResolvedValue(desktopRuntime);
+    });
+    afterEach(() => getRuntime.mockRestore());
+
+    /**
+     * Resumes the paused run as a worker-mode daemon run (a mark that binds
+     * no owner) whose stored definition goes on with `steps`, through the
+     * real classifier; only the daemon and the app's own launch are faked.
+     */
+    async function control(
+      steps: readonly Record<string, unknown>[],
+      defaults?: Record<string, unknown>,
+      // A worker launch that carried the desktop Node/TSX runtime.
+      markText = '{"version":1,"ownerBound":false,"modelSteps":false,"commitHooks":false,"desktopNodeRuntime":true}\n',
+      extra: {
+        /** A Remote Control resume, which stays in the app. */
+        readonly appOnly?: boolean;
+        readonly replayAt?: { readonly repoPath?: string };
+        /** Fields of the stored run to replace. */
+        readonly stored?: Record<string, unknown>;
+        /** The daemon restarted since and lost the run. */
+        readonly daemonLost?: boolean;
+        /** A failed-only retry instead of a resume. */
+        readonly failedOnlyRetry?: boolean;
+      } = {},
+    ): Promise<{
+      readonly settled: Promise<unknown>;
+      readonly launch: jest.Mock;
+      readonly executionId: string;
+    }> {
+      paused ??= await run(`worker-strict-${os}`, true);
+      const state = paused;
+      const file = join(executionsDir, `${state.id}.json`);
+      const stored: unknown = JSON.parse(readFileSync(file, 'utf8'));
+      if (typeof stored !== 'object' || stored === null)
+        throw new Error('Unreadable stored run');
+      const [before, ask] = state.pipeline_snapshot.jobs.run?.steps ?? [];
+      writeFileSync(
+        file,
+        JSON.stringify({
+          ...stored,
+          pipeline_snapshot: {
+            ...state.pipeline_snapshot,
+            jobs: {
+              run: {
+                ...state.pipeline_snapshot.jobs.run,
+                steps: [before, ask, ...steps],
+                ...(defaults && { defaults }),
+              },
+            },
+          },
+          // Each control starts from the run's own location.
+          scope: state.scope,
+          project_id: state.project_id,
+          worktree_id: state.worktree_id,
+          repo_path: state.repo_path,
+          cwd: state.cwd,
+          execution_checkout_root: state.execution_checkout_root,
+          target: state.target,
+          child_pipeline_authorizations: state.child_pipeline_authorizations,
+          shared_pipeline_source: state.shared_pipeline_source,
+          ...extra.stored,
+        }),
+      );
+      mkdirSync(join(executionsDir, state.id, 'host'), { recursive: true });
+      writeFileSync(
+        join(executionsDir, state.id, 'host', 'daemon-run.json'),
+        markText,
+      );
+      send.mockResolvedValue(
+        extra.daemonLost ? null : { outcome: 'updated', state },
+      );
+      const launch = jest.fn(() =>
+        Promise.resolve({ outcome: 'updated' as const, state }),
+      );
+      const { controlPipelineThroughLocalWorker } =
+        await import('../../pipelines/pipeline-worker-dispatch');
+      const requestId = `worker-strict-${os}-${Math.random()}`;
+      const settled = controlPipelineThroughLocalWorker(
+        extra.failedOnlyRetry
+          ? {
+              operation: 'worker.pipeline.execution.retry',
+              params: { requestId, executionId: state.id, mode: 'failed_only' },
+            }
+          : {
+              operation: 'worker.pipeline.execution.resume',
+              params: {
+                requestId,
+                executionId: state.id,
+                initiationSource: 'user',
+              },
+            },
+        launch,
+        'client',
+        [],
+        extra.appOnly ?? false,
+        extra.replayAt,
+      );
+      return { settled, launch, executionId: state.id };
+    }
+
+    it.each([
+      ['bash only', [bash], undefined, 0],
+      ['a direct tsx step', [bash, tsx], undefined, 1],
+      [
+        'an inherited tsx shell',
+        [{ id: 'case-inherited', run: 'console.log(1)' }],
+        { run: { shell: 'tsx' } },
+        1,
+      ],
+    ])(
+      'keeps %s in the daemon',
+      async (_label, steps, defaults, runtimeCalls) => {
+        const { settled, launch, executionId } = await control(steps, defaults);
+        await expect(settled).resolves.toMatchObject({ outcome: 'updated' });
+        expect(send).toHaveBeenCalledTimes(1);
+        expect(send.mock.calls[0]?.[1]?.holdPaused).toBeUndefined();
+        expect(launch).not.toHaveBeenCalled();
+        // A tsx step goes through the one retry with the desktop runtime.
+        expect(getRuntime).toHaveBeenCalledTimes(runtimeCalls);
+        expect(
+          await daemonRoute.readDaemonRunMark(executionsDir, executionId),
+        ).not.toBeNull();
+      },
+    );
+
+    it.each([
+      // The app runs the Node model action with the desktop runtime, so it
+      // is looked up once; a tsx step's retry lookup is that one.
+      ['a model step', [model], 1],
+      ['a model step then shell', [model, bash], 1],
+      ['shell then a model step', [bash, model], 1],
+      ['a model step then tsx', [model, tsx], 1],
+      ['tsx then a model step', [tsx, model], 1],
+    ])('takes %s over in the app', async (_label, steps, runtimeCalls) => {
+      const { settled, launch, executionId } = await control(steps);
+      await expect(settled).resolves.toMatchObject({ outcome: 'updated' });
+      expect(send).not.toHaveBeenCalled();
+      expect(launch).toHaveBeenCalledTimes(1);
+      expect(getRuntime).toHaveBeenCalledTimes(runtimeCalls);
+      // The app's control went through, so the run is the app's now.
+      expect(
+        await daemonRoute.readDaemonRunMark(executionsDir, executionId),
+      ).toBeNull();
+    });
+
+    it.each([
+      [
+        'an unresolved action',
+        { id: 'case-x', uses: 'builtin/no-such-action' },
+      ],
+      ['a dynamic action', { id: 'case-x', uses: '${{ inputs.action }}' }],
+    ])(
+      'refuses %s, failing closed with its mark kept',
+      async (_label, step) => {
+        // Never hidden behind a model step, in either order.
+        for (const steps of [
+          [step],
+          [tsx, step],
+          [step, model],
+          [model, step],
+        ]) {
+          send.mockClear();
+          const { settled, launch, executionId } = await control(steps);
+          await expect(settled).rejects.toThrow(
+            DAEMON_WORKER_CONTROL_REFUSED_MESSAGE,
+          );
+          expect(send).not.toHaveBeenCalled();
+          expect(launch).not.toHaveBeenCalled();
+          expect(
+            await daemonRoute.readDaemonRunMark(executionsDir, executionId),
+          ).not.toBeNull();
+        }
+      },
+    );
+
+    /** A project composite action whose model step comes first. */
+    async function modelComposite(
+      name: string,
+      later: Record<string, unknown>,
+    ): Promise<Record<string, unknown>> {
+      const { createElectronExecutionRuntime } =
+        await import('../../pipelines/execution-runtime');
+      const dir = join(
+        createElectronExecutionRuntime().getProjectActionsDir(
+          paused?.repo_path ?? world.worktreePath,
+        ),
+        `${name}-${os}`,
+      );
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(
+        join(dir, 'action.yml'),
+        JSON.stringify({
+          name: 'Model composite',
+          description: 'A model step, then another step.',
+          runs: {
+            using: 'composite',
+            steps: [
+              {
+                id: 'model',
+                uses: 'builtin/agent-prompt',
+                with: { prompt: 'hi' },
+              },
+              { id: 'later', ...later },
+            ],
+          },
+        }),
+      );
+      return { id: 'case-composite', uses: `project/${name}-${os}` };
+    }
+
+    it.each([
+      ['an unresolved action', { uses: 'builtin/no-such-action' }],
+      ['a dynamic action', { uses: '${{ inputs.action }}' }],
+    ])(
+      'refuses %s behind a model step inside a composite, mark kept',
+      async (_label, later) => {
+        paused ??= await run(`worker-strict-${os}`, true);
+        const step = await modelComposite('strict-composite', later);
+        const { settled, launch, executionId } = await control([step]);
+        await expect(settled).rejects.toThrow(
+          DAEMON_WORKER_CONTROL_REFUSED_MESSAGE,
+        );
+        expect(send).not.toHaveBeenCalled();
+        expect(launch).not.toHaveBeenCalled();
+        expect(
+          await daemonRoute.readDaemonRunMark(executionsDir, executionId),
+        ).not.toBeNull();
+      },
+    );
+
+    it('checks a tsx step behind a model step inside a composite', async () => {
+      paused ??= await run(`worker-strict-${os}`, true);
+      const step = await modelComposite('strict-composite-tsx', {
+        run: 'console.log(1)',
+        shell: 'tsx',
+      });
+      // With the desktop runtime the composite is a model step: the app.
+      const admitted = await control([step]);
+      await expect(admitted.settled).resolves.toMatchObject({
+        outcome: 'updated',
+      });
+      expect(admitted.launch).toHaveBeenCalledTimes(1);
+      expect(getRuntime).toHaveBeenCalledTimes(1);
+      // Without it the control refuses, the mark kept.
+      getRuntime.mockRejectedValue(
+        new Error('Bundled Node/TSX runtime is unavailable'),
+      );
+      const refused = await control([step]);
+      await expect(refused.settled).rejects.toThrow(
+        DAEMON_WORKER_CONTROL_REFUSED_MESSAGE,
+      );
+      expect(send).not.toHaveBeenCalled();
+      expect(refused.launch).not.toHaveBeenCalled();
+      expect(
+        await daemonRoute.readDaemonRunMark(executionsDir, refused.executionId),
+      ).not.toBeNull();
+    });
+
+    it('refuses a dynamic action an agent hint marks as a model step', async () => {
+      const { settled, launch } = await control([
+        {
+          id: 'case-hinted',
+          uses: '${{ inputs.action }}',
+          log_format_hint: 'agent',
+        },
+      ]);
+      await expect(settled).rejects.toThrow(
+        DAEMON_WORKER_CONTROL_REFUSED_MESSAGE,
+      );
+      expect(send).not.toHaveBeenCalled();
+      expect(launch).not.toHaveBeenCalled();
+    });
+
+    /** A project action whose manifest marks it a model step and runs tsx. */
+    async function hintedTsxAction(): Promise<Record<string, unknown>> {
+      const { createElectronExecutionRuntime } =
+        await import('../../pipelines/execution-runtime');
+      const dir = join(
+        createElectronExecutionRuntime().getProjectActionsDir(
+          paused?.repo_path ?? world.worktreePath,
+        ),
+        `hinted-tsx-${os}`,
+      );
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(
+        join(dir, 'action.yml'),
+        JSON.stringify({
+          name: 'Hinted tsx',
+          description: 'A tsx action marked as a model step.',
+          log_format_hint: 'agent',
+          runs: { using: 'tsx', main: 'index.ts' },
+        }),
+      );
+      return { id: 'case-hinted-manifest', uses: `project/hinted-tsx-${os}` };
+    }
+
+    it('checks the tsx runtime of a step an agent hint marks as a model step', async () => {
+      paused ??= await run(`worker-strict-${os}`, true);
+      const hintedAction = {
+        id: 'case-hinted-ts',
+        uses: 'builtin/hello-world-ts',
+        log_format_hint: 'agent',
+      };
+      const cases = [
+        [hintedAction],
+        [await hintedTsxAction()],
+        // Behind a model step inside a composite.
+        [await modelComposite('strict-composite-hinted-ts', hintedAction)],
+      ];
+      for (const steps of cases) {
+        // With the desktop runtime it is a model step: the app takes it.
+        getRuntime.mockClear();
+        getRuntime.mockResolvedValue(desktopRuntime);
+        const admitted = await control(steps);
+        await expect(admitted.settled).resolves.toMatchObject({
+          outcome: 'updated',
+        });
+        expect(admitted.launch).toHaveBeenCalledTimes(1);
+        expect(getRuntime).toHaveBeenCalledTimes(1);
+        // Without it the control refuses, the mark kept.
+        getRuntime.mockRejectedValue(
+          new Error('Bundled Node/TSX runtime is unavailable'),
+        );
+        const refused = await control(steps);
+        await expect(refused.settled).rejects.toThrow(
+          DAEMON_WORKER_CONTROL_REFUSED_MESSAGE,
+        );
+        expect(send).not.toHaveBeenCalled();
+        expect(refused.launch).not.toHaveBeenCalled();
+        expect(
+          await daemonRoute.readDaemonRunMark(
+            executionsDir,
+            refused.executionId,
+          ),
+        ).not.toBeNull();
+      }
+    });
+
+    it('refuses a model step the app would run without the desktop Node runtime, mark kept', async () => {
+      getRuntime.mockRejectedValue(
+        new Error('Bundled Node/TSX runtime is unavailable'),
+      );
+      const { settled, launch, executionId } = await control([model]);
+      await expect(settled).rejects.toThrow(
+        DAEMON_WORKER_CONTROL_REFUSED_MESSAGE,
+      );
+      expect(send).not.toHaveBeenCalled();
+      expect(launch).not.toHaveBeenCalled();
+      expect(
+        await daemonRoute.readDaemonRunMark(executionsDir, executionId),
+      ).not.toBeNull();
+    });
+
+    it.each([
+      [
+        'a host step',
+        {
+          id: 'case-hinted-host',
+          uses: 'builtin/move-to-group',
+          with: { group: 'Strict' },
+          log_format_hint: 'agent',
+        },
+      ],
+      ['an unknown shell', { id: 'case-fish', run: 'echo ok', shell: 'fish' }],
+    ])(
+      'refuses %s an agent hint or a shell would hide, mark kept',
+      async (_label, step) => {
+        const { settled, launch, executionId } = await control([step]);
+        await expect(settled).rejects.toThrow(
+          DAEMON_WORKER_CONTROL_REFUSED_MESSAGE,
+        );
+        expect(send).not.toHaveBeenCalled();
+        expect(launch).not.toHaveBeenCalled();
+        expect(
+          await daemonRoute.readDaemonRunMark(executionsDir, executionId),
+        ).not.toBeNull();
+      },
+    );
+
+    /** A project action named `name` in `repo`, running python. */
+    async function pythonAction(repo: string, name: string): Promise<void> {
+      const { createElectronExecutionRuntime } =
+        await import('../../pipelines/execution-runtime');
+      const dir = join(
+        createElectronExecutionRuntime().getProjectActionsDir(repo),
+        name,
+      );
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(
+        join(dir, 'action.yml'),
+        JSON.stringify({
+          name: 'Python',
+          description: 'A python action.',
+          runs: { using: 'python', main: 'main.py' },
+        }),
+      );
+    }
+
+    it("checks the actions where the app's replay finds them, after the checkout moved", async () => {
+      paused ??= await run(`worker-strict-${os}`, true);
+      // The retained checkout still holds the action; the current one does not.
+      const retained = join(world.root, `retained-${os}`);
+      mkdirSync(retained, { recursive: true });
+      await pythonAction(retained, `moved-${os}`);
+      const { settled, launch, executionId } = await control(
+        [{ id: 'case-moved', uses: `project/moved-${os}` }],
+        undefined,
+        undefined,
+        {
+          stored: {
+            repo_path: retained,
+            cwd: retained,
+            execution_checkout_root: retained,
+            target: { ...paused.target, path: retained },
+          },
+        },
+      );
+      await expect(settled).rejects.toThrow(
+        DAEMON_WORKER_CONTROL_REFUSED_MESSAGE,
+      );
+      expect(send).not.toHaveBeenCalled();
+      expect(launch).not.toHaveBeenCalled();
+      expect(
+        await daemonRoute.readDaemonRunMark(executionsDir, executionId),
+      ).not.toBeNull();
+    });
+
+    it("hands a run whose checkout moved to the app, where it was checked, never to the daemon's retained one", async () => {
+      paused ??= await run(`worker-strict-${os}`, true);
+      const retained = join(world.root, `retained-both-${os}`);
+      mkdirSync(retained, { recursive: true });
+      await pythonAction(retained, `both-${os}`);
+      await pythonAction(paused.repo_path ?? world.worktreePath, `both-${os}`);
+      const { settled, launch, executionId } = await control(
+        [{ id: 'case-both', uses: `project/both-${os}` }],
+        undefined,
+        undefined,
+        {
+          stored: {
+            repo_path: retained,
+            cwd: retained,
+            execution_checkout_root: retained,
+            target: { ...paused.target, path: retained },
+          },
+        },
+      );
+      await expect(settled).resolves.toMatchObject({ outcome: 'updated' });
+      expect(send).not.toHaveBeenCalled();
+      expect(launch).toHaveBeenCalledTimes(1);
+      expect(
+        await daemonRoute.readDaemonRunMark(executionsDir, executionId),
+      ).toBeNull();
+    });
+
+    /** The typed refusal a strict control settled with, mark kept. */
+    async function expectUncheckedRefusal(
+      settled: Promise<unknown>,
+      launch: jest.Mock,
+      executionId: string,
+    ): Promise<unknown> {
+      const strict =
+        await import('../../pipelines/daemon-pipeline-worker-control');
+      const error: unknown = await settled.then(
+        () => undefined,
+        (reason: unknown) => reason,
+      );
+      expect(error).toBeInstanceOf(strict.DaemonWorkerControlRefusedError);
+      expect(error).toMatchObject({ reason: 'unchecked_step' });
+      expect(send).not.toHaveBeenCalled();
+      expect(launch).not.toHaveBeenCalled();
+      expect(
+        await daemonRoute.readDaemonRunMark(executionsDir, executionId),
+      ).not.toBeNull();
+      return Reflect.get(Object(error), 'refusalCause');
+    }
+
+    it.each([
+      ['a resume', false],
+      ['a Remote Control resume', true],
+    ])(
+      'refuses %s of a directory run whose folder was deleted in place, typed, with the lookup error kept',
+      async (_label, appOnly) => {
+        paused ??= await run(`worker-strict-${os}`, true);
+        const gone = join(world.root, `deleted-in-place-${os}`);
+        const { settled, launch, executionId } = await control(
+          [bash],
+          undefined,
+          undefined,
+          {
+            appOnly,
+            stored: {
+              scope: 'directory',
+              target: { scope: 'directory', path: gone },
+              cwd: gone,
+              repo_path: gone,
+              execution_checkout_root: gone,
+            },
+          },
+        );
+        const cause = await expectUncheckedRefusal(
+          settled,
+          launch,
+          executionId,
+        );
+        expect(cause).toMatchObject({ code: 'ENOENT' });
+      },
+    );
+
+    it.each([
+      ['repository alone is gone', 'repo_path', 'missing'],
+      ['checkout root alone is gone', 'execution_checkout_root', 'missing'],
+      ['repository is a file', 'repo_path', 'file'],
+    ] as const)(
+      'refuses a directory run whose %s, typed',
+      async (_label, field, kind) => {
+        paused ??= await run(`worker-strict-${os}`, true);
+        const here = join(world.root, `in-place-${os}`);
+        mkdirSync(here, { recursive: true });
+        const bad = join(world.root, `in-place-${field}-${kind}-${os}`);
+        if (kind === 'file') writeFileSync(bad, 'not a folder');
+        const { settled, launch, executionId } = await control(
+          [bash],
+          undefined,
+          undefined,
+          {
+            stored: {
+              scope: 'directory',
+              target: { scope: 'directory', path: here },
+              cwd: here,
+              repo_path: here,
+              execution_checkout_root: here,
+              [field]: bad,
+            },
+          },
+        );
+        const cause = await expectUncheckedRefusal(
+          settled,
+          launch,
+          executionId,
+        );
+        if (kind === 'file')
+          expect(String(Reflect.get(Object(cause), 'message'))).toContain(
+            'Not a folder',
+          );
+        else expect(cause).toMatchObject({ code: 'ENOENT' });
+      },
+    );
+
+    it('checks a Remote Control resume of a run with its own working folder in the repository its replay uses', async () => {
+      paused ??= await run(`worker-strict-${os}`, true);
+      // Only the run's working folder holds the action; the replay resolves
+      // actions in the worktree's checkout, which does not.
+      const folder = join(world.root, `own-cwd-${os}`);
+      mkdirSync(folder, { recursive: true });
+      await pythonAction(folder, `cwd-only-${os}`);
+      const { settled, launch, executionId } = await control(
+        [{ id: 'case-cwd', uses: `project/cwd-only-${os}` }],
+        undefined,
+        undefined,
+        {
+          appOnly: true,
+          stored: { repo_path: undefined, cwd: folder },
+        },
+      );
+      await expect(settled).rejects.toThrow(
+        DAEMON_WORKER_CONTROL_REFUSED_MESSAGE,
+      );
+      expect(launch).not.toHaveBeenCalled();
+      expect(
+        await daemonRoute.readDaemonRunMark(executionsDir, executionId),
+      ).not.toBeNull();
+    });
+
+    it('refuses any run with child workflows, with a typed reason, mark kept', async () => {
+      const base = (paused ??= await run(`worker-strict-${os}`, true));
+      const strict =
+        await import('../../pipelines/daemon-pipeline-worker-control');
+      const expectChildRefusal = async (
+        settled: Promise<unknown>,
+        launch: jest.Mock,
+        executionId: string,
+      ): Promise<void> => {
+        const error: unknown = await settled.then(
+          () => undefined,
+          (reason: unknown) => reason,
+        );
+        expect(error).toBeInstanceOf(strict.DaemonWorkerControlRefusedError);
+        expect(error).toMatchObject({
+          reason: 'child_workflows',
+          message: strict.DAEMON_WORKER_CONTROL_CHILD_WORKFLOWS_MESSAGE,
+        });
+        expect(send).not.toHaveBeenCalled();
+        expect(launch).not.toHaveBeenCalled();
+        expect(
+          await daemonRoute.readDaemonRunMark(executionsDir, executionId),
+        ).not.toBeNull();
+      };
+      // Authorizations the run stored, on the daemon route and in the app.
+      const authorizations = [
+        {
+          request: 'child',
+          identity: 'user:child',
+          contentHash: `sha256:${'0'.repeat(64)}`,
+        },
+      ];
+      for (const appOnly of [false, true]) {
+        const stored = await control([bash], undefined, undefined, {
+          appOnly,
+          stored: { child_pipeline_authorizations: authorizations },
+        });
+        await expectChildRefusal(
+          stored.settled,
+          stored.launch,
+          stored.executionId,
+        );
+      }
+      // A child step anywhere in the walk: direct, or inside an action
+      // behind a model step.
+      const job = base.pipeline_snapshot.jobs.run;
+      if (!job) throw new Error('Missing job');
+      const { createElectronExecutionRuntime } =
+        await import('../../pipelines/execution-runtime');
+      const child = {
+        ...job.steps[0],
+        id: 'case-child',
+        run: undefined,
+        uses: 'builtin/run-pipeline',
+        with: { pipeline: 'child' },
+      };
+      const nested = await modelComposite('strict-composite-child', {
+        uses: 'builtin/run-pipeline',
+        with: { pipeline: 'child' },
+      });
+      for (const later of [
+        [child],
+        [{ ...child, id: 'case-nested', uses: String(nested.uses) }],
+      ]) {
+        const error: unknown = await strict
+          .daemonWorkerControlTarget(
+            {
+              ...base,
+              pipeline_snapshot: {
+                ...base.pipeline_snapshot,
+                jobs: { run: { ...job, steps: [...job.steps, ...later] } },
+              },
+            },
+            createElectronExecutionRuntime(),
+            {
+              mode: 'worker',
+              mark: {
+                ownerBound: false,
+                modelSteps: false,
+                commitHooks: false,
+                desktopNodeRuntime: true,
+              },
+            },
+          )
+          .then(
+            () => undefined,
+            (reason: unknown) => reason,
+          );
+        expect(error).toMatchObject({ reason: 'child_workflows' });
+      }
+    });
+
+    it('checks a Remote Control resume that stays in the app before it takes the run over, in its own folder', async () => {
+      paused ??= await run(`worker-strict-${os}`, true);
+      const refused = await control(
+        [{ id: 'case-x', uses: 'builtin/no-such-action' }],
+        undefined,
+        undefined,
+        { appOnly: true },
+      );
+      await expect(refused.settled).rejects.toThrow(
+        DAEMON_WORKER_CONTROL_REFUSED_MESSAGE,
+      );
+      expect(refused.launch).not.toHaveBeenCalled();
+      expect(
+        await daemonRoute.readDaemonRunMark(executionsDir, refused.executionId),
+      ).not.toBeNull();
+      // The resume's own folder lacks an action the run's checkout holds.
+      await pythonAction(paused.repo_path ?? world.worktreePath, `own-${os}`);
+      const elsewhere = join(world.root, `own-folder-${os}`);
+      mkdirSync(elsewhere, { recursive: true });
+      const own = await control(
+        [{ id: 'case-own', uses: `project/own-${os}` }],
+        undefined,
+        undefined,
+        { appOnly: true, replayAt: { repoPath: elsewhere } },
+      );
+      await expect(own.settled).rejects.toThrow(
+        DAEMON_WORKER_CONTROL_REFUSED_MESSAGE,
+      );
+      expect(own.launch).not.toHaveBeenCalled();
+      // Checked and admitted, the app takes it over.
+      const admitted = await control([bash], undefined, undefined, {
+        appOnly: true,
+      });
+      await expect(admitted.settled).resolves.toMatchObject({
+        outcome: 'updated',
+      });
+      expect(send).not.toHaveBeenCalled();
+      expect(admitted.launch).toHaveBeenCalledTimes(1);
+      expect(
+        await daemonRoute.readDaemonRunMark(
+          executionsDir,
+          admitted.executionId,
+        ),
+      ).toBeNull();
+    });
+
+    const noRuntimeMark =
+      '{"version":1,"ownerBound":false,"modelSteps":false,"commitHooks":false}\n';
+    const nodeAction = { id: 'case-node', uses: 'builtin/hello-world-js' };
+
+    it.each([
+      ['a tsx step', [tsx]],
+      ['a Node action', [nodeAction]],
+    ])(
+      'takes %s over in the app when its launch carried no desktop runtime',
+      async (_label, steps) => {
+        const { settled, launch, executionId } = await control(
+          steps,
+          undefined,
+          noRuntimeMark,
+        );
+        await expect(settled).resolves.toMatchObject({ outcome: 'updated' });
+        expect(send).not.toHaveBeenCalled();
+        expect(launch).toHaveBeenCalledTimes(1);
+        expect(getRuntime).toHaveBeenCalledTimes(1);
+        expect(
+          await daemonRoute.readDaemonRunMark(executionsDir, executionId),
+        ).toBeNull();
+      },
+    );
+
+    it('keeps a Node action in the daemon when its launch carried the desktop runtime', async () => {
+      const { settled, launch } = await control([nodeAction]);
+      await expect(settled).resolves.toMatchObject({ outcome: 'updated' });
+      expect(send).toHaveBeenCalledTimes(1);
+      expect(launch).not.toHaveBeenCalled();
+      expect(getRuntime).toHaveBeenCalledTimes(1);
+    });
+
+    it('refuses a Node action without the desktop runtime even when the daemon lost the run, mark kept', async () => {
+      getRuntime.mockRejectedValue(
+        new Error('Bundled Node/TSX runtime is unavailable'),
+      );
+      const { settled, launch, executionId } = await control(
+        [nodeAction],
+        undefined,
+        undefined,
+        { daemonLost: true },
+      );
+      await expect(settled).rejects.toThrow(
+        DAEMON_WORKER_CONTROL_REFUSED_MESSAGE,
+      );
+      expect(launch).not.toHaveBeenCalled();
+      expect(
+        await daemonRoute.readDaemonRunMark(executionsDir, executionId),
+      ).not.toBeNull();
+    });
+
+    it.each([
+      ['nothing to run', { id: 'case-empty' }],
+      ['an empty run', { id: 'case-empty-run', run: '' }],
+      [
+        'both run and uses',
+        { ...bash, id: 'case-both', uses: 'builtin/notify' },
+      ],
+      [
+        'a log hint on a run step',
+        { ...tsx, id: 'case-hinted-run', log_format_hint: 'agent' },
+      ],
+    ])(
+      'refuses a step with %s, as the executor would, mark kept',
+      async (_label, step) => {
+        const { settled, launch, executionId } = await control([step]);
+        await expect(settled).rejects.toThrow(
+          DAEMON_WORKER_CONTROL_REFUSED_MESSAGE,
+        );
+        expect(send).not.toHaveBeenCalled();
+        expect(launch).not.toHaveBeenCalled();
+        expect(
+          await daemonRoute.readDaemonRunMark(executionsDir, executionId),
+        ).not.toBeNull();
+      },
+    );
+
+    it('refuses a composite whose later step has an empty run, behind a model step', async () => {
+      paused ??= await run(`worker-strict-${os}`, true);
+      const step = await modelComposite('strict-composite-empty-run', {
+        run: '',
+      });
+      const { settled, launch, executionId } = await control([step]);
+      await expect(settled).rejects.toThrow(
+        DAEMON_WORKER_CONTROL_REFUSED_MESSAGE,
+      );
+      expect(send).not.toHaveBeenCalled();
+      expect(launch).not.toHaveBeenCalled();
+      expect(
+        await daemonRoute.readDaemonRunMark(executionsDir, executionId),
+      ).not.toBeNull();
+    });
+
+    /** A project composite action named `name` running `steps`. */
+    async function projectComposite(
+      name: string,
+      steps: readonly Record<string, unknown>[],
+    ): Promise<Record<string, unknown>> {
+      const { createElectronExecutionRuntime } =
+        await import('../../pipelines/execution-runtime');
+      const dir = join(
+        createElectronExecutionRuntime().getProjectActionsDir(
+          paused?.repo_path ?? world.worktreePath,
+        ),
+        `${name}-${os}`,
+      );
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(
+        join(dir, 'action.yml'),
+        JSON.stringify({
+          name: 'Composite',
+          description: 'Composite steps.',
+          runs: { using: 'composite', steps },
+        }),
+      );
+      return { id: `case-${name}`, uses: `project/${name}-${os}` };
+    }
+
+    /** The control's refusal, which must be the typed strict refusal. */
+    async function strictRefusal(
+      settled: Promise<unknown>,
+    ): Promise<{ readonly reason: unknown; readonly refusalCause: unknown }> {
+      const strict =
+        await import('../../pipelines/daemon-pipeline-worker-control');
+      const error: unknown = await settled.then(
+        () => undefined,
+        (reason: unknown) => reason,
+      );
+      if (!(error instanceof strict.DaemonWorkerControlRefusedError))
+        throw new Error(
+          `Expected a typed strict refusal, got ${String(error)}`,
+        );
+      return error;
+    }
+
+    it('refuses a failed-only retry of a shared workflow, which reloads its definition, with its own typed reason', async () => {
+      paused ??= await run(`worker-strict-${os}`, true);
+      const strict =
+        await import('../../pipelines/daemon-pipeline-worker-control');
+      const shared = {
+        type: 'shared',
+        serverId: 'server-1',
+        serverName: 'Cloud',
+        remoteId: 'remote-1',
+        cachedPipelinePath: join(world.root, `shared-${os}.yaml`),
+        fetchedAt: new Date(0).toISOString(),
+      };
+      for (const appOnly of [false, true]) {
+        const { settled, launch, executionId } = await control(
+          [bash],
+          undefined,
+          undefined,
+          {
+            appOnly,
+            failedOnlyRetry: true,
+            stored: { shared_pipeline_source: shared },
+          },
+        );
+        const refusal = await strictRefusal(settled);
+        expect(refusal.reason).toBe('shared_workflow_retry');
+        await expect(settled).rejects.toThrow(
+          strict.DAEMON_WORKER_CONTROL_SHARED_RETRY_MESSAGE,
+        );
+        expect(send).not.toHaveBeenCalled();
+        expect(launch).not.toHaveBeenCalled();
+        expect(
+          await daemonRoute.readDaemonRunMark(executionsDir, executionId),
+        ).not.toBeNull();
+      }
+    });
+
+    describe('a mark strict only through a displaced terminal mode (CAN-9909)', () => {
+      // A plan or task event bound the model owner of this run.
+      const OWNER_MARK =
+        '{"version":1,"ownerBound":false,"modelSteps":true,"commitHooks":false,"desktopNodeRuntime":true}\n';
+      const codex = {
+        id: 'case-codex',
+        uses: 'builtin/agent-prompt',
+        with: { prompt: 'hi', model: 'gpt-5.5' },
+      };
+      let displaced: jest.SpiedFunction<
+        typeof claudeTuiWorkers.isClaudePipelineWorkerTurnedOff
+      >;
+      let owner: jest.SpiedFunction<
+        typeof daemonOwner.isDaemonPipelineOwnerPossible
+      >;
+      beforeEach(async () => {
+        const workers = await import('../../lib/claude-tui-workers');
+        displaced = jest
+          .spyOn(workers, 'isClaudePipelineWorkerTurnedOff')
+          .mockReturnValue(true);
+        owner = jest
+          .spyOn(daemonOwner, 'isDaemonPipelineOwnerPossible')
+          .mockReturnValue(true);
+        initCodexModels([{ id: 'gpt-5.5', label: 'GPT 5.5' }]);
+        // The launch saved the catalog the daemon replays: gpt-5.5 is Codex.
+        await saveLaunchCatalog();
+      });
+      /** `current`: the catalog the app has now; null: none saved. */
+      async function saveLaunchCatalog(
+        catalog:
+          | Readonly<Record<string, string | undefined>>
+          | 'current'
+          | null = 'current',
+      ): Promise<void> {
+        const base = (paused ??= await run(`worker-strict-${os}`, true));
+        const saved =
+          catalog === 'current'
+            ? (
+                await import('../../models/fresh-pin-harness')
+              ).freshPinModelRegistrySnapshot('pipeline-launch')
+            : (catalog ?? undefined);
+        await (
+          await import('../../pipelines/daemon-pipeline-launch-catalog')
+        ).recordDaemonLaunchCatalog(executionsDir, base.id, saved);
+      }
+      afterEach(() => {
+        initCodexModels([]);
+        owner.mockRestore();
+        displaced.mockRestore();
+      });
+
+      async function expectApp(
+        controlled: Awaited<ReturnType<typeof control>>,
+      ): Promise<void> {
+        await expect(controlled.settled).resolves.toMatchObject({
+          outcome: 'updated',
+        });
+        expect(send).not.toHaveBeenCalled();
+        expect(controlled.launch).toHaveBeenCalledTimes(1);
+        expect(displaced).toHaveBeenCalled();
+      }
+
+      it('keeps a Codex run with authorized child workflows in the daemon', async () => {
+        const { settled, launch } = await control(
+          [bash, codex],
+          undefined,
+          OWNER_MARK,
+          {
+            stored: {
+              child_pipeline_authorizations: [
+                {
+                  request: 'child',
+                  identity: 'user:child',
+                  contentHash: `sha256:${'0'.repeat(64)}`,
+                },
+              ],
+            },
+          },
+        );
+        await expect(settled).resolves.toMatchObject({ outcome: 'updated' });
+        expect(send).toHaveBeenCalledTimes(1);
+        expect(launch).not.toHaveBeenCalled();
+      });
+
+      it("takes a failed-only retry of a shared workflow over in the app, as it reloads that workflow's definition", async () => {
+        await expectApp(
+          await control([bash, codex], undefined, OWNER_MARK, {
+            failedOnlyRetry: true,
+            stored: {
+              shared_pipeline_source: {
+                type: 'shared',
+                serverId: 'server-1',
+                serverName: 'Cloud',
+                remoteId: 'remote-1',
+                cachedPipelinePath: join(world.root, `shared-${os}.yaml`),
+                fetchedAt: new Date(0).toISOString(),
+              },
+            },
+          }),
+        );
+      });
+
+      /** The real check of the stored run with `later` steps, under this mark. */
+      async function target(
+        later: readonly Record<string, unknown>[],
+        stored: Partial<ExecutionState> = {},
+      ): Promise<unknown> {
+        const base = (paused ??= await run(`worker-strict-${os}`, true));
+        const job = base.pipeline_snapshot.jobs.run;
+        if (!job) throw new Error('Missing job');
+        const strict =
+          await import('../../pipelines/daemon-pipeline-worker-control');
+        const { createElectronExecutionRuntime } =
+          await import('../../pipelines/execution-runtime');
+        return strict
+          .daemonWorkerControlTarget(
+            {
+              ...base,
+              pipeline_snapshot: {
+                ...base.pipeline_snapshot,
+                jobs: {
+                  run: {
+                    ...job,
+                    steps: [...job.steps, ...later],
+                  } as typeof job,
+                },
+              },
+              ...stored,
+            },
+            createElectronExecutionRuntime(),
+            {
+              mode: 'worker',
+              mark: {
+                ownerBound: false,
+                modelSteps: true,
+                commitHooks: false,
+                desktopNodeRuntime: true,
+              },
+            },
+          )
+          .catch((reason: unknown) => reason);
+      }
+
+      it('(4) classifies agent steps against the catalog the launch saved, never only the current one', async () => {
+        const { freshPinModelRegistrySnapshot } =
+          await import('../../models/fresh-pin-harness');
+        // A launch before gpt-5.5 was a Codex model: the daemon replays that
+        // catalog, where it isn't Codex, so the app takes the run over even
+        // though the current catalog says Codex.
+        initCodexModels([]);
+        const launched = freshPinModelRegistrySnapshot('pipeline-launch');
+        initCodexModels([{ id: 'gpt-5.5', label: 'GPT 5.5' }]);
+        await saveLaunchCatalog(launched);
+        await expect(target([codex])).resolves.toBe('app');
+        // No saved catalog proves nothing either.
+        await saveLaunchCatalog(null);
+        await expect(target([codex])).resolves.toBe('app');
+        // The launch's own Codex catalog keeps the daemon route.
+        await saveLaunchCatalog();
+        await expect(target([codex])).resolves.toBe('daemon');
+      });
+
+      it('takes a Codex run with a child workflow step over in the app', async () => {
+        const child = {
+          id: 'case-child',
+          uses: 'builtin/run-pipeline',
+          with: { pipeline: 'child' },
+        };
+        await expect(target([codex, child])).resolves.toBe('app');
+        await expect(target([child, codex])).resolves.toBe('app');
+        // The same walk without the child keeps the daemon route.
+        await expect(target([codex])).resolves.toBe('daemon');
+      });
+
+      it.each([
+        ['claude', 'claude'],
+        ['legacy', undefined],
+      ])(
+        'takes a Codex run with a saved %s recovery checkpoint over in the app',
+        async (_label, harness) => {
+          const base = (paused ??= await run(`worker-strict-${os}`, true));
+          const job = base.jobs.run;
+          if (!job) throw new Error('Missing job');
+          const checkpoint = (
+            saved: string | undefined,
+          ): Partial<ExecutionState> => ({
+            jobs: {
+              ...base.jobs,
+              run: {
+                ...job,
+                steps: {
+                  ...job.steps,
+                  'case-codex': {
+                    status: 'paused',
+                    outputs: {},
+                    agent_recovery: {
+                      version: saved ? 2 : 1,
+                      reason_id: 'usage_limit',
+                      action: 'agent-prompt',
+                      provider: 'claude',
+                      ...(saved && { harness: saved as 'claude' }),
+                      step_id: 'case-codex',
+                      session_id: 'session-1',
+                      had_agent_activity: true,
+                      strategy: 'continue_session',
+                      recovery_count: 0,
+                      paused_at: new Date(0).toISOString(),
+                      failure_message: 'Usage limit',
+                    },
+                  } as (typeof job.steps)[string],
+                },
+              },
+            },
+          });
+          await expect(target([codex], checkpoint(harness))).resolves.toBe(
+            'app',
+          );
+          // A Codex checkpoint agrees with the current mapping.
+          await expect(target([codex], checkpoint('codex'))).resolves.toBe(
+            'daemon',
+          );
+        },
+      );
+    });
+
+    it("trims a nested step's log hint as the executor does, and refuses one it would reject", async () => {
+      paused ??= await run(`worker-strict-${os}`, true);
+      // A Node action the hint marks as a model step: the app takes it.
+      const hinted = await projectComposite('hint-padded', [
+        {
+          id: 'hinted',
+          uses: 'builtin/hello-world-js',
+          log_format_hint: ' agent ',
+        },
+      ]);
+      const app = await control([hinted]);
+      await expect(app.settled).resolves.toMatchObject({ outcome: 'updated' });
+      expect(send).not.toHaveBeenCalled();
+      expect(app.launch).toHaveBeenCalledTimes(1);
+      const unsupported = await projectComposite('hint-unsupported', [
+        {
+          id: 'hinted',
+          uses: 'builtin/hello-world-js',
+          log_format_hint: 'nope',
+        },
+      ]);
+      const refused = await control([unsupported]);
+      expect((await strictRefusal(refused.settled)).reason).toBe(
+        'unchecked_step',
+      );
+      expect(send).not.toHaveBeenCalled();
+      expect(refused.launch).not.toHaveBeenCalled();
+    });
+
+    it('answers child_workflows even when an earlier step refuses for something else', async () => {
+      const base = (paused ??= await run(`worker-strict-${os}`, true));
+      // Inside an action, through the control itself.
+      const composite = await projectComposite('unresolved-then-child', [
+        { id: 'x', uses: 'builtin/no-such-action' },
+        {
+          id: 'child',
+          uses: 'builtin/run-pipeline',
+          with: { pipeline: 'child' },
+        },
+      ]);
+      const { settled, launch, executionId } = await control([composite]);
+      expect((await strictRefusal(settled)).reason).toBe('child_workflows');
+      expect(send).not.toHaveBeenCalled();
+      expect(launch).not.toHaveBeenCalled();
+      expect(
+        await daemonRoute.readDaemonRunMark(executionsDir, executionId),
+      ).not.toBeNull();
+      // Top-level steps, where the app's replay authorization would refuse
+      // a direct child first: the strict check alone.
+      const job = base.pipeline_snapshot.jobs.run;
+      const [template] = job?.steps ?? [];
+      if (!job || !template) throw new Error('Missing job');
+      const strict =
+        await import('../../pipelines/daemon-pipeline-worker-control');
+      const { createElectronExecutionRuntime } =
+        await import('../../pipelines/execution-runtime');
+      const unresolved = {
+        ...template,
+        id: 'case-x',
+        run: undefined,
+        uses: 'builtin/no-such-action',
+      };
+      const childStep = {
+        ...unresolved,
+        id: 'case-child',
+        uses: 'builtin/run-pipeline',
+        with: { pipeline: 'child' },
+      };
+      const direct = await strictRefusal(
+        strict.daemonWorkerControlTarget(
+          {
+            ...base,
+            pipeline_snapshot: {
+              ...base.pipeline_snapshot,
+              jobs: {
+                run: { ...job, steps: [...job.steps, unresolved, childStep] },
+              },
+            },
+          },
+          createElectronExecutionRuntime(),
+          {
+            mode: 'worker',
+            mark: { ownerBound: false, modelSteps: false, commitHooks: false },
+          },
+        ),
+      );
+      expect(direct.reason).toBe('child_workflows');
+    });
+
+    it('refuses with the typed unchecked_step reason when the runtime or the checkout cannot be resolved', async () => {
+      const base = (paused ??= await run(`worker-strict-${os}`, true));
+      getRuntime.mockRejectedValue(
+        new Error('Bundled Node/TSX runtime is unavailable'),
+      );
+      const missing = await strictRefusal((await control([tsx])).settled);
+      expect(missing.reason).toBe('unchecked_step');
+      expect(missing.refusalCause).toEqual(
+        new Error('Bundled Node/TSX runtime is unavailable'),
+      );
+      getRuntime.mockResolvedValue(desktopRuntime);
+      // A worktree the app can no longer resolve.
+      const strict =
+        await import('../../pipelines/daemon-pipeline-worker-control');
+      const { createElectronExecutionRuntime } =
+        await import('../../pipelines/execution-runtime');
+      if (base.target?.scope !== 'worktree')
+        throw new Error('Worktree run expected');
+      const unresolved = await strictRefusal(
+        strict.daemonWorkerControlTarget(
+          {
+            ...base,
+            worktree_id: 'no-such-worktree',
+            target: { ...base.target, worktree_id: 'no-such-worktree' },
+          },
+          createElectronExecutionRuntime(),
+          {
+            mode: 'worker',
+            mark: { ownerBound: false, modelSteps: false, commitHooks: false },
+          },
+        ),
+      );
+      expect(unresolved.reason).toBe('unchecked_step');
+      expect(unresolved.refusalCause).toBeInstanceOf(Error);
+    });
+
+    const hostOnly =
+      '{"version":1,"ownerBound":true,"modelSteps":false,"commitHooks":false}\n';
+    const hostStep = {
+      id: 'case-host',
+      uses: 'builtin/move-to-group',
+      with: { group: 'Strict' },
+    };
+
+    it('keeps a host-only run with its host step in the daemon', async () => {
+      const { settled, launch } = await control(
+        [bash, hostStep],
+        undefined,
+        hostOnly,
+      );
+      await expect(settled).resolves.toMatchObject({ outcome: 'updated' });
+      expect(send).toHaveBeenCalledTimes(1);
+      expect(launch).not.toHaveBeenCalled();
+    });
+
+    it('checks a host-only run strictly: a model step goes to the app, anything else refuses', async () => {
+      const app = await control([hostStep, model], undefined, hostOnly);
+      await expect(app.settled).resolves.toMatchObject({ outcome: 'updated' });
+      expect(send).not.toHaveBeenCalled();
+      expect(app.launch).toHaveBeenCalledTimes(1);
+      for (const later of [
+        { id: 'case-x', uses: 'builtin/no-such-action' },
+        { id: 'case-x', uses: '${{ inputs.action }}' },
+      ]) {
+        const refused = await control([hostStep, later], undefined, hostOnly);
+        await expect(refused.settled).rejects.toThrow(
+          DAEMON_WORKER_CONTROL_REFUSED_MESSAGE,
+        );
+        expect(send).not.toHaveBeenCalled();
+        expect(refused.launch).not.toHaveBeenCalled();
+        expect(
+          await daemonRoute.readDaemonRunMark(
+            executionsDir,
+            refused.executionId,
+          ),
+        ).not.toBeNull();
+      }
+    });
+
+    it.each([
+      ['a truncated mark', '{"version":1,"ownerBound":tr'],
+      ['a mark missing its flags', '{"version":1,"ownerBound":true}\n'],
+      [
+        'a mark with keys it never writes',
+        '{"version":1,"ownerBound":false,"modelSteps":true,"commitHooks":false,"damaged":true}\n',
+      ],
+      [
+        'a mark of another version',
+        '{"version":2,"ownerBound":true,"modelSteps":false,"commitHooks":false}\n',
+      ],
+    ])(
+      "treats %s as damaged: still the daemon's, never trusting its owner flags",
+      async (_label, markText) => {
+        for (const steps of [
+          [{ id: 'case-x', uses: 'builtin/no-such-action' }],
+          // A host step a trusted owner flag would admit.
+          [hostStep],
+        ]) {
+          const { settled, launch, executionId } = await control(
+            steps,
+            undefined,
+            markText,
+          );
+          await expect(settled).rejects.toThrow(
+            DAEMON_WORKER_CONTROL_REFUSED_MESSAGE,
+          );
+          expect(send).not.toHaveBeenCalled();
+          expect(launch).not.toHaveBeenCalled();
+          expect(
+            await daemonRoute.readDaemonRunMark(executionsDir, executionId),
+          ).toEqual(
+            expect.objectContaining({ damaged: true, ownerBound: false }),
+          );
+        }
+      },
+    );
+
+    it('refuses a tsx step when the desktop runtime is missing, never stripping the mark', async () => {
+      getRuntime.mockRejectedValue(
+        new Error('Bundled Node/TSX runtime is unavailable'),
+      );
+      // Not even behind a model step that alone would go to the app.
+      for (const steps of [[tsx], [model, tsx]]) {
+        send.mockClear();
+        const { settled, launch, executionId } = await control(steps);
+        await expect(settled).rejects.toThrow(
+          DAEMON_WORKER_CONTROL_REFUSED_MESSAGE,
+        );
+        expect(send).not.toHaveBeenCalled();
+        expect(launch).not.toHaveBeenCalled();
+        expect(
+          await daemonRoute.readDaemonRunMark(executionsDir, executionId),
+        ).not.toBeNull();
+      }
+    });
+  });
+});
+
 it('no secret value reaches the ledger, run records or logs', () => {
   scan();
   const outputFiles = readdirSync(executionsDir, { recursive: true }).filter(
@@ -2738,4 +4502,475 @@ it('fails the quit checkpoint once one budget passes without a daemon owner repl
     jest.useRealTimers();
     ownerClient.mockRestore();
   }
+});
+
+describe('the daemon classification retries tsx once with the desktop runtime (CAN-9909)', () => {
+  type Job = DaemonClassifiedPipeline['jobs'][string];
+  type ClassifierRuntime = DaemonPipelineClassifierContext['runtime'];
+  interface Walk {
+    readonly runtime: ClassifierRuntime;
+    readonly classification: DaemonPipelineClassification;
+  }
+  interface Classified {
+    readonly walks: readonly Walk[];
+    readonly requiresNodeRuntime: boolean;
+    readonly result: {
+      readonly classification: DaemonPipelineClassification;
+      readonly desktopNodeRuntime?: DesktopNodeRuntime;
+    };
+    /** The first walk answered without a lookup, so its caller kept its turn. */
+    readonly synchronous: boolean;
+  }
+
+  const baseRuntime: ClassifierRuntime = {
+    bundledActionsDir: join(
+      process.cwd(),
+      'packages/desktop-shared/resources/actions',
+    ),
+    getProjectActionsDir: (repo: string): string =>
+      join(repo, '.canopy', 'actions'),
+  };
+  const bash: Job['steps'][number] = { run: 'echo ok', shell: 'bash' };
+  const directTsx: Job['steps'][number] = {
+    run: 'console.log(1)',
+    shell: 'tsx',
+  };
+  const tsxAction: Job['steps'][number] = { uses: 'builtin/hello-world-ts' };
+  const model: Job['steps'][number] = {
+    uses: 'builtin/agent-prompt',
+    with: { prompt: 'hi' },
+  };
+  let staged: jest.SpyInstance<
+    ReturnType<typeof nodeRuntime.getDesktopNodeRuntime>,
+    []
+  >;
+  let desktopRuntime: Awaited<
+    ReturnType<typeof nodeRuntime.getDesktopNodeRuntime>
+  >;
+
+  beforeEach(() => {
+    desktopRuntime = {
+      nodeProcess: { command: process.execPath },
+      tsxCli: join(world.root, 'tsx-cli.mjs'),
+    };
+    // The staged runtime a build stages, as the composite case above takes it.
+    staged = jest
+      .spyOn(nodeRuntime, 'getDesktopNodeRuntime')
+      .mockResolvedValue({
+        nodeProcess: { command: process.execPath },
+        tsxCli: join(world.root, 'tsx-cli.mjs'),
+      });
+  });
+  afterEach(() => {
+    staged.mockRestore();
+  });
+
+  function pipelineOf(
+    steps: Job['steps'],
+    defaults?: Job['defaults'],
+  ): DaemonClassifiedPipeline {
+    return { jobs: { main: { steps, ...(defaults && { defaults }) } } };
+  }
+
+  /** The route's classify closure, with the options of a launch this app does not own. */
+  async function classify(
+    pipeline: DaemonClassifiedPipeline,
+  ): Promise<Classified> {
+    const walks: Walk[] = [];
+    let requiresNodeRuntime = false;
+    const firstWalk = classifyWithDesktopNodeRuntime(
+      () => baseRuntime,
+      (runtime) => {
+        const classification = classifyDaemonPipeline(
+          pipeline,
+          {
+            runtime,
+            repoPath: join(world.root, 'no-project'),
+            onNodeRuntimeRequired: (): void => {
+              requiresNodeRuntime = true;
+            },
+          },
+          {
+            hostSteps: 'refuse',
+            modelSteps: 'refuse',
+            commitHooks: 'refuse',
+            compositeModels: 'refuse',
+            childPipelines: 'refuse',
+          },
+        );
+        walks.push({ runtime, classification });
+        return classification;
+      },
+    );
+    if (!('lookup' in firstWalk))
+      return {
+        walks,
+        requiresNodeRuntime,
+        result: firstWalk,
+        synchronous: true,
+      };
+    const desktopNodeRuntime = await firstWalk.lookup;
+    const classification = firstWalk.complete(desktopNodeRuntime);
+    return {
+      walks,
+      requiresNodeRuntime,
+      result: { classification, desktopNodeRuntime },
+      synchronous: false,
+    };
+  }
+
+  it('keeps a bash-only run on the daemon without resolving a runtime', async () => {
+    const { result, walks, requiresNodeRuntime, synchronous } = await classify(
+      pipelineOf([bash]),
+    );
+    expect(synchronous).toBe(true);
+    expect(result.classification).toMatchObject({ eligible: true });
+    expect(result.desktopNodeRuntime).toBeUndefined();
+    expect(walks).toHaveLength(1);
+    expect(staged).not.toHaveBeenCalled();
+    expect(requiresNodeRuntime).toBe(false);
+  });
+
+  it.each([
+    [
+      'a direct tsx step',
+      (): DaemonClassifiedPipeline => pipelineOf([bash, directTsx]),
+    ],
+    [
+      'an inherited tsx shell',
+      (): DaemonClassifiedPipeline =>
+        pipelineOf([{ run: 'console.log(1)' }], { run: { shell: 'tsx' } }),
+    ],
+    [
+      'a tsx action',
+      (): DaemonClassifiedPipeline => pipelineOf([tsxAction, bash]),
+    ],
+  ])(
+    'keeps %s on the daemon through one full retry with the desktop runtime',
+    async (_label, pipeline) => {
+      const { result, walks, requiresNodeRuntime } = await classify(pipeline());
+      expect(walks.map((walk) => walk.classification)).toEqual([
+        expect.objectContaining({ eligible: false, reason: 'tsx_runtime' }),
+        expect.objectContaining({ eligible: true }),
+      ]);
+      expect(walks[0]?.runtime).toBe(baseRuntime);
+      expect(walks[1]?.runtime).toEqual({ ...baseRuntime, ...desktopRuntime });
+      expect(staged).toHaveBeenCalledTimes(1);
+      expect(result).toEqual({
+        classification: walks[1]?.classification,
+        desktopNodeRuntime: desktopRuntime,
+      });
+      expect(requiresNodeRuntime).toBe(true);
+    },
+  );
+
+  it.each([
+    ['a model step', (): Job['steps'] => [model], 0],
+    ['a model step then shell', (): Job['steps'] => [model, bash], 0],
+    ['shell then a model step', (): Job['steps'] => [bash, model], 1],
+    ['a model step then tsx', (): Job['steps'] => [model, directTsx], 0],
+  ])(
+    'keeps %s in the app without a retry',
+    async (_label, steps, stepIndex) => {
+      const { result, walks, synchronous } = await classify(
+        pipelineOf(steps()),
+      );
+      expect(synchronous).toBe(true);
+      expect(result.classification).toEqual({
+        eligible: false,
+        reason: 'model_step',
+        jobId: 'main',
+        stepIndex,
+        uses: 'builtin/agent-prompt',
+      });
+      expect(result.desktopNodeRuntime).toBeUndefined();
+      expect(walks).toHaveLength(1);
+      expect(staged).not.toHaveBeenCalled();
+    },
+  );
+
+  it('keeps tsx then a model step in the app after one full retry', async () => {
+    const { result, walks } = await classify(pipelineOf([directTsx, model]));
+    expect(walks.map((walk) => walk.classification)).toEqual([
+      expect.objectContaining({ reason: 'tsx_runtime', stepIndex: 0 }),
+      expect.objectContaining({ reason: 'model_step', stepIndex: 1 }),
+    ]);
+    expect(staged).toHaveBeenCalledTimes(1);
+    expect(result).toEqual({
+      classification: walks[1]?.classification,
+      desktopNodeRuntime: desktopRuntime,
+    });
+  });
+
+  it.each([
+    ['an unresolved action', 'builtin/no-such-action', 'unresolved_action'],
+    ['a dynamic action', '${{ inputs.action }}', 'dynamic_action'],
+  ])('refuses %s, retrying only for tsx', async (_label, uses, reason) => {
+    const first = await classify(pipelineOf([{ uses }, directTsx]));
+    expect(first.walks).toHaveLength(1);
+    expect(first.result).toEqual({
+      classification: {
+        eligible: false,
+        reason,
+        jobId: 'main',
+        stepIndex: 0,
+        uses,
+      },
+    });
+    expect(staged).not.toHaveBeenCalled();
+    // After tsx, the full rewalk still refuses it.
+    const after = await classify(pipelineOf([directTsx, { uses }]));
+    expect(after.walks).toHaveLength(2);
+    expect(after.result.classification).toMatchObject({
+      eligible: false,
+      reason,
+      stepIndex: 1,
+    });
+    expect(staged).toHaveBeenCalledTimes(1);
+  });
+
+  it('checks what an agent hint marks only when asked to look past model steps', () => {
+    const bundledActions = {
+      ...baseRuntime,
+      bundledActionsDir: join(
+        process.cwd(),
+        'packages/desktop-shared/resources/actions',
+      ),
+    };
+    const hinted = (step: Job['steps'][number]): DaemonClassifiedPipeline =>
+      pipelineOf([{ ...step, log_format_hint: 'agent' }]);
+    const walk = (
+      pipeline: DaemonClassifiedPipeline,
+      pastModelSteps?: 'check',
+    ): DaemonPipelineClassification =>
+      classifyDaemonPipeline(
+        pipeline,
+        { runtime: bundledActions, repoPath: join(world.root, 'no-project') },
+        {
+          hostSteps: 'refuse',
+          modelSteps: 'refuse',
+          commitHooks: 'refuse',
+          compositeModels: 'refuse',
+          childPipelines: 'refuse',
+          ...(pastModelSteps && { pastModelSteps }),
+        },
+      );
+    for (const [step, reason] of [
+      [{ uses: 'builtin/run-pipeline' }, 'child_pipeline'],
+      [{ uses: 'builtin/move-to-group' }, 'host_step'],
+      [{ uses: 'builtin/hello-world-ts' }, 'tsx_runtime'],
+      // The executor refuses a log hint on a run step.
+      [{ run: 'console.log(1)', shell: 'tsx' }, 'unknown_runtime'],
+    ] as const) {
+      // The default walk answers at the model step, as fresh launches do.
+      expect(walk(hinted(step))).toMatchObject({ reason: 'model_step' });
+      expect(walk(hinted(step), 'check')).toMatchObject({ reason });
+    }
+  });
+
+  it('fails closed when the desktop runtime cannot be resolved', async () => {
+    staged.mockRejectedValue(
+      new Error('Bundled Node/TSX runtime is unavailable'),
+    );
+    await expect(classify(pipelineOf([directTsx]))).rejects.toThrow(
+      'Bundled Node/TSX runtime is unavailable',
+    );
+  });
+
+  it('retries only once, refusing tsx when the resolved runtime has no tsx CLI', async () => {
+    staged.mockResolvedValueOnce({
+      nodeProcess: { command: process.execPath },
+      tsxCli: '',
+    });
+    const { result, walks } = await classify(pipelineOf([directTsx]));
+    expect(walks.map((walk) => walk.classification)).toEqual([
+      expect.objectContaining({ reason: 'tsx_runtime' }),
+      expect.objectContaining({ reason: 'tsx_runtime' }),
+    ]);
+    expect(staged).toHaveBeenCalledTimes(1);
+    expect(result.classification).toMatchObject({
+      eligible: false,
+      reason: 'tsx_runtime',
+    });
+  });
+
+  it("launches a tsx step through the route with the retry's desktop runtime", async () => {
+    const owner = jest
+      .spyOn(daemonOwner, 'isDaemonPipelineOwnerPossible')
+      .mockReturnValue(false);
+    try {
+      const { createElectronExecutionRuntime } =
+        await import('../../pipelines/execution-runtime');
+      const built = await daemonRoute.buildDaemonPipelineLaunch(
+        parsePipelineText(
+          JSON.stringify({
+            name: 'Tsx step',
+            on: 'dispatch',
+            jobs: {
+              run: {
+                steps: [{ id: 'ts', run: 'console.log(1)', shell: 'tsx' }],
+              },
+            },
+          }),
+        ),
+        {
+          pipelineId: 'tsx-step',
+          runtime: createElectronExecutionRuntime(),
+          cwd: world.worktreePath,
+          scope: 'worktree',
+          projectId: GOLDEN_WORKSPACE_ID,
+          worktreeId: GOLDEN_WORKTREE_ID,
+        },
+      );
+      expect(built.ok ? null : built.reason).toBeNull();
+      expect(built).toMatchObject({
+        ok: true,
+        launch: {
+          pipelineLaunch: {
+            nodeProcess: desktopRuntime.nodeProcess,
+            tsxRuntime: desktopRuntime.tsxCli,
+          },
+        },
+      });
+      expect(staged).toHaveBeenCalledTimes(1);
+    } finally {
+      owner.mockRestore();
+    }
+  });
+
+  it('leaves a fresh launch it cannot own with a model composite in the app, never looking up a runtime for a later tsx step', async () => {
+    staged.mockRejectedValue(
+      new Error('Bundled Node/TSX runtime is unavailable'),
+    );
+    const owner = jest
+      .spyOn(daemonOwner, 'isDaemonPipelineOwnerPossible')
+      .mockReturnValue(false);
+    const bundled = process.env.CANOPY_BUNDLED_RESOURCES_DIR;
+    process.env.CANOPY_BUNDLED_RESOURCES_DIR = join(
+      process.cwd(),
+      'packages/desktop-shared/resources',
+    );
+    try {
+      const { createElectronExecutionRuntime } =
+        await import('../../pipelines/execution-runtime');
+      const actionsDir = join(world.root, 'fresh-launch-actions');
+      mkdirSync(join(actionsDir, 'model-then-tsx'), { recursive: true });
+      writeFileSync(
+        join(actionsDir, 'model-then-tsx', 'action.yml'),
+        JSON.stringify({
+          name: 'Model then tsx',
+          description: 'A model step, then a tsx step.',
+          runs: {
+            using: 'composite',
+            steps: [
+              {
+                id: 'model',
+                uses: 'builtin/agent-prompt',
+                with: { prompt: 'hi' },
+              },
+              { id: 'ts', run: 'console.log(1)', shell: 'tsx' },
+            ],
+          },
+        }),
+      );
+      const built = await daemonRoute.buildDaemonPipelineLaunch(
+        parsePipelineText(
+          JSON.stringify({
+            name: 'Fresh model composite',
+            on: 'dispatch',
+            jobs: {
+              run: { steps: [{ id: 'c', uses: 'project/model-then-tsx' }] },
+            },
+          }),
+        ),
+        {
+          pipelineId: 'fresh-model-composite',
+          runtime: {
+            ...createElectronExecutionRuntime(),
+            getProjectActionsDirCandidates: (): string[] => [actionsDir],
+          },
+          cwd: world.worktreePath,
+          scope: 'worktree',
+          projectId: GOLDEN_WORKSPACE_ID,
+          worktreeId: GOLDEN_WORKTREE_ID,
+        },
+      );
+      expect(built).toEqual({ ok: false, reason: 'model_step' });
+      expect(staged).not.toHaveBeenCalled();
+    } finally {
+      if (bundled === undefined)
+        delete process.env.CANOPY_BUNDLED_RESOURCES_DIR;
+      else process.env.CANOPY_BUNDLED_RESOURCES_DIR = bundled;
+      owner.mockRestore();
+    }
+  });
+
+  it.each([
+    [
+      'without a retry',
+      (): Job['steps'] => [bash, { uses: 'project/probe' }],
+      0,
+    ],
+    [
+      'after the tsx retry',
+      (): Job['steps'] => [directTsx, { uses: 'project/probe' }],
+      1,
+    ],
+  ])(
+    'builds the launch in the classification turn %s, before a queued microtask runs',
+    async (_label, steps, lookups) => {
+      const owner = jest
+        .spyOn(daemonOwner, 'isDaemonPipelineOwnerPossible')
+        .mockReturnValue(false);
+      try {
+        const { createElectronExecutionRuntime } =
+          await import('../../pipelines/execution-runtime');
+        const actionsDir = join(world.root, 'classification-actions');
+        mkdirSync(join(actionsDir, 'probe'), { recursive: true });
+        writeFileSync(
+          join(actionsDir, 'probe', 'action.yml'),
+          'name: Probe\ndescription: Probe\nruns:\n  using: python\n  main: probe.py\n',
+        );
+        const moved = join(world.worktreePath, 'moved');
+        const options: Parameters<
+          typeof daemonRoute.buildDaemonPipelineLaunch
+        >[1] = {
+          pipelineId: 'classification-turn',
+          runtime: {
+            ...createElectronExecutionRuntime(),
+            // The walk that resolves the probe queues a change to the launch's cwd.
+            getProjectActionsDirCandidates: (): string[] => {
+              queueMicrotask((): void => {
+                options.cwd = moved;
+              });
+              return [actionsDir];
+            },
+          },
+          cwd: world.worktreePath,
+          scope: 'worktree',
+          projectId: GOLDEN_WORKSPACE_ID,
+          worktreeId: GOLDEN_WORKTREE_ID,
+        };
+        const built = await daemonRoute.buildDaemonPipelineLaunch(
+          parsePipelineText(
+            JSON.stringify({
+              name: 'Classification turn',
+              on: 'dispatch',
+              jobs: { run: { steps: steps() } },
+            }),
+          ),
+          options,
+        );
+        expect(options.cwd).toBe(moved);
+        expect(built.ok ? null : built.reason).toBeNull();
+        expect(built).toMatchObject({
+          ok: true,
+          launch: { pipelineLaunch: { cwd: world.worktreePath } },
+        });
+        expect(staged).toHaveBeenCalledTimes(lookups);
+      } finally {
+        owner.mockRestore();
+      }
+    },
+  );
 });

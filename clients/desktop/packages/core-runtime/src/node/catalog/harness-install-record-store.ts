@@ -5,8 +5,8 @@
 // keyed by item; the records are display data that sit on top of an install
 // and never replace it.
 //
-// Portable since CAN-3166 S14: the core daemon writes the MCP record file and
-// Electron main the plugin one, each through the disk its process injects.
+// Portable since CAN-3166 S14: the core daemon writes the MCP record file and,
+// since CAN-9911, the plugin one too; Electron main only reads that one.
 // Every read-modify-write holds the disk's cross-process write fence
 // (CAN-9911), so a second process on the same data root, such as another
 // daemon or a CLI-hosted one, cannot interleave with it and write back a
@@ -18,8 +18,14 @@ import { basename, dirname, join } from 'node:path';
 
 const STORE_VERSION = 1;
 
-export interface HarnessInstallRecordStore<T> {
+/** Reads one record file; a process that never writes it holds only this. */
+export interface HarnessInstallRecordReader<T> {
   read(): Promise<Record<string, T>>;
+}
+
+export interface HarnessInstallRecordStore<
+  T,
+> extends HarnessInstallRecordReader<T> {
   /** Replaces one item's record, or removes it with `undefined`. */
   write(key: string, record: T | undefined): Promise<void>;
   /**
@@ -169,6 +175,66 @@ function clearIfSeen(
   if (marker !== undefined && pending.get(key) === marker) pending.delete(key);
 }
 
+async function readRecordEntries(
+  readText: (path: string) => Promise<string | undefined>,
+  file: string,
+  collection: string,
+): Promise<{ entries: Record<string, unknown>; newer: boolean }> {
+  const text = await readText(file);
+  if (text === undefined) return { entries: {}, newer: false };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    // Our own display data: an unreadable file starts over.
+    return { entries: {}, newer: false };
+  }
+  if (!isRecord(parsed)) return { entries: {}, newer: false };
+  if (typeof parsed.version === 'number' && parsed.version > STORE_VERSION)
+    return { entries: {}, newer: true };
+  const entries = parsed[collection];
+  return {
+    entries: isRecord(entries) ? { ...entries } : {},
+    newer: false,
+  };
+}
+
+async function readTextOrUndefined(file: string): Promise<string | undefined> {
+  try {
+    return await readFile(file, 'utf8');
+  } catch (error) {
+    if (isRecord(error) && error.code === 'ENOENT') return undefined;
+    throw error;
+  }
+}
+
+/**
+ * A reader of a record file another process writes (CAN-9911: Electron main
+ * reads the plugin records the core daemon writes). It takes no lock and
+ * never writes; a file a newer app wrote reads as empty.
+ */
+export function createHarnessInstallRecordReader<T>(options: {
+  readonly path: () => string;
+  readonly collection: string;
+  readonly parse: (value: unknown) => T | undefined;
+}): HarnessInstallRecordReader<T> {
+  return {
+    async read() {
+      const { entries } = await readRecordEntries(
+        readTextOrUndefined,
+        options.path(),
+        options.collection,
+      );
+      const records: Record<string, T> = {};
+      for (const [key, value] of Object.entries(entries)) {
+        const record = options.parse(value);
+        if (record !== undefined) records[key] = record;
+      }
+      return records;
+    },
+  };
+}
+
 /**
  * A record file. Writes rewrite only the named item's record and keep every
  * other entry as found, including ones this version cannot read. A file a
@@ -186,30 +252,12 @@ export function createHarnessInstallRecordStore<T>(options: {
   let queue: Promise<unknown> = Promise.resolve();
   // The errors this store threw for a file a newer app wrote.
   const newerErrors = new WeakSet<Error>();
-  const readRaw = async (
+  const readRaw = (
     file: string,
   ): Promise<{
     entries: Record<string, unknown>;
     newer: boolean;
-  }> => {
-    const text = await disk.readText(file);
-    if (text === undefined) return { entries: {}, newer: false };
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(text);
-    } catch {
-      // Our own display data: an unreadable file starts over.
-      return { entries: {}, newer: false };
-    }
-    if (!isRecord(parsed)) return { entries: {}, newer: false };
-    if (typeof parsed.version === 'number' && parsed.version > STORE_VERSION)
-      return { entries: {}, newer: true };
-    const entries = parsed[collection];
-    return {
-      entries: isRecord(entries) ? { ...entries } : {},
-      newer: false,
-    };
-  };
+  }> => readRecordEntries((path) => disk.readText(path), file, collection);
   const performUpdate = (
     key: string,
     change: (current: T | undefined) => T | undefined,

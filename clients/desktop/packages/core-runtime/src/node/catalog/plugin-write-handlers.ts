@@ -313,6 +313,23 @@ function validateOrThrow<T>(fn: () => T): T {
   }
 }
 
+/** The checks an install or Try again applies to the item it names. */
+function validateHarnessItem(
+  item:
+    | { readonly kind: 'plugin'; marketplaceId: string; pluginName: string }
+    | { readonly kind: 'skill'; sourceId: string; skillName: string },
+): void {
+  validateOrThrow(() => {
+    if (item.kind === 'plugin') {
+      validateCatalogTextInput(item.marketplaceId, 'marketplaceId');
+      validateCatalogTextInput(item.pluginName, 'pluginName');
+    } else {
+      validateCatalogTextInput(item.sourceId, 'sourceId');
+      validateCatalogTextInput(item.skillName, 'skillName');
+    }
+  });
+}
+
 export function createCoreCatalogPluginWriteHandlers(
   options: CoreCatalogPluginWriteHandlerOptions = {},
 ): CoreCatalogPluginWriteHandlers {
@@ -447,6 +464,13 @@ export function createCoreCatalogPluginWriteHandlers(
   const runRetryHarnessInstall = createKeyedOperation<
     Awaited<ReturnType<CoreCatalogPluginWriteHost['retryHarnessInstall']>>
   >('core.catalog.plugin.retryHarnessInstall', ['retryHarnessInstall']);
+  const runUpdateHarnessRecords = createKeyedOperation<
+    Awaited<
+      ReturnType<
+        NonNullable<CoreCatalogPluginWriteHost['updateHarnessRecords']>
+      >
+    >
+  >('core.catalog.plugin.harnessRecords.update', ['updateHarnessRecords']);
   const runSetCodexCompatDisabled = createKeyedOperation<
     Awaited<ReturnType<CoreCatalogPluginWriteHost['setCodexCompatDisabled']>>
   >('core.catalog.plugin.codexCompat.setDisabled', ['setCodexCompatDisabled']);
@@ -468,6 +492,9 @@ export function createCoreCatalogPluginWriteHandlers(
         await runAddMarketplace(params, context, (host) =>
           host.addMarketplace({
             repo,
+            ...(params.fromShare !== undefined && {
+              fromShare: params.fromShare,
+            }),
             operation: operationRef(params, context),
           }),
         ),
@@ -702,6 +729,12 @@ export function createCoreCatalogPluginWriteHandlers(
             : {}),
           ...(params.mode !== undefined ? { mode: params.mode } : {}),
           ...(standIn !== undefined ? { standIn } : {}),
+          ...(params.companionServed !== undefined && item.kind === 'plugin'
+            ? { companionServed: params.companionServed }
+            : {}),
+          ...(params.startedAt !== undefined
+            ? { startedAt: params.startedAt }
+            : {}),
           remote: params.remote,
           origin,
         }),
@@ -711,28 +744,48 @@ export function createCoreCatalogPluginWriteHandlers(
     'core.catalog.plugin.retryHarnessInstall': async (params, context) => {
       const origin = resolveOrigin(params.origin, context, params.remote);
       const item = params.item;
-      if (item.kind === 'plugin') {
-        const { marketplaceId, pluginName } = item;
-        validateOrThrow(() => {
-          validateCatalogTextInput(marketplaceId, 'marketplaceId');
-          validateCatalogTextInput(pluginName, 'pluginName');
-        });
-      } else {
-        const { sourceId, skillName } = item;
-        validateOrThrow(() => {
-          validateCatalogTextInput(sourceId, 'sourceId');
-          validateCatalogTextInput(skillName, 'skillName');
-        });
-      }
+      validateHarnessItem(item);
       return runRetryHarnessInstall(params, context, (host) =>
         host.retryHarnessInstall({
           item,
           harness: params.harness,
           // Remote callers can re-check an install but never fetch/restore source.
           restore: !params.remote,
+          ...(params.companionServed !== undefined && item.kind === 'plugin'
+            ? { companionServed: params.companionServed }
+            : {}),
+          ...(params.startedAt !== undefined
+            ? { startedAt: params.startedAt }
+            : {}),
           origin,
         }),
       );
+    },
+
+    // CAN-9911: the per-harness install records' other writes. Only main's
+    // proven peer holds the grant; every named item is checked as the
+    // install and Try again check theirs.
+    'core.catalog.plugin.harnessRecords.update': async (params, context) => {
+      const { change } = params;
+      switch (change.kind) {
+        case 'resync':
+          for (const entry of change.items) validateHarnessItem(entry.item);
+          break;
+        case 'linkCompanions':
+          validateHarnessItem(change.item);
+          for (const companion of change.companions)
+            validateHarnessItem(companion.item);
+          break;
+        case 'releaseLinks':
+        case 'forget':
+          validateHarnessItem(change.item);
+          break;
+      }
+      return runUpdateHarnessRecords(params, context, (host) => {
+        // Checked attached before the queue; kept for the optional type.
+        if (host.updateHarnessRecords === undefined) throw hostUnattached();
+        return host.updateHarnessRecords({ change });
+      });
     },
 
     'core.catalog.plugin.codexCompat.setDisabled': async (params, context) => {

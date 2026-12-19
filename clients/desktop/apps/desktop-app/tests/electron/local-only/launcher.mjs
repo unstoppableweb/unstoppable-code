@@ -32,6 +32,12 @@ import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { _electron as electron } from '@playwright/test';
 import electronPath from 'electron';
+import {
+  LOGIN_SHELL_PATH_ENV,
+  allowlistedInheritedEnvironment,
+  isolatedHomeEnvironment,
+  prepareIsolatedHome,
+} from '../helpers/launchEnvironment.mjs';
 
 export const REPO_ROOT = path.resolve(import.meta.dirname, '../../../../..');
 
@@ -90,10 +96,18 @@ export function createTempRoots() {
     claude: path.join(root, 'p', 'claude'),
     codex: path.join(root, 'p', 'codex'),
     providerHome: path.join(root, 'p', 'home'),
+    providerBin: path.join(root, 'p', 'bin'),
     fixtures: path.join(root, 'f'),
   };
   try {
     for (const dir of Object.values(roots)) mkdirSync(dir, { recursive: true });
+    // The launch's HOME on macOS and Windows, with its login profiles and,
+    // on macOS, the Keychain refusal stub.
+    prepareIsolatedHome({
+      home: roots.providerHome,
+      stubBinDir: roots.providerBin,
+      keychainRefusalLog: path.join(root, 'p', 'keychain-refusals.log'),
+    });
     return roots;
   } catch (error) {
     removeTempRoots(roots);
@@ -181,14 +195,18 @@ const DROPPED_ENV = [
 const BINARY_PATH_OVERRIDE = /_BINARY_PATH$/;
 
 export function buildLocalOnlyEnv({ roots, proxyUrl, noProxy, extraEnv = {} }) {
+  // Inherit only the shared allowlist (no credential, no pointer to the
+  // developer's files); this launcher also drops the names above from it.
   const env = {};
-  for (const [key, value] of Object.entries(process.env)) {
-    if (value === undefined) continue;
+  for (const [key, value] of Object.entries(
+    allowlistedInheritedEnvironment(process.env),
+  )) {
     if (DROPPED_ENV.some((pattern) => pattern.test(key))) continue;
     if (BINARY_PATH_OVERRIDE.test(key)) continue;
     env[key] = value;
   }
   // A synthetic Codex home from a developer shell is never the app's HOME.
+  // Only the inherited Linux session HOME can carry it.
   if (
     env.HOME &&
     (env.HOME.includes('__codex-homes__') ||
@@ -196,6 +214,18 @@ export function buildLocalOnlyEnv({ roots, proxyUrl, noProxy, extraEnv = {} }) {
   ) {
     env.HOME = os.userInfo().homedir;
   }
+  // macOS and Windows: the launch's own HOME inside the run root.
+  Object.assign(
+    env,
+    isolatedHomeEnvironment({
+      home: roots.providerHome,
+      stubBinDir: roots.providerBin,
+      inheritedPath: env.PATH,
+    }),
+  );
+  // The login-shell PATH probe reads this through the launch's profile.
+  if (process.platform === 'darwin' && typeof env.PATH === 'string')
+    env[LOGIN_SHELL_PATH_ENV] = env.PATH;
   return {
     ...env,
     TZ: 'UTC',

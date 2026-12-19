@@ -16,6 +16,8 @@ import {
 } from '../background-service-refusal';
 import type { currentSecurityPolicy } from '../background-service-refusal';
 import { TurnWorkerUnavailableError } from '../turn-runs';
+import { registerSkillShareNudgeClientSuite } from '../../agents/__tests__/skill-share-nudge-client-suite';
+import { registerSkillSuggestionClientSuite } from '../../skill-suggestions/__tests__/skill-suggestion-client-suite';
 
 /*
  * CAN-6986, fixed forward (SWAN, 3 Dec 13:32 GMT): a send whose turn no
@@ -301,3 +303,6 @@ describe('a scheduled run waits for the background service to take admissions (C
     ).toBe(false);
   });
 });
+
+registerSkillShareNudgeClientSuite();
+registerSkillSuggestionClientSuite();

@@ -4,16 +4,19 @@ import { useSyncExternalStore } from 'react';
  * Bot modes release (CAN-10161): two facts about a Bot's intro card in this
  * window, both kept only by `DesktopBotModeIntroHost`.
  *
- * - Owed: the card was shown and the person hasn't acted on it, and its offer
- *   still holds. A remount (the container viewer, a layout change, another
- *   Bot and back) shows it again; a new launch doesn't. It ends on Switch,
- *   Not now or Settings, and as soon as a host reads that the offer is gone.
+ * - Owed: the card was shown in one chat and the person hasn't acted on it,
+ *   and its offer still holds. It is owed to that chat only (CAN-10414: a
+ *   one-off tip in that chat's messages): a remount of that chat (a layout
+ *   change, another Bot and back) shows it again, the Bot's other chats
+ *   don't, and a new launch doesn't. It ends on ×, Switch, Not now or
+ *   Settings, and as soon as a host reads that the offer is gone.
  * - On screen: a host renders the card now, or is about to render an owed
  *   one again. Each host holds it while that is so and releases it when it
  *   stops, unmount included. The streak card (CAN-10160 R7) waits only while
  *   it is held, so a card that stopped showing never holds it back.
  */
-const owed = new Set<string>();
+/** Bot id → the chat its owed card shows in. */
+const owed = new Map<string, string>();
 const onScreen = new Map<string, number>();
 const listeners = new Set<() => void>();
 
@@ -28,20 +31,25 @@ function subscribe(listener: () => void): () => void {
   };
 }
 
-export function isBotModeIntroOwed(botId: string): boolean {
-  return owed.has(botId);
+/** The chat the Bot's owed card shows in, or `null` when none is owed. */
+export function botModeIntroOwedChat(botId: string): string | null {
+  return owed.get(botId) ?? null;
 }
 
-export function setBotModeIntroOwed(botId: string, value: boolean): void {
-  if (owed.has(botId) === value) return;
-  if (value) owed.add(botId);
-  else owed.delete(botId);
+/** Owes the Bot's card to `chatId`, or ends it with `null`. */
+export function setBotModeIntroOwed(
+  botId: string,
+  chatId: string | null,
+): void {
+  if ((owed.get(botId) ?? null) === chatId) return;
+  if (chatId === null) owed.delete(botId);
+  else owed.set(botId, chatId);
   changed();
 }
 
-/** Whether the Bot's card is owed in this window, as it changes. */
-export function useBotModeIntroOwed(botId: string): boolean {
-  return useSyncExternalStore(subscribe, () => owed.has(botId));
+/** The chat the Bot's card is owed to in this window, as it changes. */
+export function useBotModeIntroOwedChat(botId: string): string | null {
+  return useSyncExternalStore(subscribe, () => owed.get(botId) ?? null);
 }
 
 /**

@@ -406,9 +406,8 @@ export function legacyGitHubCliStatus(
 }
 
 /**
- * The GitHub CLI status, read directly. Retained direct callers only
- * (`check:core-pull-request-boundary`); interfaces read
- * `core.integration.get`.
+ * The GitHub CLI status, read directly. For retained direct callers only;
+ * interfaces read `core.integration.get`.
  */
 export async function checkGitHubCliStatus(): Promise<GitHubCliStatus> {
   return legacyGitHubCliStatus(await observeGitHubCli());

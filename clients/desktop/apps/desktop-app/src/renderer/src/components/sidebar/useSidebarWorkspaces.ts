@@ -29,15 +29,21 @@ import {
   worktreesWithActiveRun,
 } from '@/components/worktree/worktree-launch';
 import { useBranchGroupingPreferenceStore } from '@/stores/branchGroupingPreferenceStore';
-import { useSidebarStore } from '@/stores/sidebarStore';
 import { useLinkedPersonalWorkspacesStore } from '@/stores/linkedPersonalWorkspacesStore';
 import {
   isListedChatProject,
   useStandaloneChatStore,
 } from '@/stores/standaloneChatStore';
 import { isWebCoreScope } from '@/lib/chat-authority';
-import { useGitHubStore } from '@/stores/githubStore';
-import { workEntryRecencyMs } from '@/lib/sidebar-ordering';
+import {
+  resolveSidebarSortMode,
+  workEntryRecencyMs,
+  workspaceRecencyMs,
+} from '@/lib/sidebar-ordering';
+import {
+  desktopSidebarSectionsStore,
+  useDesktopSidebarSections,
+} from '@/stores/sidebarSectionsStore';
 import { dismissPageLikeViewers } from '@/lib/dismissPageLikeViewers';
 import { useNavigationStore } from '@/stores/navigationStore';
 import { useSidebarScopingContext } from './useSidebarScopingContext';
@@ -45,10 +51,8 @@ import { reportRendererConsoleError } from '@/lib/renderer-error-logging';
 import { prepareBranchFromWorktree } from '@/lib/prepareBranchFromWorktree';
 import { beginPendingWorktreeTabFork } from '@/stores/chat/pending-worktree-tab-forks';
 import {
-  buildSidebarWorkspaceFilterOptions,
   buildWorktreeStatusMap,
   partitionSidebarWorkspaces,
-  type SidebarWorkspaceFilterOption,
 } from './sidebarWorkspacesDerivation';
 import { useChatBadgeKeys } from './useChatBadgeKeys';
 import { parseBackgroundTaskCounts } from './chatBadgeKeys';
@@ -65,6 +69,8 @@ import { refreshPrivateMemoryRows } from '@/lib/privateMemory';
 export interface SidebarWorkspacesModel {
   setupDialog?: ReactNode;
   placeholderRows: SidebarOrgProjectPlaceholder[];
+  /** The organization catalog could not be read; see the placeholders hook. */
+  catalogUnavailable: boolean;
   linkedPersonalWorkspaceIds: readonly string[];
   startPlaceholderSetup: (
     projectId: string,
@@ -78,8 +84,6 @@ export interface SidebarWorkspacesModel {
   visibleProjects: SidebarItem[];
   /** Workspaces that collapsed into the "Hidden Projects" group. */
   hiddenProjects: SidebarItem[];
-  /** Options for the filter dropdown, one per workspace. */
-  filterWorkspaceOptions: SidebarWorkspaceFilterOption[];
   /** Currently filtered-out workspace ids. */
   hiddenWorkspaceIds: string[];
   /** True while the projects list is still loading for the first time. */
@@ -94,6 +98,10 @@ export interface SidebarWorkspacesModel {
   projectSortMode: SidebarSortMode;
   /** Switch the Projects section between recency and manual ordering. */
   onSetProjectSortMode: (mode: SidebarSortMode) => void;
+  /** A project's `Last updated` watermark, for the shared rail. */
+  projectRecencyMs: (workspaceId: string) => number | undefined;
+  /** Whether a project is pinned to the top of Projects. */
+  isProjectPinned: (workspaceId: string) => boolean;
   /** Pin/unpin a workspace within the Projects section. */
   onToggleWorkspacePinned: (workspaceId: string, pinned: boolean) => void;
   /** Switch a workspace's child rows between recency and manual ordering. */
@@ -195,7 +203,6 @@ export interface SidebarWorkspacesModel {
    * so this works even when another page is active.
    */
   onOpenSettings: (workspaceId: string) => void;
-  onFilterChange: (hiddenWorkspaceIds: string[]) => void;
   /**
    * Open the dispatch-pipeline modal for a worktree. Routes through the shared
    * navigation store; `WorktreeManager` (always mounted) hosts the modal.
@@ -226,9 +233,6 @@ export function useSidebarWorkspaces(): SidebarWorkspacesModel {
   const isLoading = useProjectsStore((state) => state.isLoading);
   const hiddenWorkspaceIds = useProjectsStore(
     (state) => state.hiddenWorkspaceIds,
-  );
-  const setHiddenWorkspaceIds = useProjectsStore(
-    (state) => state.setHiddenWorkspaceIds,
   );
   const diffStats = useProjectsStore((state) => state.diffStats);
   const uncommittedChanges = useProjectsStore(
@@ -280,9 +284,8 @@ export function useSidebarWorkspaces(): SidebarWorkspacesModel {
   const setWorkspaceItemSortMode = useProjectsStore(
     (state) => state.setWorkspaceItemSortMode,
   );
-  const projectSortMode = useSidebarStore((state) => state.projectSortMode);
-  const setProjectSortMode = useSidebarStore(
-    (state) => state.setProjectSortMode,
+  const projectSortMode = useDesktopSidebarSections((state) =>
+    resolveSidebarSortMode(state.rendered.sort.projects),
   );
   const sidebarEntriesByProject = useStandaloneChatStore(
     (state) => state.sidebarEntriesByProject,
@@ -301,10 +304,6 @@ export function useSidebarWorkspaces(): SidebarWorkspacesModel {
   // the chat page's own `initialize()` has ever run, so without this the
   // active cowork project's Work Entries are simply absent — and the Chats
   // section renders an empty body under a live header.
-  //
-  // It lived in `SidebarWorkspacesSection` until the shared surface started
-  // rendering the same rows, at which point the flag path mounted the rows
-  // without the effects that feed them.
   const chatProjectsLoaded = useStandaloneChatStore(
     (state) => state.chatProjectsLoaded,
   );
@@ -393,7 +392,6 @@ export function useSidebarWorkspaces(): SidebarWorkspacesModel {
 
   const selectedWorktree = useChatStore((state) => state.selectedWorktree);
   const selectWorktree = useChatStore((state) => state.selectWorktree);
-  const deselectWorktree = useChatStore((state) => state.deselectWorktree);
   const unreadWorktreeKeys = useChatSidebarStore(
     (state) => state.unreadWorktreeKeys,
   );
@@ -490,6 +488,7 @@ export function useSidebarWorkspaces(): SidebarWorkspacesModel {
   const {
     setupDialog,
     placeholderRows,
+    catalogUnavailable,
     linkedPersonalWorkspaceIds,
     linkedProjectIds,
     linksResolvedOrganizationId,
@@ -569,11 +568,6 @@ export function useSidebarWorkspaces(): SidebarWorkspacesModel {
       scopingContext,
       linkedPersonalWorkspaceIds,
     ],
-  );
-
-  const filterWorkspaceOptions = useMemo(
-    () => buildSidebarWorkspaceFilterOptions(sortedProjects),
-    [sortedProjects],
   );
 
   // Rows count background work that started before this renderer subscribed.
@@ -707,17 +701,25 @@ export function useSidebarWorkspaces(): SidebarWorkspacesModel {
     [createWorktree, navigate],
   );
 
-  const onSetProjectSortMode = useCallback(
-    (mode: SidebarSortMode): void => {
-      void setProjectSortMode(mode).catch((error: unknown) => {
-        useGitHubStore
-          .getState()
-          .addToast('Failed to change order', 'error', undefined, {
-            caught: error,
-          });
-      });
+  // The sections store rolls a failed save back and reports it.
+  const onSetProjectSortMode = useCallback((mode: SidebarSortMode): void => {
+    void desktopSidebarSectionsStore.setSortMode('projects', mode);
+  }, []);
+  // The Projects `Last updated` watermark for the shared rail: a project's
+  // newest worktree, or a cowork project's live Work Entry activity.
+  const projectRecencyMs = useCallback(
+    (workspaceId: string): number | undefined => {
+      const project = projects.find((item) => item.id === workspaceId);
+      return project === undefined
+        ? undefined
+        : workspaceRecencyMs(project, coworkRecencyOverrides);
     },
-    [setProjectSortMode],
+    [projects, coworkRecencyOverrides],
+  );
+  const isProjectPinned = useCallback(
+    (workspaceId: string): boolean =>
+      projects.some((item) => item.id === workspaceId && item.pinned === true),
+    [projects],
   );
 
   const onToggleWorkspacePinned = useCallback(
@@ -827,17 +829,6 @@ export function useSidebarWorkspaces(): SidebarWorkspacesModel {
     [setWorktreeHidden],
   );
 
-  const onFilterChange = useCallback(
-    (next: string[]): void => {
-      setHiddenWorkspaceIds(next);
-      const current = useChatStore.getState().selectedWorktree;
-      if (current && next.includes(current.projectId)) {
-        deselectWorktree();
-      }
-    },
-    [setHiddenWorkspaceIds, deselectWorktree],
-  );
-
   // Row action-menu entries that open a `WorktreeManager`-hosted modal. Each
   // sets the matching navigation-store request flag WorktreeManager consumes.
   // Mirrors the Create Task request pattern.
@@ -872,6 +863,7 @@ export function useSidebarWorkspaces(): SidebarWorkspacesModel {
   return {
     setupDialog,
     placeholderRows,
+    catalogUnavailable,
     linkedPersonalWorkspaceIds,
     startPlaceholderSetup,
     cancelPlaceholderSetup,
@@ -881,10 +873,11 @@ export function useSidebarWorkspaces(): SidebarWorkspacesModel {
     hiddenProjects,
     projectSortMode,
     onSetProjectSortMode,
+    projectRecencyMs,
+    isProjectPinned,
     onToggleWorkspacePinned,
     onSetWorkspaceItemSortMode,
     onToggleWorktreePinned,
-    filterWorkspaceOptions,
     hiddenWorkspaceIds,
     isLoading,
     recentlyAddedProjectIds,
@@ -933,7 +926,6 @@ export function useSidebarWorkspaces(): SidebarWorkspacesModel {
     onRemoveRepoFromWorktree,
     onSetWorktreeHidden,
     onOpenSettings,
-    onFilterChange,
     onDispatchPipeline,
     onAddRepoToWorktreeAdhoc,
     onSplitTemporaryWorkspace,

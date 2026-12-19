@@ -1,5 +1,6 @@
 import {
   requestsCodexPersistentEffort,
+  type PhoneCustomBot,
   type PhoneOrchestratorIdentity,
 } from '@canopy/protocol/remote-control';
 import {
@@ -50,9 +51,11 @@ import {
 } from './controller-bot-memory';
 import {
   orchestratorHelloGlyph,
+  phoneCustomBots,
   phoneOrchestratorIdentity,
   projectControllerBotIdentity,
   type ControllerBotIdentityRead,
+  type ControllerCustomBotsRead,
   type ControllerBotImageUrlRead,
   type ControllerBotIdentityExtras,
   type ControllerBotRegistryRefresh,
@@ -317,6 +320,12 @@ export interface HostSessionOptions {
    * Absent in tests, where it reads null.
    */
   orchestratorPrimaryChatId?: () => Promise<string | null>;
+  /**
+   * The custom Bots a phone lists (the Bots section's rule and order) and
+   * their Primary chat IDs, for a phone's `bots:list` reply. Absent, a phone
+   * lists the Orchestrator alone.
+   */
+  customBots?: ControllerCustomBotsRead;
   onClose: (reason: SessionCloseReason) => void;
   /**
    * Bytes the relay connection still holds for its peers, recorded with each
@@ -1932,7 +1941,12 @@ export class RemoteHostSession {
       hello.features.slackInterestTerms = true;
       // The organization's suggested Bots, for the web Bots list only
       // (CAN-9877).
-      if (this.options.kind === 'browser') hello.features.suggestedBots = true;
+      if (this.options.kind === 'browser') {
+        hello.features.suggestedBots = true;
+        // A custom Bot's triggers, read only, for the web's Bot settings
+        // (CAN-10466).
+        hello.features.botTriggers = true;
+      }
     }
     // A desktop window may start MCP sign-ins here, which open in its own
     // browser (CAN-7788); a one-window session has no window for them.
@@ -1988,27 +2002,36 @@ export class RemoteHostSession {
   }
 
   /**
-   * A phone's `bots:list`: only the Orchestrator and its Primary chat ID,
-   * which Home opens, and how the phone names and draws it
-   * (`PhoneOrchestratorIdentity`, CAN-10020). It never reaches the registry
-   * handler, so a phone reads no custom Bot and starts no Primary repair. A
-   * failed Primary read throws, so the phone reports it instead of opening
-   * a new chat; a failed identity read sends an empty identity.
+   * A phone's `bots:list`: the Orchestrator and its Primary chat ID, which
+   * Home opens, and how the phone names and draws it
+   * (`PhoneOrchestratorIdentity`, CAN-10020), then the custom Bots the
+   * phone lists under Agents (`PhoneCustomBot`), each with its Primary
+   * chat ID, name and avatar. It never reaches the registry handler, so a
+   * phone reads no other Bot field and starts no Primary repair. A failed
+   * Orchestrator Primary read throws, so the phone reports it instead of
+   * opening a new chat; a failed identity or custom Bot read sends an empty
+   * identity or no custom Bots.
    */
   private async phoneBotList(): Promise<{
-    bots: Pick<BotRecord, 'botId' | 'primaryChatId'>[];
+    bots: (Pick<BotRecord, 'botId' | 'primaryChatId'> | PhoneCustomBot)[];
     orchestrator: PhoneOrchestratorIdentity;
   }> {
-    const [primaryChatId, orchestrator] = await Promise.all([
+    const extras = this.botIdentityExtras();
+    const [primaryChatId, orchestrator, customBots] = await Promise.all([
       this.options.orchestratorPrimaryChatId?.() ?? Promise.resolve(null),
       phoneOrchestratorIdentity(
         () => this.readOrchestratorName(),
         this.options.chatBotIdentity,
-        this.botIdentityExtras(),
+        extras,
+      ),
+      phoneCustomBots(
+        this.options.customBots,
+        this.options.chatBotIdentity,
+        extras,
       ),
     ]);
     return {
-      bots: [{ botId: APP_ADVISOR_BOT_ID, primaryChatId }],
+      bots: [{ botId: APP_ADVISOR_BOT_ID, primaryChatId }, ...customBots],
       orchestrator,
     };
   }

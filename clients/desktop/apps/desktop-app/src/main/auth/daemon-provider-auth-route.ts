@@ -1,4 +1,4 @@
-import type { CanopyClient } from '@canopy/core-client';
+import { CanopyClientError, type CanopyClient } from '@canopy/core-client';
 import { hostPlatformOperatingSystem } from '@canopy/core-platform';
 import type { PlatformOperatingSystem } from '@canopy/core-runtime';
 import {
@@ -22,6 +22,7 @@ import {
   onElectronDaemonConnectionsDisposed,
 } from '../canopy-runtime/electron-daemon-access';
 import { getElectronDaemonHealth } from '../canopy-runtime/electron-daemon-health';
+import { getDaemonOwnerSession } from '../canopy-runtime/electron-daemon-owner';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 import { getDataDir, isSameDataRoot } from '../lib/paths';
 
@@ -77,6 +78,48 @@ function noteUnavailable(operation: string, reason: string): void {
   });
 }
 
+/** How long a call waits for owner adoption, as the CAN-9905 routes do. */
+const OWNER_ADOPTION_BOUND_MS = 5_000;
+let ownerAdoption: Promise<boolean> | null = null;
+/** Daemons that withheld the route after adoption, by {@link daemonKey}. */
+const unofferedAfterAdoption = new Set<string>();
+
+function daemonKey(identity: {
+  readonly runtimeId: string;
+  readonly daemonEpoch: string;
+}): string {
+  return `${identity.runtimeId}:${identity.daemonEpoch}`;
+}
+
+/**
+ * A daemon that outlived the app that launched it (CAN-5862) offers the
+ * provider auth state only to its launching desktop's proven peer. Adopts
+ * that daemon's owner credential, once for concurrent calls and within a
+ * bound, so the next handshake proves this app. A late adoption still lands:
+ * the next call's handshake carries it.
+ */
+function adoptSurvivingDaemonOwner(): Promise<boolean> {
+  ownerAdoption ??= (async (): Promise<boolean> => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        getDaemonOwnerSession({ reprobe: true }).then(
+          () => true,
+          () => false,
+        ),
+        new Promise<boolean>((resolve) => {
+          timer = setTimeout(() => resolve(false), OWNER_ADOPTION_BOUND_MS);
+          timer.unref?.();
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+      ownerAdoption = null;
+    }
+  })();
+  return ownerAdoption;
+}
+
 async function acquireSession(
   operation: string,
 ): Promise<ProviderAuthDaemonClient> {
@@ -98,15 +141,52 @@ async function acquireSession(
     interfaceKind: 'desktop',
     grants: [CORE_PROVIDER_AUTH_GRANT],
   };
-  const session: ProviderAuthDaemonClient = (
-    await getElectronDaemonConnections().get(caller, owner.signal)
-  ).client;
+  const connections = getElectronDaemonConnections();
   const kind = operation === EVENTS ? 'streams' : 'operations';
-  if (!session.manifest.has(kind, operation)) {
-    noteUnavailable(operation, 'operation not advertised');
-    throw new ProviderAuthOwnerUnavailableError();
+  let entry = await connections.get(caller, owner.signal);
+  if (!entry.client.manifest.has(kind, operation)) {
+    const daemon = daemonKey(entry.client.identity);
+    const adopted =
+      !unofferedAfterAdoption.has(daemon) &&
+      (await adoptSurvivingDaemonOwner());
+    if (adopted) {
+      const reprobe = async (stale: typeof entry): Promise<typeof entry> => {
+        try {
+          return await connections.get(caller, owner.signal, {
+            reprobe: true,
+            replacing: [stale],
+          });
+        } catch (error) {
+          if (
+            !(error instanceof CanopyClientError) ||
+            error.payload.kind !== 'cancelled'
+          )
+            throw error;
+          // Another call still holds the stale session: the next one
+          // replaces it.
+          noteUnavailable(operation, 'session busy after owner adoption');
+          throw new ProviderAuthOwnerUnavailableError();
+        }
+      };
+      entry = await reprobe(entry);
+      // The pool can hand back a session a concurrent call opened before the
+      // adoption landed, whose handshake lacks the adopted proof. Naming it
+      // once more yields one opened after the adoption: a fresh handshake,
+      // or a session this route's replacing gets opened, which only run
+      // once an adoption has landed. Only that answer is remembered below.
+      if (!entry.client.manifest.has(kind, operation))
+        entry = await reprobe(entry);
+    }
+    if (!entry.client.manifest.has(kind, operation)) {
+      // Withheld even from this app's adopted proof (another build): stop
+      // replacing the session on every call.
+      if (adopted && daemonKey(entry.client.identity) === daemon)
+        unofferedAfterAdoption.add(daemon);
+      noteUnavailable(operation, 'operation not advertised');
+      throw new ProviderAuthOwnerUnavailableError();
+    }
   }
-  return session;
+  return entry.client;
 }
 
 async function connect(operation: string): Promise<ProviderAuthDaemonClient> {

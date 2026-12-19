@@ -1,7 +1,6 @@
 import { create } from 'zustand';
 import { isDefaultCoworkWorkspaceId } from '@canopy/protocol/ui-labels';
 import type { OrgProjectMoveErrorCode } from '@canopy/desktop-shared/types';
-import { isDesktopSharedSidebarEnabled } from '@/components/sidebar/desktop-shared-sidebar-flag';
 import { useGitHubStore } from './githubStore';
 import { useProjectsStore } from './projectsStore';
 import { useWorkspaceContextStore } from './workspaceContextStore';
@@ -41,9 +40,7 @@ export const useMoveToOrganizationModalStore =
  * action.
  */
 export function canMoveToOrganization(workspaceId: string): boolean {
-  if (!isDesktopSharedSidebarEnabled() || !organizationProjectsAvailable()) {
-    return false;
-  }
+  if (!organizationProjectsAvailable()) return false;
   const { context, organizations } = useWorkspaceContextStore.getState().state;
   if (context.kind !== 'personal' || organizations.length === 0) return false;
   if (isDefaultCoworkWorkspaceId(workspaceId)) return false;

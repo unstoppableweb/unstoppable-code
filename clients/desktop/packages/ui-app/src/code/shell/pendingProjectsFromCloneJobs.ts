@@ -15,7 +15,14 @@ export type PendingCloneJob = Pick<
   | 'error'
   | 'background'
   | 'cancellable'
->;
+> & {
+  /**
+   * The project a succeeded clone added, where the host knows it. Its row
+   * stays until that project is listed, so the list never shrinks and then
+   * grows again in the gap.
+   */
+  readonly workspaceId?: string | null;
+};
 
 /**
  * Row actions a host offers. Each is optional: a host that leaves one out
@@ -40,20 +47,23 @@ export function pendingCloneRowsVisible(
   return context?.kind !== 'organization';
 }
 
+const NO_LISTED_WORKSPACES: ReadonlySet<string> = new Set();
+
 /**
  * A host's Add project clones as the shared pending project rows.
  *
  * Only clones the dialog handed to the background are listed, and only until
- * they produce a project: a foreground clone still has its dialog, and a
- * succeeded one is about to be replaced by its real row. The host removes a
- * succeeded job once its outcome is announced, which can briefly precede the
- * refreshed project list. Returns no rows when `visible` is false (see
+ * their project is: a foreground clone still has its dialog, and a succeeded
+ * one whose `workspaceId` is in `listedWorkspaceIds` already has its real
+ * row. A succeeded job with no `workspaceId` cannot be matched and is
+ * dropped. Returns no rows when `visible` is false (see
  * {@link pendingCloneRowsVisible}).
  */
 export function pendingProjectsFromCloneJobs<J extends PendingCloneJob>(
   jobs: readonly J[],
   actions: PendingCloneJobActions<J>,
   visible: boolean,
+  listedWorkspaceIds: ReadonlySet<string> = NO_LISTED_WORKSPACES,
 ): SidebarPendingProject[] {
   if (!visible) return [];
   const rows: SidebarPendingProject[] = [];
@@ -70,6 +80,12 @@ export function pendingProjectsFromCloneJobs<J extends PendingCloneJob>(
           ? { onCancel: (): Promise<void> => onCancel(job) }
           : {}),
       });
+    } else if (
+      job.status === 'succeeded' &&
+      typeof job.workspaceId === 'string' &&
+      !listedWorkspaceIds.has(job.workspaceId)
+    ) {
+      rows.push({ ...base, status: 'cloning', statusText: 'Adding project…' });
     } else if (job.status === 'cancelling') {
       rows.push({ ...base, status: 'cancelling' });
     } else if (job.status === 'failed') {

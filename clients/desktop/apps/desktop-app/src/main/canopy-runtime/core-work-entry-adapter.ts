@@ -67,9 +67,9 @@ export async function afterWorkEntryUpdate(
       await import('../services/standalone-chat-service');
     emitStandaloneWorkEntrySummary();
   }
-  const { getTelemetrySyncService } =
-    await import('../services/telemetry-sync-service');
-  void getTelemetrySyncService()
+  const { getTelemetrySyncPort } =
+    await import('../services/telemetry-sync-port');
+  void getTelemetrySyncPort()
     .refreshWorktreeMetadata(workspaceId, entryId)
     .catch(() => undefined);
 }

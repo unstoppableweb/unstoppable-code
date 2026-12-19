@@ -5,6 +5,9 @@ import {
   CONFIG_GRANTS,
   CORE_AGENT_DEFERRED_TOOLS_GRANTS,
   CORE_AGENT_PROCESS_PIDS_GRANTS,
+  CORE_AGENT_CODEX_RECONSTRUCTION_SEED_GRANTS,
+  CORE_CATALOG_SKILL_SHARE_NUDGE_GRANTS,
+  CORE_CATALOG_SKILL_SUGGESTION_GRANTS,
   CORE_PULL_REQUEST_WATCH_LEDGER_GRANTS,
   CORE_ARCHIVE_CONTAINER_LIST_SCHEMA_REVISION,
   CORE_ARTIFACT_LIST_VERSION_REVISION,
@@ -30,6 +33,7 @@ import {
   CORE_CURSOR_CONNECTION_GRANT,
   CORE_OPENCODE_GRANT,
   ANTIGRAVITY_RUNTIME_GRANT,
+  WORKER_AGENT_PROVIDER_USAGE_GRANT,
   WORKER_CATALOG_CACHE_GRANTS,
   CORE_PROVIDER_AUTH_GRANT,
   WORKER_GIT_COMMAND_ONLY_GRANTS,
@@ -111,6 +115,8 @@ const RENDERER_WITHHELD_GRANTS: ReadonlySet<string> = new Set([
   // The managed OpenCode connection is Electron main's own caller only (CAN-9909).
   CORE_OPENCODE_GRANT,
   ANTIGRAVITY_RUNTIME_GRANT,
+  // The provider usage snapshot is Electron main's own caller only (CAN-9909).
+  WORKER_AGENT_PROVIDER_USAGE_GRANT,
   CORE_CATALOG_PLUGIN_SHARED_READ_GRANT.read,
   CORE_CATALOG_PLUGIN_SHARED_WRITE_GRANT.write,
   CORE_PANEL_LAYOUT_GRANTS.read,
@@ -122,6 +128,12 @@ const RENDERER_WITHHELD_GRANTS: ReadonlySet<string> = new Set([
   CORE_AGENT_DEFERRED_TOOLS_GRANTS.host,
   // Electron main's own PID records (CAN-9909): its proven peer only.
   CORE_AGENT_PROCESS_PIDS_GRANTS.host,
+  // Electron main's own Codex seed publishes (CAN-9909 P4a): its peer only.
+  CORE_AGENT_CODEX_RECONSTRUCTION_SEED_GRANTS.host,
+  // Electron main's own skill share nudges (CAN-9911): its peer only.
+  CORE_CATALOG_SKILL_SHARE_NUDGE_GRANTS.host,
+  // Electron main's own skill suggestions (CAN-9911): its peer only.
+  CORE_CATALOG_SKILL_SUGGESTION_GRANTS.host,
   // Electron main's PR watcher refresh ledger (CAN-9912): its proven peer only.
   CORE_PULL_REQUEST_WATCH_LEDGER_GRANTS.host,
   // CAN-9911 T03: plugin catalog publication is Electron main's own caller.

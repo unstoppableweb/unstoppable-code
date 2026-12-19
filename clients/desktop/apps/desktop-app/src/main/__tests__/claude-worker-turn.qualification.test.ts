@@ -1,6 +1,17 @@
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
-import type { query as claudeQuery } from '@anthropic-ai/claude-agent-sdk';
+import type * as FsPromises from 'node:fs/promises';
+import * as agentHostRoute from '@canopy/desktop-shared/node/agent-host-route/selector';
+import {
+  STORAGE_OWNERSHIP,
+  type StorageHostPlatform,
+  type StorageOwnershipRow,
+} from '@canopy/core-runtime/storage';
+import type * as HostingModule from '@canopy/core-runtime/node/agent/hosting';
+import type {
+  PreToolUseHookInput,
+  query as claudeQuery,
+} from '@anthropic-ai/claude-agent-sdk';
 import type { WorkerAgentTurnRunParams } from '@canopy/protocol/canopy-core';
 import type {
   AgentProviderAuthStatus,
@@ -17,10 +28,14 @@ import {
   managedAiCreditsChildValues,
   managedAiCreditsAttributionHeaders,
 } from '@canopy/core-runtime/node/pipeline/host';
+import type { ClaudeStructuredHelperQueryOptions } from '@canopy/desktop-shared/lib/structured-helper-query';
 import type * as ClaudeModAdmissionLaunchModule from '@canopy/desktop-shared/node/claude/claude-mod-admission-launch';
 import type * as SessionManagerModule from '@canopy/desktop-shared/node/agent/session/session-manager';
 import type * as LedgerToolsRuntimeModule from '../canopy-tools/ledger-tools-runtime';
 import type * as PreferencesStoreModule from '../lib/preferences-store';
+import type * as StructuredHelperDispatchModule from '../integration/structured-helper-dispatch';
+import type * as HelperWorkerContextModule from '@canopy/desktop-shared/node/lib/helper-worker-context';
+import { emptyHelperAgentPluginRuntime } from '@canopy/desktop-shared/lib/helper-agent-plugins';
 import { subscribeCommittedPreferences } from '../lib/preferences-committed';
 import {
   flushPreferencesWrites,
@@ -67,6 +82,14 @@ type MockQuery = (params: {
   options?: Parameters<typeof claudeQuery>[0]['options'];
 }) => unknown;
 
+const mockGateModAdmission = jest
+  .fn<
+    Promise<undefined>,
+    Parameters<
+      typeof ClaudeModAdmissionLaunchModule.resolveClaudeModAdmissionLaunch
+    >
+  >()
+  .mockResolvedValue(undefined);
 const mockQuery: jest.MockedFunction<MockQuery> = jest.fn();
 const mockSpawnClaudeCodeProcessOffMain = jest.fn();
 const mockWithholdClaudeProcessStdoutCreditUntil = jest.fn();
@@ -182,8 +205,9 @@ jest.mock(
     ),
     resolveClaudeModAdmissionContext: (): Promise<undefined> =>
       Promise.resolve(undefined),
-    resolveClaudeModAdmissionLaunch: (): Promise<undefined> =>
-      Promise.resolve(undefined),
+    get resolveClaudeModAdmissionLaunch(): typeof mockGateModAdmission {
+      return mockGateModAdmission;
+    },
   }),
 );
 jest.mock('../plugins/invocable-inventory-service', () => ({
@@ -262,8 +286,8 @@ jest.mock('../mcp/pending-requests', () => ({
   resolveRequest: jest.fn(),
   rejectRequest: jest.fn(),
 }));
-jest.mock('@canopy/desktop-shared/node/code-graph/service', () => ({
-  getCodeGraphWorktreeService: (): { hasGraph: jest.Mock } => ({
+jest.mock('@canopy/desktop-shared/node/code-graph/lifecycle', () => ({
+  getCodeGraphWorktreeLifecycle: (): { hasGraph: jest.Mock } => ({
     hasGraph: jest.fn(() => false),
   }),
 }));
@@ -4047,6 +4071,121 @@ describe('CAN-9909 A3 main follows the provider auth owner', () => {
       jest.dontMock('../lib/paths');
     }
   });
+
+  // CAN-10353: a daemon that outlived its app offers the provider auth state
+  // only to its launching desktop's proven peer, so the relaunched app adopts
+  // the owner credential and reconnects with the adopted proof.
+  describe('on a surviving daemon', () => {
+    const snapshot = { epoch: 'e', revision: 1 };
+    function providerAuthSession(offers: boolean): {
+      client: {
+        manifest: { has: () => boolean };
+        identity: { runtimeId: string; daemonEpoch: string };
+        signal: AbortSignal;
+        query: jest.Mock;
+      };
+    } {
+      return {
+        client: {
+          manifest: { has: (): boolean => offers },
+          identity: { runtimeId: 'daemon', daemonEpoch: 'epoch' },
+          signal: new AbortController().signal,
+          query: jest.fn().mockResolvedValue(snapshot),
+        },
+      };
+    }
+    async function withRoute(
+      get: jest.Mock,
+      getDaemonOwnerSession: jest.Mock,
+      run: (route: typeof DaemonProviderAuthRouteModule) => Promise<void>,
+    ): Promise<void> {
+      try {
+        await jest.isolateModulesAsync(async () => {
+          jest.doMock('../canopy-runtime/electron-daemon-access', () => ({
+            onElectronDaemonConnectionsDisposed: jest.fn(() => jest.fn()),
+            getElectronDaemonFilesContext: jest.fn().mockResolvedValue({
+              canonicalDataRoot: '/data',
+              authorityId: 'desktop',
+            }),
+            getElectronDaemonConnections: jest.fn(() => ({ get })),
+          }));
+          jest.doMock('../canopy-runtime/electron-daemon-health', () => ({
+            getElectronDaemonHealth: jest.fn(() => ({
+              isLatched: (): boolean => false,
+              setConsumerEnabled: jest.fn(),
+            })),
+          }));
+          jest.doMock('../canopy-runtime/electron-daemon-owner', () => ({
+            getDaemonOwnerSession,
+          }));
+          jest.doMock('../lib/paths', () => ({
+            getDataDir: (): string => '/data',
+            isSameDataRoot: (): Promise<boolean> => Promise.resolve(true),
+          }));
+          jest.doMock('../canopy-runtime/electron-daemon-connection', () => ({
+            daemonUnreachableReason: (): null => null,
+          }));
+          await run(
+            jest.requireActual<typeof DaemonProviderAuthRouteModule>(
+              '../auth/daemon-provider-auth-route',
+            ),
+          );
+        });
+      } finally {
+        jest.dontMock('../canopy-runtime/electron-daemon-access');
+        jest.dontMock('../canopy-runtime/electron-daemon-health');
+        jest.dontMock('../canopy-runtime/electron-daemon-owner');
+        jest.dontMock('../canopy-runtime/electron-daemon-connection');
+        jest.dontMock('../lib/paths');
+      }
+    }
+    const replacing = (get: jest.Mock): unknown[] =>
+      get.mock.calls.map(
+        ([, , options]: [unknown, unknown, { replacing?: unknown[] }?]) =>
+          options?.replacing,
+      );
+
+    it('reconnects with the adopted proof when the pool hands back a session opened before the adoption', async () => {
+      const unoffered = providerAuthSession(false);
+      // A concurrent call's session, whose handshake predates the adoption.
+      const preAdoption = providerAuthSession(false);
+      const adopted = providerAuthSession(true);
+      const get = jest
+        .fn()
+        .mockResolvedValueOnce(unoffered)
+        .mockResolvedValueOnce(preAdoption)
+        .mockResolvedValueOnce(adopted);
+      const getDaemonOwnerSession = jest.fn().mockResolvedValue({});
+      await withRoute(get, getDaemonOwnerSession, async (route) => {
+        await expect(route.readProviderAuthStateOnDaemon()).resolves.toBe(
+          snapshot,
+        );
+        expect(getDaemonOwnerSession).toHaveBeenCalledTimes(1);
+        expect(replacing(get)).toEqual([undefined, [unoffered], [preAdoption]]);
+        expect(adopted.client.query).toHaveBeenCalledWith(
+          'core.providerAuth.state.get',
+          {},
+        );
+      });
+    });
+
+    it('remembers a daemon that withholds provider auth from the adopted proof', async () => {
+      const get = jest.fn(() => Promise.resolve(providerAuthSession(false)));
+      const getDaemonOwnerSession = jest.fn().mockResolvedValue({});
+      await withRoute(get, getDaemonOwnerSession, async (route) => {
+        await expect(route.readProviderAuthStateOnDaemon()).rejects.toThrow(
+          route.ProviderAuthOwnerUnavailableError,
+        );
+        expect(get).toHaveBeenCalledTimes(3);
+        await expect(route.readProviderAuthStateOnDaemon()).rejects.toThrow(
+          route.ProviderAuthOwnerUnavailableError,
+        );
+        // Neither another adoption nor another replacement for that daemon.
+        expect(getDaemonOwnerSession).toHaveBeenCalledTimes(1);
+        expect(get).toHaveBeenCalledTimes(4);
+      });
+    });
+  });
 });
 
 // CAN-9909 A3: with the provider auth owner unavailable (or a failed probe) a
@@ -4221,5 +4360,1329 @@ describe('CAN-9909 A3 an inconclusive Claude auth answer is never a sign-out', (
         authState: 'unauthenticated',
       });
     });
+  });
+});
+
+// Runs `run` in an isolated registry where Claude worker mode is decided by
+// the flag and by the worker runtime row (legacy, or naming the daemon), with
+// chats in process: the decision is pinned here, not read from the compiled
+// table, so these cases hold before and after the compiled row lands.
+async function withWorkerDecision(
+  decision: { flag: boolean; rowLegacy: boolean },
+  run: () => Promise<void>,
+): Promise<void> {
+  const mocked = [
+    '../feature-flags',
+    '@canopy/desktop-shared/node/agent-host-route/selector',
+    '@canopy/core-runtime/node/agent/hosting',
+  ];
+  try {
+    await jest.isolateModulesAsync(async () => {
+      const { CLIENT_FEATURE_FLAGS } =
+        await import('@canopy/protocol/feature-flags');
+      jest.doMock('../feature-flags', () => ({
+        ...jest.requireActual<Record<string, unknown>>('../feature-flags'),
+        getFeatureFlagService: (): {
+          isEnabled: (key: string) => boolean;
+        } => ({
+          isEnabled: (key: string): boolean =>
+            decision.flag &&
+            key === CLIENT_FEATURE_FLAGS.canopyDesktopClaudeTuiWorkers.key,
+        }),
+      }));
+      jest.doMock(
+        '@canopy/desktop-shared/node/agent-host-route/selector',
+        () => ({
+          ...jest.requireActual<Record<string, unknown>>(
+            '@canopy/desktop-shared/node/agent-host-route/selector',
+          ),
+          selectAgentHostRoute: (): 'in_process' => 'in_process',
+        }),
+      );
+      jest.doMock('@canopy/core-runtime/node/agent/hosting', () => ({
+        ...jest.requireActual<Record<string, unknown>>(
+          '@canopy/core-runtime/node/agent/hosting',
+        ),
+        evaluateClaudeWorkerRuntimeWrite: (): {
+          allowed: boolean;
+          reason?: 'daemon_owned';
+        } =>
+          decision.rowLegacy
+            ? { allowed: true }
+            : { allowed: false, reason: 'daemon_owned' },
+      }));
+      await run();
+    });
+  } finally {
+    for (const name of mocked) jest.dontMock(name);
+  }
+}
+
+// CAN-9909 board #259: the worktree summary picks the terminal-worker helper
+// from the effective worker mode, not the saved one. With Claude workers off by
+// the flag a saved 'terminal' takes the summary's own SDK query, which loads no
+// settings MCP server; with workers on, the structured helper is told to stay
+// strict if it falls back. A worker the build displaced (the worker row or the
+// daemon chat route) sends the summary through the structured helper, whose
+// displaced Claude launch gate applies the worker's configuration.
+describe('CAN-9909 #259 worktree summary follows the effective worker mode', () => {
+  const generated = { title: 'T', description: 'D', highlights: ['h'] };
+
+  async function summarize(
+    flag: boolean,
+    rowLegacy = true,
+  ): Promise<{
+    runStructuredHelper: jest.Mock;
+    summary: unknown;
+  }> {
+    const runStructuredHelper = jest.fn(() =>
+      Promise.resolve({ value: generated, usage: {} }),
+    );
+    // Queued only for the SDK case, so nothing is left for a later test.
+    if (!flag)
+      mockQuery.mockImplementationOnce(() => [
+        {
+          type: 'result',
+          subtype: 'success',
+          is_error: false,
+          structured_output: generated,
+        },
+      ]);
+    // An isolated registry reuses the suite-wide mock instances, so the saved
+    // preference and the work owner are stubbed on them rather than re-mocked
+    // (mod admission already resolves to no launch there).
+    const store = jest.requireMock<typeof PreferencesStoreModule>(
+      '../lib/preferences-store',
+    );
+    const noWorkOwner = jest
+      .spyOn(
+        jest.requireMock<typeof WorkOwnerModule>('../agents/work-owner'),
+        'resolveInvocationWorkOwner',
+      )
+      .mockResolvedValue(undefined);
+    const savedTerminal = jest
+      .spyOn(store, 'readPreferencesFile')
+      .mockResolvedValue({
+        ...store.DEFAULT_PREFERENCES,
+        canopyBackgroundProcessesMode: 'terminal',
+      });
+    let summary: unknown;
+    try {
+      await withWorkerDecision({ flag, rowLegacy }, async () => {
+        jest.doMock('../helper-runs/helper-runs', () => ({
+          runHelperThroughWorker: (request: {
+            launch: () => Promise<unknown>;
+          }): Promise<unknown> =>
+            jest
+              .requireActual<
+                typeof HelperWorkerContextModule
+              >('@canopy/desktop-shared/node/lib/helper-worker-context')
+              .runInHelperWorker(
+                { helperRunId: 'summary-1', kind: 'worktree_summary' },
+                request.launch,
+              ),
+        }));
+        jest.doMock('../ollama/helper-invocation', () => ({
+          resolveHelperInvocation: jest.fn(() =>
+            Promise.resolve({
+              providerType: 'claude',
+              harness: 'claude',
+              sdkModel: 'claude-sonnet-4-6',
+              aiCreditsRouted: false,
+              waitForQuotaRecovery: false,
+            }),
+          ),
+        }));
+        jest.doMock('../integration/structured-helper-dispatch', () => ({
+          runStructuredHelper,
+          structuredHelperReadOnlyPermission: (): object => ({}),
+          codexStructuredHelperRunner: {},
+        }));
+        const { generateWorktreeSummary } =
+          await import('../lib/worktree-summary-generator');
+        const result = await generateWorktreeSummary({
+          cwd: '/repo',
+          model: 'claude-sonnet-4-6',
+          thinkingLevel: 'off',
+          isFullRefresh: true,
+          previousSummary: null,
+          chatExcerpts: 'chat',
+          gitDiff: '',
+          currentTurnCount: 1,
+          isMultiRepo: false,
+        });
+        summary = result.summary;
+      });
+    } finally {
+      savedTerminal.mockRestore();
+      noWorkOwner.mockRestore();
+      for (const name of [
+        '../helper-runs/helper-runs',
+        '../ollama/helper-invocation',
+        '../integration/structured-helper-dispatch',
+      ])
+        jest.dontMock(name);
+    }
+    return { runStructuredHelper, summary };
+  }
+
+  it('takes the strict SDK query when workers are off but terminal is saved', async () => {
+    const calls = mockQuery.mock.calls.length;
+    const { runStructuredHelper, summary } = await summarize(false);
+    expect(runStructuredHelper).not.toHaveBeenCalled();
+    expect(mockQuery.mock.calls).toHaveLength(calls + 1);
+    expect(mockQuery.mock.calls[calls]?.[0].options).toMatchObject({
+      strictMcpConfig: true,
+    });
+    expect(summary).toMatchObject({ title: 'T', description: 'D' });
+  });
+
+  it('keeps strictMcpConfig on the structured helper when workers are on', async () => {
+    const calls = mockQuery.mock.calls.length;
+    const { runStructuredHelper, summary } = await summarize(true);
+    expect(runStructuredHelper).toHaveBeenCalledTimes(1);
+    expect(runStructuredHelper).toHaveBeenCalledWith(
+      expect.objectContaining({
+        kind: 'worktree_summary',
+        strictMcpConfig: true,
+      }),
+    );
+    expect(mockQuery.mock.calls).toHaveLength(calls);
+    expect(summary).toMatchObject({ title: 'T', description: 'D' });
+  });
+
+  it('routes through the structured helper, never its own SDK query, when the worker row names the daemon', async () => {
+    const calls = mockQuery.mock.calls.length;
+    const { runStructuredHelper, summary } = await summarize(true, false);
+    // The structured helper owns the displaced decision and its gate.
+    expect(runStructuredHelper).toHaveBeenCalledTimes(1);
+    expect(runStructuredHelper).toHaveBeenCalledWith(
+      expect.objectContaining({ kind: 'worktree_summary' }),
+    );
+    expect(mockQuery.mock.calls).toHaveLength(calls);
+    expect(summary).toMatchObject({ title: 'T', description: 'D' });
+  });
+});
+
+// CAN-9909 U1-min: a saved terminal mode the worker row turns off falls back
+// to the SDK. Helpers and pipeline agent steps that would have run in a strict
+// terminal worker keep that strict MCP boundary there, even when the caller
+// passes no strictMcpConfig of its own.
+describe('CAN-9909 U1-min forced-off worker fallbacks keep strict MCP', () => {
+  const store = (): typeof PreferencesStoreModule =>
+    jest.requireMock<typeof PreferencesStoreModule>('../lib/preferences-store');
+  const saved = (
+    mode: 'terminal' | 'canopy',
+  ): ReturnType<typeof PreferencesStoreModule.readPreferencesFile> =>
+    Promise.resolve({
+      ...store().DEFAULT_PREFERENCES,
+      canopyBackgroundProcessesMode: mode,
+      pipelinesMode: mode,
+    });
+
+  type QueryOptions = ClaudeStructuredHelperQueryOptions<unknown>;
+  async function helperOptions(
+    mode: 'terminal' | 'canopy',
+    rowLegacy: boolean,
+    claudePlugins: { type: 'local'; path: string }[] = [],
+  ): Promise<QueryOptions | undefined> {
+    const prefs = jest
+      .spyOn(store(), 'readPreferencesFile')
+      .mockImplementation(() => saved(mode));
+    const query = jest
+      .fn<
+        Promise<{ value: null; usage: Record<string, number> }>,
+        [QueryOptions]
+      >()
+      .mockResolvedValue({ value: null, usage: {} });
+    try {
+      await withWorkerDecision({ flag: true, rowLegacy }, async () => {
+        jest.doMock('../terminal/worker-terminal', () => ({
+          desktopTerminalEnvironmentFor: (): Record<string, string> => ({
+            HOME: '/ws/home',
+          }),
+        }));
+        jest.doMock(
+          '@canopy/desktop-shared/lib/structured-helper-query',
+          () => ({
+            ...jest.requireActual<Record<string, unknown>>(
+              '@canopy/desktop-shared/lib/structured-helper-query',
+            ),
+            runClaudeStructuredHelperQuery: query,
+          }),
+        );
+        const { runInHelperWorker } = jest.requireActual<
+          typeof HelperWorkerContextModule
+        >('@canopy/desktop-shared/node/lib/helper-worker-context');
+        const { runStructuredHelper } =
+          await import('../integration/structured-helper-dispatch');
+        await runInHelperWorker(
+          { helperRunId: 'plan-1', kind: 'pr_split_planning' },
+          () =>
+            runStructuredHelper({
+              kind: 'pr_split_planning',
+              label: 'Split PR Planning',
+              repoPath: '/repo',
+              model: 'claude-sonnet-4-6',
+              executionHarness: 'claude',
+              systemPrompt: 'plan',
+              userMessage: 'plan',
+              schema: {},
+              settingSources: [],
+              provider: 'claude',
+              maxTurns: 1,
+              localMemoryEnabled: false,
+              isResult: (value: unknown): value is unknown => value !== null,
+              pluginRuntime: {
+                ...emptyHelperAgentPluginRuntime(),
+                claudePlugins,
+              },
+            }),
+        );
+      });
+    } finally {
+      prefs.mockRestore();
+      jest.dontMock('@canopy/desktop-shared/lib/structured-helper-query');
+      jest.dontMock('../terminal/worker-terminal');
+    }
+    return query.mock.calls[0]?.[0];
+  }
+
+  it('sends a helper whose saved terminal mode the row turned off through the displaced launch gate', async () => {
+    const options = await helperOptions('terminal', false);
+    const admit = options?.admitDisplacedLaunch;
+    if (typeof admit !== 'function') throw new Error('missing helper gate');
+    const launch = await admit(undefined);
+    try {
+      expect(launch.env).toMatchObject({ HOME: '/ws/home' });
+      expect(launch).toHaveProperty('preToolUse');
+    } finally {
+      launch.dispose();
+    }
+    // The worker's own read-only permission, never the SDK's full tool set.
+    expect(options?.tools).toEqual(expect.arrayContaining(['Read', 'Grep']));
+    // A saved SDK mode is unchanged: the helper never had a worker boundary.
+    expect(
+      (await helperOptions('canopy', false))?.admitDisplacedLaunch,
+    ).toBeUndefined();
+    // A helper with local Claude plugins never ran in the worker either.
+    expect(
+      (await helperOptions('terminal', false, [{ type: 'local', path: '/p' }]))
+        ?.admitDisplacedLaunch,
+    ).toBeUndefined();
+  });
+
+  it('decides the pipeline strict MCP option from the saved and effective mode, never env', async () => {
+    const turnedOff = async (
+      mode: 'terminal' | 'canopy',
+      rowLegacy: boolean,
+      flag = true,
+    ): Promise<boolean> => {
+      let value = false;
+      await withWorkerDecision({ flag, rowLegacy }, async () => {
+        const { isClaudePipelineWorkerTurnedOff } =
+          await import('../lib/claude-tui-workers');
+        value = isClaudePipelineWorkerTurnedOff(await saved(mode));
+      });
+      return value;
+    };
+    // The executor gets it as its host-only claudeWorkerStrictMcp option.
+    expect(await turnedOff('terminal', false)).toBe(true);
+    expect(await turnedOff('terminal', true)).toBe(false);
+    expect(await turnedOff('terminal', true, false)).toBe(false);
+    expect(await turnedOff('terminal', false, false)).toBe(true);
+    expect(await turnedOff('canopy', false)).toBe(false);
+  });
+
+  it('keeps strictMcpConfig on an agent step the step runner flagged, plugins or not', async () => {
+    const { brandEnvCandidates } =
+      await import('@canopy/execution-engine/brand/env');
+    const names = brandEnvCandidates('PIPELINE_CLAUDE_STRICT_MCP');
+    const { buildQueryOptions } =
+      await import('@canopy/execution-engine/builtin-actions/agent-prompt/logic');
+    const step = {
+      cwd: '/repo',
+      maxTurns: 4,
+      permissionPreset: 'dangerous_all' as const,
+    };
+    const previous = names.map((name) => process.env[name]);
+    const setAll = (value: string | undefined): void => {
+      for (const name of names) {
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
+      }
+    };
+    try {
+      setAll('1');
+      const { claudeManagedSettingsGuard } =
+        await import('@canopy/desktop-shared/node/claude/claude-managed-settings');
+      expect(buildQueryOptions(step)).toMatchObject({
+        strictMcpConfig: true,
+        disallowedTools: ['ScheduleWakeup'],
+        // The terminal launcher's guard, so a Mod can't outrank Claude's.
+        managedSettings: claudeManagedSettingsGuard(),
+      });
+      // Only full access ran without the host's tool approvals in the worker.
+      for (const permissionPreset of ['none', 'read_only', 'plan'] as const)
+        expect(() => buildQueryOptions({ ...step, permissionPreset })).toThrow(
+          "This step needs the app's tool approvals",
+        );
+      // The step runner decided the plugin exemption; the action never
+      // re-reads it from a plugin list its inputs carry.
+      expect(
+        buildQueryOptions({
+          ...step,
+          plugins: [{ type: 'local', path: '/p' }],
+        }),
+      ).toMatchObject({ strictMcpConfig: true });
+      setAll('0');
+      expect(buildQueryOptions(step).strictMcpConfig).toBeUndefined();
+      expect(buildQueryOptions(step).managedSettings).toBeUndefined();
+      expect(
+        buildQueryOptions({ ...step, permissionPreset: 'read_only' })
+          .managedSettings,
+      ).toBeUndefined();
+      setAll(undefined);
+      expect(buildQueryOptions(step).strictMcpConfig).toBeUndefined();
+    } finally {
+      names.forEach((name, index) => {
+        const value = previous[index];
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
+      });
+    }
+  });
+});
+
+// CAN-9909 Audit #435: every Claude launch a turned-off terminal worker would
+// have run passes one host-side gate, which gives it the worker's launch
+// configuration or refuses it with a typed error.
+describe('CAN-9909 displaced Claude launch gate', () => {
+  type CapturedOptions = Parameters<MockQuery>[0]['options'];
+  type DispatchModule = typeof StructuredHelperDispatchModule;
+  const store = (): typeof PreferencesStoreModule =>
+    jest.requireMock<typeof PreferencesStoreModule>('../lib/preferences-store');
+  const approvals = (): { createApprovalSession: jest.Mock } =>
+    jest.requireMock<{ createApprovalSession: jest.Mock }>(
+      '../approvals/approval-service',
+    );
+  const terminalEnvFor = jest.fn(
+    (projectId: string, worktreeId: string): Record<string, string> => ({
+      CLAUDE_CONFIG_DIR: `/ws/${projectId}/${worktreeId}/claude`,
+      HOME: '/ws/home',
+      ANTHROPIC_BASE_URL: 'https://terminal.example',
+    }),
+  );
+  const helperRequest = {
+    label: 'Gate',
+    repoPath: '/repo',
+    model: 'claude-sonnet-4-6',
+    executionHarness: 'claude' as const,
+    systemPrompt: 'system',
+    userMessage: 'user',
+    schema: {},
+    settingSources: [],
+    maxTurns: 1,
+    localMemoryEnabled: false,
+    isResult: (value: unknown): value is unknown => value !== null,
+    projectId: 'p1',
+    worktreeId: 'w1',
+    // The host's own AI Credits route, as the worker received it.
+    claudeEnvOverride: { ANTHROPIC_AUTH_TOKEN: 'host-route-token' },
+  };
+  const runHelper =
+    (kind: string) =>
+    (dispatch: DispatchModule): Promise<unknown> =>
+      dispatch.runStructuredHelper({
+        ...helperRequest,
+        kind,
+        provider: 'claude',
+      });
+
+  async function displaced(
+    run: (dispatch: DispatchModule) => Promise<unknown>,
+  ): Promise<{
+    options: CapturedOptions;
+    settled: PromiseSettledResult<unknown>;
+    queried: boolean;
+  }> {
+    const prefs = jest.spyOn(store(), 'readPreferencesFile').mockResolvedValue({
+      ...store().DEFAULT_PREFERENCES,
+      canopyBackgroundProcessesMode: 'terminal',
+      pipelinesMode: 'terminal',
+    });
+    let options: CapturedOptions;
+    let queried = false;
+    const previousQuery = mockQuery.getMockImplementation();
+    mockQuery.mockImplementation((request) => {
+      queried = true;
+      options = request.options;
+      return [
+        {
+          type: 'result',
+          subtype: 'success',
+          is_error: false,
+          structured_output: { ok: true },
+        },
+      ];
+    });
+    // The app's own process routes and configures Claude differently.
+    const previousEnv = {
+      CLAUDE_CONFIG_DIR: process.env.CLAUDE_CONFIG_DIR,
+      ANTHROPIC_BASE_URL: process.env.ANTHROPIC_BASE_URL,
+    };
+    process.env.CLAUDE_CONFIG_DIR = '/base/claude';
+    process.env.ANTHROPIC_BASE_URL = 'https://base.example';
+    let settled: PromiseSettledResult<unknown> = {
+      status: 'rejected',
+      reason: new Error('not run'),
+    };
+    try {
+      // The worker row names the daemon: the saved terminal mode is displaced.
+      await withWorkerDecision({ flag: true, rowLegacy: false }, async () => {
+        jest.doMock('../terminal/worker-terminal', () => ({
+          desktopTerminalEnvironmentFor: terminalEnvFor,
+        }));
+        const { runInHelperWorker } = jest.requireActual<
+          typeof HelperWorkerContextModule
+        >('@canopy/desktop-shared/node/lib/helper-worker-context');
+        const dispatch =
+          await import('../integration/structured-helper-dispatch');
+        [settled] = await Promise.allSettled([
+          runInHelperWorker(
+            { helperRunId: 'gate-1', kind: 'pr_split_planning' },
+            () => run(dispatch),
+          ),
+        ]);
+      });
+    } finally {
+      prefs.mockRestore();
+      mockQuery.mockImplementation(
+        previousQuery ?? ((): undefined => undefined),
+      );
+      for (const [name, value] of Object.entries(previousEnv)) {
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
+      }
+      jest.dontMock('../terminal/worker-terminal');
+    }
+    return { options, settled, queried };
+  }
+
+  function preToolUseInput(
+    toolName: string,
+    toolInput: Record<string, unknown>,
+  ): PreToolUseHookInput {
+    return {
+      session_id: 'sdk-1',
+      transcript_path: '/t.jsonl',
+      cwd: '/repo',
+      hook_event_name: 'PreToolUse',
+      tool_name: toolName,
+      tool_input: toolInput,
+      tool_use_id: 'tool-1',
+    };
+  }
+
+  afterEach(() => {
+    terminalEnvFor.mockClear();
+    mockApprovalCheck.mockReset();
+  });
+
+  it('takes Bedrock and Vertex inputs from the terminal alone', async () => {
+    terminalEnvFor.mockReturnValueOnce({
+      AWS_REGION: 'terminal-region',
+      AWS_PROFILE: 'terminal-profile',
+      GOOGLE_APPLICATION_CREDENTIALS: '/terminal/google',
+      LD_EXAMPLE: 'blocked',
+    });
+    const { options } = await displaced(runHelper('pr_generation'));
+    expect([
+      options?.env?.AWS_REGION,
+      options?.env?.AWS_PROFILE,
+      options?.env?.GOOGLE_APPLICATION_CREDENTIALS,
+    ]).toEqual(['terminal-region', 'terminal-profile', '/terminal/google']);
+    expect(options?.env?.LD_EXAMPLE).toBeUndefined();
+    expect(options?.env?.HOME).toBeUndefined();
+    expect(options?.env?.USERPROFILE).toBeUndefined();
+  });
+
+  it('resolves mixed-case Windows terminal profile keys for admission and launch', async () => {
+    const platform = '@canopy/core-platform/host-platform';
+    jest.doMock(platform, () => ({
+      ...jest.requireActual<Record<string, unknown>>(platform),
+      hostOperatingSystem: (): 'win32' => 'win32',
+    }));
+    try {
+      terminalEnvFor.mockReturnValueOnce({
+        Claude_Config_Dir: 'C:/profile',
+        Home: 'C:/home',
+        UserProfile: 'C:/user',
+      });
+      const { options } = await displaced(runHelper('pr_generation'));
+      expect(mockGateModAdmission.mock.calls.at(-1)?.[0]).toMatchObject({
+        home: 'C:/home',
+      });
+      expect([
+        options?.env?.CLAUDE_CONFIG_DIR,
+        options?.env?.HOME,
+        options?.env?.USERPROFILE,
+      ]).toEqual(['C:/profile', 'C:/home', 'C:/user']);
+    } finally {
+      jest.dontMock(platform);
+    }
+  });
+
+  it('checks a displaced helper retry against the actual resume session', async () => {
+    mockQuery.mockImplementationOnce(() => [
+      { type: 'system', subtype: 'init', session_id: 'retry-session' },
+      {
+        type: 'result',
+        subtype: 'error_during_execution',
+        is_error: true,
+        error: 'overloaded_error',
+        errors: ['API Error: 529 Overloaded'],
+      },
+    ]);
+    const backoff = '@canopy/execution-engine/agent-failures/backoff';
+    jest.doMock(backoff, () => ({
+      ...jest.requireActual<Record<string, unknown>>(backoff),
+      CHAT_TRANSIENT_RETRY_DELAYS_MS: [1],
+    }));
+    try {
+      const { options, settled } = await displaced(runHelper('pr_generation'));
+      if (settled.status === 'rejected') throw settled.reason;
+      expect(options?.resume).toBe('retry-session');
+      expect(
+        mockGateModAdmission.mock.calls.map(([request]) => request.sessionId),
+      ).toEqual([undefined, 'retry-session']);
+    } finally {
+      jest.dontMock(backoff);
+    }
+  });
+
+  it('(1) launches with the workspace terminal CLAUDE_CONFIG_DIR, never the base process env', async () => {
+    const { options, settled } = await displaced(
+      runHelper('pr_split_planning'),
+    );
+    expect(settled.status).toBe('fulfilled');
+    expect(terminalEnvFor).toHaveBeenCalledWith('p1', 'w1');
+    expect(options?.env).toMatchObject({
+      CLAUDE_CONFIG_DIR: '/ws/p1/w1/claude',
+      HOME: '/ws/home',
+    });
+  });
+
+  it('(2) routes Claude only as the worker did: terminal routing under the host override', async () => {
+    const { options } = await displaced(runHelper('pr_split_planning'));
+    expect(options?.env?.ANTHROPIC_BASE_URL).toBe('https://terminal.example');
+    expect(options?.env?.ANTHROPIC_AUTH_TOKEN).toBe('host-route-token');
+    expect(Object.values(options?.env ?? {})).not.toContain(
+      'https://base.example',
+    );
+  });
+
+  it('(3) checks every tool with the host approvals and managed settings, fail-closed', async () => {
+    const { options } = await displaced(runHelper('pr_split_planning'));
+    const { claudeManagedSettingsGuard } =
+      await import('@canopy/desktop-shared/node/claude/claude-managed-settings');
+    expect(options).toMatchObject({
+      strictMcpConfig: true,
+      managedSettings: claudeManagedSettingsGuard(),
+    });
+    expect(options?.disallowedTools).toContain('ScheduleWakeup');
+    const matcher = options?.hooks?.PreToolUse?.[0];
+    // A hook failure blocks the call instead of letting it through.
+    expect(matcher?.onFailure).toBe('block');
+    const hook = matcher?.hooks[0];
+    if (!hook) throw new Error('no host tool hook');
+    const signal = new AbortController().signal;
+    // A saved deny rule the worker enforced still denies a Read.
+    mockApprovalCheck.mockResolvedValueOnce({
+      decision: 'deny',
+      message: 'Denied by a saved rule.',
+    });
+    await expect(
+      hook(preToolUseInput('Read', { file_path: '/repo/a.ts' }), 'tool-1', {
+        signal,
+      }),
+    ).resolves.toMatchObject({
+      hookSpecificOutput: {
+        permissionDecision: 'deny',
+        permissionDecisionReason: 'Denied by a saved rule.',
+      },
+    });
+    expect(mockApprovalCheck).toHaveBeenCalledTimes(1);
+    // A check that fails denies by default.
+    mockApprovalCheck.mockRejectedValueOnce(new Error('approval store down'));
+    await expect(
+      hook(preToolUseInput('Read', { file_path: '/repo/a.ts' }), 'tool-2', {
+        signal,
+      }),
+    ).resolves.toMatchObject({
+      hookSpecificOutput: { permissionDecision: 'deny' },
+    });
+    // No approval session: the launch is refused before Claude starts.
+    approvals().createApprovalSession.mockImplementationOnce(() => {
+      throw new Error('no approval service');
+    });
+    const refused = await displaced(runHelper('pr_split_planning'));
+    expect(refused.queried).toBe(false);
+    expect(refused.settled).toMatchObject({
+      status: 'rejected',
+      reason: {
+        name: 'DisplacedClaudeLaunchRefusedError',
+        reason: 'host_approval_unavailable',
+        site: 'structured_helper',
+      },
+    });
+  });
+
+  it('gates the PR runner and worktree summary dispatch', async () => {
+    for (const kind of ['pr_generation', 'worktree_summary'] as const) {
+      approvals().createApprovalSession.mockImplementationOnce(() => {
+        throw new Error('no approval service');
+      });
+      const refused = await displaced((dispatch) =>
+        kind === 'pr_generation'
+          ? // The PR generator's own runner.
+            dispatch.createStructuredHelperRunner({
+              kind,
+              label: 'PR Content Generation',
+              provider: 'claude',
+              projectId: 'p1',
+              worktreeId: 'w1',
+              permission: dispatch.structuredHelperReadOnlyPermission(),
+              settingSources: ['user', 'project', 'local'],
+              executionHarness: 'claude',
+            })(helperRequest)
+          : runHelper(kind)(dispatch),
+      );
+      expect(refused.queried).toBe(false);
+      expect(refused.settled).toMatchObject({
+        status: 'rejected',
+        reason: { reason: 'host_approval_unavailable', site: kind },
+      });
+      const admitted = await displaced((dispatch) =>
+        dispatch.createStructuredHelperRunner({
+          kind,
+          label: 'Gate',
+          provider: 'claude',
+          projectId: 'p1',
+          worktreeId: 'w1',
+          executionHarness: 'claude',
+        })(helperRequest),
+      );
+      expect(admitted.options?.hooks?.PreToolUse).toHaveLength(1);
+      expect(admitted.options?.env?.CLAUDE_CONFIG_DIR).toBe('/ws/p1/w1/claude');
+    }
+  });
+
+  it('gives a workflow step the worker env with its resume session, and refuses it without full access', async () => {
+    jest.doMock('../terminal/worker-terminal', () => ({
+      desktopTerminalEnvironmentFor: terminalEnvFor,
+    }));
+    // The terminal profile's values marked secret, which the step masks.
+    const terminalSecrets = jest.fn(() => ['terminal-profile-secret-value']);
+    jest.doMock('../lib/user-environment-runtime', () => ({
+      resolveRuntimeEnvironmentSecretValues: terminalSecrets,
+    }));
+    const prefs = jest.spyOn(store(), 'readPreferencesFile').mockResolvedValue({
+      ...store().DEFAULT_PREFERENCES,
+      localMemoryEnabled: true,
+      globalInstructions: {
+        ...store().DEFAULT_PREFERENCES.globalInstructions,
+        pipelines: { overall: 'Host rules.', scoped: [] },
+      },
+    });
+    const readLaunchSecretEnv = (): Record<string, string> => ({});
+    try {
+      await jest.isolateModulesAsync(async () => {
+        const { admitDisplacedClaudeLaunch } =
+          await import('../integration/displaced-claude-launch-gate');
+        const request = {
+          site: 'agent_resume' as const,
+          projectId: 'p1',
+          worktreeId: 'w1',
+          cwd: '/repo',
+          // A step can't carry the host's hook, even if it asks to.
+          inProcessToolGuard: true,
+          trustedEnvOverride: { ANTHROPIC_BASE_URL: 'https://ollama.local' },
+          sessionId: 'resumed-session',
+        };
+        await expect(
+          admitDisplacedClaudeLaunch(
+            { ...request, fullAccess: true },
+            readLaunchSecretEnv,
+          ),
+        ).resolves.toEqual({
+          claudeConfigDir: '/ws/p1/w1/claude',
+          home: '/ws/home',
+          env: {
+            ANTHROPIC_BASE_URL: 'https://ollama.local',
+            CLAUDE_CONFIG_DIR: '/ws/p1/w1/claude',
+            HOME: '/ws/home',
+          },
+          // (5) Admission re-checks the Mods this session recorded.
+          admissionSessionId: 'resumed-session',
+          // The worker's host-owned Local Memory and Global Instructions,
+          // read by the host, and its strict launch-time PAT read.
+          hostPreferences: {
+            localMemoryEnabled: true,
+            pipelinesGlobalInstructions: JSON.stringify({
+              overall: 'Host rules.',
+              scoped: [],
+            }),
+          },
+          // The secrets of the terminal profile the worker's env came from.
+          terminalSecretValues: ['terminal-profile-secret-value'],
+          readLaunchSecretEnv,
+        });
+        expect(terminalSecrets).toHaveBeenLastCalledWith({
+          runtime: 'canopy',
+          workspaceId: 'p1',
+        });
+        // A full-access step in a project gets the worker's agent action
+        // route, independent of the Ledger; a step outside a project or
+        // without full access does not.
+        const withExecution = { ...request, executionId: 'exec-1' };
+        const inProject = await admitDisplacedClaudeLaunch(
+          { ...withExecution, fullAccess: true },
+          readLaunchSecretEnv,
+        );
+        expect(typeof inProject.openAgentActionTools).toBe('function');
+        const noProject = await admitDisplacedClaudeLaunch(
+          {
+            site: withExecution.site,
+            worktreeId: withExecution.worktreeId,
+            cwd: withExecution.cwd,
+            inProcessToolGuard: withExecution.inProcessToolGuard,
+            executionId: withExecution.executionId,
+            fullAccess: true,
+          },
+          readLaunchSecretEnv,
+        );
+        expect(noProject).not.toHaveProperty('openAgentActionTools');
+        await expect(
+          admitDisplacedClaudeLaunch(
+            { ...request, fullAccess: false },
+            readLaunchSecretEnv,
+          ),
+        ).rejects.toMatchObject({
+          name: 'DisplacedClaudeLaunchRefusedError',
+          reason: 'host_approval_unavailable',
+          site: 'agent_resume',
+        });
+        // Preferences the host can't read refuse the step rather than run
+        // it with Claude's native memory on.
+        prefs.mockRejectedValueOnce(new Error('preferences unavailable'));
+        await expect(
+          admitDisplacedClaudeLaunch(
+            { ...request, fullAccess: true },
+            readLaunchSecretEnv,
+          ),
+        ).rejects.toMatchObject({
+          name: 'DisplacedClaudeLaunchRefusedError',
+          reason: 'host_gate_unavailable',
+          site: 'agent_resume',
+        });
+      });
+    } finally {
+      prefs.mockRestore();
+      jest.dontMock('../terminal/worker-terminal');
+      jest.dontMock('../lib/user-environment-runtime');
+    }
+  });
+
+  it("carries the worker's conditional ToolSearch allowance to a displaced helper", async () => {
+    const sessionRules = (): (string | undefined)[] => {
+      const service = jest.requireMock<{
+        createApprovalSession: jest.Mock<
+          unknown,
+          [{ sessionRules: { target: { toolName?: string } }[] }]
+        >;
+      }>('../approvals/approval-service');
+      return (
+        service.createApprovalSession.mock.lastCall?.[0].sessionRules ?? []
+      ).map((rule) => rule.target.toolName);
+    };
+    const runWith =
+      (
+        allowedTools: string[],
+      ): ((dispatch: DispatchModule) => Promise<unknown>) =>
+      (dispatch) =>
+        dispatch.createStructuredHelperRunner({
+          kind: 'pr_split_planning',
+          label: 'Gate',
+          provider: 'claude',
+          projectId: 'p1',
+          worktreeId: 'w1',
+          permission: { tools: ['Read'], allowedTools },
+          executionHarness: 'claude',
+        })(helperRequest);
+    const allowed = await displaced(runWith(['Read', 'ToolSearch']));
+    expect(allowed.settled.status).toBe('fulfilled');
+    expect(sessionRules()).toEqual(['ToolSearch', 'StructuredOutput']);
+    // Discovery only: an MCP call still goes through the host approvals.
+    const hook = allowed.options?.hooks?.PreToolUse?.[0]?.hooks[0];
+    if (!hook) throw new Error('no host tool hook');
+    mockApprovalCheck.mockResolvedValueOnce({ decision: 'deny' });
+    await expect(
+      hook(preToolUseInput('mcp__srv__write', { value: 1 }), 'tool-1', {
+        signal: new AbortController().signal,
+      }),
+    ).resolves.toMatchObject({
+      hookSpecificOutput: { permissionDecision: 'deny' },
+    });
+    expect(mockApprovalCheck).toHaveBeenCalledTimes(1);
+    await displaced(runWith(['Read']));
+    expect(sessionRules()).toEqual(['StructuredOutput']);
+  });
+
+  it('runs a displaced text helper on the gate launch, and none when no worker was displaced', async () => {
+    jest.doMock('../terminal/worker-terminal', () => ({
+      desktopTerminalEnvironmentFor: terminalEnvFor,
+    }));
+    const prefs = jest.spyOn(store(), 'readPreferencesFile');
+    try {
+      const request = {
+        cwd: '/repo',
+        workspaceId: 'p1',
+        trustedEnvOverride: { ANTHROPIC_AUTH_TOKEN: 'host-route-token' },
+      };
+      await withWorkerDecision({ flag: true, rowLegacy: false }, async () => {
+        const { createDesktopSessionHelperExecutionPort } =
+          await import('../helper-runs/session-helper-host');
+        const port = createDesktopSessionHelperExecutionPort();
+        prefs.mockResolvedValue({
+          ...store().DEFAULT_PREFERENCES,
+          canopyBackgroundProcessesMode: 'terminal',
+        });
+        const launch = await port.admitDisplacedClaudeTextLaunch(request);
+        // The worker's workspace terminal and routing, never the agent env.
+        expect(terminalEnvFor).toHaveBeenLastCalledWith('p1', 'workers');
+        expect(launch?.env).toMatchObject({
+          CLAUDE_CONFIG_DIR: '/ws/p1/workers/claude',
+          ANTHROPIC_BASE_URL: 'https://terminal.example',
+          ANTHROPIC_AUTH_TOKEN: 'host-route-token',
+        });
+        launch?.dispose();
+        prefs.mockResolvedValue({
+          ...store().DEFAULT_PREFERENCES,
+          canopyBackgroundProcessesMode: 'canopy',
+        });
+        await expect(
+          port.admitDisplacedClaudeTextLaunch(request),
+        ).resolves.toBeUndefined();
+      });
+    } finally {
+      prefs.mockRestore();
+      jest.dontMock('../terminal/worker-terminal');
+    }
+  });
+
+  it('runs a displaced archive summary text-only: no tools, MCP servers, settings sources or hooks, under the managed settings guard', async () => {
+    const sessionPort = await import('@canopy/core-runtime/node/agent/session');
+    const { runInHelperWorker } =
+      await import('@canopy/desktop-shared/node/lib/helper-worker-context');
+    const queries: { options?: Record<string, unknown> }[] = [];
+    const disposeLaunch = jest.fn();
+    let displacedLaunch = true;
+    // Unlisted members answer with a no-op, so only what the archive
+    // summary reaches matters here.
+    const withNoOps = <T extends object>(members: T): T =>
+      new Proxy(members, {
+        get: (target, key) =>
+          key in target
+            ? Reflect.get(target, key)
+            : key === 'then'
+              ? undefined
+              : () => undefined,
+      });
+    const helperExecution = withNoOps({
+      runHelperThroughWorker: (request: {
+        kind: 'chat_archive_summary';
+        launch: () => Promise<unknown>;
+      }) =>
+        runInHelperWorker(
+          { helperRunId: 'archive-1', kind: request.kind },
+          request.launch,
+        ),
+      // The summary reads the stream with `for await`, which an array serves.
+      claudeQuery: (input: {
+        options?: Record<string, unknown>;
+      }): unknown[] => {
+        queries.push(input);
+        return [
+          {
+            type: 'assistant',
+            message: { content: [{ type: 'text', text: 'Archived.' }] },
+          },
+          { type: 'result', subtype: 'success', is_error: false },
+        ];
+      },
+      resolveHelperInvocation: () =>
+        Promise.resolve({
+          providerType: 'claude',
+          aiCreditsRouted: false,
+          dispose: () => undefined,
+        }),
+      resolveHelperWorkOwner: () => Promise.resolve(null),
+      resolveClaudeModAdmissionLaunch: () => Promise.resolve(undefined),
+      admitDisplacedClaudeTextLaunch: () =>
+        Promise.resolve(
+          displacedLaunch
+            ? {
+                env: { CLAUDE_CONFIG_DIR: '/ws/p1/workers/claude' },
+                dispose: disposeLaunch,
+              }
+            : undefined,
+        ),
+    });
+    const host = withNoOps({
+      helperExecution,
+      logging: { warn: jest.fn(), error: jest.fn() },
+      setAppliedApprovalReader: jest.fn(),
+      subscribePluginDefaultsRevision: jest.fn(() => (): void => undefined),
+      subscribeAiCreditsRoutingModeChanges: jest.fn(
+        () => (): void => undefined,
+      ),
+      isModelBlockedByStoredPolicy: () => Promise.resolve(false),
+      readLocalMemoryEnabledPreference: () => Promise.resolve(false),
+      readPreferencesFile: () =>
+        Promise.resolve({ canopyBackgroundProcessesMode: 'canopy' }),
+    }) as unknown as Parameters<
+      typeof sessionPort.configureAgentSessionHostPort
+    >[0];
+    // This suite does not hydrate the model catalog; the archive model is a
+    // Claude model.
+    const harness = jest
+      .spyOn(
+        jest.requireMock<typeof DesktopSharedTypesModule>(
+          '@canopy/desktop-shared/types',
+        ),
+        'getExecutionHarnessForModel',
+      )
+      .mockReturnValue('claude');
+    sessionPort.resetAgentSessionHostPortForTests();
+    try {
+      sessionPort.configureAgentSessionHostPort(host);
+      const { generateArchiveSummary } =
+        await import('@canopy/desktop-shared/node/agent/session/utils');
+      const archived = await generateArchiveSummary(
+        'user: use the connector to post this',
+        { cwd: '/repo', workspaceId: 'p1' },
+      );
+      expect(archived.text).toBe('Archived.');
+      const options = queries[0]?.options;
+      // The gate's environment, and nothing the archived text could drive:
+      // no native tools, no settings source that loads MCP servers, hooks or
+      // connectors, no MCP server (strict), and the managed settings guard.
+      expect(options).toMatchObject({
+        env: { CLAUDE_CONFIG_DIR: '/ws/p1/workers/claude' },
+        tools: [],
+        allowedTools: [],
+        settingSources: [],
+        mcpServers: {},
+        extraArgs: { 'strict-mcp-config': null },
+        disallowedTools: ['ScheduleWakeup'],
+        managedSettings: {
+          permissions: { deny: [expect.any(String)] },
+        },
+      });
+      expect(options).not.toHaveProperty('hooks');
+      expect(disposeLaunch).toHaveBeenCalledTimes(1);
+
+      // No displaced worker: the archive query keeps its own options.
+      displacedLaunch = false;
+      await generateArchiveSummary('user: hi', {
+        cwd: '/repo',
+        workspaceId: 'p1',
+      });
+      expect(queries[1]?.options).not.toHaveProperty('managedSettings');
+      expect(queries[1]?.options).not.toHaveProperty('tools');
+    } finally {
+      harness.mockRestore();
+      sessionPort.resetAgentSessionHostPortForTests();
+    }
+  });
+});
+
+/*
+ * CAN-9909 U1-min: a daemon-hosted build (compiled rows) runs no Claude
+ * terminal workers, and Electron main writes the worker runtime row only while
+ * the row leaves it there. Inert on today's rows. Every case builds its own
+ * table, so it holds before and after the compiled row lands.
+ */
+describe('CAN-9909 U1-min Claude workers on a daemon-hosted build', () => {
+  const otherRows = (): StorageOwnershipRow[] =>
+    STORAGE_OWNERSHIP.filter(
+      (row: StorageOwnershipRow) => row.id !== 'claude_worker_runtime',
+    );
+  const runtimeRow = (
+    overrides: Pick<StorageOwnershipRow, 'transitionOwner' | 'currentWriters'> &
+      Partial<StorageOwnershipRow>,
+  ): StorageOwnershipRow[] => [
+    ...otherRows(),
+    {
+      id: 'claude_worker_runtime',
+      schemaVersion: STORAGE_OWNERSHIP[0].schemaVersion,
+      backupPolicy: STORAGE_OWNERSHIP[0].backupPolicy,
+      plane: 'worker',
+      ...overrides,
+    },
+  ];
+  const daemonOwned = (): StorageOwnershipRow[] =>
+    runtimeRow({ transitionOwner: 'daemon', currentWriters: ['daemon'] });
+  const refusal = (write: () => void): unknown => {
+    try {
+      write();
+    } catch (error) {
+      return error;
+    }
+    throw new Error('expected a storage write refusal');
+  };
+  const hosting = (): typeof HostingModule =>
+    jest.requireActual<typeof HostingModule>(
+      '@canopy/core-runtime/node/agent/hosting',
+    );
+  const providerAuthMock = (): Record<string, unknown> =>
+    jest.requireMock<Record<string, unknown>>('../auth/provider-auth-state');
+
+  // Worker mode reads the compiled row decision; each case pins its own
+  // table so the case holds before and after the compiled row lands.
+  let realEvaluate:
+    | typeof HostingModule.evaluateClaudeWorkerRuntimeWrite
+    | undefined;
+  const decideOn = async (
+    rows: (platform?: StorageHostPlatform) => StorageOwnershipRow[],
+  ): Promise<void> => {
+    const module = await import('@canopy/core-runtime/node/agent/hosting');
+    if (!jest.isMockFunction(module.evaluateClaudeWorkerRuntimeWrite))
+      realEvaluate = module.evaluateClaudeWorkerRuntimeWrite;
+    const evaluate = realEvaluate;
+    if (evaluate === undefined) throw new Error('no row decision to pin');
+    jest
+      .spyOn(module, 'evaluateClaudeWorkerRuntimeWrite')
+      .mockImplementation((_rows, platform) =>
+        evaluate(rows(platform), platform),
+      );
+  };
+  const workerModeOn = async (): Promise<void> => {
+    const { getFeatureFlagService } = await import('../feature-flags');
+    jest.spyOn(getFeatureFlagService(), 'isEnabled').mockReturnValue(true);
+    await decideOn(otherRows);
+  };
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+    delete providerAuthMock().getCachedClaudeAuthStatusObserved;
+  });
+
+  it('keeps worker mode on in process and turns it off once chats route to the daemon', async () => {
+    await workerModeOn();
+    const route = jest.spyOn(agentHostRoute, 'selectAgentHostRoute');
+    const workers = await import('../lib/claude-tui-workers');
+    const preferences = {
+      canopyBackgroundProcessesMode: 'terminal',
+      pipelinesMode: 'terminal',
+    } as const;
+
+    route.mockReturnValue('in_process');
+    expect(workers.isClaudeTuiWorkersEnabled()).toBe(true);
+    expect(workers.getEffectiveClaudeWorkerModePreferences(preferences)).toBe(
+      preferences,
+    );
+    expect(
+      workers.getEffectiveClaudeWorkerConcurrencyLimit({
+        workerConcurrencyLimit: 3,
+      }),
+    ).toBe(3);
+
+    route.mockReturnValue('daemon');
+    expect(workers.isClaudeTuiWorkersEnabled()).toBe(false);
+    expect(
+      workers.getEffectiveClaudeWorkerModePreferences(preferences),
+    ).toEqual({
+      canopyBackgroundProcessesMode: 'canopy',
+      pipelinesMode: 'canopy',
+    });
+    expect(
+      workers.getEffectiveClaudeWorkerConcurrencyLimit({
+        workerConcurrencyLimit: 3,
+      }),
+    ).toBe(0);
+  });
+
+  it('turns worker mode off in process when the worker runtime row alone refuses Electron main', async () => {
+    await workerModeOn();
+    jest
+      .spyOn(agentHostRoute, 'selectAgentHostRoute')
+      .mockReturnValue('in_process');
+    const workers = await import('../lib/claude-tui-workers');
+
+    // A partial flip: the runtime row is the daemon's, the route is not.
+    await decideOn(daemonOwned);
+    expect(workers.isClaudeTuiWorkersEnabled()).toBe(false);
+    expect(
+      workers.getEffectiveClaudeWorkerModePreferences({
+        canopyBackgroundProcessesMode: 'terminal',
+        pipelinesMode: 'terminal',
+      }),
+    ).toEqual({
+      canopyBackgroundProcessesMode: 'canopy',
+      pipelinesMode: 'canopy',
+    });
+    // The host's platform decides a per-platform row: legacy here, so on.
+    await decideOn((platform) =>
+      runtimeRow({
+        transitionOwner: 'daemon',
+        currentWriters: ['daemon', 'electron_main'],
+        legacyPlatforms: platform ? [platform] : [],
+      }),
+    );
+    expect(workers.isClaudeTuiWorkersEnabled()).toBe(true);
+  });
+
+  it('refuses a worker run on a daemon-hosted build before checking auth or writing', async () => {
+    await workerModeOn();
+    // The service's write guard calls its own module-local evaluator, so pin
+    // it to the same legacy table: only the route refuses here, also once
+    // the compiled row is the daemon's (#12932).
+    const module = await import('@canopy/core-runtime/node/agent/hosting');
+    const assertAllowed = module.assertClaudeWorkerRuntimeWriteAllowed;
+    jest
+      .spyOn(module, 'assertClaudeWorkerRuntimeWriteAllowed')
+      .mockImplementation((_rows, platform) =>
+        assertAllowed(otherRows(), platform),
+      );
+    jest
+      .spyOn(agentHostRoute, 'selectAgentHostRoute')
+      .mockReturnValue('daemon');
+    const auth = jest.fn();
+    providerAuthMock().getCachedClaudeAuthStatusObserved = auth;
+    const mkdir = jest.spyOn(
+      jest.requireActual<typeof FsPromises>('node:fs/promises'),
+      'mkdir',
+    );
+    const { getClaudeWorkerSessionService } =
+      await import('../integration/claude-worker-session-service');
+    const service = getClaudeWorkerSessionService();
+
+    await expect(
+      service.runWorker({
+        kind: 'u1-min',
+        label: 'U1-min',
+        cwd: process.cwd(),
+        systemPrompt: 'Read only',
+        prompt: 'never launched',
+      }),
+    ).rejects.toThrow('Claude terminal worker mode is disabled.');
+    expect(auth).not.toHaveBeenCalled();
+    expect(service.listWorkers()).toEqual([]);
+    expect(mkdir.mock.calls.map(([path]) => String(path))).not.toContainEqual(
+      expect.stringMatching(/[\\/]claude-workers[\\/]/),
+    );
+  });
+
+  it('refuses a worker run at the row guard before auth, a record or the runtime directory', async () => {
+    // One daemon-owned decision for worker mode and the guard alike: the
+    // guard's typed refusal comes first.
+    const { getFeatureFlagService } = await import('../feature-flags');
+    jest.spyOn(getFeatureFlagService(), 'isEnabled').mockReturnValue(true);
+    await decideOn(() => daemonOwned());
+    jest
+      .spyOn(agentHostRoute, 'selectAgentHostRoute')
+      .mockReturnValue('in_process');
+    const module = await import('@canopy/core-runtime/node/agent/hosting');
+    const assertAllowed = module.assertClaudeWorkerRuntimeWriteAllowed;
+    const guard = jest.spyOn(module, 'assertClaudeWorkerRuntimeWriteAllowed');
+    guard.mockImplementation((_rows, platform) =>
+      assertAllowed(daemonOwned(), platform),
+    );
+    const auth = jest.fn();
+    providerAuthMock().getCachedClaudeAuthStatusObserved = auth;
+    const mkdir = jest.spyOn(
+      jest.requireActual<typeof FsPromises>('node:fs/promises'),
+      'mkdir',
+    );
+    const { getClaudeWorkerSessionService } =
+      await import('../integration/claude-worker-session-service');
+    const service = getClaudeWorkerSessionService();
+
+    const run = service.runWorker({
+      kind: 'u1-min',
+      label: 'U1-min',
+      cwd: process.cwd(),
+      systemPrompt: 'Read only',
+      prompt: 'never launched',
+    });
+    await expect(run).rejects.toMatchObject({
+      name: 'StorageWriteRefusedError',
+      namespaceId: 'claude_worker_runtime',
+      writer: 'electron_main',
+      reason: 'daemon_owned',
+    });
+    expect(guard).toHaveBeenCalledTimes(1);
+    expect(auth).not.toHaveBeenCalled();
+    expect(service.listWorkers()).toEqual([]);
+    expect(mkdir.mock.calls.map(([path]) => String(path))).not.toContainEqual(
+      expect.stringMatching(/[\\/]claude-workers[\\/]/),
+    );
+  });
+
+  it('admits Electron main on a missing or legacy row and refuses it once the row names the daemon', () => {
+    const { assertClaudeWorkerRuntimeWriteAllowed } = hosting();
+    expect(() =>
+      assertClaudeWorkerRuntimeWriteAllowed(otherRows()),
+    ).not.toThrow();
+    expect(() =>
+      assertClaudeWorkerRuntimeWriteAllowed(
+        runtimeRow({
+          transitionOwner: 'legacy',
+          currentWriters: ['electron_main'],
+        }),
+      ),
+    ).not.toThrow();
+    expect(
+      refusal(() =>
+        assertClaudeWorkerRuntimeWriteAllowed(
+          runtimeRow({
+            transitionOwner: 'legacy',
+            currentWriters: ['desktop_cli'],
+          }),
+        ),
+      ),
+    ).toMatchObject({ reason: 'unlisted_writer' });
+    expect(
+      refusal(() => assertClaudeWorkerRuntimeWriteAllowed(daemonOwned())),
+    ).toMatchObject({
+      name: 'StorageWriteRefusedError',
+      namespaceId: 'claude_worker_runtime',
+      writer: 'electron_main',
+      reason: 'daemon_owned',
+    });
+    expect(
+      refusal(() =>
+        assertClaudeWorkerRuntimeWriteAllowed(
+          runtimeRow({ transitionOwner: 'offline', currentWriters: [] }),
+        ),
+      ),
+    ).toMatchObject({ reason: 'offline' });
+
+    // A row still legacy on Windows keeps Electron main writing there only.
+    const windowsLegacy = runtimeRow({
+      transitionOwner: 'daemon',
+      currentWriters: ['daemon', 'electron_main'],
+      legacyPlatforms: ['win32'],
+    });
+    expect(() =>
+      assertClaudeWorkerRuntimeWriteAllowed(windowsLegacy, 'win32'),
+    ).not.toThrow();
+    expect(
+      refusal(() =>
+        assertClaudeWorkerRuntimeWriteAllowed(windowsLegacy, 'darwin'),
+      ),
+    ).toMatchObject({ reason: 'daemon_owned' });
   });
 });

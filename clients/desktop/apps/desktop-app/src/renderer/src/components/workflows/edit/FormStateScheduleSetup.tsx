@@ -7,20 +7,14 @@ import {
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import type { FormState } from '@/components/automations/form/automationFormState';
 import { buildTimeSlotOptions, passedTimeOn } from '@/lib/timeSlotOptions';
-import type { ScheduleRunsIn } from '@/lib/scheduleRunsIn';
+import {
+  scheduleTimeZoneNote,
+  type ScheduleRunsIn,
+} from '@/lib/scheduleRunsIn';
 import {
   scheduleCronPreview,
   scheduleCronSyntaxProblem,
 } from '@/lib/scheduleNextRuns';
-
-function cronTimeZoneNote(runsIn: ScheduleRunsIn): string {
-  if (runsIn.kind === 'local') return 'Times are in this computer’s time zone.';
-  if (runsIn.kind === 'unknown')
-    return 'Next runs show once its location is known.';
-  return runsIn.timeZone === undefined
-    ? 'Runs in the cloud. The cloud sets its time zone and next runs.'
-    : `Times are in ${runsIn.timeZone}, where the cloud runs it. The cloud sets its next runs.`;
-}
 
 /** A one-time schedule's local day and time, as `buildTrigger` reads them. */
 function oneTimeAt(date: string, time: string): number | null {
@@ -122,7 +116,7 @@ export function FormStateScheduleSetup({
       }
       preview={preview}
       active={active}
-      cronTimeZoneNote={cronTimeZoneNote(runsIn)}
+      cronTimeZoneNote={scheduleTimeZoneNote(runsIn)}
       // The syntax while typing; whether it ever runs (a scan, in steps)
       // once typing pauses, with the preview.
       cronProblem={scheduleCronSyntaxProblem}

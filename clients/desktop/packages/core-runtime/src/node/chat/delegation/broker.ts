@@ -888,6 +888,12 @@ export interface AgentDelegationBrokerOptions {
    * host closes it synchronously when policy turns Off or authority changes.
    */
   readonly admissionOpen?: () => boolean;
+  /**
+   * CAN-9909 B4-0: `admissionOpen` also gates follow-ups, resumes and steers
+   * (a parent's, a user's, or a host delivery), after their replays. Set by
+   * the core daemon's actor; Electron main's broker does not.
+   */
+  readonly admissionGatesMessages?: boolean;
   /** Resolve a persisted host-delivery parent against the current live session. */
   readonly resolveHostParent?: (
     saved: DelegationParentContext,
@@ -1790,6 +1796,8 @@ export class AgentDelegationBroker {
   private readonly admission: DelegationAdmissionController;
   private initialized = false;
   private closed = false;
+  /** Admission-fence refusals: retryable, so never receipted or replayed. */
+  private readonly admissionRefusals = new WeakSet<object>();
   private streamRepairStarted = false;
 
   constructor(
@@ -2831,6 +2839,27 @@ export class AgentDelegationBroker {
       );
       if (replay) return replay;
     }
+    const steerKey = createHash('sha256')
+      .update(`host:request-steering:${attemptId}`)
+      .digest('hex');
+    const coalesceKey = createHash('sha256')
+      .update(`host:coalesce:${attemptId}`)
+      .digest('hex');
+    const requestHash = createHash('sha256').update(message).digest('hex');
+    // Either key replays (a legacy fold records `host:coalesce`), before
+    // the admission gate and before either write path below.
+    const previous = controlsForReplay(target).find(
+      (entry) => entry.key === steerKey || entry.key === coalesceKey,
+    );
+    if (previous)
+      return previous.requestHash === requestHash
+        ? { ok: true, value: { attemptId, status: 'accepted' } }
+        : failure(
+            'invalid_request',
+            'A host delivery cannot change its message.',
+          );
+    const gated = this.messageAdmissionRefusal('steer');
+    if (gated) return gated;
     // A second host message to a delegate whose continuation is still
     // queued folds into that generation's prompt instead of requesting a
     // second ticket or failing the one-pending-command rule.
@@ -2849,24 +2878,12 @@ export class AgentDelegationBroker {
     const harnessRevisions = new Map(this.harnessRevisions);
     const control: StoredDelegationControl = {
       operationId: attemptId,
-      key: createHash('sha256')
-        .update(`host:request-steering:${attemptId}`)
-        .digest('hex'),
-      requestHash: createHash('sha256').update(message).digest('hex'),
+      key: steerKey,
+      requestHash,
       operation: 'steer',
       message,
       status: 'accepted',
     };
-    const previous = controlsForReplay(target).find(
-      (entry) => entry.key === control.key,
-    );
-    if (previous)
-      return previous.requestHash === control.requestHash
-        ? { ok: true, value: { attemptId, status: 'accepted' } }
-        : failure(
-            'invalid_request',
-            'A host delivery cannot change its message.',
-          );
     const targetActive =
       this.runs.has(delegationId) || this.pending.has(target.callKey);
     let idleAdmission:
@@ -4365,6 +4382,11 @@ export class AgentDelegationBroker {
       (outcome) => {
         if (this.controlCalls.get(key) !== call) return;
         call.settled = true;
+        // A retryable admission refusal is not this call's answer.
+        if (this.admissionRefusals.has(outcome)) {
+          this.controlCalls.delete(key);
+          return;
+        }
         if (!outcome.ok) {
           call.failure = outcome.error;
           call.result = undefined;
@@ -4413,6 +4435,7 @@ export class AgentDelegationBroker {
     outcome: AgentDelegationResult<AgentDelegationSnapshot>,
   ): Promise<void> {
     if (!isRecord(input) || typeof input.delegationId !== 'string') return;
+    if (this.admissionRefusals.has(outcome)) return;
     const record = this.records.get(input.delegationId);
     if (
       !record ||
@@ -4639,6 +4662,8 @@ export class AgentDelegationBroker {
               'A command call cannot change its arguments.',
             );
     }
+    const gated = this.messageAdmissionRefusal(operation);
+    if (gated) return gated;
     if (record.version === 3 && record.receipts.activeStop) {
       const pending = record.receipts.activeStop.pendingTerminalOutcome;
       if (!pending)
@@ -7672,6 +7697,7 @@ export class AgentDelegationBroker {
   ): Promise<void> {
     if (
       outcome.ok ||
+      this.admissionRefusals.has(outcome) ||
       !this.validParent(parent) ||
       typeof input.delegationId !== 'string' ||
       !isDelegationControlOperation(input.operation) ||
@@ -9813,6 +9839,38 @@ export class AgentDelegationBroker {
 
   private validParent(parent: DelegationParentContext): boolean {
     return this.validOwnership(parent) && this.validLineage(parent);
+  }
+
+  /**
+   * CAN-9909 B4-0: with `admissionGatesMessages`, the retryable refusal for a
+   * follow-up, resume or steer while the host's admission fence is closed.
+   * Callers check it after their replay lookups and before any record write,
+   * and the refusal is never receipted, so the same call replays or is
+   * admitted afresh once admission reopens. Interrupts, applies and discards
+   * pass. Like launches, the admitted continuation rechecks the fence at its
+   * next checkpoint (`validAdmittedParent`) before its generation commits.
+   */
+  private messageAdmissionRefusal(
+    operation: string,
+  ): AgentDelegationResult<never> | undefined {
+    if (
+      !this.options.admissionGatesMessages ||
+      (operation !== 'follow_up' &&
+        operation !== 'resume' &&
+        operation !== 'steer') ||
+      this.options.admissionOpen?.() !== false
+    )
+      return undefined;
+    const refusal: AgentDelegationResult<never> = {
+      ok: false,
+      error: {
+        code: 'capability_unavailable',
+        message: 'Delegates cannot take commands from this host right now.',
+        retryable: true,
+      },
+    };
+    this.admissionRefusals.add(refusal);
+    return refusal;
   }
 
   /**

@@ -12,20 +12,6 @@ import { orderSidebarWorkspaces } from '@/lib/sidebar-ordering';
 import { isWorkspaceInContext } from '@/lib/automationContextScope';
 
 /**
- * Filter option describing a single workspace for the sidebar filter dropdown.
- * Mirrors the `filterWorkspaceOptions` shape derived in `WorktreeManager`.
- */
-export interface SidebarWorkspaceFilterOption {
-  id: string;
-  name: string;
-  color: string;
-  kind: 'single-repo' | 'multi-repo' | 'cowork';
-  temporary?: boolean;
-  repoPath?: string;
-  worktreeCount: number;
-}
-
-/**
  * Partition of the sorted workspace list into the always-visible list and the
  * collapsed "Hidden Projects" group, matching `WorktreeManager`'s
  * `visibleProjects` / `hiddenProjects` derivations exactly.
@@ -120,24 +106,6 @@ export function partitionSidebarWorkspaces(
   );
 
   return { sortedProjects, visibleProjects, hiddenProjects };
-}
-
-/**
- * Build the filter-dropdown option list from the sorted workspace list, matching
- * `WorktreeManager`'s `filterWorkspaceOptions` derivation.
- */
-export function buildSidebarWorkspaceFilterOptions(
-  sortedProjects: SidebarItem[],
-): SidebarWorkspaceFilterOption[] {
-  return sortedProjects.map((project) => ({
-    id: project.id,
-    name: project.name,
-    color: project.color,
-    kind: project.type,
-    temporary: project.type === 'multi-repo' ? project.temporary : undefined,
-    repoPath: project.type === 'single-repo' ? project.repoPath : undefined,
-    worktreeCount: project.type === 'cowork' ? 0 : project.worktrees.length,
-  }));
 }
 
 /** Per-worktree activity key sets consumed by {@link buildWorktreeStatusMap}. */

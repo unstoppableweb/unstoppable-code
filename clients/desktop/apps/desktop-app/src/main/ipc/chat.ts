@@ -398,6 +398,7 @@ import {
   onCommittedArchiveUnblocks,
 } from '../services/chat-auto-archive';
 import { installSlackThreadUpdatesNotifier } from '../app-advisor/slack-thread-updates';
+import { installBotTriggerReplyTurnWake } from '../bots/bot-trigger-reply';
 import { chatCloseBlockReason } from '@canopy/core-runtime/node/agent/session';
 import { dispatchAppAdvisorChatMessage } from '../app-advisor/chat-service';
 
@@ -2924,6 +2925,10 @@ function installDesktopChatAutoArchiver(
   // Slack work tracking: wake the web after each Orchestrator Slack tab turn.
   // Installed here to share the chat-state handle with the auto-archiver.
   installSlackThreadUpdatesNotifier((listener) =>
+    chatState.onTurnStateCommitted(listener),
+  );
+  // A Linear answer posts when its Bot's turn ends (CAN-10410).
+  installBotTriggerReplyTurnWake((listener) =>
     chatState.onTurnStateCommitted(listener),
   );
   installChatAutoArchiver({

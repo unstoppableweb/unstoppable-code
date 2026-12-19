@@ -60,7 +60,14 @@ import { readAllSidebarItems } from '../sidebar-items';
 import { readWorkEntriesFile } from '../cowork-work-entries-file';
 import { readPreferencesFile } from '../preferences-store';
 import { getWorkspaceWorktreeDir } from '../paths';
-import { mergedCheckoutMatches } from './archive-on-merge';
+import {
+  mergeKey,
+  mergedCheckoutMatches,
+  readArchiveOnMerge,
+  writeArchiveOnMerge,
+  type ArchiveOnMergeRecords,
+} from './archive-on-merge';
+import type { PersistedPrSnapshotFileV1 } from '@canopy/protocol/github-pr-state';
 import { readLocalBranchMergeState } from '../git';
 import {
   autoArchiveBranchesMatch,
@@ -71,7 +78,10 @@ import { IdentifierValidationError, validateId } from '../validation';
 import { sendToAllWindows } from '../window-send';
 import { subscribeTrackedScriptsChanged } from '../script-runner';
 import { subscribeActiveHookRunsChanged } from '../hook-runner';
-import { logMainProcessWarn } from '../main-process-logging';
+import {
+  logMainProcessInfo,
+  logMainProcessWarn,
+} from '../main-process-logging';
 import {
   collectActiveAutoArchiveTargetKeys,
   collectScheduledAutomationTargetKeys,
@@ -407,7 +417,13 @@ async function waitingFor(
   candidate: AutoArchiveCandidate,
 ): Promise<string | undefined> {
   const counts: Record<string, number> = {};
-  for (const reason of await workspaceTargetBusyReasons(candidate))
+  // An arm asked for removal: a chat watcher on an idle chat doesn't hold it.
+  for (const reason of await workspaceTargetBusyReasons(
+    candidate,
+    undefined,
+    undefined,
+    false,
+  ))
     counts[reason] = (counts[reason] ?? 0) + 1;
   const resumes = await pendingResumes(candidate);
   if (resumes) counts['interrupted turn'] = resumes;
@@ -751,76 +767,167 @@ export async function setWorkEntryAutoDeleteFromAgent(
 }
 
 /**
- * Settings → Git "Archive on merge" for one worktree: the setting is on, the
- * worktree has one repository, and its checkout is clean at the merged head.
- * Arming and removal both ask here; an unreadable answer is false.
+ * Why Settings → Git "Archive on merge" doesn't apply to this worktree now:
+ * the setting is off, the worktree has more than one repository, or its
+ * checkout isn't clean at the merged head. Arming and removal both ask here;
+ * an unreadable answer refuses.
  */
-async function archiveOnMergeApplies(
+async function archiveOnMergeRefusal(
   candidate: AutoArchiveCandidate,
   mergedHead: string,
-): Promise<boolean> {
-  if (candidate.surface !== 'single-repo' || !candidate.worktree) return false;
+): Promise<string | undefined> {
+  if (candidate.surface !== 'single-repo' || !candidate.worktree)
+    return 'not single-repo';
   try {
-    if (!(await readPreferencesFile()).archiveOnMerge) return false;
+    if (!(await readPreferencesFile()).archiveOnMerge) return 'setting off';
   } catch (error) {
     logMainProcessWarn('Could not read Archive on merge', error);
-    return false;
+    return 'setting unreadable';
   }
-  return mergedCheckoutMatches(
+  return (await mergedCheckoutMatches(
     getWorkspaceWorktreeDir(candidate.workspaceId, candidate.targetId),
     mergedHead,
-  );
+  ))
+    ? undefined
+    : 'checkout not clean at the merged head';
 }
 
 /**
- * A worktree's pull request merged (the open → merged edge, seen once per
- * pull request): arm the idle-aware archive when "Archive on merge" applies.
- * A worktree created after the merge (a restored one), an existing arm, or a
- * target that cannot be removed now is left alone. Returns whether it armed.
+ * Records a handled merge. Records of worktrees no longer listed in a
+ * workspace the sidebar lists are dropped; an unlisted workspace keeps its own.
+ */
+async function recordHandledMerge(
+  { since, handled }: ArchiveOnMergeRecords,
+  merge: string,
+): Promise<void> {
+  const listed = new Set<string>();
+  for (const item of (await readAllSidebarItems()).items) {
+    if (item.type === 'cowork') continue;
+    listed.add(item.id);
+    for (const row of item.worktrees)
+      listed.add(mergeKey(item.id, row.uuid, row.createdAt));
+  }
+  await writeArchiveOnMerge(since, [
+    ...handled.filter((row) => {
+      const parts = row.split('/');
+      return (
+        !listed.has(parts[0] ?? '') ||
+        listed.has(mergeKey(...parts.slice(0, 3)))
+      );
+    }),
+    merge,
+  ]);
+}
+
+/**
+ * The "Archive on merge" cutoff, set to now when none can be read: only
+ * merges from then on are armed. Callers hold the arm writer.
+ */
+async function archiveOnMergeCutoff(): Promise<ArchiveOnMergeRecords> {
+  const stored = await readArchiveOnMerge();
+  if (stored) return stored;
+  const started = {
+    version: 1 as const,
+    since: new Date().toISOString(),
+    handled: [],
+  };
+  await writeArchiveOnMerge(started.since, started.handled);
+  return started;
+}
+
+/** The last refusal logged for each merge, so each is logged once. */
+const loggedMergeRefusals = new Map<string, string>();
+
+/**
+ * Settings → Git "Archive on merge", read from a worktree's stored pull
+ * request state on every refresh rather than only on the open → merged edge,
+ * so a merge first seen after a restart or a branch rename, or one refused
+ * earlier, is still acted on. Each merge of a worktree is handled once: armed,
+ * left to an arm already there, or seen while the setting was off; a later
+ * disarm, failure or turning the setting on doesn't arm it again. Any other
+ * refusal records nothing and is tried again on the next refresh. Merges
+ * before the cutoff and a worktree created after its merge (a restored one)
+ * are left alone. Returns whether it armed.
  */
 export function armArchiveOnMerge(input: {
   workspaceId: string;
   worktreeId: string;
+  state: PersistedPrSnapshotFileV1['pr']['state'];
   mergedHead: string;
   mergedAt: string | null;
 }): Promise<boolean> {
+  const { mergedAt, mergedHead, workspaceId } = input;
+  if (
+    input.state !== 'merged' ||
+    mergedAt === null ||
+    invalidTargetReason({ workspaceId, targetId: input.worktreeId })
+  )
+    return Promise.resolve(false);
   // Like the scheduler, never inherit the poller's storage admission.
   return outsideStorageAdmission(() =>
     withArmWriter(async () => {
-      if (
-        invalidTargetReason({
-          workspaceId: input.workspaceId,
-          targetId: input.worktreeId,
-        })
-      )
-        return false;
-      const candidate = await candidateFor(input.workspaceId, input.worktreeId);
+      const stored = await archiveOnMergeCutoff();
+      const candidate = await candidateFor(workspaceId, input.worktreeId);
       if (
         !candidate?.worktree ||
-        input.mergedAt === null ||
-        !(Date.parse(input.mergedAt) >= Date.parse(candidate.createdAt)) ||
-        (await readArms(input.workspaceId)).some(
-          (arm) => arm.targetId === candidate.targetId,
-        ) ||
-        (await unavailableReason(candidate)) ||
-        (await recurringAutomation(candidate)) ||
-        !(await archiveOnMergeApplies(candidate, input.mergedHead))
+        !(
+          Date.parse(mergedAt) >=
+          Math.max(Date.parse(stored.since), Date.parse(candidate.createdAt))
+        )
       )
         return false;
+      const { targetId } = candidate;
+      const merge = mergeKey(
+        workspaceId,
+        targetId,
+        candidate.createdAt,
+        mergedHead,
+      );
+      if (stored.handled.includes(merge)) return false;
+      const refuse = (reason: string, error?: unknown): false => {
+        if (loggedMergeRefusals.get(merge) !== reason) {
+          loggedMergeRefusals.set(merge, reason);
+          const message = `Archive on merge skipped ${describe(candidate)}: ${reason}`;
+          if (error === undefined) logMainProcessInfo(message);
+          else logMainProcessWarn(message, error);
+        }
+        return false;
+      };
+      let setting: boolean;
+      try {
+        setting = (await readPreferencesFile()).archiveOnMerge;
+      } catch (error) {
+        // Unknown is not off: nothing is recorded, and the next refresh tries again.
+        return refuse('setting unreadable', error);
+      }
+      // Its owner decides, and a merge seen while the setting was off stays
+      // unarmed when it is turned on.
+      if (
+        !setting ||
+        (await readArms(workspaceId)).some(
+          (arm) =>
+            arm.targetId === targetId &&
+            // An arm for an earlier merge of this worktree is replaced.
+            (arm.mergedHead === undefined || arm.mergedHead === mergedHead),
+        )
+      ) {
+        await recordHandledMerge(stored, merge);
+        return false;
+      }
+      const reason =
+        (await unavailableReason(candidate)) ??
+        (await recurringAutomation(candidate)) ??
+        (await archiveOnMergeRefusal(candidate, mergedHead));
+      if (reason) return refuse(reason);
       const arm = await buildArm(
-        {
-          workspaceId: input.workspaceId,
-          targetId: candidate.targetId,
-          mode: 'archive',
-        },
+        { workspaceId, targetId, mode: 'archive' },
         candidate,
         undefined,
       );
-      await replaceArm(
-        input.workspaceId,
-        { ...arm, mergedHead: input.mergedHead },
-        candidate.targetId,
-      );
+      // Recorded first: a failure before the arm keeps the worktree.
+      await recordHandledMerge(stored, merge);
+      await replaceArm(workspaceId, { ...arm, mergedHead }, targetId);
+      loggedMergeRefusals.delete(merge);
       requestEvaluation?.();
       return true;
     }),
@@ -1297,7 +1404,7 @@ async function attemptRemoval(
   if (
     arm.mergedHead !== undefined &&
     !resumesRemoval &&
-    !(await archiveOnMergeApplies(current, arm.mergedHead))
+    (await archiveOnMergeRefusal(current, arm.mergedHead)) !== undefined
   )
     return { kind: 'obsolete' };
   const branch = await branchPolicy(arm, confirmedBranches ?? []);
@@ -1544,6 +1651,16 @@ export function startWorkEntryAutoDeleteScheduler(): {
           pending = false;
           if (!loaded) {
             loaded = true;
+            // The "Archive on merge" cutoff: only merges from the first run of
+            // this build on are armed, not every merge made before it.
+            try {
+              await archiveOnMergeCutoff();
+            } catch (error) {
+              logMainProcessWarn(
+                'Could not set the Archive on merge cutoff',
+                error,
+              );
+            }
             const ids = new Set(
               (await readAllSidebarItems()).items.map((item) => item.id),
             );

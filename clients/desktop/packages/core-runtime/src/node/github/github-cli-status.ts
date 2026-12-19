@@ -16,6 +16,12 @@ export type GitHubCliObservation =
   | { readonly kind: 'unparseable-output' }
   | { readonly kind: 'hosts'; readonly entries: readonly GitHubCliHostEntry[] };
 
+/** One `gh auth status --json hosts` run, before its output is parsed. */
+export type GitHubCliStatusRun =
+  | { readonly kind: 'not-installed' }
+  | { readonly kind: 'failed' }
+  | { readonly kind: 'output'; readonly stdout: string };
+
 const GITHUB_HOST = 'github.com';
 
 function isRecord(value: unknown): value is Record<string, unknown> {

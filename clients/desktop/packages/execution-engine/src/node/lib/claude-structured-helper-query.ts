@@ -47,6 +47,24 @@ import {
   type ClaudeModAdmissionLaunch,
 } from '../plugins/claude-mod-admission';
 import { getBrandEnv } from '../../brand/env';
+import type {
+  AdmitDisplacedClaudeHelper,
+  DisplacedClaudeHelperLaunch,
+} from './displaced-claude-launch';
+import {
+  assertConnectorRead,
+  CONNECTOR_READ_ENV,
+  CONNECTOR_READ_FAILED_MESSAGE,
+  ConnectorReadUnavailableError,
+  connectorReadInitStatus,
+  connectorReadQueryOptions,
+  type ClaudeConnectorRead,
+  type ConnectorReadInitStatus,
+} from './connector-read-helper-launch';
+import {
+  isIsolatedHelperOmittedEnv,
+  isolatedHelperClaudeModAdmission,
+} from './isolated-helper-launch';
 
 /*
  * The Claude structured helper query (CAN-9909 B2): one Claude SDK query that
@@ -138,6 +156,18 @@ export interface ClaudeStructuredHelperQueryOptions<T> {
    */
   strictMcpConfig?: boolean;
   spawnClaudeCodeProcess?: (options: SpawnOptions) => SpawnedProcess;
+  /**
+   * Displaced helpers acquire the worker's routing, profile, Mod admission
+   * and tool checks from the gate for each SDK attempt (CAN-9909).
+   */
+  admitDisplacedLaunch?: AdmitDisplacedClaudeHelper;
+  /**
+   * Run as a connector read (connector-read-helper-launch.ts): one attempt,
+   * one allowed connector tool, raw events to its sink, no session, no
+   * transcript. It replaces the permission, tool, setting, plugin and MCP
+   * options above.
+   */
+  connectorRead?: ClaudeConnectorRead;
 }
 
 export interface ClaudeStructuredHelperQueryResult<T> {
@@ -256,37 +286,45 @@ async function runClaudeStructuredHelperQueryAttempt<T>(
   captureEvent: (event: unknown) => void,
   resumeSessionId: string | undefined,
   rememberSessionId: (sessionId: string) => void,
+  displaced: DisplacedClaudeHelperLaunch | undefined,
 ): Promise<ClaudeStructuredHelperQueryResult<T>> {
   const thinkingOptions = options.thinkingLevel
     ? buildClaudeThinkingOptions(
         clampThinkingLevelForModel(options.thinkingLevel, options.model),
       )
     : undefined;
-  const pluginRuntime: ClaudeHelperPluginRuntime = options.pluginRuntime ?? {
+  const read = options.connectorRead;
+  const pluginRuntime: ClaudeHelperPluginRuntime = (read
+    ? undefined
+    : options.pluginRuntime) ?? {
     claudePlugins: [],
     claudeMcpServers: {},
   };
-  const requestedSettingSources: SettingSource[] = options.settingSources ?? [
-    'user',
-    'project',
-    'local',
-  ];
+  const requestedSettingSources: SettingSource[] = read
+    ? []
+    : (options.settingSources ?? ['user', 'project', 'local']);
   const claudeModAdmissionLaunchProvider =
     options.claudeModAdmissionLaunchProvider;
-  const hostAdmission =
-    options.claudeModAdmission ??
-    (claudeModAdmissionLaunchProvider
-      ? await claudeModAdmissionLaunchProvider({
-          cwd: options.repoPath,
-          settingSources: requestedSettingSources,
-          plugins: pluginRuntime.claudePlugins,
-          environment: resolveAgentEnvironment(options.workspaceId),
-        })
-      : undefined);
+  // A connector read launches under the isolated helper's empty admission.
+  // A displaced launch takes the admission its gate decided, in the
+  // worker's config folder, and nothing else.
+  const hostAdmission = read
+    ? isolatedHelperClaudeModAdmission(options.repoPath)
+    : displaced
+      ? displaced.claudeModAdmission
+      : (options.claudeModAdmission ??
+        (claudeModAdmissionLaunchProvider
+          ? await claudeModAdmissionLaunchProvider({
+              cwd: options.repoPath,
+              settingSources: requestedSettingSources,
+              plugins: pluginRuntime.claudePlugins,
+              environment: resolveAgentEnvironment(options.workspaceId),
+            })
+          : undefined));
   // A helper inside a pipeline step (commit, PR text) has no host provider;
   // it uses the step's envelope, which may only narrow its own plugins.
   const stepEnvelope =
-    hostAdmission || claudeModAdmissionLaunchProvider
+    displaced || hostAdmission || claudeModAdmissionLaunchProvider
       ? undefined
       : parseClaudeModAdmissionEnvelope(
           getBrandEnv(process.env, 'CLAUDE_MOD_ADMISSION'),
@@ -333,16 +371,20 @@ async function runClaudeStructuredHelperQueryAttempt<T>(
     }
   }
   const claudeModAdmission = hostAdmission ?? stepAdmission;
-  const queryPlugins = hostAdmission
-    ? [...hostAdmission.plugins]
-    : stepAdmission
-      ? filterToClaudeModLaunchPlugins(
-          pluginRuntime.claudePlugins,
-          stepAdmission,
-        )
-      : pluginRuntime.claudePlugins;
+  const queryPlugins = read
+    ? []
+    : hostAdmission
+      ? [...hostAdmission.plugins]
+      : stepAdmission
+        ? filterToClaudeModLaunchPlugins(
+            pluginRuntime.claudePlugins,
+            stepAdmission,
+          )
+        : pluginRuntime.claudePlugins;
+  // A connector read always suppresses native memory: nothing remembered
+  // enters a turn that reads untrusted mail.
   const nativeMemoryOptions = claudeNativeMemoryOptions(
-    options.localMemoryEnabled,
+    read ? true : options.localMemoryEnabled,
     thinkingOptions?.settings,
   );
   const admissionSettings = claudeModAdmission?.settings
@@ -351,7 +393,20 @@ async function runClaudeStructuredHelperQueryAttempt<T>(
         claudeModAdmission.settings,
       )
     : undefined;
-  const environment = resolveAgentEnvironment(options.workspaceId);
+  const childEnv = displaced
+    ? { ...displaced.env }
+    : {
+        ...getEnhancedEnv({
+          environment: resolveAgentEnvironment(options.workspaceId),
+        }),
+        ...options.claudeEnvOverride,
+      };
+  const disallowedTools = displaced
+    ? [...new Set([...(options.disallowedTools ?? []), 'ScheduleWakeup'])]
+    : options.disallowedTools;
+  // A connector read can always stop its own launch at init.
+  const abortController =
+    options.abortController ?? (read ? new AbortController() : undefined);
   const queryResult = claudeQuery({
     prompt: resumeSessionId
       ? AGENT_TRANSIENT_RETRY_CONTINUE_PROMPT
@@ -362,18 +417,20 @@ async function runClaudeStructuredHelperQueryAttempt<T>(
         ? stripOllamaModelPrefix(options.model)
         : options.model,
       maxTurns: options.maxTurns,
-      abortController: options.abortController,
+      abortController,
       pathToClaudeCodeExecutable: getBundledClaudeBinaryPath(),
       ...(options.spawnClaudeCodeProcess
         ? { spawnClaudeCodeProcess: options.spawnClaudeCodeProcess }
         : {}),
-      env: withoutEnv(
-        {
-          ...getEnhancedEnv({ environment }),
-          ...(options.claudeEnvOverride ?? {}),
-        },
-        options.omitEnv,
-      ),
+      env: displaced
+        ? childEnv
+        : {
+            ...withoutEnv(
+              childEnv,
+              read ? isIsolatedHelperOmittedEnv : options.omitEnv,
+            ),
+            ...(read ? CONNECTOR_READ_ENV : {}),
+          },
       sandbox: {
         ripgrep: {
           command: getBundledRgBinaryPath(),
@@ -383,12 +440,24 @@ async function runClaudeStructuredHelperQueryAttempt<T>(
       settingSources,
       ...(options.tools ? { tools: options.tools } : {}),
       ...(options.allowedTools ? { allowedTools: options.allowedTools } : {}),
-      ...(options.disallowedTools
-        ? { disallowedTools: options.disallowedTools }
-        : {}),
+      ...(disallowedTools ? { disallowedTools } : {}),
       systemPrompt: options.systemPrompt,
       mcpServers: pluginRuntime.claudeMcpServers,
-      ...(options.strictMcpConfig ? { strictMcpConfig: true } : {}),
+      ...(options.strictMcpConfig || displaced
+        ? { strictMcpConfig: true }
+        : {}),
+      // The worker's host tool checks: its PreToolUse decision runs ahead of
+      // every allow list, and a hook failure blocks the call.
+      ...(displaced
+        ? {
+            managedSettings: displaced.managedSettings,
+            hooks: {
+              PreToolUse: [
+                { hooks: [displaced.preToolUse], onFailure: 'block' as const },
+              ],
+            },
+          }
+        : {}),
       // Claude takes plain entries; a plugin id is only for admission.
       ...(queryPlugins.length > 0
         ? {
@@ -408,28 +477,52 @@ async function runClaudeStructuredHelperQueryAttempt<T>(
         type: 'json_schema',
         schema: options.schema,
       },
-      ...(resumeSessionId ? { resume: resumeSessionId } : {}),
+      ...(resumeSessionId && !read ? { resume: resumeSessionId } : {}),
+      // Last, so no option above widens a connector read.
+      ...(read ? connectorReadQueryOptions(read) : {}),
     },
   });
 
   const usage: HelperUsage = {};
   let structuredToolInput: unknown;
   let pendingErrorMessage: string | undefined;
+  let initStatus: ConnectorReadInitStatus | null = null;
   for await (const sdkEvent of queryResult) {
     const event: unknown = sdkEvent;
     captureEvent(event);
-    await options.transcriptObserver?.appendEvent(event);
-    const eventSessionId = readClaudeRetrySessionId(event);
-    if (eventSessionId) {
-      rememberSessionId(eventSessionId);
-      await options.transcriptObserver?.markSessionId?.(eventSessionId);
+    if (read) {
+      // The sink sees each event before anything else reads it; a connector
+      // read keeps no transcript and resumes nothing.
+      read.onEvent(event);
+      if (initStatus !== 'ready') {
+        initStatus = connectorReadInitStatus(event, read.tool);
+        if (initStatus !== null && initStatus !== 'ready') {
+          abortController?.abort();
+          throw new ConnectorReadUnavailableError(initStatus);
+        }
+      }
+    } else {
+      await options.transcriptObserver?.appendEvent(event);
+      const eventSessionId = readClaudeRetrySessionId(event);
+      if (eventSessionId) {
+        rememberSessionId(eventSessionId);
+        await options.transcriptObserver?.markSessionId?.(eventSessionId);
+      }
     }
     const eventRecord = toRecord(event);
     if (eventRecord?.type === 'result') {
       captureClaudeUsage(usage, event);
     }
 
-    const errorMessage = formatClaudeStreamError(event);
+    // A connector read's tool call is its last turn (CAN-10504), so ending
+    // at max turns is its normal end; its caller reads the raw events.
+    const readEnded =
+      read !== undefined &&
+      eventRecord?.type === 'result' &&
+      eventRecord.subtype === 'error_max_turns';
+    const streamError = readEnded ? undefined : formatClaudeStreamError(event);
+    const errorMessage =
+      streamError && read ? CONNECTOR_READ_FAILED_MESSAGE : streamError;
     if (errorMessage) {
       if (eventRecord?.type === 'result') {
         throw new StructuredHelperQueryError(errorMessage, usage);
@@ -468,12 +561,46 @@ async function runClaudeStructuredHelperQueryAttempt<T>(
   if (pendingErrorMessage) {
     throw new StructuredHelperQueryError(pendingErrorMessage, usage);
   }
+  // A run that ended before its init event never checked the tool.
+  if (read && initStatus !== 'ready')
+    throw new ConnectorReadUnavailableError('no_init');
   return { value: null, usage };
 }
 
 export async function runClaudeStructuredHelperQuery<T>(
   options: ClaudeStructuredHelperQueryOptions<T>,
 ): Promise<ClaudeStructuredHelperQueryResult<T>> {
+  // A connector read runs once: a retry would call the tool again and pair
+  // its events with the first attempt's. The next poll is its retry.
+  if (options.connectorRead) {
+    assertConnectorRead(options.connectorRead);
+    try {
+      // Never a displaced launch: the connector read's own closed posture
+      // is its whole launch.
+      return await runClaudeStructuredHelperQueryAttempt(
+        options,
+        () => undefined,
+        undefined,
+        () => undefined,
+        undefined,
+      );
+    } catch (error) {
+      // Typed failures pass as they are. A cancel becomes the signal's own
+      // reason, and any other error's text (the CLI's, say) may quote the
+      // tool result, so it is replaced.
+      if (
+        error instanceof ConnectorReadUnavailableError ||
+        error instanceof StructuredHelperQueryError
+      )
+        throw error;
+      const signal = options.abortController?.signal;
+      if (signal?.aborted)
+        throw signal.reason instanceof Error
+          ? signal.reason
+          : new DOMException('This operation was aborted', 'AbortError');
+      throw new StructuredHelperQueryError(CONNECTOR_READ_FAILED_MESSAGE, {});
+    }
+  }
   let resumeSessionId: string | undefined;
   await options.transcriptObserver?.markAttempt?.(1);
   return runWithTransientAgentRetry({
@@ -481,15 +608,23 @@ export async function runClaudeStructuredHelperQuery<T>(
     provider: options.provider,
     model: options.model,
     signal: options.abortController?.signal,
-    runAttempt: (captureEvent) =>
-      runClaudeStructuredHelperQueryAttempt(
-        options,
-        captureEvent,
-        resumeSessionId,
-        (sessionId) => {
-          resumeSessionId = sessionId;
-        },
-      ),
+    runAttempt: async (captureEvent) => {
+      const sessionId = resumeSessionId;
+      const launch = await options.admitDisplacedLaunch?.(sessionId);
+      try {
+        return await runClaudeStructuredHelperQueryAttempt(
+          options,
+          captureEvent,
+          sessionId,
+          (nextSessionId) => {
+            resumeSessionId = nextSessionId;
+          },
+          launch,
+        );
+      } finally {
+        launch?.dispose();
+      }
+    },
     onRetry: async (notice) => {
       await options.onTransientRetry?.(notice);
       await options.transcriptObserver?.markAttempt?.(notice.nextAttempt);

@@ -11,12 +11,8 @@ import {
 import type {
   PreferencesData,
   SidebarNavLayout,
-  SidebarSortMode,
 } from '@canopy/desktop-shared/types';
-import {
-  DEFAULT_SIDEBAR_SORT_MODE,
-  resolveSidebarSortMode,
-} from '@/lib/sidebar-ordering';
+import { hydrateDesktopSidebarSections } from './sidebarSectionsStore';
 import {
   shouldReserveSidebarTrafficLightRegion,
   sidebarMinWidthPx,
@@ -145,29 +141,11 @@ interface SidebarStore {
   /** True once `hydrateFromPreferences` has applied persisted preferences. */
   hydrated: boolean;
   /**
-   * True when the unified workspace-list section (git workspaces + blended
-   * Cowork workspace rows) is collapsed.
+   * Ordered nav layout + main-nav/More split. Section collapse and the
+   * Projects and Chats sort modes live in the shared sections store
+   * (`sidebarSectionsStore`), which these hydrate.
    */
-  codeSectionCollapsed: boolean;
-  /**
-   * True when the top-level Chats section (the default cowork workspace's
-   * project-less Work Entries) is collapsed. Persisted as
-   * `sidebarCoworkSectionCollapsed`.
-   */
-  chatsSectionCollapsed: boolean;
-  /**
-   * Whether the Orchestrator's chat list under its row is collapsed.
-   * Persisted as `sidebarOrchestratorCollapsed`.
-   */
-  orchestratorCollapsed: boolean;
-  /** Ordered nav layout + main-nav/More split. */
   sidebarNavLayout: SidebarNavLayout;
-  /**
-   * Ordering mode for the top-level Projects section (CAN-1074). Persisted as
-   * `sidebarProjectSortMode`; `'manual'` (drag-and-drop) is the default and
-   * `'last-updated'` orders unpinned rows most-recent-first.
-   */
-  projectSortMode: SidebarSortMode;
   /** Applies persisted preference values on startup. Does not persist. */
   hydrateFromPreferences: (prefs: PreferencesData) => void;
   /**
@@ -204,16 +182,8 @@ interface SidebarStore {
   restorePersistedHidden: () => void;
   /** Sets clamped width and debounced-persists it. */
   setWidth: (width: number) => void;
-  /** Sets the Code Workspaces collapsed flag and fire-and-forget persists it. */
-  setCodeSectionCollapsed: (collapsed: boolean) => void;
-  /** Sets the Chats section collapsed flag and fire-and-forget persists it. */
-  setChatsSectionCollapsed: (collapsed: boolean) => void;
-  /** Sets the Orchestrator chat list's collapsed flag and persists it. */
-  setOrchestratorCollapsed: (collapsed: boolean) => void;
   /** Sets the nav layout and fire-and-forget persists it. */
   setSidebarNavLayout: (layout: SidebarNavLayout) => void;
-  /** Persist the top-level Projects section's ordering mode. */
-  setProjectSortMode: (mode: SidebarSortMode) => Promise<void>;
   /**
    * Number of mounted `PageTitlebar` hosts (via `CollapsedTitlebarToggle`).
    * When zero, the active page has NOT adopted the `PageTitlebar` layout
@@ -236,29 +206,23 @@ export const useSidebarStore = create<SidebarStore>((set, get) => ({
   previewSlidIn: false,
   width: DEFAULT_SIDEBAR_WIDTH,
   hydrated: false,
-  codeSectionCollapsed: false,
-  chatsSectionCollapsed: false,
-  orchestratorCollapsed: false,
   sidebarNavLayout: createDefaultSidebarNavLayout(),
-  projectSortMode: DEFAULT_SIDEBAR_SORT_MODE,
   titlebarHostCount: 0,
 
   hydrateFromPreferences: (prefs): void => {
+    hydrateDesktopSidebarSections(prefs);
     set({
       hidden: prefs.sidebarCollapsed,
       persistedHidden: prefs.sidebarCollapsed,
       previewing: false,
       width: clampWidth(prefs.sidebarWidth),
-      codeSectionCollapsed: prefs.sidebarCodeSectionCollapsed,
-      chatsSectionCollapsed: prefs.sidebarCoworkSectionCollapsed,
-      orchestratorCollapsed: prefs.sidebarOrchestratorCollapsed,
       sidebarNavLayout: reconcileSidebarNavLayout(prefs.sidebarNavLayout),
-      projectSortMode: resolveSidebarSortMode(prefs.sidebarProjectSortMode),
       hydrated: true,
     });
   },
 
   syncFromPreferences: (prefs): void => {
+    hydrateDesktopSidebarSections(prefs);
     // A transient override sets `hidden` without touching `persistedHidden`,
     // so the two diverge. In that state, keep the transient `hidden` and only
     // refresh the persisted mirror; otherwise `hidden` follows the broadcast.
@@ -273,14 +237,10 @@ export const useSidebarStore = create<SidebarStore>((set, get) => ({
       persistedHidden: savedHidden,
       previewing: nextHidden ? previewing : false,
       width: clampWidth(prefs.sidebarWidth),
-      codeSectionCollapsed: prefs.sidebarCodeSectionCollapsed,
-      chatsSectionCollapsed: prefs.sidebarCoworkSectionCollapsed,
-      orchestratorCollapsed: prefs.sidebarOrchestratorCollapsed,
       sidebarNavLayout: keepSameNavLayout(
         get().sidebarNavLayout,
         reconcileSidebarNavLayout(prefs.sidebarNavLayout),
       ),
-      projectSortMode: resolveSidebarSortMode(prefs.sidebarProjectSortMode),
     });
   },
 
@@ -324,38 +284,9 @@ export const useSidebarStore = create<SidebarStore>((set, get) => ({
     scheduleWidthSave(clamped);
   },
 
-  setCodeSectionCollapsed: (collapsed): void => {
-    set({ codeSectionCollapsed: collapsed });
-    persistPreferences({ sidebarCodeSectionCollapsed: collapsed });
-  },
-
-  setChatsSectionCollapsed: (collapsed): void => {
-    set({ chatsSectionCollapsed: collapsed });
-    persistPreferences({ sidebarCoworkSectionCollapsed: collapsed });
-  },
-  setOrchestratorCollapsed: (collapsed): void => {
-    set({ orchestratorCollapsed: collapsed });
-    persistPreferences({ sidebarOrchestratorCollapsed: collapsed });
-  },
-
   setSidebarNavLayout: (layout): void => {
     set({ sidebarNavLayout: layout });
     persistPreferences({ sidebarNavLayout: layout });
-  },
-
-  setProjectSortMode: async (mode): Promise<void> => {
-    const previous = get().projectSortMode;
-    if (previous === mode) return;
-    set({ projectSortMode: mode });
-    try {
-      await window.api.savePreferences({ sidebarProjectSortMode: mode });
-    } catch (error) {
-      // Do not undo a newer choice if an older overlapping write rejects.
-      if (get().projectSortMode === mode) {
-        set({ projectSortMode: previous });
-      }
-      throw error;
-    }
   },
 
   registerTitlebarHost: (): void => {

@@ -207,6 +207,17 @@ export interface DaemonModelAliasResolution {
 export interface DaemonPipelineClassifierOptions {
   /** `'refuse'` (default): any model step is `model_step`. */
   readonly modelSteps?: 'refuse' | 'claude_codex';
+  /**
+   * With `modelSteps: 'refuse'`. `'stop'` (default): the walk answers
+   * `model_step` at the first model step. `'check'`: it goes on past model
+   * steps, at the top level and inside composites, and checks a model step's
+   * own action as any other: a dynamic or unresolved reference, its runtime
+   * (`tsx_runtime`, `unknown_runtime`) and a composite's steps. Any other
+   * refusal wins; `model_step` only when nothing else refuses. For a check
+   * whose `model_step` hands a run to an executor that never runs the
+   * classifier's runtime check (CAN-9909).
+   */
+  readonly pastModelSteps?: 'stop' | 'check';
   /** `'refuse'` (default): any host step is `host_step`. `'owner'`: bundled host actions are portable (CAN-5771). */
   readonly hostSteps?: 'refuse' | 'owner';
   /** `'refuse'` (default): `git-commit-push` is `model_action`. `'owner'`: its owner runs the precommit-failure hook (CAN-6012 D3). */
@@ -619,26 +630,59 @@ function classifyStep(
   depth: number,
   inheritedShell: ShellType | undefined,
   hosts: HostStepTally,
+  checkPastModels: boolean,
 ): DaemonPipelineRefusalReason | null {
-  if (step.log_format_hint === 'agent') return 'model_step';
+  // The executor trims a step's log hint (`parseLogFormatHint`); a
+  // composite action's own steps reach this walk unparsed.
+  const hint: unknown = step.log_format_hint;
+  const agentHint = typeof hint === 'string' && hint.trim() === 'agent';
+  if (agentHint && !checkPastModels) return 'model_step';
+  // As the executor normalizes a step: exactly one non-empty `run` or
+  // `uses`, a supported log hint, and none on a `run` step. Anything else
+  // fails only when the step runs.
+  if (
+    checkPastModels &&
+    (Number(Boolean(step.run)) + Number(Boolean(step.uses)) !== 1 ||
+      (hint !== undefined && (!agentHint || step.run)))
+  )
+    return 'unknown_runtime';
   const shell = step.shell ?? inheritedShell;
   const uses = step.uses;
   if (uses === undefined) {
+    // A shell the executor has no runner for fails only when the step runs.
+    if (
+      checkPastModels &&
+      shell !== undefined &&
+      !Object.prototype.hasOwnProperty.call(EXECUTOR_SHELLS, shell)
+    )
+      return 'unknown_runtime';
     if (shell === 'node') context.onNodeRuntimeRequired?.();
-    return shell === 'tsx' ? tsxRuntime(context) : null;
+    const runtime = shell === 'tsx' ? tsxRuntime(context) : null;
+    return runtime ?? (agentHint ? 'model_step' : null);
   }
   if (uses.includes('${{')) return 'dynamic_action';
   const resolved = resolveOrNull(uses, context);
   if (!resolved) return 'unresolved_action';
   const definition = resolved.definition;
-  if (definition.log_format_hint === 'agent') return 'model_step';
   const builtin = builtinActionName(uses, resolved, context);
   // Case-insensitive volumes resolve `builtin/Condenser` to `condenser`.
   if (
-    builtin !== null &&
-    DAEMON_MODEL_BUILTIN_ACTIONS.has(builtin.toLowerCase())
+    agentHint ||
+    definition.log_format_hint === 'agent' ||
+    (builtin !== null &&
+      DAEMON_MODEL_BUILTIN_ACTIONS.has(builtin.toLowerCase()))
   ) {
-    return 'model_step';
+    return checkPastModels
+      ? checkedModelStepAction(
+          step,
+          uses,
+          resolved,
+          context,
+          depth,
+          shell,
+          hosts,
+        )
+      : 'model_step';
   }
   switch (definition.runs.using) {
     case 'host':
@@ -659,7 +703,66 @@ function classifyStep(
         depth + 1,
         shell,
         hosts,
+        checkPastModels,
       );
+    default:
+      return 'unknown_runtime';
+  }
+}
+
+/** The shells the executor's step runner runs; any other fails at the step. */
+const EXECUTOR_SHELLS: Readonly<Record<ShellType, true>> = {
+  bash: true,
+  sh: true,
+  pwsh: true,
+  powershell: true,
+  cmd: true,
+  python: true,
+  node: true,
+  tsx: true,
+};
+
+/**
+ * A model step's own action under `pastModelSteps: 'check'` (CAN-9909): it
+ * is checked as any step's action (its runtime, a host action, a child
+ * workflow), and a composite's steps are walked; it is `model_step` when
+ * nothing there refuses.
+ */
+function checkedModelStepAction(
+  step: Step,
+  uses: string,
+  resolved: ResolvedActionRuntime,
+  context: DaemonPipelineClassifierContext,
+  depth: number,
+  shell: ShellType | undefined,
+  hosts: HostStepTally,
+): DaemonPipelineRefusalReason {
+  const definition = resolved.definition;
+  switch (definition.runs.using) {
+    case 'composite':
+      return (
+        classifySteps(
+          definition.runs.steps,
+          context,
+          depth + 1,
+          shell,
+          hosts,
+          true,
+        ) ?? 'model_step'
+      );
+    case 'tsx':
+      return tsxRuntime(context) ?? 'model_step';
+    case 'node':
+      context.onNodeRuntimeRequired?.();
+      return 'model_step';
+    case 'python':
+      return 'model_step';
+    case 'host':
+      return (
+        classifyHostStep(step, uses, resolved, context, hosts) ?? 'model_step'
+      );
+    case 'pipeline':
+      return classifyChildPipelineStep(step, hosts) ?? 'model_step';
     default:
       return 'unknown_runtime';
   }
@@ -676,13 +779,30 @@ function classifySteps(
   depth: number,
   inheritedShell: ShellType | undefined,
   hosts: HostStepTally,
+  checkPastModels: boolean,
 ): DaemonPipelineRefusalReason | null {
   if (tooDeep(steps, depth)) return 'too_deep';
+  // Under `pastModelSteps: 'check'` the composite's later steps are still
+  // checked (CAN-9909): a child workflow anywhere answers first, then the
+  // first other refusal, and a model step only when nothing else refuses.
+  let modelStep = false;
+  let refusal: DaemonPipelineRefusalReason | undefined;
   for (const step of steps) {
-    const reason = classifyStep(step, context, depth, inheritedShell, hosts);
-    if (reason) return reason;
+    const reason = classifyStep(
+      step,
+      context,
+      depth,
+      inheritedShell,
+      hosts,
+      checkPastModels,
+    );
+    if (!checkPastModels) {
+      if (reason) return reason;
+    } else if (reason === 'child_pipeline') return reason;
+    else if (reason === 'model_step') modelStep = true;
+    else if (reason) refusal ??= reason;
   }
-  return null;
+  return refusal ?? (modelStep ? 'model_step' : null);
 }
 
 /** Admitted model steps found while walking a pipeline (CAN-5095). */
@@ -1015,6 +1135,12 @@ export function classifyDaemonPipeline(
       options.delegatedChildren === 'owner',
     children: 0,
   };
+  const checkPastModels = !admitModels && options?.pastModelSteps === 'check';
+  // Under `pastModelSteps: 'check'`, a child workflow anywhere answers
+  // first, then the first other refusal, and the first model step only when
+  // no step refuses for anything else.
+  let firstModelStep: DaemonPipelineClassification | undefined;
+  let firstRefusal: DaemonPipelineClassification | undefined;
   for (const [jobId, job] of Object.entries(pipeline.jobs)) {
     const jobShell = job.defaults?.run?.shell ?? pipeline.defaults?.run?.shell;
     for (const [stepIndex, step] of job.steps.entries()) {
@@ -1029,18 +1155,23 @@ export function classifyDaemonPipeline(
             hosts,
             RUN_INPUTS,
           )
-        : classifyStep(step, context, 0, jobShell, hosts);
+        : classifyStep(step, context, 0, jobShell, hosts, checkPastModels);
       if (reason) {
-        return {
+        const refusal: DaemonPipelineClassification = {
           eligible: false,
           reason,
           jobId,
           stepIndex,
           ...(step.uses !== undefined ? { uses: step.uses } : {}),
         };
+        if (!checkPastModels || reason === 'child_pipeline') return refusal;
+        if (reason === 'model_step') firstModelStep ??= refusal;
+        else firstRefusal ??= refusal;
       }
     }
   }
+  if (firstRefusal) return firstRefusal;
+  if (firstModelStep) return firstModelStep;
   return {
     eligible: true,
     modelSteps: tally.count,

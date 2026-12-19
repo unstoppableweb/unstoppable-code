@@ -197,7 +197,20 @@ export interface HostedOrchestratorDeps {
 /** One later messaging channel's gate, entry and tab (CAN-9004). */
 export interface HostedMessagingChannelDeps {
   requests(channel: MessagingChannelId): Promise<HostedSlackRequestsState>;
-  conversationsEntry(channel: MessagingChannelId): Promise<string>;
+  /**
+   * Which agent answers the channel's message (CAN-10498), read after the
+   * gate, before the entry; null for the Orchestrator. Without it the
+   * Orchestrator answers every message.
+   */
+  agent?(
+    channel: MessagingChannelId,
+    message: HostedSlackRoutingMessage,
+  ): Promise<HostedSlackAgent | null>;
+  /** The channel's conversations entry, in `agent`'s home when given. */
+  conversationsEntry(
+    channel: MessagingChannelId,
+    agent?: HostedSlackAgent,
+  ): Promise<string>;
   openTab(
     channel: MessagingChannelId,
     target: Parameters<HostedOrchestratorDeps['openSlackTab']>[0],
@@ -585,7 +598,7 @@ export function createHostedChatDispatcher(
 /** One channel's gate, entry and tab, whichever channel the session is. */
 interface OrchestratorRoute {
   requests(): Promise<HostedSlackRequestsState>;
-  /** Slack's routing to a custom Bot (CAN-9804); absent for every other channel. */
+  /** Routing to a custom Bot: Slack's (CAN-9804) or a later channel's (CAN-10498). */
   agent?(message: HostedSlackRoutingMessage): Promise<HostedSlackAgent | null>;
   conversationsEntry(chatId: string, agent?: HostedSlackAgent): Promise<string>;
   openTab: HostedOrchestratorDeps['openSlackTab'];
@@ -619,9 +632,14 @@ function orchestratorRoute(
   }
   const channels = orchestrator.channels;
   if (channels === undefined) return null;
+  const agent = channels.agent?.bind(channels);
   return {
     requests: () => channels.requests(client),
-    conversationsEntry: () => channels.conversationsEntry(client),
+    ...(agent === undefined
+      ? {}
+      : { agent: (message) => agent(client, message) }),
+    conversationsEntry: (_chatId, routed) =>
+      channels.conversationsEntry(client, routed),
     openTab: (target, attribution, send) =>
       channels.openTab(client, target, attribution, send),
   };
@@ -637,7 +655,9 @@ function orchestratorRoute(
  * attributed to the verified Slack sender. A Slack message routed to one of
  * the owner's custom Bots (CAN-9804) lands in that Bot's own Slack
  * conversations entry instead, on its model and permissions; the caller
- * still names only the reserved target. Anything else naming a Bot is
+ * still names only the reserved target. A Telegram message that addresses
+ * one (CAN-10498) lands the same way in that Bot's Telegram conversations
+ * entry. Anything else naming a Bot is
  * refused before anything changes.
  */
 async function sendToOrchestrator(

@@ -706,6 +706,11 @@ describe('daemon host', () => {
     // CAN-9909: forward proxy env vars and branded speech-model dev override URLs;
     // preserve control-bearing proxy URLs as a fail-closed invalid sentinel.
     const speechOut = join(root, 'env-speech.json');
+    // CAN-9909: the brand's Cursor home relocation reaches the daemon under
+    // the upper-case name it reads: case variants fold on Windows only, and
+    // disagreeing variants or control characters are omitted. The value is
+    // resolved verbatim, never trimmed, as chat discovery reads it.
+    const cursorHome = join(root, 'cursor home');
     const { supervisor: speechSupervisor } = host({
       environmentSource: {
         ...(windows
@@ -714,11 +719,22 @@ describe('daemon host', () => {
               USERPROFILE: root,
               APPDATA: root,
               Https_Proxy: 'http://proxy.internal:3128',
+              Canopy_Cursor_User_Home: `${cursorHome} `,
+              OTHER_CURSOR_USER_HOME: join(root, 'a'),
+              Other_Cursor_User_Home: join(root, 'b'),
+              // Variants that differ only in surrounding whitespace disagree.
+              SPACED_CURSOR_USER_HOME: join(root, 'c'),
+              Spaced_Cursor_User_Home: ` ${join(root, 'c')}`,
             }
           : {
               HOME: root,
               HTTPS_PROXY: 'http://proxy.internal:3128',
+              CANOPY_CURSOR_USER_HOME: `${cursorHome} `,
+              other_cursor_user_home: join(root, 'a'),
             }),
+        BAD_CURSOR_USER_HOME: `${cursorHome}\nbad`,
+        // A trailing control character omits it too, never trimmed away.
+        TRAILING_CURSOR_USER_HOME: `${cursorHome}\n`,
         NO_PROXY: 'localhost\t127.0.0.1',
         ALL_PROXY: 'http://all-proxy.internal:8080',
         HTTP_PROXY: '\n',
@@ -756,10 +772,118 @@ describe('daemon host', () => {
         'HTTP_PROXY',
         'invalid://control-char-in-proxy-env',
       );
+      expect(environment).toHaveProperty(
+        'CANOPY_CURSOR_USER_HOME',
+        resolve(`${cursorHome} `),
+      );
+      expect(environment).not.toHaveProperty('OTHER_CURSOR_USER_HOME');
+      expect(environment).not.toHaveProperty('Other_Cursor_User_Home');
+      expect(environment).not.toHaveProperty('other_cursor_user_home');
+      expect(environment).not.toHaveProperty('BAD_CURSOR_USER_HOME');
+      expect(environment).not.toHaveProperty('TRAILING_CURSOR_USER_HOME');
+      expect(environment).not.toHaveProperty('SPACED_CURSOR_USER_HOME');
       expect(environment).not.toHaveProperty('SENTINEL_SECRET');
     } finally {
       await speechSupervisor.terminateDaemon(speechChild, signal);
     }
+
+    // CAN-9909: the provider homes the launcher resolved reach the daemon
+    // exactly, over anything forwarded from the environment, so both read
+    // the same folders (on Windows the child otherwise gets no HOME).
+    // CODEX_HOME and the Cursor home are forwarded verbatim, control
+    // characters included, so the daemon never reads another folder; a
+    // blank one is omitted along with what was forwarded under its name. An
+    // absent codexHome leaves the environment's CODEX_HOME as forwarded.
+    const mainHome = join(root, 'main home');
+    const homesBase = windows
+      ? { SystemRoot: process.env.SystemRoot, USERPROFILE: root, APPDATA: root }
+      : { HOME: root };
+    for (const testCase of [
+      {
+        homes: {
+          home: mainHome,
+          codexHome: join(mainHome, '.codex'),
+          cursorUserHome: {
+            name: 'CANOPY_CURSOR_USER_HOME',
+            value: `${cursorHome} `,
+          },
+        },
+        expected: {
+          HOME: resolve(mainHome),
+          CODEX_HOME: resolve(join(mainHome, '.codex')),
+          CANOPY_CURSOR_USER_HOME: resolve(`${cursorHome} `),
+        },
+      },
+      {
+        homes: {
+          codexHome: '  ',
+          cursorUserHome: {
+            name: 'CANOPY_CURSOR_USER_HOME',
+            value: `${cursorHome}\n`,
+          },
+        },
+        expected: {
+          HOME: windows ? undefined : root,
+          CODEX_HOME: undefined,
+          CANOPY_CURSOR_USER_HOME: resolve(`${cursorHome}\n`),
+        },
+      },
+      {
+        homes: {
+          home: mainHome,
+          cursorUserHome: { name: 'CANOPY_CURSOR_USER_HOME', value: '  ' },
+        },
+        expected: {
+          HOME: resolve(mainHome),
+          CODEX_HOME: resolve(join(root, 'other codex')),
+          CANOPY_CURSOR_USER_HOME: undefined,
+        },
+      },
+    ]) {
+      const homesOut = join(root, 'env-homes.json');
+      const { supervisor: homesSupervisor } = host({
+        environmentSource: {
+          ...homesBase,
+          CODEX_HOME: join(root, 'other codex'),
+          CANOPY_CURSOR_USER_HOME: join(root, 'other cursor'),
+        },
+        providerHomes: testCase.homes,
+      }).ports;
+      const homesChild = await homesSupervisor.spawnDaemon({
+        executable: node,
+        args: ['-e', script, homesOut],
+        signal,
+      });
+      try {
+        await expect(homesChild.exited).resolves.toEqual({
+          code: 0,
+          signal: null,
+        });
+        const environment: unknown = JSON.parse(
+          await fs.readFile(homesOut, 'utf8'),
+        );
+        for (const [key, value] of Object.entries(testCase.expected)) {
+          if (value === undefined) expect(environment).not.toHaveProperty(key);
+          else expect(environment).toHaveProperty(key, value);
+        }
+      } finally {
+        await homesSupervisor.terminateDaemon(homesChild, signal);
+      }
+    }
+    // A Cursor home name that is not a relocation variable is a defect.
+    await expect(
+      host({
+        environmentSource: homesBase,
+        providerHomes: {
+          codexHome: join(mainHome, '.codex'),
+          cursorUserHome: { name: 'PATH', value: mainHome },
+        },
+      }).ports.supervisor.spawnDaemon({
+        executable: node,
+        args: ['-e', script, join(root, 'env-bad.json')],
+        signal,
+      }),
+    ).rejects.toMatchObject({ payload: { kind: 'failed_precondition' } });
   });
 
   it('rejects before any child exists for missing or foreign executables and oversized handles', async () => {

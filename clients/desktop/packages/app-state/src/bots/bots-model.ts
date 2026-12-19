@@ -2,6 +2,10 @@ import type { BotsSnapshot } from '@canopy/app-core';
 import type { BotRecord } from '@canopy/protocol/canopy-core/core';
 import { APP_ADVISOR_BOT_ID } from '@canopy/protocol/chat-targets';
 import { isBotLive } from '@canopy/protocol/bot-liveness';
+import {
+  botsSectionRows,
+  compareBotsByName as compareByName,
+} from '@canopy/protocol/bots-section';
 import { botNamesFor } from '@canopy/protocol/ui-labels';
 
 /**
@@ -15,6 +19,8 @@ import { botNamesFor } from '@canopy/protocol/ui-labels';
 /** The Bots section rows, in order. `null` while Bots are unavailable. */
 export interface BotsSectionModel {
   readonly rows: readonly BotRecord[];
+  /** The registry could not be read: the section stays and says so. */
+  readonly failed?: boolean;
 }
 
 /** A project's pinned Bot rows, keyed by project ID. */
@@ -59,20 +65,10 @@ const isArchived = (bot: BotRecord): boolean =>
  */
 const live = (bot: BotRecord): boolean => isBotLive(bot);
 
-function compareByName(a: BotRecord, b: BotRecord): number {
-  return (
-    a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }) ||
-    a.botId.localeCompare(b.botId)
-  );
-}
-
 /**
- * The Bots section rows (decisions D1, N8): Bots listed in the section
- * (`showInSidebar`), Bots the person pinned to the top first in registry
- * order, then the default Bot, then the rest by name. Hide from sidebar
- * hides only that row (`showInSidebar: false`; the Bot keeps running), so a
- * hidden default Bot is not listed. Pinning to or unpinning from a project
- * never changes the section. An archived Bot is not listed (BOTS-56).
+ * The Bots section rows, in the shared order (`botsSectionRows`), which the
+ * phone's menu lists too. Pinning to or unpinning from a project never
+ * changes the section.
  */
 export function deriveBotsSection(
   snapshot: BotsSnapshot,
@@ -80,19 +76,13 @@ export function deriveBotsSection(
   const cached = sectionModels.get(snapshot);
   if (cached !== undefined) return cached;
   let model: BotsSectionModel | null = null;
-  if (snapshot.status === 'ready') {
-    const listed = snapshot.bots.filter(
-      (bot) => live(bot) && bot.showInSidebar,
-    );
-    const seated = listed.filter((bot) => bot.pinnedToTop);
-    const defaultBot = listed.find(
-      (bot) => !bot.pinnedToTop && bot.kind === 'default',
-    );
-    const rest = listed
-      .filter((bot) => !bot.pinnedToTop && bot !== defaultBot)
-      .sort(compareByName);
+  if (snapshot.status === 'failed') {
+    model = { rows: [], failed: true };
+  } else if (snapshot.status === 'ready') {
     model = {
-      rows: [...seated, ...(defaultBot ? [defaultBot] : []), ...rest],
+      rows: botsSectionRows(snapshot.bots),
+      // The Bots last read stay listed; the failed read is said above them.
+      ...(snapshot.stale === true ? { failed: true } : {}),
     };
   }
   sectionModels.set(snapshot, model);

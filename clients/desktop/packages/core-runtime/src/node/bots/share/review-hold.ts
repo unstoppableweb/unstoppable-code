@@ -39,6 +39,27 @@ export interface ReviewHoldUpdateRequest {
 
 export const SHARED_BOT_REVIEW_HOLD = 'shared-bot';
 
+/**
+ * CAN-10492: a routine a built-in template brought at New Bot's Create. Held
+ * exactly as a shared Bot's routine is; only its copy differs.
+ */
+export const BOT_TEMPLATE_REVIEW_HOLD = 'bot-template';
+
+export type ReviewHoldKind =
+  | typeof SHARED_BOT_REVIEW_HOLD
+  | typeof BOT_TEMPLATE_REVIEW_HOLD;
+
+/**
+ * A stored hold as read: absent is not held. Any other value holds (fails
+ * closed); one this version doesn't know reads as a shared Bot's.
+ */
+export function readReviewHold(value: unknown): ReviewHoldKind | undefined {
+  if (value === undefined) return undefined;
+  return value === BOT_TEMPLATE_REVIEW_HOLD
+    ? BOT_TEMPLATE_REVIEW_HOLD
+    : SHARED_BOT_REVIEW_HOLD;
+}
+
 export const REVIEW_HOLD_RUN_MESSAGE =
   'This routine came with a shared Bot. Review it and turn it on before it runs.';
 
@@ -54,6 +75,15 @@ export const REVIEW_HOLD_OWN_TURN_ON_MESSAGE =
 
 export const REVIEW_HOLD_ACTION_MESSAGE =
   'This routine came with a shared Bot. It stays a chat routine until you turn it on.';
+
+export const TEMPLATE_HOLD_RUN_MESSAGE =
+  'This routine came with the Bot’s template. Review it and turn it on before it runs.';
+
+export const TEMPLATE_HOLD_TURN_ON_MESSAGE =
+  'This routine came with the Bot’s template. Only you can turn it on, in the app, after reviewing it.';
+
+export const TEMPLATE_HOLD_ACTION_MESSAGE =
+  'This routine came with the Bot’s template. It stays a chat routine until you turn it on.';
 
 /** CAN-9550: a workflow no one has turned a routine of on yet. */
 export const REVIEW_HOLD_WORKFLOW_MESSAGE =
@@ -92,6 +122,12 @@ export function isReviewHeld(
   return activity.reviewHold !== undefined;
 }
 
+function isTemplateHeld({
+  reviewHold,
+}: Pick<ReviewHoldActivity, 'reviewHold'>): boolean {
+  return readReviewHold(reviewHold) === BOT_TEMPLATE_REVIEW_HOLD;
+}
+
 /** Whether a share brought this record itself, not only the workflow it runs. */
 function cameWithSharedBot({
   sharedBotImport,
@@ -101,8 +137,9 @@ function cameWithSharedBot({
 
 /** Why Run now is refused for a held `activity`. */
 export function reviewHoldRunMessage(
-  activity: Pick<ReviewHoldActivity, 'sharedBotImport'>,
+  activity: Pick<ReviewHoldActivity, 'reviewHold' | 'sharedBotImport'>,
 ): string {
+  if (isTemplateHeld(activity)) return TEMPLATE_HOLD_RUN_MESSAGE;
   return cameWithSharedBot(activity)
     ? REVIEW_HOLD_RUN_MESSAGE
     : REVIEW_HOLD_OWN_RUN_MESSAGE;
@@ -148,11 +185,15 @@ export function reviewHoldUpdateRefusal(
     request.action !== undefined &&
     request.action.type !== 'app_advisor_prompt'
   )
-    return REVIEW_HOLD_ACTION_MESSAGE;
+    return isTemplateHeld(activity)
+      ? TEMPLATE_HOLD_ACTION_MESSAGE
+      : REVIEW_HOLD_ACTION_MESSAGE;
   if (request.enabled === true && !personEditor)
-    return cameWithSharedBot(activity)
-      ? REVIEW_HOLD_TURN_ON_MESSAGE
-      : REVIEW_HOLD_OWN_TURN_ON_MESSAGE;
+    return isTemplateHeld(activity)
+      ? TEMPLATE_HOLD_TURN_ON_MESSAGE
+      : cameWithSharedBot(activity)
+        ? REVIEW_HOLD_TURN_ON_MESSAGE
+        : REVIEW_HOLD_OWN_TURN_ON_MESSAGE;
   return null;
 }
 

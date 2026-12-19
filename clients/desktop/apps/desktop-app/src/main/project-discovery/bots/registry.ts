@@ -1,4 +1,5 @@
 import { ORCHESTRATOR_LABEL, orchestratorDisplayName } from '@canopy/protocol';
+import { botsSectionRows } from '@canopy/protocol/bots-section';
 import type { BotKind } from '@canopy/protocol/canopy-core';
 import {
   APP_ADVISOR_BOT_ID,
@@ -172,6 +173,21 @@ export function remoteBotImageGlyph(botId: BotId): BotImageGlyph | undefined {
     .snapshot()
     .find((record) => record.botId === botId)?.glyph;
   return glyph?.kind === 'image' ? glyph : undefined;
+}
+
+/**
+ * The custom Bots a phone's `bots:list` lists: the Bots section's custom
+ * rows in its order (`botsSectionRows`, so none hidden from the sidebar and
+ * pinned ones first), none with Bots off, and none still archiving, which
+ * the phone can't show as such and whose sends are refused.
+ */
+export function remoteListedCustomBotIds(): BotId[] {
+  if (!isBotsExperimentEnabled()) return [];
+  return botsSectionRows(getBotRegistryStore().snapshot())
+    .filter(
+      (bot) => bot.kind === 'custom' && bot.archive?.state !== 'archiving',
+    )
+    .map((bot) => bot.botId);
 }
 
 /**

@@ -8,7 +8,10 @@ import {
   type CanopyHandlerContext,
   type RuntimeModule,
 } from '@canopy/core-runtime';
-import { createCoreMcpCuratedCatalogService } from '@canopy/core-runtime/node/catalog/mcp-curated-catalog';
+import {
+  createCoreMcpCuratedCatalogService,
+  type CoreMcpCuratedCatalogService,
+} from '@canopy/core-runtime/node/catalog/mcp-curated-catalog';
 import {
   createCoreCatalogMcpCuratedEventHub,
   createCoreCatalogMcpCuratedHandlers,
@@ -215,6 +218,8 @@ export interface DaemonCatalogMcpCuratedOptions {
   readonly removalPreferences?: () => DaemonMcpRemovalPreferences | undefined;
   /** After a forced removal's custody: drop the server's cached health. */
   readonly onMcpServerCustody?: (serverId: string) => void;
+  /** The catalog the MCP server writes also read; built here when absent. */
+  readonly curatedCatalog?: CoreMcpCuratedCatalogService;
 }
 
 type PluginsUpdateOutcome = {
@@ -675,20 +680,21 @@ function lostReplyError(
   );
 }
 
-/**
- * CAN-3166 S11b: core-daemon module for MCP curated catalog, remote image
- * resolution, device MCP removal reads, recommended connectors, and the
- * `core.catalog.mcpServer.curated.events` stream.
- */
-export function createDaemonCatalogMcpCurated(
-  options: DaemonCatalogMcpCuratedOptions,
-): RuntimeModule {
-  const fetcher = options.fetch ?? globalThis.fetch;
-  const teardownTimeoutMs =
-    options.webCoreTeardownTimeoutMs ?? WEB_CORE_TEARDOWN_TIMEOUT_MS;
-  const events = createCoreCatalogMcpCuratedEventHub();
+function daemonCatalogFetch(
+  options: Pick<DaemonCatalogMcpCuratedOptions, 'fetch'>,
+): typeof fetch {
+  return options.fetch ?? globalThis.fetch;
+}
 
-  const curatedCatalog = createCoreMcpCuratedCatalogService({
+/**
+ * The daemon's curated MCP catalog cache over Cloud's anonymous listing.
+ * Also the MCP server writes' provider-auth policy source (CAN-10242).
+ */
+export function createDaemonCuratedMcpCatalog(
+  options: Pick<DaemonCatalogMcpCuratedOptions, 'dataRoot' | 'cloud' | 'fetch'>,
+): CoreMcpCuratedCatalogService {
+  const fetcher = daemonCatalogFetch(options);
+  return createCoreMcpCuratedCatalogService({
     dataRoot: options.dataRoot,
     fetchRawCatalog: async (): Promise<unknown> => {
       if (!options.cloud) return null;
@@ -711,6 +717,23 @@ export function createDaemonCatalogMcpCurated(
       return response.json();
     },
   });
+}
+
+/**
+ * CAN-3166 S11b: core-daemon module for MCP curated catalog, remote image
+ * resolution, device MCP removal reads, recommended connectors, and the
+ * `core.catalog.mcpServer.curated.events` stream.
+ */
+export function createDaemonCatalogMcpCurated(
+  options: DaemonCatalogMcpCuratedOptions,
+): RuntimeModule {
+  const fetcher = daemonCatalogFetch(options);
+  const teardownTimeoutMs =
+    options.webCoreTeardownTimeoutMs ?? WEB_CORE_TEARDOWN_TIMEOUT_MS;
+  const events = createCoreCatalogMcpCuratedEventHub();
+
+  const curatedCatalog =
+    options.curatedCatalog ?? createDaemonCuratedMcpCatalog(options);
 
   const remoteImages = createCoreRemoteImageCache({
     diskCacheDir: join(options.dataRoot, 'remote-image-cache'),
@@ -803,6 +826,7 @@ export function createDaemonCatalogMcpCurated(
         options.mcpServerRepository ??
         createDaemonMcpServerRepository(options.dataRoot, {
           secureFiles: options.secureFiles,
+          curatedCatalog,
         }),
       readPendingUninstallServerIds,
       ...(options.removalPreferences && {

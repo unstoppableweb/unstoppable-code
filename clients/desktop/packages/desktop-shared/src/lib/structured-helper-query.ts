@@ -18,6 +18,7 @@ import {
   StructuredHelperQueryError,
 } from '@canopy/execution-engine/lib/helper-error-usage';
 import type { ClaudeModAdmissionLaunch } from '@canopy/execution-engine/node/plugins/claude-mod-admission';
+import type { AdmitDisplacedClaudeHelper } from '@canopy/execution-engine/node/lib/displaced-claude-launch';
 import {
   formatClaudeStreamError,
   runClaudeStructuredHelperQuery as runEngineClaudeStructuredHelperQuery,
@@ -25,6 +26,7 @@ import {
   type ClaudeModAdmissionLaunchRequest,
 } from '@canopy/execution-engine/node/lib/claude-structured-helper-query';
 import type { HelperUsage } from '@canopy/execution-engine/lib/helper-usage';
+import type { ClaudeConnectorRead } from '@canopy/execution-engine/node/lib/connector-read-helper-launch';
 import type {
   TransientAgentRetryNotice,
   TransientAgentRetryOptions,
@@ -103,6 +105,10 @@ export interface ClaudeStructuredHelperQueryOptions<
    */
   strictMcpConfig?: boolean;
   spawnClaudeCodeProcess?: (options: SpawnOptions) => SpawnedProcess;
+  /** The displaced Claude launch gate for each attempt (CAN-9909); see the engine query. */
+  admitDisplacedLaunch?: AdmitDisplacedClaudeHelper;
+  /** Run as a connector read (CAN-10503); see execution-engine's launch. */
+  connectorRead?: ClaudeConnectorRead;
 }
 
 export interface CodexStructuredHelperQueryOptions<

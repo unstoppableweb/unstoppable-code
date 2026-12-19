@@ -40,6 +40,11 @@ import {
   writeFileSync,
 } from 'node:fs';
 import type * as NodeFs from 'node:fs';
+import type * as C9910AliasConnection from '../../canopy-runtime/electron-daemon-connection';
+import type * as C9910AliasStore from '@canopy/execution-engine/node/pipelines/plugin-collection-store';
+import type * as C9910AliasRuntime from '@canopy/core-runtime';
+import type * as C9910AliasPlatform from '@canopy/core-platform';
+import type * as C9910AliasLanes from '../../canopy-runtime/electron-daemon-definitions/electron-daemon-lanes';
 import type * as LocalMetadataClient from '../../pipelines/pipeline-local-metadata-client';
 import type * as InvocableInventoryDaemonHelper from '../helpers/invocable-inventory-daemon';
 import type * as NodeFsPromises from 'node:fs/promises';
@@ -215,7 +220,18 @@ import {
   REVIEW_HOLD_UNFINISHED_MESSAGE,
   REVIEW_HOLD_WORKFLOW_ACTION_MESSAGE,
   REVIEW_HOLD_WORKFLOW_MESSAGE,
+  readReviewHold,
+  TEMPLATE_HOLD_ACTION_MESSAGE,
+  TEMPLATE_HOLD_RUN_MESSAGE,
+  TEMPLATE_HOLD_TURN_ON_MESSAGE,
 } from '../../automations/review-hold';
+import { createBotCreateHandler } from '../../ipc/bot-create';
+import { createBotTemplateRoutine } from '../../bots/bot-template-routines';
+import {
+  botTemplate,
+  botTemplateProvenance,
+  BotTemplateRefSchema,
+} from '@canopy/protocol/bots/bot-templates';
 import type * as PipelinePackageService from '../../pipelines/pipeline-package-service';
 import { getBotRegistryStore } from '../../bots/store-runtime';
 import {
@@ -10437,6 +10453,179 @@ describe('workflow schedules (CAN-5782)', () => {
       if (id) await invokeIpc(IPC_CHANNELS.automationsDelete, { id });
       if (getStoredPipelineBySource('user', pipelineId).data)
         deleteStoredPipeline(pipelineId);
+    }
+  });
+
+  // CAN-10492: New Bot's Create (bots:create) from a template adds the template's
+  // routines through the production keyed create, off and held as the
+  // template's, under the dialog's key. Only core.bots.create and the
+  // provenance save are stand-ins (CAN-10491's golden covers that save).
+  it("adds a template's routines off and held at Create, once per key: Bots off inside the write writes nothing, and a replay completes without duplicating", async () => {
+    mockBotsExperiment = true;
+    const bot = await getBotRegistryStore().create({
+      name: 'Golden template Bot',
+    });
+    const service = getAutomationsService();
+    /** The Bot core.bots.create answers with. */
+    let created = bot;
+    const runtime = {
+      instruction: (method: string, params: unknown): Promise<unknown> => {
+        if (method === 'core.bots.create')
+          return Promise.resolve({ bot: created });
+        if (method !== 'core.bots.settings.save')
+          return Promise.reject(new Error(method));
+        const { template } = params as { template: unknown };
+        return Promise.resolve({
+          kind: 'templateProvenance',
+          createdFromTemplate:
+            botTemplateProvenance(BotTemplateRefSchema.parse(template)) ?? null,
+        });
+      },
+      query: (): Promise<never> => Promise.reject(new Error('not used')),
+    };
+    /** Routine writes that land, then lose their reply. */
+    let lostReplies = 0;
+    const route = createBotCreateHandler({
+      isTrustedSender: () => true,
+      isEnabled: () => true,
+      runtime: () => runtime as never,
+      createTemplateRoutine: async (...args) => {
+        const outcome = await createBotTemplateRoutine(...args);
+        if (lostReplies > 0) {
+          lostReplies -= 1;
+          throw new Error('The reply was lost.');
+        }
+        return outcome;
+      },
+    });
+    const create = (
+      idempotencyKey: string,
+      id: string,
+    ): ReturnType<typeof route> =>
+      route({} as IpcMainInvokeEvent, {
+        idempotencyKey,
+        name: 'Golden template Bot',
+        description: null,
+        pins: [],
+        template: { id, version: 1 },
+      });
+    const keyed = async (
+      importKey: string,
+    ): Promise<readonly ScheduledActivity[]> =>
+      (await service.allActivities()).filter(
+        (entry) => entry.sharedBotImport?.importKey === importKey,
+      );
+    const errorOf = (response: unknown): unknown =>
+      (response as { error?: unknown }).error;
+    const importKey = 'bots.template:golden-template-key-1';
+    const [routine] = botTemplate('release-coordinator')?.routines ?? [];
+    if (!routine) throw new Error('The template has no routine.');
+    try {
+      // Bots off inside the queued write: the Bot keeps what landed, and no
+      // routine is written.
+      mockBotsExperiment = false;
+      await expect(
+        create('golden-template-key-1', 'release-coordinator'),
+      ).resolves.toMatchObject({ ok: true, templateSetupSaved: false });
+      expect(await keyed(importKey)).toHaveLength(0);
+      // Bots on, the reply lost after the write: false, and it is there.
+      mockBotsExperiment = true;
+      lostReplies = 1;
+      await expect(
+        create('golden-template-key-1', 'release-coordinator'),
+      ).resolves.toMatchObject({ ok: true, templateSetupSaved: false });
+      expect(await keyed(importKey)).toHaveLength(1);
+      // The replay finds it: complete, still one record.
+      await expect(
+        create('golden-template-key-1', 'release-coordinator'),
+      ).resolves.toMatchObject({ ok: true, templateSetupSaved: true });
+      const [held, ...more] = await keyed(importKey);
+      expect(more).toHaveLength(0);
+      if (!held) throw new Error('No held routine.');
+      // The list's content only: no model, plugins or references.
+      expect(held).toMatchObject({
+        name: routine.name,
+        enabled: false,
+        reviewHold: 'bot-template',
+        sharedBotImport: { importKey, sharedRoutineId: routine.id },
+        schedule: routine.schedule,
+        action: {
+          type: 'app_advisor_prompt',
+          botId: bot.botId,
+          prompt: routine.prompt,
+        },
+      });
+      expect(Object.keys(held.action).sort()).toEqual([
+        'botId',
+        'prompt',
+        'type',
+      ]);
+      // Held as a shared Bot's routine is, with the template's copy.
+      expect(scheduledUserPipelineId(held)).toBeUndefined();
+      expect(refusesNativeChatDispatch(held)).toBe(true);
+      const { id } = held;
+      expect(
+        errorOf(await invokeIpc(IPC_CHANNELS.automationsRunNow, { id })),
+      ).toBe(TEMPLATE_HOLD_RUN_MESSAGE);
+      expect(
+        JSON.stringify(
+          await dispatchAgentAction(
+            { type: 'automation.update', id, patch: { enabled: true } },
+            goldenWorktreeActionRuntime(world.worktreePath, {
+              chatId: 'golden-template-agent',
+            }),
+          ),
+        ),
+      ).toContain(TEMPLATE_HOLD_TURN_ON_MESSAGE);
+      expect(
+        errorOf(
+          await invokeIpc(IPC_CHANNELS.automationsUpdate, {
+            id,
+            action: {
+              type: 'worktree_prompt',
+              workspaceId: GOLDEN_WORKSPACE_ID,
+              prompt: 'Say hello.',
+            },
+          }),
+        ),
+      ).toBe(TEMPLATE_HOLD_ACTION_MESSAGE);
+      // The person's turn-on clears the hold; a replay leaves it on.
+      expect(
+        await invokeIpc(IPC_CHANNELS.automationsUpdate, { id, enabled: true }),
+      ).toMatchObject({ ok: true });
+      await expect(
+        create('golden-template-key-1', 'release-coordinator'),
+      ).resolves.toMatchObject({ ok: true, templateSetupSaved: true });
+      const [on, ...others] = await keyed(importKey);
+      expect(others).toHaveLength(0);
+      expect(on).toMatchObject({ id, enabled: true });
+      expect(on?.reviewHold).toBeUndefined();
+      // A template with no routines adds none, and is complete.
+      await expect(
+        create('golden-template-key-2', 'pr-reviewer'),
+      ).resolves.toMatchObject({ ok: true, templateSetupSaved: true });
+      expect(await keyed('bots.template:golden-template-key-2')).toHaveLength(
+        0,
+      );
+      // The Bot deleted before its routine's write: nothing is written.
+      const gone = await getBotRegistryStore().create({
+        name: 'Golden deleted template Bot',
+      });
+      await getBotRegistryStore().delete(gone.botId, gone.revision);
+      created = gone;
+      await expect(
+        create('golden-template-key-3', 'daily-standup'),
+      ).resolves.toMatchObject({ ok: true, templateSetupSaved: false });
+      expect(await keyed('bots.template:golden-template-key-3')).toHaveLength(
+        0,
+      );
+      // Stored holds read back by kind; any other value still holds.
+      expect(readReviewHold('bot-template')).toBe('bot-template');
+      expect(readReviewHold('from-a-newer-app')).toBe('shared-bot');
+      expect(readReviewHold(undefined)).toBeUndefined();
+    } finally {
+      for (const entry of await keyed(importKey))
+        await invokeIpc(IPC_CHANNELS.automationsDelete, { id: entry.id });
     }
   });
 });
@@ -23977,6 +24166,1046 @@ describe("main's standalone workflow markers go to the daemon alone (CAN-9910 O3
       expect(existsSync(path) ? readFileSync(path, 'utf8') : null).toBe(before);
     } finally {
       owner.mockRestore();
+    }
+  });
+});
+
+// CAN-9910: the model alias IPC reads and saves on core-daemon alone, over
+// main's shared route session. The stand-in daemon below writes through the
+// real preference store, as core-daemon does.
+describe("main's model alias choices go to the daemon alone (CAN-9910)", () => {
+  type Locator = { type: 'stored'; source: 'user'; value: string };
+  const inline = { mode: 'inline', base: 'claude-sonnet-4-6' } as const;
+  const agent = { mode: 'agent', agent_id: 'agent_model_x' } as const;
+  const anyText: unknown = expect.any(String);
+  const unconfirmedWarning: unknown = expect.stringContaining(
+    'Reopen the workflow',
+  );
+  const retryMessage: unknown = expect.stringContaining('Try again');
+  // Earlier blocks relaunch main in their own module registry, which leaves
+  // their pipeline handlers registered. Bind the IPC to this registry's
+  // handlers and route, and to this world's data folder, as the file's
+  // setup does.
+  let savedDataDir: string | undefined;
+  beforeAll(async () => {
+    savedDataDir = process.env.CANOPY_DATA_DIR;
+    process.env.CANOPY_DATA_DIR = world.dataDir;
+    const { registerPipelineHandlers } =
+      await import('../../pipelines/pipeline-handlers');
+    registerPipelineHandlers();
+  });
+  afterAll(() => {
+    if (savedDataDir === undefined) delete process.env.CANOPY_DATA_DIR;
+    else process.env.CANOPY_DATA_DIR = savedDataDir;
+  });
+
+  async function standIn(
+    options: {
+      readonly refuse?: () => Error | undefined;
+      readonly latched?: () => boolean;
+      readonly sameRoot?: () => boolean;
+      readonly daemonDeadlineMs?: number;
+      readonly onDaemonError?: (payload: unknown) => void;
+      readonly beforeSave?: () => Promise<void>;
+      readonly beforeDispatch?: () => void;
+      readonly offered?: boolean;
+      readonly withdrawAfterSave?: boolean;
+      readonly adopt?: () => Promise<void>;
+      readonly afterSave?: () => Promise<void>;
+      readonly rpcTimeoutMs?: number;
+    } = {},
+  ): Promise<{
+    readonly sends: { name: string; params: unknown; metadata: unknown }[];
+    readonly attaches: () => number;
+    readonly saves: () => number;
+    readonly sibling: () => Promise<{ read: Promise<unknown> }>;
+    readonly answerSibling: () => void;
+    readonly idleWaits: () => number;
+    readonly dispose: () => Promise<void>;
+  }> {
+    const { createElectronDaemonConnectionService } = jest.requireActual<
+      typeof C9910AliasConnection
+    >('../../canopy-runtime/electron-daemon-connection');
+    const route = await import('../../lib/daemon-pipeline-preferences-route');
+    const store = jest.requireActual<typeof C9910AliasStore>(
+      '@canopy/execution-engine/node/pipelines/plugin-collection-store',
+    );
+    // The operations main's production daemon client defines: the stand-in
+    // serves no other, so a dropped definition fails here.
+    const { ELECTRON_DAEMON_BASE_DEFINITIONS: definitions } =
+      jest.requireActual<typeof C9910AliasLanes>(
+        '../../canopy-runtime/electron-daemon-definitions/electron-daemon-lanes',
+      );
+    const defined = new Set(
+      [
+        ...Object.keys(definitions.queries),
+        ...Object.keys(definitions.instructions),
+      ].filter((name) => name.startsWith('core.pipeline.preferences.')),
+    );
+    const { markCanopyAnswer } = await import('@canopy/core-client/outcome');
+    const { PipelineModelAliasesSetParamsSchema } = jest.requireActual<
+      typeof ArchiveProtocol
+    >('@canopy/protocol/canopy-core');
+    const { createDaemonPipelinePreferencesModule } =
+      await import('../../../../../core-daemon/src/pipeline-preferences');
+    const { createCanopyDispatcher, CanopyOperationError } =
+      await import('@canopy/core-runtime');
+    const { CanopyClientError } = await import('@canopy/core-client');
+    const { PIPELINE_PREFERENCE_GRANTS } =
+      await import('@canopy/protocol/canopy-core');
+    const module = createDaemonPipelinePreferencesModule({
+      dataRoot: world.dataDir,
+    });
+    const dispatcher = createCanopyDispatcher({
+      profile: 'core',
+      definitions: module.definitions,
+      handlers: module.handlers,
+    });
+    let idleWaits = 0;
+    const authorityId = 'authority-model-aliases';
+    const sends: { name: string; params: unknown; metadata: unknown }[] = [];
+    let adopted = options.withdrawAfterSave ?? false;
+    let attaches = 0;
+    const activations = new Set<() => void>();
+    let saves = 0;
+    let answerSibling = (): void => undefined;
+    const siblingGate = new Promise<void>((resolve) => {
+      answerSibling = resolve;
+    });
+    const stored = (
+      saved: Record<string, { mode: string }>,
+    ): Record<string, unknown> =>
+      Object.fromEntries(
+        Object.entries(saved).filter(([, entry]) => entry.mode !== 'reset'),
+      );
+    // A socket offers the model alias operations only if it initialized
+    // after the owner takeover, as a peer's grant-filtered manifest does.
+    const attach = (
+      signal: AbortSignal,
+      connected?: (c: object) => void,
+    ): Promise<object> => {
+      signal.throwIfAborted();
+      attaches += 1;
+      let proven = adopted && (options.offered ?? true);
+      const socket = new AbortController();
+      const transportClosed = new Promise<void>((resolve) =>
+        socket.signal.addEventListener('abort', (): void => resolve()),
+      );
+      const call = async (
+        name: string,
+        params: Record<string, unknown>,
+        callOptions?: { metadata?: unknown; markDispatched?: () => void },
+      ): Promise<unknown> => {
+        if (name === 'core.client.lease.acquire') {
+          return {
+            ...params,
+            leaseId: `lease-${attaches}`,
+            expiresAt: new Date(Date.now() + 60_000).toISOString(),
+            renewAfterMs: 15_000,
+            revision: 0,
+          };
+        }
+        if (name === 'slow') {
+          await siblingGate;
+          return { ok: true };
+        }
+        if (name === 'core.client.lease.release') return { ok: true };
+        if (!proven || !defined.has(name)) throw new Error('not offered');
+        options.beforeDispatch?.();
+        callOptions?.markDispatched?.();
+        sends.push({ name, params, metadata: callOptions?.metadata });
+        const refusal = options.refuse?.();
+        if (refusal) throw markCanopyAnswer(refusal);
+        const locator = params.locator as Locator;
+        if (name.endsWith('.get'))
+          return {
+            preferences: stored(
+              store.loadPipelineModelAliasPreferences(locator),
+            ),
+          };
+        const metadata = (callOptions?.metadata ?? {}) as {
+          idempotencyKey?: string;
+        };
+        const key = metadata.idempotencyKey;
+        if (key === undefined) throw new Error('a save needs its key');
+        const request = PipelineModelAliasesSetParamsSchema.parse(params);
+        saves += 1;
+        await options.beforeSave?.();
+        let saved: unknown;
+        try {
+          saved = await dispatcher.instruction(
+            'core.pipeline.preferences.modelAliases.set',
+            request,
+            {
+              caller: {
+                principalId: 'local-desktop-user',
+                clientInstanceId: 'electron-main:p1a',
+                authorityId,
+                interfaceKind: 'desktop',
+                dispatchTagPrincipal: 'local-desktop',
+                grants: Object.values(PIPELINE_PREFERENCE_GRANTS),
+              },
+              metadata: {
+                idempotencyKey: key,
+                ...(options.daemonDeadlineMs && {
+                  deadlineAt: new Date(
+                    Date.now() + options.daemonDeadlineMs,
+                  ).toISOString(),
+                }),
+              },
+            },
+          );
+        } catch (error) {
+          if (!(error instanceof CanopyOperationError)) throw error;
+          options.onDaemonError?.(error.payload);
+          throw markCanopyAnswer(new CanopyClientError(error.payload));
+        }
+        if (options.withdrawAfterSave) proven = false;
+        await options.afterSave?.();
+        return saved;
+      };
+      const client = {
+        identity: { authorityId, profile: 'core' as const },
+        signal: socket.signal,
+        manifest: {
+          has: (_kind: string, name: string): boolean =>
+            proven && defined.has(name),
+        },
+        instruction: call,
+        query: call,
+        openStream: (): Promise<{ close(): void }> =>
+          Promise.resolve({ close: (): void => undefined }),
+        connection: { transportClosed, signal: socket.signal },
+        close: (): Promise<void> => {
+          socket.abort();
+          return Promise.resolve();
+        },
+      };
+      connected?.(client);
+      return Promise.resolve(client);
+    };
+    const pool =
+      (): C9910AliasConnection.ElectronDaemonConnectionService<never> =>
+        createElectronDaemonConnectionService<never>({
+          enabled: true,
+          authorityId,
+          attach: attach as never,
+          cleanupTimeoutMs: 1_000,
+          onLeaseActive: () => {
+            for (const listener of activations) listener();
+          },
+        });
+    const connections = pool();
+    route.setDaemonPipelinePreferenceSenderForTests(
+      route.pipelinePreferenceSender({
+        selected: () => true,
+        // A route waits for the busy socket only after it was refused; the
+        // sibling's call ends only then, so the busy path always runs.
+        connections: () => ({
+          get: connections.get.bind(connections),
+          idle: (session: object, owner: AbortSignal): Promise<boolean> => {
+            idleWaits += 1;
+            answerSibling();
+            return connections.idle?.(session, owner) ?? Promise.resolve(false);
+          },
+        }),
+        filesContext: () =>
+          Promise.resolve({ authorityId, canonicalDataRoot: world.dataDir }),
+        sameDataRoot: () => Promise.resolve(options.sameRoot?.() ?? true),
+        health: {
+          isLatched: () => options.latched?.() ?? false,
+          enableConsumer: () => undefined,
+          noteFallback: () => undefined,
+        },
+        rpcTimeoutMs: options.rpcTimeoutMs,
+        onLeaseActive: (listener) => {
+          activations.add(listener);
+          return (): void => {
+            activations.delete(listener);
+          };
+        },
+        adoptOwner: (): Promise<unknown> => {
+          adopted = true;
+          return options.adopt?.() ?? Promise.resolve({});
+        },
+        isAnotherBuild: () => false,
+      }),
+    );
+    return {
+      sends,
+      attaches: () => attaches,
+      saves: () => saves,
+      // Another route's call on the shared socket opened before the takeover.
+      sibling: async () => {
+        const handle = await connections.get(
+          {
+            principalId: 'local-desktop-user',
+            clientInstanceId: 'electron-main:config-reads',
+            authorityId,
+            interfaceKind: 'desktop',
+            grants: [],
+          },
+          new AbortController().signal,
+        );
+        return {
+          read: (
+            handle.client as unknown as { query(n: string): Promise<unknown> }
+          ).query('slow'),
+        };
+      },
+      answerSibling,
+      idleWaits: () => idleWaits,
+      dispose: async () => {
+        route.setDaemonPipelinePreferenceSenderForTests(undefined);
+        await connections.dispose();
+      },
+    };
+  }
+
+  const file = (): string =>
+    join(world.dataDir, 'pipeline-plugin-preferences.json');
+  const snapshot = (): string | null =>
+    existsSync(file()) ? readFileSync(file(), 'utf8') : null;
+  const locatorFor = (value: string): Locator => ({
+    type: 'stored',
+    source: 'user',
+    value,
+  });
+
+  it('routes on every desktop platform, Windows included', async () => {
+    const route = await import('../../lib/daemon-pipeline-preferences-route');
+    expect(route.DAEMON_PIPELINE_PREFERENCE_PLATFORMS).toEqual({
+      darwin: true,
+      linux: true,
+      win32: true,
+    });
+    // The production selector, as each host reports itself.
+    const platform = jest.requireActual<typeof C9910AliasPlatform>(
+      '@canopy/core-platform',
+    );
+    const host = jest.spyOn(platform, 'hostPlatformOperatingSystem');
+    try {
+      for (const os of ['darwin', 'linux', 'win32'] as const) {
+        host.mockReturnValue(os);
+        expect(route.selectDaemonPipelinePreferences()).toBe(true);
+      }
+      host.mockImplementation(() => {
+        throw new Error('unknown host');
+      });
+      expect(route.selectDaemonPipelinePreferences()).toBe(false);
+    } finally {
+      host.mockRestore();
+    }
+  });
+
+  it('replaces a pre-takeover shared session once it is idle, then loads, saves and merges on the daemon', async () => {
+    const daemon = await standIn();
+    const locator = locatorFor('model-alias-takeover');
+    try {
+      const { read } = await daemon.sibling();
+      // No locator: nothing to read or save, and nothing is sent.
+      await expect(
+        invokeIpc(PIPELINE_CHANNELS.LOAD_MODEL_ALIAS_PREFERENCES, {}),
+      ).resolves.toEqual({ success: true, data: { preferences: {} } });
+      await expect(
+        invokeIpc(PIPELINE_CHANNELS.SAVE_MODEL_ALIAS_PREFERENCES, {
+          preferences: { a: inline },
+        }),
+      ).resolves.toEqual({
+        success: true,
+        data: { ok: false, reason: 'missing-locator' },
+      });
+      expect(daemon.sends).toEqual([]);
+
+      // The IPC's legacy input as the store took it: ids trimmed, a blank
+      // inline base dropped, a reset kept.
+      await expect(
+        invokeIpc(PIPELINE_CHANNELS.SAVE_MODEL_ALIAS_PREFERENCES, {
+          pipelinePreferenceLocator: locator,
+          preferences: {
+            ' a ': inline,
+            b: agent,
+            blank: { mode: 'inline', base: ' ' },
+            c: { mode: 'reset' },
+          },
+          aliasIds: [' a ', 'b', 'blank', 'c', ' '],
+        }),
+      ).resolves.toEqual({
+        success: true,
+        data: { ok: true, preferences: { a: inline, b: agent }, merged: false },
+      });
+      await expect(read).resolves.toEqual({ ok: true });
+      // One fresh handshake replaced the pre-takeover one once it was idle.
+      // The first save was refused as busy and waited for the sibling.
+      expect(daemon.idleWaits()).toBeGreaterThanOrEqual(1);
+      expect(daemon.attaches()).toBe(2);
+      expect(daemon.sends).toEqual([
+        {
+          name: 'core.pipeline.preferences.modelAliases.set',
+          params: {
+            locator,
+            preferences: { a: inline, b: agent, c: { mode: 'reset' } },
+            aliasIds: ['a', 'b', 'blank', 'c'],
+          },
+          metadata: {
+            deadlineAt: anyText,
+            idempotencyKey: anyText,
+          },
+        },
+      ]);
+
+      await expect(
+        invokeIpc(PIPELINE_CHANNELS.LOAD_MODEL_ALIAS_PREFERENCES, {
+          pipelinePreferenceLocator: locator,
+        }),
+      ).resolves.toEqual({
+        success: true,
+        data: { preferences: { a: inline, b: agent } },
+      });
+      expect(daemon.sends.at(-1)).toEqual({
+        name: 'core.pipeline.preferences.modelAliases.get',
+        params: { locator },
+        metadata: { deadlineAt: anyText },
+      });
+
+      // Another writer changes b after this view loaded; a save from the
+      // stale base applies only this view's change to a and keeps b.
+      const store = jest.requireActual<typeof C9910AliasStore>(
+        '@canopy/execution-engine/node/pipelines/plugin-collection-store',
+      );
+      const other = { mode: 'agent', agent_id: 'agent_model_y' } as const;
+      await store.savePipelineModelAliasPreferences(
+        locator,
+        { a: inline, b: other },
+        'desktop_cli',
+      );
+      await expect(
+        invokeIpc(PIPELINE_CHANNELS.SAVE_MODEL_ALIAS_PREFERENCES, {
+          pipelinePreferenceLocator: locator,
+          preferences: { a: { mode: 'reset' }, b: agent },
+          basePreferences: { a: inline, b: agent },
+        }),
+      ).resolves.toEqual({
+        success: true,
+        data: { ok: true, preferences: { b: other }, merged: true },
+      });
+      // Every save carries its own key.
+      const keys = daemon.sends
+        .filter((send) => send.name.endsWith('.set'))
+        .map(
+          (send) =>
+            (send.metadata as { idempotencyKey: string }).idempotencyKey,
+        );
+      expect(new Set(keys).size).toBe(2);
+    } finally {
+      await daemon.dispose();
+    }
+  });
+
+  it.each(['shutdown', 'data folder', 'grant'] as const)(
+    'returns the daemon’s %s refusal without resending',
+    async (reason) => {
+      const { CanopyClientError } = await import('@canopy/core-client');
+      const { savePipelineModelAliasesInDaemon } =
+        await import('../../lib/daemon-pipeline-preferences-route');
+      const refusal = new CanopyClientError({
+        kind: reason === 'grant' ? 'permission_denied' : 'unavailable',
+        message: reason,
+        retry:
+          reason === 'shutdown'
+            ? { kind: 'same_idempotency_key' }
+            : { kind: 'never' },
+      });
+      const daemon = await standIn({ refuse: () => refusal });
+      try {
+        await expect(
+          savePipelineModelAliasesInDaemon({
+            locator: locatorFor('model-alias-refusal'),
+            preferences: { a: inline },
+          }),
+        ).rejects.toMatchObject({ payload: refusal.payload });
+        expect(daemon.sends).toHaveLength(1);
+        expect(daemon.saves()).toBe(0);
+      } finally {
+        await daemon.dispose();
+      }
+    },
+  );
+
+  it('refuses an unoffered save after normal owner handover without dispatch', async () => {
+    const { savePipelineModelAliasesInDaemon } =
+      await import('../../lib/daemon-pipeline-preferences-route');
+    const daemon = await standIn({ offered: false });
+    try {
+      await expect(
+        savePipelineModelAliasesInDaemon({
+          locator: locatorFor('model-alias-not-offered'),
+          preferences: { a: inline },
+        }),
+      ).rejects.toMatchObject({ payload: { kind: 'capability_unavailable' } });
+      expect(daemon.attaches()).toBe(2);
+      expect(daemon.sends).toHaveLength(0);
+    } finally {
+      await daemon.dispose();
+    }
+  });
+
+  it.each(['lost reply', 'timeout'] as const)(
+    'reports an unconfirmed save after a dispatched %s without resending',
+    async (loss) => {
+      const { savePipelineModelAliasesInDaemon } =
+        await import('../../lib/daemon-pipeline-preferences-route');
+      const reply = Promise.withResolvers<void>();
+      const daemon = await standIn({
+        rpcTimeoutMs: 500,
+        afterSave: () =>
+          loss === 'timeout'
+            ? reply.promise
+            : Promise.reject(new Error('Socket closed')),
+      });
+      try {
+        await expect(
+          savePipelineModelAliasesInDaemon({
+            locator: locatorFor('model-alias-' + loss),
+            preferences: { a: inline },
+          }),
+        ).rejects.toMatchObject({
+          payload: {
+            kind: 'unavailable',
+            retry: { kind: 'never' },
+            message: unconfirmedWarning,
+          },
+        });
+        expect(daemon.sends).toHaveLength(1);
+        expect(daemon.saves()).toBe(1);
+      } finally {
+        reply.resolve();
+        await daemon.dispose();
+      }
+    },
+  );
+
+  it.each([
+    ['released', 'cancelled'],
+    ['evicted', 'not_found'],
+    ['moved', 'failed_precondition'],
+  ] as const)(
+    'reports an unconfirmed save when the lease is %s after dispatch',
+    async (fence, kind) => {
+      const { CanopyClientError } = await import('@canopy/core-client');
+      const { markCanopyAnswer } = await import('@canopy/core-client/outcome');
+      const { DAEMON_LEASE_FENCED_MESSAGES } =
+        await import('@canopy/core-runtime/runtime/errors');
+      const { savePipelineModelAliasesInDaemon } =
+        await import('../../lib/daemon-pipeline-preferences-route');
+      // A real daemon answer can fence the call without stopping the writer.
+      const daemon = await standIn({
+        afterSave: () => {
+          throw markCanopyAnswer(
+            new CanopyClientError({
+              kind,
+              message: DAEMON_LEASE_FENCED_MESSAGES[fence],
+              retry: { kind: 'same_idempotency_key' },
+            }),
+          );
+        },
+      });
+      try {
+        await expect(
+          savePipelineModelAliasesInDaemon({
+            locator: locatorFor('model-alias-fenced-' + fence),
+            preferences: { a: inline },
+          }),
+        ).rejects.toMatchObject({
+          payload: {
+            kind: 'unavailable',
+            retry: { kind: 'never' },
+            message: unconfirmedWarning,
+          },
+        });
+        expect(daemon.sends).toHaveLength(1);
+        expect(daemon.saves()).toBe(1);
+      } finally {
+        await daemon.dispose();
+      }
+    },
+  );
+
+  it('keeps a shared handover alive for concurrent reads after a lost reply', async () => {
+    const committed = Promise.withResolvers<void>();
+    const adoption = Promise.withResolvers<void>();
+    const adopting = Promise.withResolvers<void>();
+    const daemon = await standIn({
+      withdrawAfterSave: true,
+      adopt: async () => {
+        adopting.resolve();
+        await adoption.promise;
+      },
+      afterSave: () => {
+        committed.resolve();
+        throw new Error('Lost the save reply');
+      },
+    });
+    const pipelinePreferenceLocator = locatorFor('model-alias-handover');
+    try {
+      const saving = invokeIpc(PIPELINE_CHANNELS.SAVE_MODEL_ALIAS_PREFERENCES, {
+        pipelinePreferenceLocator,
+        preferences: { a: inline },
+      });
+      await committed.promise;
+      // Let the failed call unwind before two ordinary reads share adoption.
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      const load = (): Promise<unknown> =>
+        invokeIpc(PIPELINE_CHANNELS.LOAD_MODEL_ALIAS_PREFERENCES, {
+          pipelinePreferenceLocator,
+        });
+      const reads = Promise.all([load(), load()]);
+      await adopting.promise;
+      await new Promise<void>((resolve) => setTimeout(resolve, 2100));
+      adoption.resolve();
+      const loaded = { success: true, data: { preferences: { a: inline } } };
+      await expect(reads).resolves.toEqual([loaded, loaded]);
+      await expect(saving).resolves.toEqual({
+        success: false,
+        error: unconfirmedWarning,
+      });
+      expect(daemon.attaches()).toBe(2);
+      expect(daemon.sends.map(({ name }) => name.split('.').at(-1))).toEqual([
+        'set',
+        'get',
+        'get',
+      ]);
+    } finally {
+      adoption.resolve();
+      await daemon.dispose();
+    }
+  });
+
+  it('reports a first lease admission refusal even after transport handoff', async () => {
+    const { CanopyClientError } = await import('@canopy/core-client');
+    const { DAEMON_LEASE_REQUIRED_MESSAGE } =
+      await import('@canopy/core-runtime/runtime/errors');
+    const daemon = await standIn({
+      refuse: () =>
+        new CanopyClientError({
+          kind: 'not_found',
+          message: DAEMON_LEASE_REQUIRED_MESSAGE,
+          retry: { kind: 'never' },
+        }),
+    });
+    try {
+      await daemon.sibling();
+      daemon.answerSibling();
+      const result = await invokeIpc(
+        PIPELINE_CHANNELS.SAVE_MODEL_ALIAS_PREFERENCES,
+        {
+          pipelinePreferenceLocator: locatorFor('model-alias-no-lease'),
+          preferences: { a: inline },
+        },
+      );
+      expect(result).toEqual({ success: false, error: retryMessage });
+      expect(daemon.sends).toHaveLength(1);
+      expect(daemon.saves()).toBe(0);
+    } finally {
+      await daemon.dispose();
+    }
+  });
+
+  it('merges colliding trimmed alias keys in either order and keeps explicit resets', async () => {
+    const daemon = await standIn();
+    const store = jest.requireActual<typeof C9910AliasStore>(
+      '@canopy/execution-engine/node/pipelines/plugin-collection-store',
+    );
+    const locator = locatorFor('model-alias-collisions');
+    const other = { mode: 'agent', agent_id: 'agent_model_y' } as const;
+    const choices = {
+      a: inline,
+      ' a ': { mode: 'reset' },
+      b: inline,
+      ' b ': agent,
+      ' c': inline,
+      'c ': agent,
+      d: inline,
+    };
+    const base = { a: inline, b: agent, c: agent, d: inline, ' d ': agent };
+    try {
+      await daemon.sibling();
+      daemon.answerSibling();
+      for (const reverse of [false, true]) {
+        await store.savePipelineModelAliasPreferences(
+          locator,
+          { a: other, b: other, c: other, d: other },
+          'desktop_cli',
+        );
+        await expect(
+          invokeIpc(PIPELINE_CHANNELS.SAVE_MODEL_ALIAS_PREFERENCES, {
+            pipelinePreferenceLocator: locator,
+            preferences: reverse
+              ? Object.fromEntries(Object.entries(choices).reverse())
+              : choices,
+            basePreferences: reverse
+              ? Object.fromEntries(Object.entries(base).reverse())
+              : base,
+          }),
+        ).resolves.toEqual({
+          success: true,
+          data: {
+            ok: true,
+            preferences: { a: inline, b: inline, c: inline, d: other },
+            merged: true,
+          },
+        });
+      }
+    } finally {
+      await daemon.dispose();
+    }
+  });
+
+  it.each(['deadline_exceeded', 'cancelled'] as const)(
+    'reports %s before dispatch without warning of a possible save',
+    async (kind) => {
+      const { CanopyOperationError } = jest.requireActual<
+        typeof C9910AliasRuntime
+      >('@canopy/core-runtime');
+      const beforeDispatch = jest.fn(() => {
+        throw new CanopyOperationError({
+          kind,
+          message: 'Stopped before handoff',
+          retry: { kind: 'never' },
+        });
+      });
+      const daemon = await standIn({ beforeDispatch, rpcTimeoutMs: 100 });
+      try {
+        await daemon.sibling();
+        daemon.answerSibling();
+        const result = await invokeIpc(
+          PIPELINE_CHANNELS.SAVE_MODEL_ALIAS_PREFERENCES,
+          {
+            pipelinePreferenceLocator: locatorFor('model-alias-expired'),
+            preferences: { a: inline },
+          },
+        );
+        expect(daemon.sends).toHaveLength(0);
+        expect(beforeDispatch).toHaveBeenCalledTimes(1);
+        expect(result).toEqual({
+          success: false,
+          error: retryMessage,
+        });
+      } finally {
+        await daemon.dispose();
+      }
+    },
+  );
+
+  it.each([false, true])(
+    'keeps explicit edits at the wire limits in either order (full map: %s)',
+    async (full) => {
+      const { PIPELINE_MODEL_ALIAS_MAX } =
+        await import('@canopy/protocol/canopy-core');
+      const daemon = await standIn();
+      const store = jest.requireActual<typeof C9910AliasStore>(
+        '@canopy/execution-engine/node/pipelines/plugin-collection-store',
+      );
+      const locator = locatorFor('model-alias-wire');
+      const id = 'x'.repeat(256);
+      const near = 'y'.repeat(255);
+      const values = {
+        [id]: inline,
+        [near]: inline,
+        ...Object.fromEntries(
+          Array.from(
+            { length: full ? PIPELINE_MODEL_ALIAS_MAX - 2 : 0 },
+            (_, i) => ['alias-' + i, agent],
+          ),
+        ),
+      };
+      const choices = {
+        ...values,
+        [' ' + id]: { mode: 'reset' },
+        [' ' + near + ' ']: { mode: 'reset' },
+      };
+      try {
+        for (const reverse of [false, true]) {
+          await store.savePipelineModelAliasPreferences(
+            locator,
+            { ...values, [id]: agent, [near]: agent },
+            'desktop_cli',
+          );
+          await expect(
+            invokeIpc(PIPELINE_CHANNELS.SAVE_MODEL_ALIAS_PREFERENCES, {
+              pipelinePreferenceLocator: locator,
+              preferences: reverse
+                ? Object.fromEntries(Object.entries(choices).reverse())
+                : choices,
+              basePreferences: values,
+            }),
+          ).resolves.toEqual({
+            success: true,
+            data: { ok: true, preferences: values, merged: true },
+          });
+        }
+      } finally {
+        await daemon.dispose();
+      }
+    },
+  );
+
+  it.each([false, true])(
+    'reports whether a wire-limit collision actually merged (full map: %s)',
+    async (full) => {
+      const { PIPELINE_MODEL_ALIAS_MAX } =
+        await import('@canopy/protocol/canopy-core');
+      const daemon = await standIn();
+      const store = jest.requireActual<typeof C9910AliasStore>(
+        '@canopy/execution-engine/node/pipelines/plugin-collection-store',
+      );
+      const locator = locatorFor('model-alias-merge-flag');
+      const id = full ? 'x' : 'x'.repeat(256);
+      const others = Object.fromEntries(
+        Array.from(
+          { length: full ? PIPELINE_MODEL_ALIAS_MAX - 1 : 0 },
+          (_, i) => ['alias-' + i, agent],
+        ),
+      );
+      const base = { ...others, [id]: inline };
+      try {
+        for (const merged of [false, true]) {
+          // A concurrent deletion also makes the original base stale.
+          await store.savePipelineModelAliasPreferences(
+            locator,
+            merged ? others : base,
+            'desktop_cli',
+          );
+          await expect(
+            invokeIpc(PIPELINE_CHANNELS.SAVE_MODEL_ALIAS_PREFERENCES, {
+              pipelinePreferenceLocator: locator,
+              preferences: { ...base, [' ' + id]: { mode: 'reset' } },
+              basePreferences: base,
+            }),
+          ).resolves.toEqual({
+            success: true,
+            data: { ok: true, preferences: base, merged },
+          });
+        }
+        expect(daemon.saves()).toBe(2);
+      } finally {
+        await daemon.dispose();
+      }
+    },
+  );
+
+  it('recognizes the code-free queued deadline reply from an older daemon', async () => {
+    const { CanopyClientError } = await import('@canopy/core-client');
+    const daemon = await standIn({
+      refuse: () =>
+        new CanopyClientError({
+          kind: 'unavailable',
+          message: 'The outcome is unknown.',
+          retry: { kind: 'never' },
+        }),
+    });
+    try {
+      await expect(
+        invokeIpc(PIPELINE_CHANNELS.SAVE_MODEL_ALIAS_PREFERENCES, {
+          pipelinePreferenceLocator: locatorFor('model-alias-old-deadline'),
+          preferences: { a: inline },
+        }),
+      ).resolves.toEqual({ success: false, error: unconfirmedWarning });
+      expect(daemon.sends).toHaveLength(1);
+    } finally {
+      await daemon.dispose();
+    }
+  });
+
+  it('warns when the daemon deadline expires behind another writer and the save later commits', async () => {
+    const store = jest.requireActual<typeof C9910AliasStore>(
+      '@canopy/execution-engine/node/pipelines/plugin-collection-store',
+    );
+    const { savePipelineModelAliasesInDaemon } =
+      await import('../../lib/daemon-pipeline-preferences-route');
+    const locator = locatorFor('model-alias-queued');
+    const lock = join(
+      world.dataDir,
+      'locks',
+      'pipeline-plugin-preferences',
+      'writer.lock',
+    );
+    mkdirSync(dirname(lock), { recursive: true, mode: 0o700 });
+    const answer = jest.fn();
+    const daemon = await standIn({
+      daemonDeadlineMs: 150,
+      onDaemonError: answer,
+    });
+    writeFileSync(
+      lock,
+      JSON.stringify({
+        version: 1,
+        pid: process.pid,
+        nonce: randomUUID(),
+        createdAt: new Date().toISOString(),
+      }),
+      { flag: 'wx' },
+    );
+    try {
+      const result = await savePipelineModelAliasesInDaemon({
+        locator,
+        preferences: { a: inline },
+      }).catch((error: unknown) => error);
+      expect(store.loadPipelineModelAliasPreferences(locator)).toEqual({});
+      rmSync(lock);
+      // A second writer on the same queue drains the timed-out save.
+      await store.savePipelinePluginCollectionPreferences(
+        locator,
+        {},
+        'desktop_cli',
+      );
+      expect(store.loadPipelineModelAliasPreferences(locator)).toEqual({
+        a: inline,
+      });
+      expect(daemon.sends).toHaveLength(1);
+      expect(answer).toHaveBeenCalledWith(
+        expect.objectContaining({
+          kind: 'unavailable',
+          code: 'core.runtime.outcomeUnknown',
+          retry: { kind: 'never' },
+        }),
+      );
+      expect(result).toMatchObject({
+        payload: {
+          kind: 'unavailable',
+          retry: { kind: 'never' },
+          message: unconfirmedWarning,
+        },
+      });
+    } finally {
+      rmSync(lock, { force: true });
+      await daemon.dispose();
+    }
+  });
+
+  it.each([false, true])(
+    'compares a collision under the writer lock when the CLI changes the alias just before save (restored: %s)',
+    async (restored) => {
+      const store = jest.requireActual<typeof C9910AliasStore>(
+        '@canopy/execution-engine/node/pipelines/plugin-collection-store',
+      );
+      const locator = locatorFor('model-alias-interleaved');
+      const id = 'x'.repeat(256);
+      const base = { [id]: inline };
+      const changed = { [id]: agent };
+      const write = (
+        choices: typeof base | typeof changed,
+      ): ReturnType<typeof store.savePipelineModelAliasPreferences> =>
+        store.savePipelineModelAliasPreferences(
+          locator,
+          choices,
+          'desktop_cli',
+        );
+      await write(restored ? changed : base);
+      const daemon = await standIn({
+        beforeSave: async () => {
+          await write(restored ? base : changed);
+        },
+      });
+      try {
+        await expect(
+          invokeIpc(PIPELINE_CHANNELS.SAVE_MODEL_ALIAS_PREFERENCES, {
+            pipelinePreferenceLocator: locator,
+            preferences: { ...base, [' ' + id]: { mode: 'reset' } },
+            basePreferences: base,
+          }),
+        ).resolves.toEqual({
+          success: true,
+          data: { ok: true, preferences: base, merged: !restored },
+        });
+        expect(daemon.sends.map(({ name }) => name)).toEqual([
+          'core.pipeline.preferences.modelAliases.set',
+        ]);
+      } finally {
+        await daemon.dispose();
+      }
+    },
+  );
+
+  it('a null legacy entry drops only itself, as the store did', async () => {
+    const daemon = await standIn();
+    const locator = locatorFor('model-alias-null-entry');
+    try {
+      await daemon.sibling();
+      daemon.answerSibling();
+      await expect(
+        invokeIpc(PIPELINE_CHANNELS.SAVE_MODEL_ALIAS_PREFERENCES, {
+          pipelinePreferenceLocator: locator,
+          preferences: { a: inline, legacy: null },
+        }),
+      ).resolves.toEqual({
+        success: true,
+        data: { ok: true, preferences: { a: inline }, merged: false },
+      });
+    } finally {
+      await daemon.dispose();
+    }
+  });
+
+  it('fails closed with no write in main: refused, latched or on another data folder', async () => {
+    const { CanopyOperationError } = jest.requireActual<
+      typeof C9910AliasRuntime
+    >('@canopy/core-runtime');
+    let refuse = false;
+    let latched = false;
+    let sameRoot = true;
+    const daemon = await standIn({
+      refuse: () =>
+        refuse
+          ? new CanopyOperationError({
+              kind: 'permission_denied',
+              code: 'core.pipeline.callerRefused',
+              message:
+                'Only the launching desktop reads or saves workflow models.',
+              retry: { kind: 'never' },
+            })
+          : undefined,
+      latched: () => latched,
+      sameRoot: () => sameRoot,
+    });
+    const locator = locatorFor('model-alias-refused');
+    const save = {
+      pipelinePreferenceLocator: locator,
+      preferences: { a: inline },
+    };
+    try {
+      await daemon.sibling();
+      daemon.answerSibling();
+      const before = snapshot();
+      for (const set of [
+        (): void => {
+          refuse = true;
+        },
+        (): void => {
+          refuse = false;
+          latched = true;
+        },
+        (): void => {
+          latched = false;
+          sameRoot = false;
+        },
+      ]) {
+        set();
+        const sent = daemon.sends.length;
+        await expect(
+          invokeIpc(PIPELINE_CHANNELS.SAVE_MODEL_ALIAS_PREFERENCES, save),
+        ).resolves.toEqual({ success: false, error: anyText });
+        await expect(
+          invokeIpc(PIPELINE_CHANNELS.LOAD_MODEL_ALIAS_PREFERENCES, {
+            pipelinePreferenceLocator: locator,
+          }),
+        ).resolves.toEqual({ success: false, error: anyText });
+        // Only the refusing daemon was asked; a latched or foreign one never is.
+        expect(daemon.sends.length - sent).toBe(refuse ? 2 : 0);
+        expect(snapshot()).toBe(before);
+      }
+    } finally {
+      await daemon.dispose();
     }
   });
 });

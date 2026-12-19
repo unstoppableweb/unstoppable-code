@@ -1,6 +1,7 @@
 import {
   CANOPY_HOST_EXECUTION_MEMBER_OPERATIONS,
   CANOPY_NOT_ADMITTED_CODE,
+  CANOPY_OUTCOME_UNKNOWN_CODE,
   CanopyCallerDescriptorSchema,
   canopyErrorSchemaDeclaresCode,
   CanopyHostExecutionSchema,
@@ -184,8 +185,23 @@ function retryForDefinition(
  * (CAN-9199 S28): it may still commit, so it is neither cancelled nor timed
  * out. Same wire shape as the client's outcome-unknown error.
  */
-function outcomeUnknownError(): CanopyOperationError {
-  return canopyUnavailableError('The outcome is unknown.', { kind: 'never' });
+function outcomeUnknownError(
+  definition: Definition | undefined,
+): CanopyOperationError {
+  // Some operations also answer a definitive refusal with unavailable/never.
+  // Distinguish the two only for contracts that declare the runtime code.
+  const declared =
+    definition &&
+    canopyErrorSchemaDeclaresCode(
+      definition.error,
+      CANOPY_OUTCOME_UNKNOWN_CODE,
+    );
+  return new CanopyOperationError({
+    kind: 'unavailable',
+    message: 'The outcome is unknown.',
+    retry: { kind: 'never' },
+    ...(declared && { code: CANOPY_OUTCOME_UNKNOWN_CODE }),
+  });
 }
 function abortError(
   source: AbortSource,
@@ -446,7 +462,9 @@ export function createCanopyDispatcher(
         abortSource = source;
         controller.abort(source);
         onAbort(
-          dispatched ? outcomeUnknownError() : abortError(source, definition),
+          dispatched
+            ? outcomeUnknownError(definition)
+            : abortError(source, definition),
         );
       },
     };
@@ -572,7 +590,7 @@ export function createCanopyDispatcher(
       // dispatched instruction may have committed, so that is unknown too.
       if (call.deadlineAt !== undefined && call.deadlineAt <= Date.now())
         throw call.dispatched
-          ? outcomeUnknownError()
+          ? outcomeUnknownError(definition)
           : canopyDeadlineExceededError(
               undefined,
               retryForDefinition(definition),
@@ -600,7 +618,7 @@ export function createCanopyDispatcher(
       throw call?.dispatched &&
         (translated.payload.kind === 'cancelled' ||
           translated.payload.kind === 'deadline_exceeded')
-        ? outcomeUnknownError()
+        ? outcomeUnknownError(definition)
         : translated;
     } finally {
       call?.finish(handlerSettled ? undefined : running, true);

@@ -16,6 +16,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { computePipelinePackageDigestSync } from '@canopy/execution-engine/node/pipelines/package-contract';
 import { deriveWorktreeUuid } from '@canopy/core-runtime/node/w5/worktree-identity';
+import { setRunStartRecoveryWaitForTests } from '@canopy/core-runtime/node/pipeline/store/install-journal';
 import type {
   PipelinePackageManifestV1,
   PipelinePackageResource,
@@ -652,6 +653,42 @@ function installGoldenCloud(
   };
 }
 
+/** The golden world's cap on a run start's install-recovery wait (CAN-9907). */
+export const GOLDEN_RUN_START_RECOVERY_WAIT_MS = 5_000;
+
+/**
+ * Builds a world with a run start's install-recovery wait capped at
+ * {@link GOLDEN_RUN_START_RECOVERY_WAIT_MS}. A run start waits up to 60 s for
+ * install recovery, and on a busy CI runner one full wait used up a whole
+ * test's limit (CAN-9907). Recovery itself still runs and still gates each
+ * start. The cap lasts until the world is disposed, and then the override that
+ * was there before comes back: a nested world's dispose leaves its outer
+ * world capped. A build that throws puts that override back before rethrowing.
+ */
+export async function withGoldenRunStartRecoveryWait<
+  World extends { dispose(): Promise<void> },
+>(build: () => Promise<World>): Promise<World> {
+  const previous = setRunStartRecoveryWaitForTests(
+    GOLDEN_RUN_START_RECOVERY_WAIT_MS,
+  );
+  let world: World;
+  try {
+    world = await build();
+  } catch (error) {
+    setRunStartRecoveryWaitForTests(previous);
+    throw error;
+  }
+  const disposeWorld = world.dispose.bind(world);
+  world.dispose = async (): Promise<void> => {
+    try {
+      await disposeWorld();
+    } finally {
+      setRunStartRecoveryWaitForTests(previous);
+    }
+  };
+  return world;
+}
+
 const ENV_KEYS = [
   'CANOPY_DATA_DIR',
   'CANOPY_SECURE_DATA_DIR',
@@ -678,7 +715,11 @@ export async function keepPipelineStartsInProcess(): Promise<void> {
     );
 }
 
-export async function createPipelineGoldenWorld(): Promise<GoldenWorld> {
+export function createPipelineGoldenWorld(): Promise<GoldenWorld> {
+  return withGoldenRunStartRecoveryWait(buildPipelineGoldenWorld);
+}
+
+async function buildPipelineGoldenWorld(): Promise<GoldenWorld> {
   await keepPipelineStartsInProcess();
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'pipeline-golden-')));
   const dataDir = join(root, 'data');

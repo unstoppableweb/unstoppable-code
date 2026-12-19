@@ -115,6 +115,8 @@ export interface RunJobOptions {
   childPipelineAuthorizations?: readonly ChildPipelineAuthorization[];
   allowUnverifiedForegroundChildren?: boolean;
   agentTerminalMode?: boolean;
+  /** Host-only; see ExecutionOptions.claudeWorkerStrictMcp (CAN-9909). */
+  claudeWorkerStrictMcp?: boolean;
   pipelineId?: string;
   pipelineName?: string;
   resolvedPluginCollections?: Record<
@@ -633,6 +635,7 @@ async function executeJobAttempt(
           ? {}
           : { executionContext: options.executionContext }),
         agentTerminalMode: options.agentTerminalMode,
+        claudeWorkerStrictMcp: options.claudeWorkerStrictMcp,
         pipelineId: options.pipelineId,
         pipelineName: options.pipelineName,
         resolvedPluginCollections: options.resolvedPluginCollections,

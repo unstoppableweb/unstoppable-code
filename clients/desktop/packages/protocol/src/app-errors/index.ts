@@ -78,3 +78,11 @@ export {
   normalizeAppErrorOperationFailure,
 } from './operation-failure';
 export type { AppErrorOperationFailure } from './operation-failure';
+
+export {
+  attachOperationRetryAdvice,
+  operationAllowsTryAgain,
+  operationRetryAdviceFor,
+  toOperationRetryAdvice,
+} from './retry-advice';
+export type { OperationRetryAdvice } from './retry-advice';

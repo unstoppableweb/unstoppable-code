@@ -34,6 +34,7 @@ import {
   BotSettingsUnreadableError,
   createBotHomeService,
   createBotSettingsStore,
+  saveBotTemplateProvenance,
   toCoreBotOperationError,
   type BotHomeService,
   type BotSettingsStore,
@@ -289,6 +290,8 @@ export function createCoreBotsModule(
               botModeIntroSeenAt: stored.botModeIntroSeenAt,
               resumeAfterUsageLimits: stored.resumeAfterUsageLimits,
               triggers: stored.triggers,
+              answersTelegram: stored.answersTelegram,
+              createdFromTemplate: stored.createdFromTemplate,
             };
           }),
       },
@@ -590,6 +593,31 @@ export function createCoreBotsModule(
                   throw error;
                 }
               }
+              // CAN-10495: Answer Telegram messages. Nothing reads it yet.
+              case 'answersTelegram': {
+                try {
+                  const saved = await settings.update(
+                    params.botId,
+                    { answersTelegram: params.answersTelegram },
+                    { durable: true },
+                  );
+                  // No settings_changed: nothing a Bot session reads changed,
+                  // and main rebuilds the Bot's sessions on that event.
+                  return {
+                    kind: 'answersTelegram',
+                    answersTelegram: saved.answersTelegram,
+                  };
+                } catch (error) {
+                  if (error instanceof BotSettingsUnreadableError)
+                    return { kind: 'refused', reason: 'settings_unreadable' };
+                  if (error instanceof BotDefinitionVersionError)
+                    return {
+                      kind: 'refused',
+                      reason: 'unsupported_definition_version',
+                    };
+                  throw error;
+                }
+              }
               // CAN-10216: one change to the Bot's triggers.
               case 'triggers': {
                 try {
@@ -601,6 +629,29 @@ export function createCoreBotsModule(
                   // No settings_changed: no Bot session reads triggers, and
                   // main rebuilds the Bot's sessions on that event.
                   return { kind: 'triggers', triggers: saved.triggers };
+                } catch (error) {
+                  if (error instanceof BotSettingsUnreadableError)
+                    return { kind: 'refused', reason: 'settings_unreadable' };
+                  if (error instanceof BotDefinitionVersionError)
+                    return {
+                      kind: 'refused',
+                      reason: 'unsupported_definition_version',
+                    };
+                  throw error;
+                }
+              }
+              // CAN-10491: the template a new Bot came from; write-once. No
+              // settings_changed: no Bot session reads it.
+              case 'templateProvenance': {
+                try {
+                  return {
+                    kind: 'templateProvenance',
+                    createdFromTemplate: await saveBotTemplateProvenance(
+                      settings,
+                      params.botId,
+                      params.template,
+                    ),
+                  };
                 } catch (error) {
                   if (error instanceof BotSettingsUnreadableError)
                     return { kind: 'refused', reason: 'settings_unreadable' };

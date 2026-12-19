@@ -7,6 +7,7 @@ import {
   SHARED_BOT_MAX_ROUTINES,
   type BotShareFixFailure,
 } from '@canopy/protocol/bots';
+import { LINEAR_APP_NAME } from '@canopy/protocol/settings/account-linear-link';
 
 export const BOTS_COPY = {
   sectionLabel: 'Bots',
@@ -17,6 +18,8 @@ export const BOTS_COPY = {
   pageDescription:
     'Orchestrators you name and point at a job. Pin one to a project to keep it close at hand.',
   pageUnavailable: 'Bots are not available right now.',
+  /** The Bots section's row when the registry could not be read. */
+  listFailed: "Couldn't load Bots",
   searchPlaceholder: 'Search Bots',
   resultCount: (count: number): string =>
     `${count} ${count === 1 ? 'Bot' : 'Bots'}`,
@@ -673,6 +676,12 @@ export const BOT_TRIGGERS_COPY = {
     review_requested: 'Review requested',
     call: 'Webhook call',
   },
+  /**
+   * CAN-10493: a source not set up on a Bot made from a template. The
+   * template's name is the catalog's, never typed by a person.
+   */
+  suggestedBy: (templateName: string, events: readonly string[]): string =>
+    `Suggested by ${templateName}: ${events.join(', ')}`,
   /** GitHub's event lines, before any project is pinned. */
   pinnedProjects: 'its pinned projects',
   webhookAvailableSoon: 'Available soon',
@@ -701,27 +710,61 @@ export const BOT_TRIGGERS_COPY = {
   unreadable:
     'Couldn’t save, because this Bot’s settings file couldn’t be read. Try again.',
   saveFailed: 'The change wasn’t saved. Try again.',
+  /** Where triggers can't be changed: web Remote Control (CAN-10466). */
+  readOnly: {
+    title: 'Read-only here',
+    body: 'Change this Bot’s triggers in the app on your computer.',
+    setUpLine: 'Set it up in the app on your computer.',
+    webhookUrlSet: 'A URL is set. Copy it in the app on your computer.',
+    webhookUrlNotSet: 'No URL yet.',
+    off: 'Bot triggers are off on your computer.',
+    unsupported:
+      'Update the app on your computer to see this Bot’s triggers here.',
+  },
+  /** Setting this computer up from the Linear and Webhook tabs (CAN-10271). */
+  thisComputer: {
+    line: 'Linear and webhooks reach your Bots through this computer. Set it up once to continue.',
+    action: 'Set up this computer',
+    busy: 'Setting up…',
+    retry: 'Try again',
+    confirmTitle: 'Set up this computer?',
+    confirmBody: (appName: string, allowsUpdates: boolean): string =>
+      `Your other devices and ${appName} agents can then reach and control this computer, including running commands.${allowsUpdates ? ' Your other devices can also install its app updates.' : ''} You can turn this off in Settings, under Remote control.`,
+    confirm: 'Set up',
+  },
   /** The Linear tab's connection for this computer (CAN-10221). */
   linear: {
     turnOn: 'Turn on',
     connectAgain: 'Connect again',
     connectHere: 'Connect this computer',
     connecting: 'Opening Linear…',
+    /** Stops waiting for the browser (CAN-10457). */
+    cancel: 'Cancel',
     retry: 'Try again',
     signedOut: 'Log in to connect Linear.',
     loadFailed: 'Couldn’t check your Linear connection.',
     unavailable: 'Linear isn’t available for your account.',
+    /** Only where the host can't set this computer up in place. */
     notPaired:
-      'Linear can’t reach this computer yet. Pair it for agents, then come back.',
+      'Linear can’t reach this computer yet. Set it up for agents in Settings.',
     continueInBrowser: 'Finish connecting to Linear in your browser.',
+    /** Around the linked workspace's name, which is shown masked. */
+    connectedTo: ['Connected to ', ' in Linear.'] as const,
+    connectedAnyWorkspace: 'Connected to Linear.',
+    disconnect: 'Disconnect',
+    disconnecting: 'Disconnecting…',
+    disconnectTitle: 'Disconnect Linear?',
+    disconnectBody:
+      'Linear events stop starting your Bots on this computer. You can connect again at any time.',
     needsAttention: 'Your Linear connection needs attention.',
-    askAdminAnyWorkspace: (appUser: string): string =>
-      `Ask a Linear admin to install the ${appUser} app.`,
+    /** The Linear app's name in a workspace: its assignee and installs. */
+    appName: LINEAR_APP_NAME,
+    askAdminAnyWorkspace: `Ask a Linear admin to install the ${LINEAR_APP_NAME} app.`,
     /** Around the workspace's name, which is shown masked. */
-    askAdmin: (appUser: string): readonly [string, string] => [
-      `Ask a Linear admin to install the ${appUser} app in `,
+    askAdmin: [
+      `Ask a Linear admin to install the ${LINEAR_APP_NAME} app in `,
       '.',
-    ],
+    ] as const,
     /** Around the other computer's name, which is shown masked. */
     elsewhere: ['Linear starts Bots on ', '.'] as const,
     moveBody: [
@@ -738,9 +781,43 @@ export const BOT_TRIGGERS_COPY = {
       too_many_attempts:
         'Too many connection attempts. Try again in a few minutes.',
       failed: 'Couldn’t start connecting to Linear. Try again.',
+      not_finished: 'Linear didn’t finish connecting. Try again.',
+      disconnect_failed: 'Couldn’t disconnect Linear. Try again.',
     },
     sharedHandle:
       'Its name has no letters or numbers, so other such Bots share this too.',
+  },
+  /**
+   * The Telegram tab (CAN-10499). Telegram's own states (paused, needs
+   * attention, unavailable, not listening) use the Connections page's words.
+   */
+  telegram: {
+    tab: 'Telegram',
+    answer: 'Answer Telegram messages',
+    /** Around the hosted bot's `@username` and the Bot's name, both chips. */
+    address: [
+      'Message ',
+      ' and start with ',
+      '. In a group, mention the bot first.',
+    ] as const,
+    /** The same, where the deployment's bot name is unknown. */
+    addressNoBot: ['Message the Telegram bot and start with ', '.'] as const,
+    notConnected: 'Connect Telegram in Connections.',
+    openConnections: 'Open Connections',
+    turnOn: 'Turn on',
+    turningOn: 'Turning on…',
+    retry: 'Try again',
+    loadFailed: 'Couldn’t check your Telegram connection.',
+    /** Around the linked computer's name, then the Bot's computer. */
+    elsewhere: ['Telegram messages go to ', '. ', ' runs on '] as const,
+    thisOne: 'this one',
+    /** Around the Telegram account's name. */
+    unknownComputer: ['Telegram connected as ', '.'] as const,
+    /** Around the account's name, then the computer. */
+    ready: ['Connected as ', ' on '] as const,
+    thisComputer: 'this computer',
+    /** Web Remote Control, when the computer is too old to say. */
+    answersUnknown: 'Update the app on your computer to see this here.',
   },
 } as const;
 
@@ -782,4 +859,71 @@ export const BOT_CONVERSATIONS_COPY = {
     needsAttention
       ? `${count} ${count === 1 ? 'needs' : 'need'} you`
       : `${count} unread`,
+} as const;
+
+/**
+ * A custom Bot's Schedules tab (CAN-10489 slice 2, CAN-10510): the routines
+ * that start this Bot on a schedule, as `BotSchedulesPanel` lists them.
+ */
+export const BOT_SCHEDULES_COPY = {
+  tab: 'Schedules',
+  loading: 'Loading schedules',
+  loadFailed: 'Couldn’t load this Bot’s schedules.',
+  /** The computer answered that Bots are off there (web Portal). */
+  off: 'Bots are off on your computer.',
+  emptyTitle: 'No schedules yet',
+  emptyBody:
+    'Have this Bot start work on its own, like a summary every weekday at 09:00.',
+  newSchedule: 'New schedule',
+  /** Where schedules can't be changed: web Remote Control. */
+  readOnly: {
+    title: 'Read-only here',
+    body: 'Change this Bot’s schedules in the app on your computer.',
+  },
+  timeZone: (zone: string): string => `Times are in ${zone}.`,
+  /** A one-time schedule's date and time, as `formatOneTimeTrigger` says it. */
+  once: (when: string): string => `Once, ${when}`,
+  onceUnknownTime: 'Once',
+  unknownSchedule: 'This schedule can’t be shown here',
+  statusOn: 'On',
+  statusOff: 'Off',
+  held: {
+    'shared-bot': 'Came with a shared Bot',
+    'bot-template': 'Came with the Bot’s template',
+    other: 'Needs your review',
+  },
+  waitingForUsageLimit: 'Waiting for usage limits to reset',
+  next: (when: string): string => `Next: ${when}`,
+  lastRun: {
+    success: (age: string): string => `Last ran ${age}`,
+    failure: (age: string): string => `Last run failed ${age}`,
+    skipped: (age: string): string => `Last run skipped ${age}`,
+    canceled: (age: string): string => `Last run canceled ${age}`,
+  },
+  reviewAndTurnOn: 'Review and turn on',
+  moreActions: 'More actions',
+  edit: 'Edit',
+  delete: 'Delete',
+  deleteTitle: 'Delete this schedule?',
+  deleteBody: 'It stops running, and it’s removed from Workflows.',
+  /** The editor's preset picker (CAN-10511). */
+  picker: {
+    repeats: 'Repeats',
+    hourly: 'Every hour',
+    daily: 'Every day',
+    weekdays: 'Every weekday',
+    weekly: 'Every week',
+    custom: 'Custom',
+    day: 'Day',
+    time: 'Time',
+    days: [
+      'Sunday',
+      'Monday',
+      'Tuesday',
+      'Wednesday',
+      'Thursday',
+      'Friday',
+      'Saturday',
+    ],
+  },
 } as const;

@@ -1,4 +1,11 @@
-import { useMemo, useRef, useState, type JSX, type ReactNode } from 'react';
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type JSX,
+  type ReactNode,
+} from 'react';
 import type { SlackInterestListedTerm } from '@canopy/protocol/remote-control/slack-interest-terms';
 import { SlackInterestTermsPanel } from '@canopy/ui-app/orchestrator/SlackInterestTermsPanel';
 import type {
@@ -16,8 +23,18 @@ import {
   type BotTriggerSettings,
 } from '@canopy/protocol/bots/bot-triggers';
 import {
+  botTemplateProvenance,
+  isBotTriggerChangeSuggested,
+  type BotTemplateProvenance,
+} from '@canopy/protocol/bots/bot-templates';
+import type { AccountTelegramLinks } from '@canopy/protocol/settings/account-telegram-link';
+import {
+  botTelegramLinkState,
   BotTriggersPanel,
   useLinearTriggerConnection,
+  type BotTelegramLinkRead,
+  type BotTelegramTrigger,
+  type BotThisComputerSetupHost,
   type BotWebhookHost,
   type LinearConnectionPort,
   type LinearConnectionState,
@@ -37,6 +54,8 @@ const ALL_SET_UP: BotTriggerSettings = {
     events: { ci_failed: false, pr_merged: false, review_requested: false },
   },
   webhook: { events: { call: true }, webhookId: null },
+  // No Gmail tab yet (CAN-10507).
+  gmail: null,
 };
 
 const LINEAR_SET_UP: BotTriggerSettings = {
@@ -105,6 +124,20 @@ const LINEAR_STATES: readonly {
     setUp: false,
   },
   {
+    id: 'not-finished',
+    label: 'didn’t finish in the browser',
+    state: { kind: 'not_connected' },
+    refusal: 'not_finished',
+    setUp: false,
+  },
+  {
+    id: 'set-up-disconnect-failed',
+    label: 'set up, disconnect failed',
+    state: { kind: 'ready', workspaceName: 'Acme', linkId: 'lab-link' },
+    refusal: 'disconnect_failed',
+    setUp: true,
+  },
+  {
     id: 'elsewhere',
     label: 'on another computer',
     state: { kind: 'elsewhere', computerName: 'Studio Mac' },
@@ -125,7 +158,7 @@ const LINEAR_STATES: readonly {
   {
     id: 'ready',
     label: 'ready',
-    state: { kind: 'ready', workspaceName: 'Acme' },
+    state: { kind: 'ready', workspaceName: 'Acme', linkId: 'lab-link' },
     setUp: false,
   },
   {
@@ -137,7 +170,7 @@ const LINEAR_STATES: readonly {
   {
     id: 'set-up-ready',
     label: 'set up and ready',
-    state: { kind: 'ready', workspaceName: 'Acme' },
+    state: { kind: 'ready', workspaceName: 'Acme', linkId: 'lab-link' },
     setUp: true,
   },
 ];
@@ -165,7 +198,10 @@ function useLabLinearConnection(
       starting: false,
       refusal,
       connect: (): void => setState({ kind: 'connecting' }),
+      cancel: (): void => setState({ kind: 'not_connected' }),
       retry: (): void => setState({ kind: 'not_connected' }),
+      disconnect: (): void => setState({ kind: 'not_connected' }),
+      disconnecting: false,
       labels: state.kind === 'ready' ? ['design', 'needs-design-review'] : [],
       ensureLabel: (label): void =>
         setEnsured((current) =>
@@ -234,6 +270,9 @@ function TriggersSample({
   refusal = null,
   botName = BOT_NAME,
   slack = null,
+  computerSetup,
+  createdFromTemplate = null,
+  pinnable = false,
 }: {
   readonly botId: string;
   readonly initial: BotTriggerSettings | null;
@@ -244,13 +283,45 @@ function TriggersSample({
   readonly refusal?: LinearConnectRefusal | null;
   readonly botName?: string;
   readonly slack?: ReactNode;
+  /** This computer isn't set up yet, and setting it up succeeds or fails. */
+  readonly computerSetup?: 'succeeds' | 'fails';
+  /** The template the Bot was made from (CAN-10493). */
+  readonly createdFromTemplate?: BotTemplateProvenance | null;
+  /** Starts with no pinned project and a lab switch that pins one. */
+  readonly pinnable?: boolean;
 }): JSX.Element {
   const [triggers, setTriggers] = useState(initial);
+  const [pinned, setPinned] = useState(!pinnable);
+  const [paired, setPaired] = useState(computerSetup === undefined);
+  // Lab only: a made-up setup that takes a moment; nothing leaves the lab.
+  const thisComputer = useMemo((): BotThisComputerSetupHost | undefined => {
+    if (computerSetup === undefined) return undefined;
+    return {
+      appName: 'Unstoppable Code',
+      allowsUpdates: true,
+      run: () =>
+        new Promise((resolve) => {
+          window.setTimeout(() => {
+            if (computerSetup === 'fails') {
+              resolve({ ok: false, reason: 'hosted_pairing_busy' });
+              return;
+            }
+            setPaired(true);
+            resolve({ ok: true });
+          }, 800);
+        }),
+    };
+  }, [computerSetup]);
   const { linear, ensured } = useLabLinearConnection(linearState, refusal);
   const [urls, setUrls] = useState(0);
+  // As the settings writer: a template's setup applies only while the Bot
+  // records that suggestion.
   const change = (next: BotTriggerChange): void =>
     setTriggers((current) =>
-      current === null ? current : applyBotTriggerChange(current, next),
+      current === null ||
+      !isBotTriggerChangeSuggested(createdFromTemplate, next)
+        ? current
+        : applyBotTriggerChange(current, next, new Date().toISOString()),
     );
   // A made-up URL per Create or Regenerate; nothing leaves the lab.
   const webhookId = triggers?.webhook?.webhookId ?? null;
@@ -265,6 +336,7 @@ function TriggersSample({
       change({ op: 'setWebhookId', webhookId: `lab-${urls + 1}` });
     },
     remove: (): void => change({ op: 'remove', source: 'webhook' }),
+    needsComputerSetup: !paired,
   };
   return (
     <div className="w-full max-w-xl">
@@ -276,6 +348,18 @@ function TriggersSample({
           Label ensured: {ensured.join(', ')}
         </p>
       )}
+      {pinnable ? (
+        <div className="pb-2">
+          <Button
+            variant="secondary"
+            size="compact"
+            onClick={(): void => setPinned(!pinned)}
+            data-testid={`lab-${botId}-pin`}
+          >
+            {pinned ? 'Lab: unpin the project' : 'Lab: pin a project'}
+          </Button>
+        </div>
+      ) : null}
       <BotTriggersPanel
         botId={botId}
         botName={botName}
@@ -284,15 +368,236 @@ function TriggersSample({
         failure={failure}
         onRetry={(): void => undefined}
         onChange={change}
-        hasPinnedProjects
-        repositories={['canopy', 'canopy-docs']}
-        linearAppUser="Unstoppable"
+        hasPinnedProjects={pinned}
+        repositories={pinned ? ['canopy'] : []}
+        createdFromTemplate={createdFromTemplate}
         {...(linear === undefined
           ? { linearLabels: ['design', 'needs-design-review'] }
           : { linear })}
         webhook={webhook}
+        {...(thisComputer === undefined ? {} : { thisComputer })}
         slack={slack}
         testIdPrefix={`lab-${botId}`}
+      />
+    </div>
+  );
+}
+
+/** What a Bot made from this template records (CAN-10493). */
+function labTemplate(id: string): BotTemplateProvenance | null {
+  return botTemplateProvenance({ id, version: 1 }) ?? null;
+}
+
+/** This lab computer's made-up relay device, for the Telegram tab. */
+const LAB_DEVICE = 'lab-device-here';
+
+const LAB_TELEGRAM_COMPUTERS: AccountTelegramLinks['computers'] = [
+  {
+    remoteId: 'lab-here',
+    name: 'Studio Mac',
+    online: true,
+    deviceId: LAB_DEVICE,
+  },
+  {
+    remoteId: 'lab-other',
+    name: 'Work laptop',
+    online: true,
+    deviceId: 'lab-device-other',
+  },
+];
+
+function labTelegramRead(
+  link: Partial<AccountTelegramLinks['links'][number]> | null,
+  available = true,
+): BotTelegramLinkRead {
+  return {
+    kind: 'read',
+    links: {
+      available,
+      unavailableReason: available ? null : 'client_disabled',
+      botUsername: 'UnstoppableCodeBot',
+      links:
+        link === null
+          ? []
+          : [
+              {
+                linkId: 'lab-telegram-link',
+                accountName: '@lab_person',
+                computer: LAB_TELEGRAM_COMPUTERS[0],
+                status: 'active',
+                attentionReason: null,
+                linkedAt: '2026-12-18T00:00:00.000Z',
+                ...link,
+              },
+            ],
+      computers: LAB_TELEGRAM_COMPUTERS,
+    },
+  };
+}
+
+/** Every Telegram link state the Triggers tab draws (CAN-10499). */
+const TELEGRAM_STATES: readonly {
+  readonly id: string;
+  readonly label: string;
+  readonly read: BotTelegramLinkRead;
+  readonly listening?: boolean;
+  readonly readOnly?: boolean;
+  readonly answers?: BotTelegramTrigger['answers'];
+  readonly loadFailed?: boolean;
+}[] = [
+  { id: 'not-connected', label: 'not connected', read: labTelegramRead(null) },
+  {
+    id: 'elsewhere',
+    label: 'linked to another computer',
+    read: labTelegramRead({ computer: LAB_TELEGRAM_COMPUTERS[1] }),
+  },
+  {
+    id: 'offline',
+    label: 'linked to another computer, offline',
+    read: labTelegramRead({
+      computer: { ...LAB_TELEGRAM_COMPUTERS[1], online: false },
+    }),
+  },
+  {
+    id: 'unknown',
+    label: 'computer unknown',
+    read: labTelegramRead({
+      computer: { ...LAB_TELEGRAM_COMPUTERS[0], deviceId: null },
+    }),
+  },
+  {
+    id: 'paused',
+    label: 'paused',
+    read: labTelegramRead({ status: 'paused' }),
+  },
+  {
+    id: 'attention',
+    label: 'needs attention',
+    read: labTelegramRead({
+      status: 'needs_attention',
+      attentionReason: 'connection_invalid',
+    }),
+  },
+  {
+    id: 'channel-off',
+    label: 'Telegram unavailable, still linked',
+    read: labTelegramRead({}, false),
+  },
+  {
+    id: 'not-listening',
+    label: 'this computer not listening',
+    read: labTelegramRead({}),
+    listening: false,
+  },
+  { id: 'ready', label: 'ready', read: labTelegramRead({}) },
+  { id: 'load-failed', label: 'couldn’t check', read: { kind: 'failed' } },
+  {
+    id: 'loading',
+    label: 'still checking (shown only when it was the tab left open)',
+    read: { kind: 'loading' },
+  },
+  {
+    id: 'settings-failed',
+    label: 'the Bot’s settings couldn’t be read',
+    read: labTelegramRead({}),
+    answers: null,
+    loadFailed: true,
+  },
+  {
+    id: 'unavailable',
+    label: 'not offered (no Telegram tab)',
+    read: { kind: 'unavailable' },
+  },
+  {
+    id: 'read-only',
+    label: 'web Remote Control, read only',
+    read: labTelegramRead({}),
+    readOnly: true,
+    answers: true,
+  },
+  {
+    id: 'read-only-older',
+    label: 'web Remote Control, older computer',
+    read: labTelegramRead({}),
+    readOnly: true,
+    answers: 'unknown',
+  },
+];
+
+/**
+ * The Telegram tab over a made-up link read, through the real status rules;
+ * the switch, Turn on and Open Connections change only this lab.
+ */
+function TelegramTriggersSample({
+  id,
+  read,
+  listening: initialListening = true,
+  readOnly = false,
+  answers: initialAnswers = false,
+  loadFailed = false,
+}: {
+  readonly id: string;
+  readonly read: BotTelegramLinkRead;
+  readonly listening?: boolean;
+  readonly readOnly?: boolean;
+  readonly answers?: BotTelegramTrigger['answers'];
+  readonly loadFailed?: boolean;
+}): JSX.Element {
+  const [answers, setAnswers] = useState(initialAnswers);
+  const [listening, setListening] = useState(initialListening);
+  const [turningOn, setTurningOn] = useState(false);
+  const [opened, setOpened] = useState(0);
+  const telegram: BotTelegramTrigger = {
+    link: botTelegramLinkState({
+      read,
+      deviceId: LAB_DEVICE,
+      here: readOnly ? 'controlled' : 'this_computer',
+      listening: readOnly ? null : listening,
+    }),
+    botUsername: read.kind === 'read' ? read.links.botUsername : '',
+    answers,
+    onRetry: (): void => undefined,
+    onOpenConnections: (): void => setOpened((count) => count + 1),
+    ...(readOnly
+      ? {}
+      : {
+          onAnswersChange: setAnswers,
+          turnOn: {
+            run: (): void => {
+              setTurningOn(true);
+              window.setTimeout(() => {
+                setListening(true);
+                setTurningOn(false);
+              }, 800);
+            },
+            busy: turningOn,
+            failed: false,
+          },
+        }),
+  };
+  return (
+    <div className="w-full max-w-xl">
+      {opened === 0 ? null : (
+        <p
+          className="pb-2 text-xs fg-tertiary"
+          data-testid={`lab-${id}-opened`}
+        >
+          Opened Connections: {opened}
+        </p>
+      )}
+      <BotTriggersPanel
+        botId={`lab-telegram-${id}`}
+        botName={BOT_NAME}
+        triggers={loadFailed ? null : ALL_SET_UP}
+        loadFailed={loadFailed}
+        failure={null}
+        onRetry={(): void => undefined}
+        onChange={(): void => undefined}
+        hasPinnedProjects
+        repositories={['canopy']}
+        telegram={telegram}
+        {...(readOnly ? { readOnly: { webhookUrlSet: false } } : {})}
+        testIdPrefix={`lab-telegram-${id}`}
       />
     </div>
   );
@@ -339,16 +644,37 @@ function LiveLinearSample(): JSX.Element {
     unavailableReason: null,
     links: [],
     computers: LAB_COMPUTERS,
+    connectPending: false,
   });
+  // A cloud slower than the tab's 3-second poll, as staging was (CAN-10457).
+  const [slow, setSlow] = useState(false);
+  const slowRef = useRef(slow);
+  useEffect(() => {
+    slowRef.current = slow;
+  }, [slow]);
   const port = useMemo<LinearConnectionPort>(
     () => ({
-      readLinks: (): Promise<AccountLinearLinks> =>
-        Promise.resolve(cloud.current),
-      startLink: (): Promise<AccountLinearLinkStartResult> =>
-        Promise.resolve({
+      readLinks: (): Promise<AccountLinearLinks> => {
+        // The answer is what the cloud held when the read was sent.
+        const answer = cloud.current;
+        return new Promise((resolve) =>
+          window.setTimeout(() => resolve(answer), slowRef.current ? 5000 : 0),
+        );
+      },
+      startLink: (): Promise<AccountLinearLinkStartResult> => {
+        cloud.current = { ...cloud.current, connectPending: true };
+        return Promise.resolve({
           ok: true,
           authorizeUrl: 'https://linear.app/oauth/authorize',
-        }),
+        });
+      },
+      removeLink: (linkId: string): Promise<unknown> => {
+        cloud.current = {
+          ...cloud.current,
+          links: cloud.current.links.filter((link) => link.linkId !== linkId),
+        };
+        return Promise.resolve({ ok: true });
+      },
       readLabels: (): Promise<AccountLinearLabels> =>
         Promise.resolve({ labels: ['design'] }),
       ensureLabel: (): Promise<unknown> => Promise.resolve({ ok: true }),
@@ -363,9 +689,10 @@ function LiveLinearSample(): JSX.Element {
   const [triggers, setTriggers] = useState<BotTriggerSettings | null>(
     EMPTY_BOT_TRIGGER_SETTINGS,
   );
+  // Each answer ends the browser step, as the callback does; the tab
+  // finds it by its own reads (no focus event), as after a real approval.
   const answer = (links: AccountLinearLinks['links']): void => {
-    cloud.current = { ...cloud.current, links };
-    window.dispatchEvent(new Event('focus'));
+    cloud.current = { ...cloud.current, links, connectPending: false };
   };
   return (
     <div className="w-full max-w-xl">
@@ -394,9 +721,17 @@ function LiveLinearSample(): JSX.Element {
           size="compact"
           variant="ghost"
           onClick={(): void => answer([])}
-          data-testid="lab-linear-live-disconnected"
+          data-testid="lab-linear-live-cancelled"
         >
-          Disconnected
+          Cancelled in the browser
+        </Button>
+        <Button
+          size="compact"
+          variant="ghost"
+          onClick={(): void => setSlow((now) => !now)}
+          data-testid="lab-linear-live-slow"
+        >
+          {slow ? 'Fast cloud' : 'Slow cloud (5 s reads)'}
         </Button>
       </div>
       <BotTriggersPanel
@@ -408,12 +743,17 @@ function LiveLinearSample(): JSX.Element {
         onRetry={(): void => undefined}
         onChange={(change): void =>
           setTriggers((current) =>
-            current === null ? current : applyBotTriggerChange(current, change),
+            current === null
+              ? current
+              : applyBotTriggerChange(
+                  current,
+                  change,
+                  new Date().toISOString(),
+                ),
           )
         }
         hasPinnedProjects
         repositories={['canopy']}
-        linearAppUser="Unstoppable"
         linear={linear}
         testIdPrefix="lab-lab-linear-live"
       />
@@ -484,14 +824,77 @@ export function BotTriggersSpecimen(): JSX.Element {
           />
         </SpecimenCell>
       ))}
+      <SpecimenCell label="This computer not set up: setup succeeds (CAN-10271)">
+        <TriggersSample
+          botId="lab-computer-setup-ok"
+          initial={EMPTY_BOT_TRIGGER_SETTINGS}
+          linearState={{ kind: 'not_paired' }}
+          computerSetup="succeeds"
+        />
+      </SpecimenCell>
+      <SpecimenCell label="This computer not set up: setup fails">
+        <TriggersSample
+          botId="lab-computer-setup-fails"
+          initial={EMPTY_BOT_TRIGGER_SETTINGS}
+          linearState={{ kind: 'not_paired' }}
+          computerSetup="fails"
+        />
+      </SpecimenCell>
+      <SpecimenCell label="Linear set up, this computer not set up">
+        <TriggersSample
+          botId="lab-computer-setup-linear-on"
+          initial={LINEAR_SET_UP}
+          linearState={{ kind: 'not_paired' }}
+          computerSetup="succeeds"
+        />
+      </SpecimenCell>
+      {TELEGRAM_STATES.map(({ id, label, ...sample }) => (
+        <SpecimenCell key={id} label={`Telegram: ${label}`}>
+          <TelegramTriggersSample id={id} {...sample} />
+        </SpecimenCell>
+      ))}
       <SpecimenCell label="Linear: live connection over an in-memory cloud">
         <LiveLinearSample />
+      </SpecimenCell>
+      <SpecimenCell label="Made from PR reviewer, no project pinned (CAN-10493)">
+        <TriggersSample
+          botId="lab-template-pr-reviewer"
+          botName="PR reviewer"
+          initial={EMPTY_BOT_TRIGGER_SETTINGS}
+          createdFromTemplate={labTemplate('pr-reviewer')}
+          pinnable
+        />
+      </SpecimenCell>
+      <SpecimenCell label="Made from Issue triage, Linear ready">
+        <TriggersSample
+          botId="lab-template-issue-triage"
+          botName="Issue triage"
+          initial={EMPTY_BOT_TRIGGER_SETTINGS}
+          createdFromTemplate={labTemplate('project-triage')}
+          linearState={{
+            kind: 'ready',
+            workspaceName: 'Acme',
+            linkId: 'lab-link',
+          }}
+        />
+      </SpecimenCell>
+      <SpecimenCell label="Made from Deploy watch">
+        <TriggersSample
+          botId="lab-template-deploy-watch"
+          botName="Deploy watch"
+          initial={EMPTY_BOT_TRIGGER_SETTINGS}
+          createdFromTemplate={labTemplate('deploy-watch')}
+        />
       </SpecimenCell>
       <SpecimenCell label="Linear: a name with no letters or numbers">
         <TriggersSample
           botId="lab-linear-shared-handle"
           initial={LINEAR_SET_UP}
-          linearState={{ kind: 'ready', workspaceName: 'Acme' }}
+          linearState={{
+            kind: 'ready',
+            workspaceName: 'Acme',
+            linkId: 'lab-link',
+          }}
           botName="🎨 ✨"
         />
       </SpecimenCell>

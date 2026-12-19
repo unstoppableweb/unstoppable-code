@@ -121,6 +121,27 @@ export function deriveBotColors(
   };
 }
 
+/** The fills of a tile avatar (CAN-10440) drawn in one theme color. */
+export interface BotTileAvatarColors {
+  /** The theme color itself, for the mosaic's shapes. */
+  readonly ink: string;
+  /** The rounded square behind them: the color at 20% over the surface. */
+  readonly tint: string;
+}
+
+/**
+ * Resolves a tile avatar's colors at draw time. The picture keeps them, as
+ * an uploaded picture keeps its own: a later theme switch does not redraw a
+ * saved avatar.
+ */
+export function deriveBotTileAvatarColors(
+  key: Exclude<SidebarItemGroupColor, 'neutral'>,
+  theme: BotColorTheme,
+): BotTileAvatarColors {
+  const ink = rgb(theme.palette[key]);
+  return { ink: hex(ink), tint: hex(mix(rgb(theme.surface), ink, 0.2)) };
+}
+
 export interface BotColorArea {
   readonly background: string;
   readonly hueBackground: string;

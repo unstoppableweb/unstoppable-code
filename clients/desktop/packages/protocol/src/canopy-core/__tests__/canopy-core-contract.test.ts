@@ -161,6 +161,8 @@ import {
   CORE_CHAT_SCOPE_GRANTS,
   CORE_CHAT_SCOPE_INSTRUCTION_DEFINITIONS,
   CORE_CHAT_SCOPE_MAX_ENTRIES,
+  CORE_CHAT_SCOPE_IMPORT_TABS_MAX_BYTES,
+  CORE_CHAT_SCOPE_IMPORT_TABS_MAX_TABS,
 } from '../core/chat/scope';
 import {
   CORE_APPROVAL_INSTRUCTION_DEFINITIONS,
@@ -345,6 +347,7 @@ type _QueryNamesAreExact = Expect<
     | 'core.integration.list'
     | 'core.integration.resource.list'
     | 'core.integration.resource.get'
+    | 'core.integration.githubCli.status.read'
     | 'core.pullRequest.get'
     | 'core.pullRequest.list'
     | 'core.pullRequest.mergeQueue.get'
@@ -461,6 +464,7 @@ type _CoreNamesAreExact = Expect<
     | 'core.integration.list'
     | 'core.integration.resource.list'
     | 'core.integration.resource.get'
+    | 'core.integration.githubCli.status.read'
     | 'core.pullRequest.get'
     | 'core.pullRequest.list'
     | 'core.pullRequest.mergeQueue.get'
@@ -1526,11 +1530,16 @@ describe('chat scope lifecycle contract (CAN-9176)', () => {
     },
     'core.chat.scope.deletion.complete': { fenceId: 'f1', wipe: true, ...key },
     'core.chat.scope.deletion.abort': { fenceId: 'f1', ...key },
+    'core.chat.scope.importTabs': {
+      scope,
+      tabs: [{ id: 't1', title: 'T', createdAt: 'c', messages: [] }],
+      ...key,
+    },
   };
 
   const definitions = CORE_CHAT_SCOPE_INSTRUCTION_DEFINITIONS;
 
-  it('defines the seven scope operations with their grants and idempotency', () => {
+  it('defines the eight scope operations with their grants and idempotency', () => {
     expect(Object.keys(definitions).sort()).toEqual(
       Object.keys(VALID_PARAMS).sort(),
     );
@@ -1623,6 +1632,54 @@ describe('chat scope lifecycle contract (CAN-9176)', () => {
       { ...stagedSource, path: '/tmp/x' },
     ])
       expect(params.safeParse({ scope, source, ...key }).success).toBe(false);
+  });
+
+  it('imports prepared tabs under a tab count and byte cap, with unique ids and a written active tab (CAN-9908)', () => {
+    const { params, result } = definitions['core.chat.scope.importTabs'];
+    const tab = (
+      tabId: string,
+      extra: Record<string, unknown> = {},
+    ): Record<string, unknown> => ({
+      id: tabId,
+      title: tabId,
+      createdAt: '2026-12-18T00:00:00.000Z',
+      messages: [{ id: `${tabId}-m1`, role: 'user', blocks: [] }],
+      ...extra,
+    });
+    const tabs = (count: number): Record<string, unknown>[] =>
+      Array.from({ length: count }, (_, index) => tab(`t${index}`));
+    const parse = (fields: Record<string, unknown>): boolean =>
+      params.safeParse({ scope, tabs: [tab('t1')], ...key, ...fields }).success;
+    // The rest of a tab is the host reducer's; only its identity is typed.
+    expect(parse({ tabs: [tab('t1', { providerType: 'codex' })] })).toBe(true);
+    expect(parse({ activeTabId: 't1' })).toBe(true);
+    expect(parse({ tabs: tabs(CORE_CHAT_SCOPE_IMPORT_TABS_MAX_TABS) })).toBe(
+      true,
+    );
+    for (const fields of [
+      { tabs: [] },
+      { tabs: tabs(CORE_CHAT_SCOPE_IMPORT_TABS_MAX_TABS + 1) },
+      { tabs: [tab('t1'), tab('t1')] },
+      { activeTabId: 't2' },
+      { tabs: [{ title: 'T', createdAt: 'c', messages: [] }] },
+      { tabs: [tab('t1', { messages: [{ role: 'user' }] })] },
+      { _meta: {} },
+    ])
+      expect(parse(fields)).toBe(false);
+    // Two-byte characters: under the cap by string length, over it in UTF-8.
+    const half = 'é'.repeat(CORE_CHAT_SCOPE_IMPORT_TABS_MAX_BYTES / 2);
+    expect(parse({ tabs: [tab('t1', { title: half })] })).toBe(false);
+    expect(
+      result.safeParse({ outcome: 'applied', importedChatIds: ['t1'] }).success,
+    ).toBe(true);
+    expect(
+      result.safeParse({
+        outcome: 'applied',
+        importedChatIds: tabs(CORE_CHAT_SCOPE_IMPORT_TABS_MAX_TABS + 1).map(
+          ({ id }) => id,
+        ),
+      }).success,
+    ).toBe(false);
   });
 
   it('bounds the deletion fence lifetime', () => {
@@ -2008,6 +2065,7 @@ describe('universal Canopy query registry', () => {
       'core.integration.list',
       'core.integration.resource.list',
       'core.integration.resource.get',
+      'core.integration.githubCli.status.read',
       'core.pullRequest.get',
       'core.pullRequest.list',
       'core.pullRequest.mergeQueue.get',
@@ -3357,6 +3415,7 @@ describe('common request and error contracts', () => {
       'core.initiatedWork.source.get',
       'core.initiatedWork.source.list',
       'core.integration.get',
+      'core.integration.githubCli.status.read',
       'core.integration.list',
       'core.integration.resource.get',
       'core.integration.resource.list',
@@ -5471,8 +5530,9 @@ describe('core.config preferences document contract (CAN-7926)', () => {
       'globalApprovalRules',
       'accountProxyLocalRoutingStrategy',
       'terminalSettingsRevision',
+      'appAdvisorBotMode',
     ]);
-    expect(new Set(CONFIG_DOCUMENT_PROTECTED_KEYS).size).toBe(16);
+    expect(new Set(CONFIG_DOCUMENT_PROTECTED_KEYS).size).toBe(17);
     expect(
       update.error.safeParse({
         kind: 'invalid_argument',

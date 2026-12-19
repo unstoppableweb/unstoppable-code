@@ -7,9 +7,9 @@ import {
 import { canGenerateWorktreeLabel } from '@canopy/protocol/worktree-display-labels';
 import { worktreeNameOf } from '@canopy/protocol/worktree-reference';
 import {
-  readRecordedCheckouts,
-  withRecordedCheckoutRepository,
-} from '@canopy/core-runtime/node/workspace/member-checkouts';
+  completeSourceRootRepair,
+  recordCheckoutRepository,
+} from '@canopy/core-runtime/node/worktree/repair-decisions';
 import type {
   CoworkSidebarItem,
   CoworkWorkspaceSettings,
@@ -612,22 +612,7 @@ function applyRecovery(
   switch (decision.kind) {
     case 'recovery.complete-source-root-repair':
       // A newer reservation at this id must not be completed by this repair.
-      if (current.creation?.operationId !== decision.operationId) return null;
-      if (
-        current.creation.state !== 'recovery-required' ||
-        current.creation.phase !== 'source-root-repair' ||
-        current.setupPhase !== 'git-pending'
-      )
-        return current;
-      return {
-        ...current,
-        setupPhase: 'git-ready',
-        creation: {
-          ...current.creation,
-          state: 'complete',
-          phase: 'git-ready',
-        },
-      };
+      return completeSourceRootRepair(current, decision.operationId);
     case 'recovery.expose-create-reservation':
       if (
         !current.creation ||
@@ -672,18 +657,12 @@ function applyRecovery(
         },
       };
     }
-    case 'recovery.record-checkout-repository': {
-      if (!current.creation || !readRecordedCheckouts(current.creation))
-        return current;
-      const checkouts = withRecordedCheckoutRepository(
-        current.creation.checkouts,
+    case 'recovery.record-checkout-repository':
+      return recordCheckoutRepository(
+        current,
         decision.checkoutPath,
         decision.repositoryPath,
       );
-      return checkouts === current.creation.checkouts
-        ? current
-        : { ...current, creation: { ...current.creation, checkouts } };
-    }
   }
 }
 

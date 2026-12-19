@@ -1,16 +1,29 @@
 'use client';
 
-import { createContext, useContext, type JSX, type ReactNode } from 'react';
-import type { BotsSnapshot } from '@canopy/app-core';
+import {
+  createContext,
+  useContext,
+  useMemo,
+  type JSX,
+  type ReactNode,
+} from 'react';
+import type { BotsClient, BotsSnapshot } from '@canopy/app-core';
 import { useOptionalCanopyClient } from '../CanopyClientProvider';
 import {
   UNAVAILABLE_BOTS_SNAPSHOT,
   useBotsSnapshot,
 } from './use-bots-snapshot';
 
-const BotsSnapshotContext = createContext<BotsSnapshot>(
-  UNAVAILABLE_BOTS_SNAPSHOT,
-);
+interface BotsSnapshotContextValue {
+  readonly snapshot: BotsSnapshot;
+  /** The registry this snapshot was read from; undefined when none. */
+  readonly bots: BotsClient | undefined;
+}
+
+const BotsSnapshotContext = createContext<BotsSnapshotContextValue>({
+  snapshot: UNAVAILABLE_BOTS_SNAPSHOT,
+  bots: undefined,
+});
 
 /**
  * The window's one Bot registry read for the Bots section, the pinned rows
@@ -18,20 +31,34 @@ const BotsSnapshotContext = createContext<BotsSnapshot>(
  * surfaces show Bots. Mount it once per window, inside the
  * `CanopyClientProvider`. Reads only on a host that reports
  * `capabilities.bots`.
+ *
+ * `bots` names the registry outright, for a host whose app-wide rail reads
+ * Bots outside any `CanopyClientProvider`. A nested provider over the same
+ * registry as an outer one reuses the outer read instead of reading again.
  */
 export function BotsSnapshotProvider({
   children,
+  bots: suppliedBots,
 }: {
   readonly children: ReactNode;
+  readonly bots?: BotsClient | undefined;
 }): JSX.Element {
   const client = useOptionalCanopyClient();
+  const outer = useContext(BotsSnapshotContext);
   // `capabilities.bots` says the host serves the registry; without it the
   // Bots surfaces render as they do without Bots.
-  const snapshot = useBotsSnapshot(
-    client?.capabilities.bots === true ? client.bots : undefined,
+  const clientBots =
+    client?.capabilities.bots === true ? client.bots : undefined;
+  const bots = suppliedBots ?? clientBots;
+  const sharesOuter = bots !== undefined && bots === outer.bots;
+  const own = useBotsSnapshot(sharesOuter ? undefined : bots);
+  const ownValue = useMemo(
+    (): BotsSnapshotContextValue => ({ snapshot: own, bots }),
+    [own, bots],
   );
+  const value = sharesOuter ? outer : ownValue;
   return (
-    <BotsSnapshotContext.Provider value={snapshot}>
+    <BotsSnapshotContext.Provider value={value}>
       {children}
     </BotsSnapshotContext.Provider>
   );
@@ -39,5 +66,5 @@ export function BotsSnapshotProvider({
 
 /** The window's Bot registry snapshot; `unavailable` with no provider. */
 export function useSharedBotsSnapshot(): BotsSnapshot {
-  return useContext(BotsSnapshotContext);
+  return useContext(BotsSnapshotContext).snapshot;
 }

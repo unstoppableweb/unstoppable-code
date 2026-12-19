@@ -5,6 +5,7 @@ import {
   type SessionCodexThreadHandle,
   type SessionExecutionObservabilityIngest,
   type SessionHelperInvocation,
+  type SessionDisplacedClaudeTextLaunch,
   type SessionHelperWorkerRequest,
   type SummaryResult,
 } from '@canopy/core-runtime/node/agent/session';
@@ -34,6 +35,7 @@ import {
   codexNativeMemoryThreadConfig,
 } from '@canopy/execution-engine/node/lib/native-memory';
 import { mergeClaudeModAdmissionSettings } from '@canopy/execution-engine/node/plugins/claude-mod-admission';
+import { claudeManagedSettingsGuard } from '../../claude/claude-managed-settings';
 import { SHORT_CHAT_TITLE_SYSTEM_PROMPT } from '@canopy/protocol/generated-names';
 import type { WorkOwner } from '@canopy/protocol/llm-gateway';
 import { buildHelperInjectedPrompts } from '../../../lib/helper-transcript';
@@ -129,6 +131,87 @@ async function shouldUseBackgroundTextWorker(
     effectivePreferences?.canopyBackgroundProcessesMode === 'terminal' &&
     harness === 'claude'
   );
+}
+
+/**
+ * CAN-9909: a Claude text helper a turned-off Claude terminal worker would
+ * have run takes the host's displaced launch gate on every attempt: the
+ * worker's managed environment and routing for the workspace, never the
+ * agent environment, or the gate's typed refusal. `undefined` when no
+ * terminal worker was displaced.
+ */
+async function admitDisplacedClaudeTextLaunch(args: {
+  harness: string | undefined;
+  cwd: string;
+  workspaceId?: string;
+  envOverride?: Record<string, string>;
+  sessionId?: string;
+}): Promise<SessionDisplacedClaudeTextLaunch | undefined> {
+  if (args.harness !== 'claude') return undefined;
+  return agentSessionHostPort().helperExecution.admitDisplacedClaudeTextLaunch({
+    cwd: args.cwd,
+    ...(args.workspaceId !== undefined
+      ? { workspaceId: args.workspaceId }
+      : {}),
+    ...(args.envOverride ? { trustedEnvOverride: args.envOverride } : {}),
+    ...(args.sessionId ? { sessionId: args.sessionId } : {}),
+  });
+}
+
+/**
+ * The query options a displaced text launch sets: the gate's environment,
+ * and its Mod admission merged over the attempt's native-memory settings.
+ */
+function displacedClaudeTextQueryOptions(
+  launch: SessionDisplacedClaudeTextLaunch,
+  nativeMemory: ReturnType<typeof claudeNativeMemoryOptions>,
+): {
+  env: Record<string, string>;
+  settings?: NonNullable<
+    ReturnType<typeof claudeNativeMemoryOptions>['settings']
+  >;
+  plugins?: Array<{ type: 'local'; path: string }>;
+} {
+  const admission = launch.claudeModAdmission;
+  return {
+    env: { ...launch.env },
+    ...(admission?.settings
+      ? {
+          settings: mergeClaudeModAdmissionSettings(
+            nativeMemory.settings ?? {},
+            admission.settings,
+          ),
+        }
+      : {}),
+    ...(admission && admission.plugins.length > 0
+      ? { plugins: admission.plugins.map((plugin) => ({ ...plugin })) }
+      : {}),
+  };
+}
+
+/**
+ * CAN-9909: the text-only policy a Claude terminal worker applied to a text
+ * helper (no tools, settings sources or MCP servers, ScheduleWakeup denied),
+ * plus the managed settings guard the displaced launch gate applies.
+ */
+function displacedTextOnlyQueryOptions(): {
+  settingSources: [];
+  tools: [];
+  allowedTools: [];
+  disallowedTools: string[];
+  mcpServers: Record<string, never>;
+  extraArgs: Record<string, string | null>;
+  managedSettings: ReturnType<typeof claudeManagedSettingsGuard>;
+} {
+  return {
+    settingSources: [],
+    tools: [],
+    allowedTools: [],
+    disallowedTools: ['ScheduleWakeup'],
+    mcpServers: {},
+    extraArgs: { 'strict-mcp-config': null },
+    managedSettings: claudeManagedSettingsGuard(),
+  };
 }
 
 async function runBackgroundTextWorker(options: {
@@ -669,60 +752,81 @@ async function generateChatSummaryWithClaude(
       waitForQuotaRecovery: invocation.waitForQuotaRecovery,
       provider: invocation.providerType,
       model: effectiveModel,
-      runAttempt: (captureEvent) =>
-        runObservedClaudeQuery(
-          observabilityTaskKey,
-          invocation.providerType,
-          resumeSessionId,
-          () =>
-            claudeQuery({
-              prompt: resumeSessionId
-                ? AGENT_TRANSIENT_RETRY_CONTINUE_PROMPT
-                : submittedPrompt,
-              options: {
-                model: effectiveModel,
-                maxTurns: 2,
-                cwd,
-                pathToClaudeCodeExecutable: getBundledClaudeBinaryPath(),
-                useOffMainSpawn: true,
-                env: {
-                  ...getEnhancedEnv({ environment }),
-                  ...(invocation.envOverride ?? {}),
-                },
-                sandbox: {
-                  ripgrep: {
-                    command: getBundledRgBinaryPath(),
+      runAttempt: async (captureEvent) => {
+        const nativeMemory = claudeNativeMemoryOptions(
+          localMemoryEnabled,
+          thinkingOptions.settings,
+        );
+        // Titles a worker never ran (no native session) keep this path.
+        const displaced = persistNativeSession
+          ? await admitDisplacedClaudeTextLaunch({
+              harness: getExecutionHarnessForModel(model),
+              cwd,
+              ...(workspaceId !== undefined ? { workspaceId } : {}),
+              ...(invocation.envOverride
+                ? { envOverride: invocation.envOverride }
+                : {}),
+              ...(resumeSessionId ? { sessionId: resumeSessionId } : {}),
+            })
+          : undefined;
+        try {
+          return await runObservedClaudeQuery(
+            observabilityTaskKey,
+            invocation.providerType,
+            resumeSessionId,
+            () =>
+              claudeQuery({
+                prompt: resumeSessionId
+                  ? AGENT_TRANSIENT_RETRY_CONTINUE_PROMPT
+                  : submittedPrompt,
+                options: {
+                  model: effectiveModel,
+                  maxTurns: 2,
+                  cwd,
+                  pathToClaudeCodeExecutable: getBundledClaudeBinaryPath(),
+                  useOffMainSpawn: true,
+                  env: {
+                    ...getEnhancedEnv({ environment }),
+                    ...(invocation.envOverride ?? {}),
                   },
+                  sandbox: {
+                    ripgrep: {
+                      command: getBundledRgBinaryPath(),
+                    },
+                  },
+                  settingSources: [],
+                  tools: [],
+                  allowedTools: [],
+                  mcpServers: {},
+                  extraArgs: {
+                    'strict-mcp-config': null,
+                    ...(thinkingOptions.extraArgs ?? {}),
+                  },
+                  systemPrompt: SHORT_CHAT_TITLE_SYSTEM_PROMPT,
+                  thinking: thinkingOptions.thinking,
+                  ...(thinkingOptions.effort
+                    ? { effort: thinkingOptions.effort }
+                    : {}),
+                  // Merge with the thinking settings (Ultra sets `ultracode`) so the
+                  // spread cannot drop the native-memory suppression applied while
+                  // local memory is enabled (CAN-1969).
+                  ...nativeMemory,
+                  ...(displaced
+                    ? displacedClaudeTextQueryOptions(displaced, nativeMemory)
+                    : {}),
+                  ...(resumeSessionId ? { resume: resumeSessionId } : {}),
+                  ...(persistNativeSession ? {} : { persistSession: false }),
                 },
-                settingSources: [],
-                tools: [],
-                allowedTools: [],
-                mcpServers: {},
-                extraArgs: {
-                  'strict-mcp-config': null,
-                  ...(thinkingOptions.extraArgs ?? {}),
-                },
-                systemPrompt: SHORT_CHAT_TITLE_SYSTEM_PROMPT,
-                thinking: thinkingOptions.thinking,
-                ...(thinkingOptions.effort
-                  ? { effort: thinkingOptions.effort }
-                  : {}),
-                // Merge with the thinking settings (Ultra sets `ultracode`) so the
-                // spread cannot drop the native-memory suppression applied while
-                // local memory is enabled (CAN-1969).
-                ...claudeNativeMemoryOptions(
-                  localMemoryEnabled,
-                  thinkingOptions.settings,
-                ),
-                ...(resumeSessionId ? { resume: resumeSessionId } : {}),
-                ...(persistNativeSession ? {} : { persistSession: false }),
-              },
-            }),
-          captureEvent,
-          (sessionId) => {
-            if (persistNativeSession) resumeSessionId = sessionId;
-          },
-        ),
+              }),
+            captureEvent,
+            (sessionId) => {
+              if (persistNativeSession) resumeSessionId = sessionId;
+            },
+          );
+        } finally {
+          displaced?.dispose();
+        }
+      },
       onRetry: (notice) =>
         updateHelperRetryMetadata(observabilityTaskKey, {
           attempt: notice.nextAttempt,
@@ -1223,74 +1327,100 @@ ${conversationText}`;
           provider: invocation.providerType,
           model: effectiveModel,
           runAttempt: async (captureEvent) => {
-            const claudeModAdmission =
-              await agentSessionHostPort().helperExecution.resolveClaudeModAdmissionLaunch(
-                {
-                  cwd: effectiveCwd,
-                  environment: resolveAgentEnvironment(options?.workspaceId),
-                  ...(invocation.envOverride?.CLAUDE_CONFIG_DIR !== undefined
-                    ? {
-                        claudeConfigDir:
-                          invocation.envOverride.CLAUDE_CONFIG_DIR,
-                      }
-                    : {}),
+            const displaced = await admitDisplacedClaudeTextLaunch({
+              harness: getExecutionHarnessForModel(archiveModel),
+              cwd: effectiveCwd,
+              ...(options?.workspaceId !== undefined
+                ? { workspaceId: options.workspaceId }
+                : {}),
+              ...(invocation.envOverride
+                ? { envOverride: invocation.envOverride }
+                : {}),
+              ...(resumeSessionId ? { sessionId: resumeSessionId } : {}),
+            });
+            try {
+              const claudeModAdmission = displaced
+                ? displaced.claudeModAdmission
+                : await agentSessionHostPort().helperExecution.resolveClaudeModAdmissionLaunch(
+                    {
+                      cwd: effectiveCwd,
+                      environment: resolveAgentEnvironment(
+                        options?.workspaceId,
+                      ),
+                      ...(invocation.envOverride?.CLAUDE_CONFIG_DIR !==
+                      undefined
+                        ? {
+                            claudeConfigDir:
+                              invocation.envOverride.CLAUDE_CONFIG_DIR,
+                          }
+                        : {}),
+                    },
+                  );
+              const nativeMemoryOptions =
+                claudeNativeMemoryOptions(localMemoryEnabled);
+              const admissionSettings = claudeModAdmission?.settings
+                ? mergeClaudeModAdmissionSettings(
+                    nativeMemoryOptions.settings ?? {},
+                    claudeModAdmission.settings,
+                  )
+                : undefined;
+              return await runObservedClaudeQuery(
+                options?.observabilityTaskKey,
+                invocation.providerType,
+                resumeSessionId,
+                () =>
+                  claudeQuery({
+                    prompt: resumeSessionId
+                      ? AGENT_TRANSIENT_RETRY_CONTINUE_PROMPT
+                      : prompt,
+                    options: {
+                      model: effectiveModel,
+                      maxTurns: 1,
+                      cwd: effectiveCwd,
+                      pathToClaudeCodeExecutable: getBundledClaudeBinaryPath(),
+                      useOffMainSpawn: true,
+                      env: displaced
+                        ? { ...displaced.env }
+                        : buildSummaryHelperEnv(
+                            getEnhancedEnv({
+                              environment: resolveAgentEnvironment(
+                                options?.workspaceId,
+                              ),
+                            }),
+                            invocation.envOverride,
+                          ),
+                      sandbox: {
+                        ripgrep: {
+                          command: getBundledRgBinaryPath(),
+                        },
+                      },
+                      systemPrompt,
+                      // CAN-9909: a displaced archive summary runs as the
+                      // worker ran text helpers: no tools, settings sources or
+                      // MCP servers (strict), no hooks, ScheduleWakeup denied,
+                      // and the managed settings guard.
+                      ...(displaced ? displacedTextOnlyQueryOptions() : {}),
+                      // Native-memory suppression while local memory is enabled
+                      // (CAN-1969).
+                      ...nativeMemoryOptions,
+                      ...(admissionSettings
+                        ? { settings: admissionSettings }
+                        : {}),
+                      ...(claudeModAdmission &&
+                      claudeModAdmission.plugins.length > 0
+                        ? { plugins: [...claudeModAdmission.plugins] }
+                        : {}),
+                      ...(resumeSessionId ? { resume: resumeSessionId } : {}),
+                    },
+                  }),
+                captureEvent,
+                (sessionId) => {
+                  resumeSessionId = sessionId;
                 },
               );
-            const nativeMemoryOptions =
-              claudeNativeMemoryOptions(localMemoryEnabled);
-            const admissionSettings = claudeModAdmission?.settings
-              ? mergeClaudeModAdmissionSettings(
-                  nativeMemoryOptions.settings ?? {},
-                  claudeModAdmission.settings,
-                )
-              : undefined;
-            return runObservedClaudeQuery(
-              options?.observabilityTaskKey,
-              invocation.providerType,
-              resumeSessionId,
-              () =>
-                claudeQuery({
-                  prompt: resumeSessionId
-                    ? AGENT_TRANSIENT_RETRY_CONTINUE_PROMPT
-                    : prompt,
-                  options: {
-                    model: effectiveModel,
-                    maxTurns: 1,
-                    cwd: effectiveCwd,
-                    pathToClaudeCodeExecutable: getBundledClaudeBinaryPath(),
-                    useOffMainSpawn: true,
-                    env: buildSummaryHelperEnv(
-                      getEnhancedEnv({
-                        environment: resolveAgentEnvironment(
-                          options?.workspaceId,
-                        ),
-                      }),
-                      invocation.envOverride,
-                    ),
-                    sandbox: {
-                      ripgrep: {
-                        command: getBundledRgBinaryPath(),
-                      },
-                    },
-                    systemPrompt,
-                    // Native-memory suppression while local memory is enabled
-                    // (CAN-1969).
-                    ...nativeMemoryOptions,
-                    ...(admissionSettings
-                      ? { settings: admissionSettings }
-                      : {}),
-                    ...(claudeModAdmission &&
-                    claudeModAdmission.plugins.length > 0
-                      ? { plugins: [...claudeModAdmission.plugins] }
-                      : {}),
-                    ...(resumeSessionId ? { resume: resumeSessionId } : {}),
-                  },
-                }),
-              captureEvent,
-              (sessionId) => {
-                resumeSessionId = sessionId;
-              },
-            );
+            } finally {
+              displaced?.dispose();
+            }
           },
           onRetry: (notice) =>
             updateHelperRetryMetadata(options?.observabilityTaskKey, {
@@ -1513,62 +1643,87 @@ ${conversationText}`;
           waitForQuotaRecovery: invocation.waitForQuotaRecovery,
           provider: invocation.providerType,
           model: effectiveModel,
-          runAttempt: (captureEvent) =>
-            runObservedClaudeQuery(
-              options?.observabilityTaskKey,
-              invocation.providerType,
-              resumeSessionId,
-              () =>
-                claudeQuery({
-                  prompt: resumeSessionId
-                    ? AGENT_TRANSIENT_RETRY_CONTINUE_PROMPT
-                    : prompt,
-                  options: {
-                    model: effectiveModel,
-                    maxTurns: 1,
-                    cwd: effectiveCwd,
-                    pathToClaudeCodeExecutable: getBundledClaudeBinaryPath(),
-                    useOffMainSpawn: true,
-                    env: buildSummaryHelperEnv(
-                      getEnhancedEnv({
-                        environment: resolveAgentEnvironment(
-                          options?.workspaceId,
-                        ),
-                      }),
-                      invocation.envOverride,
-                    ),
-                    sandbox: {
-                      ripgrep: {
-                        command: getBundledRgBinaryPath(),
+          runAttempt: async (captureEvent) => {
+            const nativeMemory = claudeNativeMemoryOptions(
+              localMemoryEnabled,
+              thinkingOptions.settings,
+            );
+            const displaced = await admitDisplacedClaudeTextLaunch({
+              harness: invocation.harness,
+              cwd: effectiveCwd,
+              ...(options?.workspaceId !== undefined
+                ? { workspaceId: options.workspaceId }
+                : {}),
+              ...(invocation.envOverride
+                ? { envOverride: invocation.envOverride }
+                : {}),
+              ...(resumeSessionId ? { sessionId: resumeSessionId } : {}),
+            });
+            try {
+              return await runObservedClaudeQuery(
+                options?.observabilityTaskKey,
+                invocation.providerType,
+                resumeSessionId,
+                () =>
+                  claudeQuery({
+                    prompt: resumeSessionId
+                      ? AGENT_TRANSIENT_RETRY_CONTINUE_PROMPT
+                      : prompt,
+                    options: {
+                      model: effectiveModel,
+                      maxTurns: 1,
+                      cwd: effectiveCwd,
+                      pathToClaudeCodeExecutable: getBundledClaudeBinaryPath(),
+                      useOffMainSpawn: true,
+                      env: buildSummaryHelperEnv(
+                        getEnhancedEnv({
+                          environment: resolveAgentEnvironment(
+                            options?.workspaceId,
+                          ),
+                        }),
+                        invocation.envOverride,
+                      ),
+                      sandbox: {
+                        ripgrep: {
+                          command: getBundledRgBinaryPath(),
+                        },
                       },
+                      settingSources: [],
+                      tools: [],
+                      allowedTools: [],
+                      mcpServers: {},
+                      extraArgs: {
+                        'strict-mcp-config': null,
+                        ...(thinkingOptions.extraArgs ?? {}),
+                      },
+                      thinking: thinkingOptions.thinking,
+                      ...(thinkingOptions.effort
+                        ? { effort: thinkingOptions.effort }
+                        : {}),
+                      systemPrompt: HANDOFF_SUMMARY_SYSTEM_PROMPT,
+                      // Native-memory suppression while local memory is enabled
+                      // (CAN-1969).
+                      ...nativeMemory,
+                      // CAN-9909: a displaced worker's handoff runs on the gate's
+                      // launch (the worker's routing), never the agent env.
+                      ...(displaced
+                        ? displacedClaudeTextQueryOptions(
+                            displaced,
+                            nativeMemory,
+                          )
+                        : {}),
+                      ...(resumeSessionId ? { resume: resumeSessionId } : {}),
                     },
-                    settingSources: [],
-                    tools: [],
-                    allowedTools: [],
-                    mcpServers: {},
-                    extraArgs: {
-                      'strict-mcp-config': null,
-                      ...(thinkingOptions.extraArgs ?? {}),
-                    },
-                    thinking: thinkingOptions.thinking,
-                    ...(thinkingOptions.effort
-                      ? { effort: thinkingOptions.effort }
-                      : {}),
-                    systemPrompt: HANDOFF_SUMMARY_SYSTEM_PROMPT,
-                    // Native-memory suppression while local memory is enabled
-                    // (CAN-1969).
-                    ...claudeNativeMemoryOptions(
-                      localMemoryEnabled,
-                      thinkingOptions.settings,
-                    ),
-                    ...(resumeSessionId ? { resume: resumeSessionId } : {}),
-                  },
-                }),
-              captureEvent,
-              (sessionId) => {
-                resumeSessionId = sessionId;
-              },
-            ),
+                  }),
+                captureEvent,
+                (sessionId) => {
+                  resumeSessionId = sessionId;
+                },
+              );
+            } finally {
+              displaced?.dispose();
+            }
+          },
           onRetry: (notice) =>
             updateHelperRetryMetadata(options?.observabilityTaskKey, {
               attempt: notice.nextAttempt,

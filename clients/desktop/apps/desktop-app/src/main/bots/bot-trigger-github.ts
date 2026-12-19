@@ -10,7 +10,10 @@
  */
 import { createHash } from 'node:crypto';
 import type { BotId } from '@canopy/protocol/chat-targets';
-import type { BotTriggerEventKind } from '@canopy/protocol/bots/bot-triggers';
+import {
+  isBotTriggerEventOn,
+  type BotTriggerEventKind,
+} from '@canopy/protocol/bots/bot-triggers';
 import type { PersistedPrSnapshotFileV1 } from '@canopy/protocol/github-pr-state';
 import {
   isFailingCheck,
@@ -18,7 +21,6 @@ import {
 } from '../lib/github-pr-hook-state';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 import { isBotTriggersEnabled } from './bot-triggers-rollout';
-import { isBotTriggerEventOn } from './bot-trigger-ledger';
 import {
   catchUpBotTriggerEvents,
   deliverBotTriggerEvent,

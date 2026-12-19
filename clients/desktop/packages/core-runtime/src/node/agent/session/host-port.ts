@@ -409,12 +409,28 @@ export interface SessionHostBillingAndRoutingPort {
     owner: WorkOwner | undefined,
   ): Promise<{ ok: true; orgRoute: boolean } | { ok: false; message: string }>;
   accountProxySettingsSignature(harness: 'claude' | 'codex'): string;
+  /**
+   * Loads the chats' account choices (CAN-10320) before a session is matched
+   * or created, so {@link accountProxyChatUsesNativeSignIn} is current.
+   */
+  prepareAccountProxyChatRoutes(harness: 'claude' | 'codex'): Promise<void>;
+  /**
+   * Whether the chat chose the device's own Claude sign-in over the account
+   * proxy and the proxy routes Claude now. Synchronous, for the routing
+   * signature: changing the choice recreates only that chat's session.
+   */
+  accountProxyChatUsesNativeSignIn(
+    harness: 'claude' | 'codex',
+    sessionKey: string,
+  ): boolean;
   previewAccountProxySessionRoute(
     options: {
       harness: 'claude' | 'codex';
       model?: ChatModel;
       resolveWorkOwner: () => Promise<WorkOwner | undefined>;
       requiredConnectionId?: string;
+      /** The chat's session; a chat pinned to a proxy account fails closed. */
+      sessionId?: string;
     },
     requireKnownAbsence?: boolean,
     readOptions?: { readonly allowRepair?: boolean },
@@ -552,6 +568,25 @@ export interface SessionHelperWorkerRequest<T> {
   usageOf: (value: T) => HelperUsage | undefined;
 }
 
+/** One attempt's displaced Claude text helper launch (CAN-9909). */
+export interface SessionDisplacedClaudeTextLaunch {
+  /** The worker's complete managed launch environment, routing included. */
+  readonly env: Readonly<Record<string, string>>;
+  /** Mod admission in the worker's config folder. */
+  readonly claudeModAdmission?: {
+    readonly settings?: {
+      readonly enabledPlugins?: Record<string, false>;
+      readonly env?: { readonly CLAUDE_CODE_PLUGIN_DIRS: '' };
+    };
+    readonly plugins: readonly {
+      readonly type: 'local';
+      readonly path: string;
+    }[];
+  };
+  /** Ends the launch. */
+  readonly dispose: () => void;
+}
+
 export interface SessionHostHelperExecutionPort {
   readonly runHelperThroughWorker: <T>(
     request: SessionHelperWorkerRequest<T>,
@@ -579,6 +614,8 @@ export interface SessionHostHelperExecutionPort {
       persistSession?: boolean;
       resume?: string;
       settings?: Record<string, unknown>;
+      /** Policy-tier settings no user, project or local setting overrides. */
+      managedSettings?: Record<string, unknown>;
       plugins?: Array<{ type: 'local'; path: string }>;
       settingSources?: Array<'user' | 'project' | 'local'>;
       effort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max';
@@ -631,6 +668,22 @@ export interface SessionHostHelperExecutionPort {
       }
     | undefined
   >;
+  /**
+   * CAN-9909: a Claude text helper (a chat title, archive or handoff
+   * summary) whose saved Claude terminal mode the build displaced runs each
+   * SDK attempt on the host's displaced launch gate: the worker's managed
+   * terminal environment and routing for the workspace, and its Mod
+   * admission. Resolves `undefined` when no terminal worker was displaced;
+   * rejects with the gate's typed refusal. The caller disposes each launch.
+   */
+  admitDisplacedClaudeTextLaunch(request: {
+    cwd: string;
+    workspaceId?: string;
+    /** The host's own routing for the helper (AI credits, proxy, Ollama). */
+    trustedEnvOverride?: Record<string, string>;
+    /** The Claude session the attempt resumes. */
+    sessionId?: string;
+  }): Promise<SessionDisplacedClaudeTextLaunch | undefined>;
   getEffectiveClaudeWorkerModePreferences(preferences: {
     readonly canopyBackgroundProcessesMode: 'canopy' | 'terminal';
     readonly pipelinesMode: 'canopy' | 'terminal';

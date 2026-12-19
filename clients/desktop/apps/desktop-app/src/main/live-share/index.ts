@@ -18,6 +18,7 @@ import {
   getRemoteControlRuntime,
 } from '../remote-control/electron-remote-control';
 import { RelayClient } from '../remote-control/transport/relay-client';
+import { setLiveShareEntryRemovalHandler } from './entry-removal';
 import { LiveShareHosting } from './hosting';
 import { LiveShareOwnerService } from './owner-service';
 import {
@@ -80,6 +81,7 @@ export function initializeLiveShare(options: {
   getMainWindow: () => BrowserWindow | null;
 }): LiveShare {
   if (instance) return instance;
+  let owner: LiveShareOwnerService | null = null;
   const hosting = new LiveShareHosting({
     flagEnabled,
     ownerAccountId,
@@ -90,9 +92,13 @@ export function initializeLiveShare(options: {
       const event: LiveShareViewerEvent = { type: 'ownerPresenceChanged' };
       sendToAllWindows(IPC_CHANNELS.liveShareEvent, event);
     },
+    // Web deletes ended shares still owe are retried with each refresh.
+    onRefreshed: (): void => {
+      if (owner && signedIn()) void owner.retryEndedSharesAfterRefresh();
+    },
     log,
   });
-  const owner = new LiveShareOwnerService({
+  owner = new LiveShareOwnerService({
     web: LIVE_SHARE_WEB_CORE,
     hosting,
     flagEnabled,
@@ -135,6 +141,10 @@ export function initializeLiveShare(options: {
     log,
   });
   instance = { hosting, owner, viewer };
+  const ownerService = owner;
+  setLiveShareEntryRemovalHandler((params) => {
+    void ownerService.endEntry(params);
+  });
 
   getFeatureFlagService().onSnapshotChanged(() => hosting.flagChanged());
   // Only a different account (or signing out) resets the viewer; profile
@@ -153,7 +163,11 @@ export function initializeLiveShare(options: {
   });
   const startup = setTimeout(() => {
     if (flagEnabled()) void hosting.refresh();
-    if (signedIn()) viewer.start();
+    if (signedIn()) {
+      viewer.start();
+      // Ending a share is never gated on the flag.
+      void ownerService.retryEndedShares();
+    }
   }, STARTUP_DELAY_MS);
   startup.unref?.();
   return instance;

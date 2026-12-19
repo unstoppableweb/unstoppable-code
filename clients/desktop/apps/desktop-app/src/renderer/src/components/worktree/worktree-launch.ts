@@ -98,10 +98,7 @@ export function launchWorktreeFresh(
   });
 }
 
-/**
- * A worktree's Launch script, shared by both sidebar rails' Launch menu item:
- * the legacy row (through `WorktreeItemAdapter`) and the shared rail's host.
- */
+/** A worktree's Launch script, for the sidebar row's Launch menu item. */
 export function resolveWorktreeLaunchEntry(
   project: SidebarItem,
   worktreeId: string,

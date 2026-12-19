@@ -7,19 +7,9 @@ import {
 import type { W5RecoveryStatus } from '@canopy/protocol/remote-control/shell';
 import { backgroundServiceRepairCommand } from '@canopy/ui-shared/lib';
 import { useCanopyClient, useCapabilities } from '@canopy/app-state';
-import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import { formatBrandText } from '@/lib/brand';
-import {
-  getAuthoritativeProjectsLoadEpoch,
-  requestRemoteRecoveryProjectsReload,
-} from '@/stores/projectsStore';
 import { useRemoteControlStore } from '@/stores/remoteControlStore';
-import {
-  publishRemoteHostNotices,
-  registerRecoveryShellSnapshotRefresh,
-  useRecoveryShellSnapshotStore,
-} from '@/stores/recoveryShellSnapshotStore';
-import { isDesktopSharedSidebarEnabled } from '../sidebar/desktop-shared-sidebar-flag';
+import { useRecoveryShellSnapshotStore } from '@/stores/recoveryShellSnapshotStore';
 import {
   useLocalBackgroundServiceNotice,
   useSecurityPolicyHelpProps,
@@ -38,7 +28,6 @@ export function WorkspaceRecoveryNotice(): JSX.Element | null {
     () => getWorkspaceRecoveryDismissalStore(client, remoteDeviceId),
     [client, remoteDeviceId],
   );
-  const sharedSidebar = useMemo(isDesktopSharedSidebarEnabled, []);
   const snapshot = useRecoveryShellSnapshotStore((store) => store.snapshot);
   const remoteNotices = useRecoveryShellSnapshotStore(
     (store) => store.remoteNotices,
@@ -89,65 +78,6 @@ export function WorkspaceRecoveryNotice(): JSX.Element | null {
       clearInterval(timer);
     };
   }, [local, paused]);
-  // When the shared sidebar is disabled via the legacy escape hatch, nothing
-  // else queries session.snapshot in a remote window; keep host notices live.
-  useEffect(() => {
-    if (local || sharedSidebar) return undefined;
-    let active = true;
-    let inFlight = false;
-    let pending = false;
-    let remoteOutageLoadEpoch: number | null = null;
-    const refreshNotices = async (): Promise<void> => {
-      if (!active) return;
-      if (inFlight) {
-        pending = true;
-        return;
-      }
-      inFlight = true;
-      pending = false;
-      try {
-        const notices = await client.query('session.snapshot', {
-          noticesOnly: true,
-        });
-        if (!active) return;
-        const previousSnapshotFailed =
-          useRecoveryShellSnapshotStore.getState().remoteSnapshotFailed;
-        const nextSnapshotFailed =
-          notices.backgroundService?.state === 'unavailable';
-        if (nextSnapshotFailed) {
-          remoteOutageLoadEpoch ??= getAuthoritativeProjectsLoadEpoch();
-        }
-        publishRemoteHostNotices(notices, {
-          snapshotFailed: nextSnapshotFailed,
-        });
-        if (previousSnapshotFailed && !nextSnapshotFailed) {
-          const outageEpoch =
-            remoteOutageLoadEpoch ?? getAuthoritativeProjectsLoadEpoch();
-          remoteOutageLoadEpoch = null;
-          requestRemoteRecoveryProjectsReload(outageEpoch);
-        } else if (!nextSnapshotFailed) {
-          remoteOutageLoadEpoch = null;
-        }
-      } catch (error) {
-        if (!active) return;
-        reportClientAppError(error);
-      } finally {
-        inFlight = false;
-        if (active && pending) void refreshNotices();
-      }
-    };
-    const unregisterRefresh =
-      registerRecoveryShellSnapshotRefresh(refreshNotices);
-    const unsubscribe = client.subscribe('session.snapshot-stale', () => {
-      void refreshNotices();
-    });
-    void refreshNotices();
-    return (): void => {
-      active = false;
-      unregisterRefresh();
-      unsubscribe();
-    };
-  }, [client, local, sharedSidebar]);
   const recover = useCallback((): void => {
     if (busy) return;
     setBusy(true);
@@ -189,7 +119,7 @@ export function WorkspaceRecoveryNotice(): JSX.Element | null {
     <WorktreeRecoveryPanel
       client={client}
       dismissalStore={dismissalStore}
-      snapshot={sharedSidebar ? snapshot : undefined}
+      snapshot={snapshot}
       status={status ?? undefined}
       canRecover={capabilities.workspaceRecovery === true}
       coldBusy={busy}

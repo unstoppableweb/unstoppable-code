@@ -37,7 +37,12 @@ import {
 } from './claude-worker-session-service';
 import type { ClaudeTerminalPermission } from './claude-terminal-settings';
 import { READ_ONLY_TOOLS } from '@canopy/execution-engine/builtin-actions/agent-prompt/logic';
-import { getEffectiveClaudeWorkerModePreferences } from '../lib/claude-tui-workers';
+import type { DisplacedClaudeLaunchSite } from '@canopy/execution-engine/node/lib/displaced-claude-launch';
+import { admitDisplacedClaudeHelperLaunch } from './displaced-claude-launch-gate';
+import {
+  getEffectiveClaudeWorkerModePreferences,
+  isClaudeWorkerHostUnavailable,
+} from '../lib/claude-tui-workers';
 import { codexRuntimeForWorkerRun } from '../codex/runtime-service';
 import { isJsonValue } from '@canopy/execution-engine/node/codex-runtime';
 import { resolveCodexMockAppServerOverride } from '@canopy/execution-engine/node/e2e-mock-env';
@@ -403,6 +408,52 @@ async function appendWorkerTranscriptJsonl(
   }
 }
 
+function displacedHelperSite(kind: string): DisplacedClaudeLaunchSite {
+  if (kind === 'pr_generation' || kind === 'worktree_summary') return kind;
+  return 'structured_helper';
+}
+
+/**
+ * A helper a turned-off Claude terminal worker would have run (CAN-9909):
+ * the SDK query takes the gate's launch, the worker's own configuration and
+ * tool checks, under the worker's permission and approval mode.
+ */
+async function runDisplacedClaudeHelper<T>(
+  options: StructuredHelperDispatchOptions<T>,
+): Promise<StructuredHelperQueryResult<T>> {
+  const permission = options.permission ?? structuredHelperReadOnlyPermission();
+  return runClaudeStructuredHelperQuery({
+    ...options,
+    spawnClaudeCodeProcess: spawnClaudeCodeProcessOffMain,
+    tools: permission.tools,
+    allowedTools: permission.allowedTools,
+    disallowedTools: permission.disallowedTools,
+    admitDisplacedLaunch: (sessionId) =>
+      admitDisplacedClaudeHelperLaunch({
+        ...(sessionId ? { sessionId } : {}),
+        site: displacedHelperSite(options.kind),
+        ...((options.projectId ?? options.workspaceId) !== undefined
+          ? { projectId: options.projectId ?? options.workspaceId }
+          : {}),
+        ...(options.worktreeId !== undefined
+          ? { worktreeId: options.worktreeId }
+          : {}),
+        ...(options.chatId !== undefined ? { chatId: options.chatId } : {}),
+        cwd: options.repoPath,
+        // The worker ran every helper under auto approvals, never full access.
+        fullAccess: false,
+        planMode: permission.permissionMode === 'plan',
+        // The worker's conditional discovery allowance (CAN-9909).
+        allowToolSearch:
+          permission.allowedTools?.includes('ToolSearch') === true,
+        ...(options.claudeEnvOverride
+          ? { trustedEnvOverride: options.claudeEnvOverride }
+          : {}),
+        settingSources: options.settingSources ?? ['user', 'project', 'local'],
+      }),
+  });
+}
+
 export async function runStructuredHelper<T>(
   options: StructuredHelperDispatchOptions<T>,
 ): Promise<StructuredHelperQueryResult<T>> {
@@ -413,11 +464,20 @@ export async function runStructuredHelper<T>(
     : null;
   const pluginRuntime =
     options.pluginRuntime ?? emptyHelperAgentPluginRuntime();
-  const shouldUseWorker =
-    effectivePreferences?.canopyBackgroundProcessesMode === 'terminal' &&
+  const workerCompatible =
     (options.executionHarness ?? getExecutionHarnessForModel(options.model)) ===
-      'claude' &&
-    !hasLocalClaudeRuntime(pluginRuntime);
+      'claude' && !hasLocalClaudeRuntime(pluginRuntime);
+  const shouldUseWorker =
+    workerCompatible &&
+    effectivePreferences?.canopyBackgroundProcessesMode === 'terminal';
+
+  // A connector read never runs as a terminal worker, which reads the
+  // person's settings; the query applies its own closed launch.
+  if (options.connectorRead)
+    return runClaudeStructuredHelperQuery({
+      ...options,
+      spawnClaudeCodeProcess: spawnClaudeCodeProcessOffMain,
+    });
 
   if (options.isolated)
     return runClaudeStructuredHelperQuery({
@@ -434,6 +494,15 @@ export async function runStructuredHelper<T>(
     });
 
   if (!shouldUseWorker) {
+    // Only the ownership gate displaces a terminal worker (CAN-9909): such a
+    // helper goes through the one displaced launch gate. A feature flag
+    // outage on an in-process build keeps the existing SDK policy.
+    if (
+      workerCompatible &&
+      preferences?.canopyBackgroundProcessesMode === 'terminal' &&
+      isClaudeWorkerHostUnavailable()
+    )
+      return runDisplacedClaudeHelper(options);
     return runClaudeStructuredHelperQuery({
       ...options,
       spawnClaudeCodeProcess: spawnClaudeCodeProcessOffMain,

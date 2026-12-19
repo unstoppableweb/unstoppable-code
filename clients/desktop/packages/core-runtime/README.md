@@ -191,8 +191,7 @@ ID and relative path, or an opaque handle for files outside every root). It is
 never re-exported from `/node`, so the daemon bundle does not carry it. The
 host supplies each scope's state-file path, its file roots and whether the
 scope may change; every write refuses a read-only scope. Electron main's core
-annotation adapter is its only owner, and `check:core-annotation-boundary`
-keeps other callers out.
+annotation adapter is its only owner.
 
 ## Worker terminal
 

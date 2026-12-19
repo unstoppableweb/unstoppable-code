@@ -214,6 +214,7 @@ import {
 } from '../../canopy-runtime/daemon-work-entry-route';
 import { createDesktopPipelineHostActions } from '../../pipelines/host-actions';
 import { W5CommitRefusedError } from '@canopy/core-runtime/node/w5/commit-log/errors';
+import { createW5WorkEntryHost } from '@canopy/core-runtime/node/work-entries/daemon-host';
 
 // Workspace creation for import only: W5 rows on the historical Electron writer.
 jest.mock('@canopy/core-runtime/storage', () =>
@@ -6858,5 +6859,71 @@ describe('the cross-process registry lock in Electron main (CAN-9912)', () => {
     expect(await readdir(ws.root)).toContain('.work-entries.retired');
     await activateWorkEntryWorkspace(ws.id);
     expect(await readdir(ws.root)).toEqual(['work-entries.json']);
+  });
+});
+
+/*
+ * CAN-10387: core-daemon stamps the Cowork Auto Delete baseline before it
+ * decides core.workspace.cowork.update (revision 3). Its touch-all writes
+ * main's bytes, publishes nothing itself (main publishes once the save
+ * settles, refused included), and refuses a deleted workspace with nothing
+ * written.
+ */
+describe('core-daemon Auto Delete stamp (core.workspace.cowork.update revision 3, CAN-10387)', () => {
+  const daemonHost = (
+    indexed: boolean | null,
+  ): ReturnType<typeof createW5WorkEntryHost> =>
+    createW5WorkEntryHost({
+      root: join(dataRoot, 'workspaces'),
+      appWorkspacesRoot: join(dataRoot, 'app-workspaces'),
+      rename: (source, target) => rename(source, target),
+      guardBotStorage: () => Promise.resolve(),
+      readManifest: () => Promise.resolve({ authority: 'absent' }),
+      isIndexed: () => Promise.resolve(indexed),
+      orderGroups: (state) => state.groups,
+    });
+
+  test("writes main's touch-all bytes and publishes nothing", async () => {
+    const rows = [
+      { id: 'one', createdAt: T0, lastTouchedAt: T0, pinned: true },
+      { id: 'two', createdAt: T1, extra: { kept: 1 } },
+    ];
+    const byMain = workspace('cowork');
+    const byDaemon = workspace('cowork');
+    await seed(byMain, bytes(rows));
+    await seed(byDaemon, bytes(rows));
+    await touchAllWorkEntries(byMain.id, '2026-11-21T00:00:00Z');
+    expect(groupPublishes).toEqual([byMain.id]);
+    // The spy sees only main's re-export; the shared store's own publisher
+    // reaches its listeners directly.
+    const notified: string[] = [];
+    const stop = SidebarItemGroups.onSidebarItemGroupsChanged((id) =>
+      notified.push(id),
+    );
+    try {
+      await daemonHost(true).touchAll(byDaemon.id, '2026-11-21T00:00:00Z');
+    } finally {
+      stop();
+    }
+    expect(notified).toEqual([]);
+    expect(await raw(byDaemon)).toBe(await raw(byMain));
+    expect(groupPublishes).toEqual([byMain.id]);
+    expect(listChanged).toEqual([]);
+    expect(await strays(byDaemon)).toEqual([]);
+  });
+
+  test('refuses an invalid stamp and a deleted or unlisted workspace, writing nothing', async () => {
+    const ws = workspace('cowork');
+    const text = bytes([{ id: 'one', createdAt: T0 }]);
+    await seed(ws, text);
+    expect(
+      await rejection(daemonHost(true).touchAll(ws.id, 'not-a-date')),
+    ).toBe('Invalid work entry lastTouchedAt');
+    await expect(daemonHost(false).touchAll(ws.id, T2)).rejects.toThrow();
+    await expect(daemonHost(null).touchAll(ws.id, T2)).rejects.toThrow();
+    expect(await raw(ws)).toBe(text);
+    const gone = workspace('cowork');
+    await expect(daemonHost(true).touchAll(gone.id, T2)).rejects.toThrow();
+    await expect(access(gone.root)).rejects.toThrow();
   });
 });

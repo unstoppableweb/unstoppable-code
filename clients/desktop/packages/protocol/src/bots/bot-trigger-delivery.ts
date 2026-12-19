@@ -10,11 +10,24 @@
 import { z } from 'zod';
 import {
   BOT_TRIGGER_EVENT_KINDS,
-  BOT_TRIGGER_SOURCES,
   isBotTriggerLabel,
+  type BotTriggerSource,
 } from './bot-triggers';
 
 export const BOT_TRIGGERS_DELIVER_CHANNEL = 'bot-triggers:deliver';
+
+/**
+ * The sources the cloud records and delivers. Gmail is not one (CAN-10501):
+ * its events are made only on the computer, after the Bot's `since` and
+ * filter, so the cloud never queues, stores or sends one.
+ */
+export const BOT_TRIGGER_CLOUD_SOURCES = [
+  'linear',
+  'github',
+  'webhook',
+] as const satisfies readonly BotTriggerSource[];
+
+export type BotTriggerCloudSource = (typeof BOT_TRIGGER_CLOUD_SOURCES)[number];
 
 /** The most events one call carries. */
 export const BOT_TRIGGER_DELIVERY_BATCH_MAX = 20;
@@ -25,7 +38,7 @@ export const BOT_TRIGGER_DELIVERY_BATCH_MAX = 20;
  */
 export const BotTriggerDeliveryEventSchema = z
   .strictObject({
-    source: z.enum(BOT_TRIGGER_SOURCES),
+    source: z.enum(BOT_TRIGGER_CLOUD_SOURCES),
     kind: z.string().min(1).max(64),
     dedupeKey: z.string().min(1).max(512),
     itemKey: z.string().min(1).max(512),

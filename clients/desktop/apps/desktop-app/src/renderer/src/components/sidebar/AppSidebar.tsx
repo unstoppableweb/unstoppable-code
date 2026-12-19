@@ -74,10 +74,8 @@ import {
   activateSidebarNavItem,
   SidebarScrollArea,
 } from '@canopy/ui-app/sidebar';
-import {
-  SidebarWorkspacesSection,
-  MoreStickyLead,
-} from './SidebarWorkspacesSection';
+import { MoreStickyLead } from './StickyWorkspaceControls';
+import { DesktopRailPlaceholder } from './DesktopRailPlaceholder';
 import { CustomizeSidebarModal } from './CustomizeSidebarModal';
 import type { NavigationPage } from '@/stores/navigationStore';
 import { useNavigationStore } from '@/stores/navigationStore';
@@ -104,6 +102,11 @@ import {
   useLabsOwnedSidebarKeys,
 } from '@/stores/labsExperimentsStore';
 import { useSidebarStore } from '@/stores/sidebarStore';
+import {
+  desktopSidebarSectionsStore,
+  useDesktopSidebarSections,
+} from '@/stores/sidebarSectionsStore';
+import { sidebarSectionCollapseKey } from '@canopy/app-state';
 import {
   Surface,
   Badge,
@@ -179,20 +182,12 @@ import {
   SIDEBAR_VIEWPORT_TEST_ID,
   STICKY_CONTROLS_SELECTOR,
 } from '@canopy/ui-app/sidebar';
-import { isDesktopSidebarShadowEnabled } from './desktop-sidebar-shadow-flag';
 import { devPagesEntryTarget, isDevPage } from '@/components/pages/dev-pages';
-import { isDesktopSharedSidebarEnabled } from './desktop-shared-sidebar-flag';
 import { localPlatform } from '@/lib/local-platform';
 import {
   isPageAvailable,
   useIsPageAvailable,
 } from '@/lib/navigation/page-availability';
-
-const DesktopSidebarShadowPanel = lazy(() =>
-  import('./DesktopSidebarShadowPanel').then((module) => ({
-    default: module.DesktopSidebarShadowPanel,
-  })),
-);
 
 const DesktopSidebarActivityToggle = lazy(() =>
   import('./DesktopSidebarActivityToggle').then((module) => ({
@@ -2700,7 +2695,17 @@ export function AppSidebar({
   const [moreMenuSnapshot, setMoreMenuSnapshot] = useState<
     ReturnType<typeof deriveSidebarNavRegions>
   >({ mainNav: [], more: [] });
-  const [customizeOpen, setCustomizeOpen] = useState(false);
+  // Customize sidebar opens directly through the navigation store, from the
+  // sidebar's own items and App Advisor's `navigation.open_customize_sidebar`.
+  const customizeOpen = useNavigationStore(
+    (state) => state.customizeSidebarOpen,
+  );
+  const openCustomizeSidebar = useNavigationStore(
+    (state) => state.openCustomizeSidebar,
+  );
+  const closeCustomizeSidebar = useNavigationStore(
+    (state) => state.closeCustomizeSidebar,
+  );
   // Preserve the main-nav context menu as another customization entry point.
   const [navContextMenu, setNavContextMenu] = useState<{
     x: number;
@@ -2717,7 +2722,6 @@ export function AppSidebar({
   const appBottomStatusHost = useAppBottomStatusHost();
   // Latch the hidden flag for this sidebar mount so mid-session changes only
   // take effect after a reload, keeping the mounted implementation deterministic.
-  const sharedSidebarEnabled = useMemo(isDesktopSharedSidebarEnabled, []);
   const contextAvailability = useDesktopWorkspaceContextAvailability();
 
   const commitNavigationHidden = (hidden: boolean): void => {
@@ -2771,28 +2775,12 @@ export function AppSidebar({
   useEffect(() => {
     if (!settingsOpen) return;
     setMoreOpen(false);
-    setCustomizeOpen(false);
-  }, [settingsOpen]);
+    closeCustomizeSidebar();
+  }, [settingsOpen, closeCustomizeSidebar]);
 
-  // App Advisor's `navigation.open_customize_sidebar` action requests the
-  // CustomizeSidebarModal via navigationStore since it has no direct reference
-  // to this component's local `customizeOpen` state. Mirrors the other
-  // pending-request consume patterns in `WorktreeManager` (e.g.
-  // `pendingWorkspaceSettings`).
-  const customizeSidebarRequested = useNavigationStore(
-    (state) => state.customizeSidebarRequested,
-  );
-  const consumeCustomizeSidebarRequest = useNavigationStore(
-    (state) => state.consumeCustomizeSidebarRequest,
-  );
   const openCommandPalette = useNavigationStore(
     (state) => state.openCommandPalette,
   );
-  useEffect(() => {
-    if (!customizeSidebarRequested) return;
-    setCustomizeOpen(true);
-    consumeCustomizeSidebarRequest();
-  }, [consumeCustomizeSidebarRequest, customizeSidebarRequested]);
 
   const initializeResourceMonitor = useResourceMonitorStore(
     (s) => s.initialize,
@@ -2879,7 +2867,9 @@ export function AppSidebar({
     appAdvisorDocked && !botsSectionVisible,
   );
   const appAdvisorActiveEntryId = useAppAdvisorActiveEntryId();
-  const appAdvisorCollapsed = useSidebarStore((s) => s.orchestratorCollapsed);
+  const appAdvisorCollapsed = useDesktopSidebarSections(
+    (s) => s.rendered.collapsed[sidebarSectionCollapseKey('bots')] === true,
+  );
 
   // The shared Bots section (BOTS-08): while it shows, it replaces the
   // Orchestrator nav row in both regions, before overflow. The stored nav
@@ -3059,7 +3049,10 @@ export function AppSidebar({
         ) || appAdvisorCollapsed
       : appAdvisorOpen;
     const toggleCollapsed = (): void => {
-      useSidebarStore.getState().setOrchestratorCollapsed(!appAdvisorCollapsed);
+      void desktopSidebarSectionsStore.setSectionCollapsed(
+        'bots',
+        !appAdvisorCollapsed,
+      );
     };
     const row = (
       <div key={def.key} className="group/sidebar-item relative">
@@ -3362,7 +3355,7 @@ export function AppSidebar({
       <MenuItem
         onClick={() =>
           handleMoreItemClick(() => {
-            setCustomizeOpen(true);
+            openCustomizeSidebar();
           })
         }
         data-testid="sidebar-more-item-customize"
@@ -3612,11 +3605,9 @@ export function AppSidebar({
                     availability={contextAvailability}
                     action={
                       <>
-                        {sharedSidebarEnabled && (
-                          <Suspense fallback={null}>
-                            <DesktopSidebarActivityToggle foreground="top-bar" />
-                          </Suspense>
-                        )}
+                        <Suspense fallback={null}>
+                          <DesktopSidebarActivityToggle foreground="top-bar" />
+                        </Suspense>
                         <TitlebarIconButton
                           icon={SearchIcon}
                           onClick={() => openCommandPalette()}
@@ -3660,11 +3651,9 @@ export function AppSidebar({
                         >
                           Search
                         </SidebarNavRow>
-                        {sharedSidebarEnabled && (
-                          <Suspense fallback={null}>
-                            <DesktopSidebarActivityToggle foreground="top-bar" />
-                          </Suspense>
-                        )}
+                        <Suspense fallback={null}>
+                          <DesktopSidebarActivityToggle foreground="top-bar" />
+                        </Suspense>
                       </div>
                     )}
                   </div>
@@ -3880,7 +3869,7 @@ export function AppSidebar({
                                     aria-haspopup="dialog"
                                     onClick={(): void => {
                                       setNavContextMenu(null);
-                                      setCustomizeOpen(true);
+                                      openCustomizeSidebar();
                                     }}
                                   >
                                     <MenuItemIcon>
@@ -3894,10 +3883,6 @@ export function AppSidebar({
                           )}
                         </div>
 
-                        {/* The shared Bots section (BOTS-08), above
-                      Projects; absent while Bots are off. */}
-                        {botsSidebar.section}
-
                         {/* More, its literal 12px gap, and the one real
                       Projects header are rendered by the section as one
                       native sticky group. Only workspace rows move beneath it. */}
@@ -3907,47 +3892,35 @@ export function AppSidebar({
                           data-testid="sidebar-sticky-workspace-sentinel"
                         />
                         <div data-testid="sidebar-sections">
-                          {sharedSidebarEnabled ? (
-                            <Suspense fallback={null}>
-                              {/*
-                              More is a SIBLING of the band, exactly as the
-                              legacy section composes it — not the band's
-                              `lead`. Its `sticky top-px` only escapes to the
-                              top of the rail from out here; nested inside the
-                              band it cannot leave that containing block, so it
-                              rode down with it and every header below seated
-                              on top of everything else. The wrapper also
-                              carries `data-sidebar-more-lead`, which the rail
-                              measures to seat the Chats and Projects headers.
-                            */}
-                              <MoreStickyLead
-                                lead={
-                                  botsSidebar.visible ? undefined : moreControl
-                                }
-                              />
-                              {/* No band here: the shared host renders the
-                                rail's sticky band itself, around the Projects
-                                header and after the Chats section, exactly
-                                where the legacy section put it. */}
-                              <DesktopSharedSidebarHost
-                                onSnapshot={publishRecoveryShellSnapshot}
-                                worktreeDiffStatsStyle={worktreeDiffStatsStyle}
-                              />
-                            </Suspense>
-                          ) : (
-                            <SidebarWorkspacesSection
-                              stickyHeaderLead={
+                          {/* The host's code loads lazily: the rail skeleton
+                              stands in, on the same clock as the host's own
+                              placeholder, so the rail is never blank. */}
+                          <Suspense fallback={<DesktopRailPlaceholder />}>
+                            {/*
+                            More is a SIBLING of the band, exactly as the
+                            legacy section composes it — not the band's
+                            `lead`. Its `sticky top-px` only escapes to the
+                            top of the rail from out here; nested inside the
+                            band it cannot leave that containing block, so it
+                            rode down with it and every header below seated
+                            on top of everything else. The wrapper also
+                            carries `data-sidebar-more-lead`, which the rail
+                            measures to seat the Chats and Projects headers.
+                          */}
+                            <MoreStickyLead
+                              lead={
                                 botsSidebar.visible ? undefined : moreControl
                               }
+                            />
+                            {/* No band here: the shared host renders the
+                              rail's sticky band itself, around the Projects
+                              header and after the Chats section, exactly
+                              where the legacy section put it. */}
+                            <DesktopSharedSidebarHost
+                              onSnapshot={publishRecoveryShellSnapshot}
                               worktreeDiffStatsStyle={worktreeDiffStatsStyle}
                             />
-                          )}
-                          {!sharedSidebarEnabled &&
-                            isDesktopSidebarShadowEnabled() && (
-                              <Suspense fallback={null}>
-                                <DesktopSidebarShadowPanel />
-                              </Suspense>
-                            )}
+                          </Suspense>
                         </div>
                       </div>
                     </SidebarScrollArea>
@@ -4106,7 +4079,8 @@ export function AppSidebar({
       </aside>
       {customizeOpen && (
         <CustomizeSidebarModal
-          onClose={() => setCustomizeOpen(false)}
+          onClose={closeCustomizeSidebar}
+          botsVisible={botsSidebar.visible}
           workersVisible={workersVisible}
           ledgerEnabled={ledgerEnabled}
           sharedArtifactsVisible={sharedArtifactsVisible}

@@ -10968,7 +10968,7 @@ async function routeAction(
       return { ok: true };
     }
     case 'navigation.open_customize_sidebar':
-      useNavigationStore.getState().requestCustomizeSidebar();
+      useNavigationStore.getState().openCustomizeSidebar();
       return { ok: true };
     case 'navigation.close_settings':
       useNavigationStore.getState().closeSettings();

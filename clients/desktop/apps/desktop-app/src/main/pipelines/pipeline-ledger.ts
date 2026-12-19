@@ -799,6 +799,84 @@ async function openAttempt(
   };
 }
 
+/**
+ * A displaced Claude step's agent action route with no Ledger attempt
+ * (CAN-9909): SearchActions and DispatchAction only, as the Claude terminal
+ * worker served a `dangerous_all` step in a real project whether or not the
+ * Feed records it. Calls act for the step's execution in its own folder and
+ * pass a full-access approval session allowing exactly the two tools, so a
+ * project or global deny rule still applies. `close` unregisters the route
+ * and ends the session.
+ */
+export async function openDisplacedPipelineAgentActionRoute(request: {
+  readonly executionId: string;
+  readonly projectId: string;
+  readonly worktreeId?: string;
+  readonly cwd: string;
+}): Promise<PipelineLedgerSubprocessTools & { readonly close: () => void }> {
+  const proxy = getMcpHttpProxyService();
+  const routeKey = randomUUID();
+  const sessionKey = `pipeline-agent-actions-${routeKey}`;
+  const authToken = randomBytes(32).toString('base64url');
+  const worktreeId = request.worktreeId ?? request.executionId;
+  const chatId = `pipeline:${request.executionId}`;
+  const approval = createApprovalSession({
+    sessionKey,
+    projectId: request.projectId,
+    worktreeId,
+    chatId,
+    chatTurn: false,
+    provider: 'claude',
+    workspaceRoot: request.cwd,
+    mode: 'full-access',
+    sessionRules: pipelineAgentActionApprovalRules('claude'),
+    getWindow: () => null,
+    trackChatTurn: false,
+  });
+  try {
+    await proxy.registerCanopyWorktreeSessionRoute({
+      sessionKey,
+      projectId: request.projectId,
+      worktreeId,
+      chatId,
+      chatTurn: false,
+      // The worker surface lists only what the route grants: the two agent
+      // action tools, no Ledger, memory or structured-result tool.
+      toolSurface: 'claude-worker',
+      sdkSessionId: routeKey,
+      authToken,
+      createdAt: Date.now(),
+      hookHandler: () => undefined,
+      pipelineAgentActions: { executionId: request.executionId },
+      cwd: request.cwd,
+      authorizeToolCall: pipelineLedgerSubprocessGate(approval, [
+        ...PIPELINE_AGENT_ACTION_TOOL_KEYS,
+      ]),
+    });
+  } catch (error) {
+    approval.dispose();
+    throw error;
+  }
+  return {
+    mcpServers: {
+      [BRAND.tools.namespace]: {
+        type: 'http',
+        url: proxy.getCanopyWorktreeMcpUrl(sessionKey),
+        headers: { Authorization: `Bearer ${authToken}` },
+        alwaysLoad: true,
+        // A review the GitHub App posts can take its publish deadline.
+        timeout: CANOPY_MCP_TOOL_TIMEOUT_MS,
+      },
+    },
+    allowedTools: pipelineAgentActionClaudeToolNames(),
+    secretValues: [authToken],
+    close: (): void => {
+      proxy.unregisterCanopyWorktreeSessionRoute(sessionKey);
+      approval.dispose();
+    },
+  };
+}
+
 /** The desktop's pipeline Ledger port for `ExecutionRuntime.pipelineLedger`. */
 export function createDesktopPipelineLedgerPort(): PipelineLedgerPort {
   return {

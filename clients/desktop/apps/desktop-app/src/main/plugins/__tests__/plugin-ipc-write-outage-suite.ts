@@ -1,15 +1,31 @@
+import { basename } from 'node:path';
+import { createItemHarnessInstallStore } from '@canopy/core-runtime/node/catalog/plugin-harness-install';
+import {
+  createDaemonPluginHarnessInstallHost,
+  type DaemonPluginHarnessInstallHostOptions,
+} from '../../../../../core-daemon/src/plugin-harness-install-host';
+import {
+  CORE_CATALOG_PLUGIN_WRITE_CODES,
+  CatalogPluginHarnessRecordsUpdateParamsSchema,
+} from '@canopy/protocol/canopy-core';
+import { harnessInstallItemKey } from '@canopy/protocol/plugins';
+import { normalizePendingInstalledItemUninstalls } from '@canopy/desktop-shared/node/preferences/record-normalizers';
+import { DEFAULT_PREFERENCES } from '@canopy/desktop-shared/node/preferences/defaults';
+import { normalizePluginSelections } from '@canopy/execution-engine/lib/plugin-selections-normalization';
+import { createInstalledItemStatusService } from '../../installed-items/installed-item-status-service';
+import type * as Mutations from '../plugin-mutation-queue';
 import type * as Writes from '../../lib/daemon-plugin-write-route';
 import type * as CacheRoute from '../../lib/daemon-catalog-cache-route';
 import type * as DaemonHealth from '../../canopy-runtime/electron-daemon-health';
 import type * as CatalogStore from '../plugin-catalog-store';
 import type * as Handlers from '../plugin-handlers';
+import type * as HarnessRuntime from '../harness-install-runtime';
 import type * as Outage from '../plugin-write-outage';
 import type * as Errors from '@canopy/core-runtime/runtime/errors';
 import type * as Classification from '@canopy/protocol/app-errors/classification';
 import type * as Rejection from '../../ipc/app-error-rejection';
 import type * as AddSession from '../../../renderer/src/client/marketplace-source-add-session';
 import { PLUGINS_CHANNELS } from '@canopy/desktop-shared/constants/plugin-channels';
-import { CORE_CATALOG_PLUGIN_WRITE_CODES } from '@canopy/protocol/canopy-core';
 
 type Handler = (event: unknown, ...args: unknown[]) => unknown;
 type Mode =
@@ -18,7 +34,10 @@ type Mode =
   | 'lease_lapsed'
   | 'hostDeclined'
   | 'hostUnattached'
-  | 'unadvertised';
+  | 'unadvertised'
+  | 'served'
+  // Served, but a record removal is refused by the daemon's disk.
+  | 'diskRefuses';
 
 const WINDOW = { sender: { id: 7 } };
 const BRIDGE = { sender: { id: 8 } };
@@ -52,6 +71,8 @@ export function registerPluginIpcWriteOutageSuite(): void {
     let classification: typeof Classification;
     let rejection: typeof Rejection;
     let operationErrors: typeof Errors;
+    let mutations: typeof Mutations;
+    let harnessRuntime: typeof HarnessRuntime;
     const state = {
       mode: 'latched' as Mode,
       ran: [] as string[],
@@ -62,6 +83,17 @@ export function registerPluginIpcWriteOutageSuite(): void {
       inventoryRefreshes: 0,
       shareRecordError: null as Error | null,
       hold: 'none' as string,
+      params: [] as unknown[],
+      operations: [] as string[],
+      duringFlush: null as (() => Promise<void>) | null,
+      duringProbe: null as (() => Promise<unknown>) | null,
+      // The daemon's settled record-write answers, by idempotency key.
+      receipts: new Map<string, unknown>(),
+      journal: [] as unknown[],
+      duringAdd: null as (() => Promise<void>) | null,
+      installed: false,
+      update: null as ((params: unknown) => Promise<unknown>) | null,
+      repair: null as (() => Promise<void>) | null,
     };
     const modules = [
       '../../ipc/register',
@@ -72,6 +104,8 @@ export function registerPluginIpcWriteOutageSuite(): void {
       '../../canopy-runtime/electron-daemon-health',
       '../harness-install-runtime',
       '../invocable-inventory-service',
+      '../../lib/confirm-set-up-harnesses',
+      '../../installed-items/installed-item-events',
     ];
 
     beforeAll(() => {
@@ -109,10 +143,77 @@ export function registerPluginIpcWriteOutageSuite(): void {
                     schemaRevisions: new Map([
                       // Revision 3 serves callerless imports too.
                       ['core.catalog.plugin.installExternal', 3],
+                      // CAN-9911 A2: the add takes `fromShare`.
+                      ['core.catalog.pluginMarketplace.add', 3],
+                      // The harness writes carry `origin` from revision 2.
+                      ['core.catalog.plugin.installForHarnesses', 2],
+                      ['core.catalog.plugin.retryHarnessInstall', 2],
                     ]),
                   },
-                  instruction: (): Promise<unknown> => {
+                  instruction: async (
+                    operation: string,
+                    params: unknown,
+                  ): Promise<unknown> => {
                     state.sent += 1;
+                    state.operations.push(operation);
+                    state.params.push(params);
+                    if (
+                      operation ===
+                        'core.catalog.plugin.harnessRecords.update' &&
+                      state.update
+                    )
+                      return state.update(params);
+                    const harnessWrite =
+                      operation === 'core.catalog.plugin.installForHarnesses' ||
+                      operation === 'core.catalog.plugin.retryHarnessInstall';
+                    if (state.duringFlush) {
+                      const duringFlush = state.duringFlush;
+                      state.duringFlush = null;
+                      return duringFlush().then(() => ({ removed: true }));
+                    }
+                    // A settled record write replays its answer for its key.
+                    const receiptKey =
+                      operation === 'core.catalog.plugin.harnessRecords.update'
+                        ? (params as { _meta?: { idempotencyKey?: string } })
+                            ._meta?.idempotencyKey
+                        : undefined;
+                    if (
+                      receiptKey !== undefined &&
+                      state.receipts.has(receiptKey)
+                    )
+                      return Promise.resolve(state.receipts.get(receiptKey));
+                    if (
+                      state.mode === 'diskRefuses' &&
+                      receiptKey !== undefined
+                    ) {
+                      const refused = { removed: false };
+                      state.receipts.set(receiptKey, refused);
+                      return Promise.resolve(refused);
+                    }
+                    if (state.mode === 'served' && harnessWrite) {
+                      if (state.duringAdd) await state.duringAdd();
+                      state.installed = true;
+                    }
+                    // The daemon answers the harness writes.
+                    if (state.mode === 'served')
+                      return Promise.resolve(
+                        harnessWrite
+                          ? {
+                              record: {
+                                version: 1,
+                                harnesses: {
+                                  claude: {
+                                    status: 'installed',
+                                    via: 'native',
+                                    updatedAt: '2026-12-17T00:00:00.000Z',
+                                  },
+                                },
+                                createdAt: '2026-12-17T00:00:00.000Z',
+                                updatedAt: '2026-12-17T00:00:00.000Z',
+                              },
+                            }
+                          : { removed: true },
+                      );
                     return Promise.reject(
                       state.mode === 'lease_lapsed'
                         ? new CanopyOperationError({
@@ -172,10 +273,12 @@ export function registerPluginIpcWriteOutageSuite(): void {
           scheduleSelectionRefsPruneForMarketplace: (): void => {
             state.prunes += 1;
           },
-          recordSharedPluginRefs: (): Promise<void> =>
-            state.shareRecordError
-              ? Promise.reject(state.shareRecordError)
-              : Promise.resolve(),
+          recordSharedPluginRefs: (): Promise<void> => {
+            if (state.shareRecordError)
+              return Promise.reject(state.shareRecordError);
+            state.ran.push('recordShare');
+            return Promise.resolve();
+          },
           // A bridge's in-process install reads main's cached source first;
           // with none cached it refuses there, before installing.
           loadMarketplacesForPresentation: (): Promise<object> => {
@@ -187,8 +290,13 @@ export function registerPluginIpcWriteOutageSuite(): void {
           },
         }));
         // Main's real store opens a daemon session as it loads; the handlers
-        // only need the codexCompat save's sync.
+        // read the uninstall journal and sync after a codexCompat save.
         jest.doMock(modules[4], () => ({
+          readPreferencesFileDetailed: (): Promise<object> =>
+            Promise.resolve({
+              authority: 'ok',
+              preferences: { pendingInstalledItemUninstalls: state.journal },
+            }),
           syncPreferencesFromAuthority: (): Promise<void> => {
             state.syncs += 1;
             return Promise.resolve();
@@ -208,6 +316,12 @@ export function registerPluginIpcWriteOutageSuite(): void {
         });
         jest.doMock(modules[6], () => ({
           ...jest.requireActual<object>(modules[6]),
+          restoreForRetry: (
+            ...args: Parameters<typeof HarnessRuntime.restoreForRetry>
+          ): Promise<void> =>
+            state.repair
+              ? state.repair()
+              : harnessRuntime.restoreForRetry(...args),
           resyncHarnessInstallsAfterUpdate: (): Promise<void> => {
             state.resyncs += 1;
             return Promise.resolve();
@@ -219,7 +333,24 @@ export function registerPluginIpcWriteOutageSuite(): void {
             state.inventoryRefreshes += 1;
           },
         }));
+        // Main's own set-up checks answer at once: nothing is set up.
+        jest.doMock(modules[8], () => ({
+          confirmSetUpHarnesses: async (): Promise<object> => {
+            await state.duringProbe?.();
+            return { confirmed: [], pending: [] };
+          },
+        }));
+        // A served Add tells every window that installed items changed.
+        jest.doMock(modules[9], () => ({
+          notifyInstalledItemsChanged: (): void => undefined,
+        }));
+        mutations = jest.requireActual<typeof Mutations>(
+          '../plugin-mutation-queue',
+        );
         main = jest.requireActual<typeof Handlers>('../plugin-handlers');
+        harnessRuntime = jest.requireActual<typeof HarnessRuntime>(
+          '../harness-install-runtime',
+        );
         outage = jest.requireActual<typeof Outage>('../plugin-write-outage');
         catalogStore = jest.requireActual<typeof CatalogStore>(
           '../plugin-catalog-store',
@@ -257,6 +388,16 @@ export function registerPluginIpcWriteOutageSuite(): void {
       state.inventoryRefreshes = 0;
       state.shareRecordError = null;
       state.hold = 'none';
+      state.params = [];
+      state.operations = [];
+      state.duringAdd = null;
+      state.duringProbe = null;
+      state.duringFlush = null;
+      state.receipts.clear();
+      state.journal = [];
+      state.installed = false;
+      state.update = null;
+      state.repair = null;
     });
 
     const CALLS: ReadonlyArray<
@@ -374,6 +515,809 @@ export function registerPluginIpcWriteOutageSuite(): void {
         expect(state.inventoryRefreshes).toBe(0);
       },
     );
+
+    // CAN-9911: the core daemon is the one writer of the install records, so
+    // One Add for every harness and Try again have no in-process path at
+    // all: every outage, hand-back and earlier daemon refuses, for this
+    // computer's windows and Remote Control bridges alike.
+    const HARNESS_CALLS: ReadonlyArray<
+      readonly [string, (event: unknown) => unknown]
+    > = [
+      [
+        'installForHarnesses',
+        (event) =>
+          invoke(PLUGINS_CHANNELS.INSTALL_FOR_HARNESSES, event, {
+            item: { kind: 'plugin', ...target },
+            harnesses: ['claude'],
+          }),
+      ],
+      [
+        'retryHarnessInstall',
+        (event) =>
+          invoke(PLUGINS_CHANNELS.RETRY_HARNESS_INSTALL, event, {
+            item: { kind: 'plugin', ...target },
+            harness: 'claude',
+          }),
+      ],
+    ];
+    const ALL_MODES = [
+      'latched',
+      'host_unavailable',
+      'lease_lapsed',
+      'hostDeclined',
+      'hostUnattached',
+      'unadvertised',
+    ] as const;
+
+    it.each(
+      HARNESS_CALLS.flatMap(([op, call]) =>
+        ALL_MODES.flatMap((mode) =>
+          (['window', 'bridge'] as const).map(
+            (caller) => [op, mode, caller, call] as const,
+          ),
+        ),
+      ),
+    )(
+      '%s never runs in main on a %s (%s): the daemon is the one writer',
+      async (op, mode, caller, call) => {
+        state.mode = mode;
+        const error: unknown = await Promise.resolve(
+          call(caller === 'window' ? WINDOW : BRIDGE),
+        ).then(
+          () => new Error('expected the harness write to refuse'),
+          (cause: unknown) => cause,
+        );
+        const outageMode = (OUTAGES as readonly string[]).includes(mode);
+        expect(error).toMatchObject(
+          outageMode
+            ? {
+                payload: {
+                  kind: 'unavailable',
+                  details: { reason: mode },
+                },
+              }
+            : {
+                payload: {
+                  kind: 'failed_precondition',
+                  code: CORE_CATALOG_PLUGIN_WRITE_CODES.hostUnattached,
+                },
+              },
+        );
+        expect(outage.isWriteOutage(error)).toBe(outageMode);
+        expect(state.ran).toEqual([]);
+        // Whatever reached the daemon was the harness write itself.
+        expect(state.operations).toEqual(
+          state.sent === 0
+            ? []
+            : [
+                op === 'installForHarnesses'
+                  ? 'core.catalog.plugin.installForHarnesses'
+                  : 'core.catalog.plugin.retryHarnessInstall',
+              ],
+        );
+        expect(state.sent).toBe(
+          mode === 'hostDeclined' ||
+            mode === 'hostUnattached' ||
+            mode === 'lease_lapsed'
+            ? 1
+            : 0,
+        );
+      },
+    );
+
+    it('main holds only a reader of the install records, and sends every record change to the daemon', async () => {
+      // No write, update or remove: main cannot be a second writer.
+      expect(Object.keys(harnessRuntime.itemHarnessInstallStore)).toEqual([
+        'read',
+      ]);
+      state.mode = 'hostUnattached';
+      const skill = {
+        kind: 'skill' as const,
+        sourceId: 'custom',
+        skillName: 'notes',
+      };
+      // An uninstall's record write goes to the daemon, tried three times; a
+      // refusal is never run in process. Outside a journaled uninstall it is
+      // logged and the uninstall settles.
+      await expect(
+        harnessRuntime.forgetItemHarnessInstalls(skill),
+      ).resolves.toEqual({ removed: [], failed: [] });
+      expect(state.sent).toBe(3);
+      expect(state.operations).toEqual([
+        'core.catalog.plugin.harnessRecords.update',
+        'core.catalog.plugin.harnessRecords.update',
+        'core.catalog.plugin.harnessRecords.update',
+      ]);
+      expect(state.params[0]).toMatchObject({
+        change: { kind: 'forget', item: skill, keep: [] },
+      });
+      // A journaled uninstall (installed-item prune) fails instead, so it
+      // keeps its recovery receipt and its retry sends the write again.
+      await expect(
+        harnessRuntime.forgetItemHarnessInstalls(skill, {}, { required: true }),
+      ).rejects.toBeInstanceOf(
+        harnessRuntime.HarnessRecordForgetUnconfirmedError,
+      );
+      expect(state.ran).toEqual([]);
+      // A link release the daemon could not take is applied to reads here
+      // and sent first by the next harness write.
+      state.operations = [];
+      state.params = [];
+      await harnessRuntime.releasePluginCompanionLinks({
+        kind: 'plugin',
+        ...target,
+      });
+      state.mode = 'served';
+      state.operations = [];
+      state.params = [];
+      await expect(
+        Promise.resolve(
+          invoke(PLUGINS_CHANNELS.INSTALL_FOR_HARNESSES, WINDOW, {
+            item: skill,
+            harnesses: ['claude'],
+          }),
+        ),
+      ).resolves.toMatchObject({
+        harnesses: { claude: { status: 'installed' } },
+      });
+      expect(state.operations).toEqual([
+        'core.catalog.plugin.harnessRecords.update',
+        'core.catalog.plugin.installForHarnesses',
+      ]);
+      expect(state.params[0]).toMatchObject({
+        change: { kind: 'releaseLinks', item: { kind: 'plugin', ...target } },
+      });
+    });
+
+    it('a queued skill-removal write the daemon refused is sent as a new write, so Add works once its disk recovers', async () => {
+      const skill = {
+        kind: 'skill' as const,
+        sourceId: 'custom',
+        skillName: 'refused-notes',
+      };
+      // The daemon answers every try, but its disk refuses the removal.
+      state.mode = 'diskRefuses';
+      await expect(
+        harnessRuntime.forgetItemHarnessInstalls(skill),
+      ).resolves.toEqual({ removed: [], failed: [] });
+      const keys = (
+        state.params as Array<{ _meta: { idempotencyKey: string } }>
+      ).map((params) => params._meta.idempotencyKey);
+      // Each settled refusal is answered under its key: every try is new.
+      expect(keys).toHaveLength(3);
+      expect(new Set(keys).size).toBe(3);
+      expect(harnessRuntime.harnessForgetQueued(skill)).toBe(true);
+      // Storage recovers: the next Add sends the removal as a new write,
+      // not a replay of a refused one, and then installs.
+      state.mode = 'served';
+      state.operations = [];
+      state.params = [];
+      await expect(
+        Promise.resolve(
+          invoke(PLUGINS_CHANNELS.INSTALL_FOR_HARNESSES, WINDOW, {
+            item: skill,
+            harnesses: ['claude'],
+          }),
+        ),
+      ).resolves.toMatchObject({
+        harnesses: { claude: { status: 'installed' } },
+      });
+      expect(state.operations).toEqual([
+        'core.catalog.plugin.harnessRecords.update',
+        'core.catalog.plugin.installForHarnesses',
+      ]);
+      expect(state.params[0]).toMatchObject({
+        change: { kind: 'forget', item: skill, keep: [] },
+      });
+      expect(keys).not.toContain(
+        (state.params[0] as { _meta: { idempotencyKey: string } })._meta
+          .idempotencyKey,
+      );
+      expect(harnessRuntime.harnessForgetQueued(skill)).toBe(false);
+    });
+
+    describe('harness interleaving matrix', () => {
+      const item = { kind: 'plugin' as const, ...target };
+      const add = (): Promise<unknown> =>
+        Promise.resolve(
+          invoke(PLUGINS_CHANNELS.INSTALL_FOR_HARNESSES, WINDOW, {
+            item,
+            harnesses: ['claude'],
+            mode: 'add',
+          }),
+        );
+      // Use the installed-item service's real receipt creation, retry and
+      // removal, in the same mutation scope as the isolated IPC handlers.
+      function installedItems(
+        remove: () => Promise<void>,
+        onAppend?: (conditional: boolean, projected: unknown[]) => void,
+      ): ReturnType<typeof createInstalledItemStatusService> {
+        let preferences = DEFAULT_PREFERENCES;
+        let present = true;
+        const unused = (): Promise<never> =>
+          Promise.reject(new Error('unexpected provider call'));
+        return createInstalledItemStatusService({
+          serialize: mutations.runSerializedPluginMutation,
+          readPreferences: () => Promise.resolve(preferences),
+          updatePreferences: async (
+            update,
+            _observer?: undefined,
+            options?: { conditional: boolean },
+          ) => {
+            const patch = await update(preferences);
+            const receipts = normalizePendingInstalledItemUninstalls(
+              patch.pendingInstalledItemUninstalls,
+            );
+            if (receipts.some((entry) => entry.refs.length > 1))
+              onAppend?.(options?.conditional === true, receipts);
+            preferences = {
+              ...preferences,
+              ...patch,
+              pendingInstalledItemUninstalls: receipts,
+            };
+            state.journal = [
+              ...(preferences.pendingInstalledItemUninstalls ?? []),
+            ];
+            return preferences;
+          },
+          list: () =>
+            Promise.resolve(
+              present ? [{ ref: item, enabled: true, removable: true }] : [],
+            ),
+          canonical: (ref) => Promise.resolve(ref),
+          scopeSelections: () =>
+            Promise.resolve(normalizePluginSelections(undefined)),
+          codexInstallConflict: () => null,
+          setClaudeEnabled: unused,
+          parkCodex: unused,
+          restoreCodex: unused,
+          setMcpEnabled: unused,
+          removeDeviceServer: unused,
+          remove: async () => {
+            await remove();
+            present = false;
+          },
+          prune: async (
+            _refs,
+            _target,
+            validateCurrent,
+            context,
+            companions,
+            recordOnly,
+          ) => {
+            const report = await harnessRuntime.forgetItemHarnessInstalls(
+              item,
+              { validateCurrent, context, companions, recordOnly },
+              { required: true },
+            );
+            return {
+              companionsRemoved: report.removed,
+              companionsKept: report.failed,
+            };
+          },
+          publish: () => Promise.resolve(),
+        });
+      }
+
+      const retry = (sender = WINDOW): Promise<unknown> =>
+        Promise.resolve(
+          invoke(PLUGINS_CHANNELS.RETRY_HARNESS_INSTALL, sender, {
+            item,
+            harness: 'claude',
+          }),
+        );
+
+      it('blocks Try again before repair when forget never reached the daemon', async () => {
+        state.mode = 'latched';
+        const service = installedItems(() => Promise.resolve());
+        await expect(
+          service.uninstall({ target: item }),
+        ).resolves.toMatchObject({
+          errors: [{ code: 'uninstall_incomplete' }],
+        });
+        state.mode = 'served';
+        const repair = jest.fn(() => Promise.resolve());
+        state.repair = repair;
+        for (const sender of [WINDOW, BRIDGE])
+          await expect(retry(sender)).rejects.toMatchObject({
+            payload: { kind: 'unavailable' },
+          });
+        expect(repair).not.toHaveBeenCalled();
+        expect(state.operations).toEqual([]);
+        await service.uninstall({ target: item });
+        await expect(retry()).resolves.toMatchObject({
+          harnesses: { claude: { status: 'installed' } },
+        });
+        expect(repair).toHaveBeenCalledTimes(1);
+      });
+
+      it('rechecks Try again after repair against a recovered reference', async () => {
+        state.mode = 'served';
+        state.repair = (): Promise<void> => {
+          state.journal = [
+            { target: { ...item, pluginName: 'parent' }, refs: [item] },
+          ];
+          return Promise.resolve();
+        };
+        await expect(retry()).rejects.toMatchObject({
+          payload: { kind: 'unavailable' },
+        });
+        expect(state.operations).toEqual([]);
+      });
+
+      it('cancels Try again before repair if a newer forget settles during the flush', async () => {
+        state.mode = 'latched';
+        await harnessRuntime.releasePluginCompanionLinks({
+          ...item,
+          pluginName: 'other',
+        });
+        state.mode = 'served';
+        const repair = jest.fn(() => Promise.resolve());
+        state.repair = repair;
+        state.duringFlush = async (): Promise<void> => {
+          await harnessRuntime.forgetItemHarnessInstalls(item);
+        };
+        await expect(retry()).rejects.toThrow();
+        expect(repair).not.toHaveBeenCalled();
+        expect(state.operations).not.toContain(
+          'core.catalog.plugin.retryHarnessInstall',
+        );
+      });
+
+      it('holds a newer uninstall behind a delayed Try again reply', async () => {
+        state.mode = 'served';
+        const entered = Promise.withResolvers<void>();
+        const release = Promise.withResolvers<void>();
+        state.duringAdd = (): Promise<void> => {
+          entered.resolve();
+          return release.promise;
+        };
+        const service = installedItems(() => Promise.resolve());
+        const pending = retry(BRIDGE);
+        await entered.promise;
+        const removal = service.uninstall({ target: item });
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        const beforeReply = [...state.operations];
+        const journal = [...state.journal];
+        release.resolve();
+        await pending;
+        await expect(removal).resolves.toMatchObject({ removed: [item] });
+        expect(journal).toEqual([]);
+        expect(beforeReply).toEqual([
+          'core.catalog.plugin.retryHarnessInstall',
+        ]);
+      });
+
+      const listInstalledPluginRefs = jest.fn(
+        (): Promise<never[]> => Promise.resolve([]),
+      );
+      it('replays a record-only companion after a partial forget loses both its record and link', () =>
+        exerciseRecovery('companion'));
+      it.each(['parent', 'all'] as const)(
+        'preserves the parent keep decision after a partial forget and restart without companions (%s)',
+        exerciseRecovery,
+      );
+      it('never queues a companion append over intervening recovery or forgets before confirmation', () =>
+        exerciseRecovery('outbox'));
+
+      async function exerciseRecovery(
+        scenario: 'companion' | 'parent' | 'all' | 'outbox',
+      ): Promise<void> {
+        state.mode = 'served';
+        const copy = { ...item, pluginName: 'copy' };
+        const parentKey = harnessInstallItemKey(item);
+        const keepParentLinks = scenario === 'parent' || scenario === 'all';
+        const copyKey = harnessInstallItemKey(copy);
+        const now = new Date().toISOString();
+        const record = {
+          version: 1,
+          createdAt: now,
+          updatedAt: now,
+          harnesses: {
+            claude: { status: 'installed', via: 'native', updatedAt: now },
+          },
+        };
+        const records = 'plugin-harness-installs.json';
+        const links = 'plugin-stand-ins.json';
+        const files: Record<string, string> = {
+          [records]: JSON.stringify({
+            version: 1,
+            items: {
+              [parentKey]: {
+                ...record,
+                companions: [{ item: copy, harnesses: ['claude'] }],
+              },
+              [copyKey]: record,
+            },
+          }),
+          [links]: JSON.stringify({
+            version: 1,
+            items: {
+              [keepParentLinks ? parentKey : copyKey]: {
+                version: 1,
+                candidate: {
+                  name: 'Copy',
+                  endpoint: 'https://copy.example/mcp',
+                },
+                harnesses: ['claude'],
+                createdAt: now,
+                updatedAt: now,
+              },
+            },
+          }),
+        };
+        let refuse = true;
+        const disk: NonNullable<DaemonPluginHarnessInstallHostOptions['disk']> =
+          {
+            withWriteLock: (_file, work) => work(),
+            readText: (file) => Promise.resolve(files[basename(file)]),
+            writeText: (file, text) => {
+              if (refuse && basename(file) === links)
+                return Promise.reject(new Error('injected stand-in failure'));
+              files[basename(file)] = text;
+              return Promise.resolve();
+            },
+          };
+        const store = createItemHarnessInstallStore(() => records, disk);
+        const host = (): ReturnType<
+          typeof createDaemonPluginHarnessInstallHost
+        > =>
+          createDaemonPluginHarnessInstallHost({
+            dataRoot: 'catalog',
+            os: process.platform,
+            bundledSkillsDir: () => undefined,
+            readPreferences: () => Promise.resolve({}),
+            log: () => undefined,
+            disk,
+          });
+        let daemon = host();
+        const journals: unknown[] = [];
+        state.update = (params): Promise<unknown> => {
+          journals.push(structuredClone(state.journal));
+          return daemon.updateHarnessRecords(
+            CatalogPluginHarnessRecordsUpdateParamsSchema.parse(params),
+          );
+        };
+        const read = jest
+          .spyOn(harnessRuntime.itemHarnessInstallStore, 'read')
+          .mockImplementation(() => store.read());
+        if (scenario === 'all')
+          read.mockRejectedValueOnce(new Error('links unreadable'));
+        const provider = '../../installed-items/installed-item-service';
+        if (scenario === 'parent')
+          listInstalledPluginRefs.mockRejectedValueOnce(
+            new Error('inventory unavailable'),
+          );
+        jest.doMock(provider, () => ({ listInstalledPluginRefs }));
+        try {
+          const queued: unknown[][] = [];
+          const service = installedItems(
+            () => Promise.resolve(),
+            (conditional, projected) => {
+              if (scenario !== 'outbox') return;
+              if (conditional) throw new Error('authority unavailable');
+              queued.push(projected);
+            },
+          );
+          const first = await service.uninstall({
+            target: item,
+            companions: [copy],
+          });
+          const after = await store.read();
+          if (scenario === 'outbox') {
+            // Another recovery changes the receipt before the outbox drains.
+            const intervening = [
+              { target: item, refs: [item, { ...copy, pluginName: 'newer' }] },
+            ];
+            state.journal = intervening;
+            for (const patch of queued) state.journal = patch;
+            expect(state.journal).toEqual(intervening);
+            expect(journals).toEqual([]);
+            expect(after[copyKey]).toBeDefined();
+            expect(first.errors).toMatchObject([
+              { code: 'uninstall_incomplete' },
+            ]);
+            return;
+          }
+          if (keepParentLinks) {
+            expect(after[parentKey]?.companions).toHaveLength(1);
+            expect(after[parentKey]?.harnesses).toEqual({});
+            expect(first.errors).toEqual(
+              expect.arrayContaining([
+                expect.objectContaining({ code: 'uninstall_incomplete' }),
+              ]),
+            );
+            refuse = false;
+            daemon = host();
+            state.receipts.clear();
+            await service.uninstall({ target: item });
+            expect((await store.read())[parentKey]?.companions).toEqual(
+              after[parentKey]?.companions,
+            );
+            expect(JSON.parse(files[links])).not.toHaveProperty([
+              'items',
+              parentKey,
+            ]);
+            expect(state.journal).toEqual([]);
+            return;
+          }
+          expect(after[copyKey]).toBeUndefined();
+          expect(after[parentKey]?.companions).toBeUndefined();
+          expect(JSON.parse(files[links])).toHaveProperty(['items', copyKey]);
+          expect(journals[0]).toMatchObject([
+            { target: item, refs: [item, copy] },
+          ]);
+          expect(first.errors).toMatchObject([
+            { code: 'uninstall_incomplete' },
+          ]);
+          expect(state.journal).toEqual(journals[0]);
+          await expect(
+            harnessRuntime.assertHarnessAddAllowed(copy),
+          ).rejects.toMatchObject({
+            payload: { kind: 'unavailable' },
+          });
+          refuse = false;
+          daemon = host();
+          state.receipts.clear();
+          await expect(
+            service.uninstall({ target: item }),
+          ).resolves.toMatchObject({ errors: [] });
+          expect(JSON.parse(files[links])).not.toHaveProperty([
+            'items',
+            copyKey,
+          ]);
+          expect(state.journal).toEqual([]);
+        } finally {
+          read.mockRestore();
+          forgetDoMock(provider);
+        }
+      }
+
+      it('admits Add queued during earlier provider removal after prune clears its receipt', async () => {
+        state.mode = 'served';
+        const entered = Promise.withResolvers<void>();
+        const release = Promise.withResolvers<void>();
+        const service = installedItems(() => {
+          entered.resolve();
+          return release.promise;
+        });
+        const removal = service.uninstall({ target: item });
+        await entered.promise;
+        expect(state.journal).toHaveLength(1);
+        const pending = add();
+        release.resolve();
+        await expect(removal).resolves.toMatchObject({ removed: [item] });
+        expect(state.journal).toEqual([]);
+        await expect(pending).resolves.toMatchObject({
+          harnesses: { claude: { status: 'installed' } },
+        });
+        expect(state.operations.slice(0, 2)).toEqual([
+          'core.catalog.plugin.harnessRecords.update',
+          'core.catalog.plugin.installForHarnesses',
+        ]);
+      });
+
+      it.each(['latched', 'diskRefuses'] as const)(
+        'blocks an Add spanning a %s uninstall and reconnect until journal recovery',
+        async (failure) => {
+          state.mode = 'served';
+          const service = installedItems(() => Promise.resolve());
+          state.duringProbe = async (): Promise<void> => {
+            state.duringProbe = null;
+            state.mode = failure;
+            await expect(
+              service.uninstall({ target: item }),
+            ).resolves.toMatchObject({
+              errors: [{ code: 'uninstall_incomplete' }],
+            });
+            expect(state.journal).toHaveLength(1);
+            state.mode = 'served';
+            state.receipts.clear();
+          };
+          const outcome = await add().catch((error: unknown) => error);
+          expect(state.operations).not.toContain(
+            'core.catalog.plugin.installForHarnesses',
+          );
+          expect(outcome).toMatchObject({ payload: { kind: 'unavailable' } });
+          await expect(add()).rejects.toMatchObject({
+            payload: { kind: 'unavailable' },
+          });
+          expect(state.journal).toHaveLength(1);
+          await expect(
+            service.uninstall({ target: item }),
+          ).resolves.toMatchObject({ removed: [item] });
+          expect(state.journal).toEqual([]);
+          await expect(add()).resolves.toMatchObject({
+            harnesses: { claude: { status: 'installed' } },
+          });
+        },
+      );
+
+      it('rechecks a recovered receipt even without a local generation change', async () => {
+        state.mode = 'served';
+        state.duringProbe = (): Promise<void> => {
+          state.journal = [{ target: item, refs: [item] }];
+          return Promise.resolve();
+        };
+        await expect(add()).rejects.toMatchObject({
+          payload: { kind: 'unavailable' },
+        });
+        expect(state.operations).toEqual([]);
+        state.duringProbe = null;
+        state.journal = [];
+        await expect(add()).resolves.toMatchObject({
+          harnesses: { claude: { status: 'installed' } },
+        });
+      });
+
+      it('holds a newer uninstall behind a delayed Add reply', async () => {
+        state.mode = 'served';
+        const entered = Promise.withResolvers<void>();
+        const release = Promise.withResolvers<void>();
+        state.duringAdd = (): Promise<void> => {
+          entered.resolve();
+          return release.promise;
+        };
+        const service = installedItems(() => Promise.resolve());
+        const pending = add();
+        await entered.promise;
+        const removal = service.uninstall({ target: item });
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        const beforeReply = [...state.operations];
+        const receiptsBeforeReply = [...state.journal];
+        release.resolve();
+        await pending;
+        await expect(removal).resolves.toMatchObject({ removed: [item] });
+        expect(receiptsBeforeReply).toEqual([]);
+        expect(beforeReply).toEqual([
+          'core.catalog.plugin.installForHarnesses',
+        ]);
+        expect(state.params.at(-1)).toMatchObject({
+          change: { kind: 'forget' },
+        });
+      });
+    });
+
+    it('orders a reinstall behind the same item’s delayed forget reply', async () => {
+      const item = {
+        kind: 'skill' as const,
+        sourceId: 'custom',
+        skillName: 'reinstall',
+      };
+      state.mode = 'served';
+      const sent = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      let forgottenAt = '';
+      state.duringFlush = async (): Promise<void> => {
+        sent.resolve();
+        await release.promise;
+        state.installed = false;
+        forgottenAt = new Date().toISOString();
+      };
+      const removal = harnessRuntime.forgetItemHarnessInstalls(item);
+      await sent.promise;
+      const add = invoke(PLUGINS_CHANNELS.INSTALL_FOR_HARNESSES, WINDOW, {
+        item,
+        harnesses: ['claude'],
+      });
+      // Give a racing Add a turn to reach the daemon before cleanup lands.
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      const beforeReply = [...state.operations];
+      release.resolve();
+      await removal;
+      await expect(add).resolves.toMatchObject({
+        harnesses: { claude: { status: 'installed' } },
+      });
+      expect(state.installed).toBe(true);
+      expect(beforeReply).toEqual([
+        'core.catalog.plugin.harnessRecords.update',
+      ]);
+      const request = state.params[1];
+      expect(
+        request &&
+          typeof request === 'object' &&
+          'startedAt' in request &&
+          String(request.startedAt) > forgottenAt,
+      ).toBe(true);
+    });
+
+    it('blocks a reinstall until journal recovery clears the affected record', async () => {
+      const item = { kind: 'plugin' as const, ...target };
+      state.mode = 'diskRefuses';
+      await expect(
+        harnessRuntime.forgetItemHarnessInstalls(item, {}, { required: true }),
+      ).rejects.toBeInstanceOf(
+        harnessRuntime.HarnessRecordForgetUnconfirmedError,
+      );
+      state.mode = 'served';
+      state.operations = [];
+      const add = (): unknown =>
+        invoke(PLUGINS_CHANNELS.INSTALL_FOR_HARNESSES, WINDOW, {
+          item,
+          harnesses: ['claude'],
+        });
+      const other = { ...item, pluginName: 'other' };
+      state.journal = [
+        { target: other, refs: [{ ...item, pluginName: 'DEMO' }] },
+      ];
+      await expect(add()).rejects.toMatchObject({
+        payload: { kind: 'unavailable' },
+      });
+      state.journal = [{ target: item, refs: [] }];
+      await expect(add()).rejects.toMatchObject({
+        payload: { kind: 'unavailable' },
+      });
+      expect(state.operations).toEqual([]);
+      state.journal = [{ target: other, refs: [other] }];
+      await expect(add()).resolves.toMatchObject({
+        harnesses: { claude: { status: 'installed' } },
+      });
+    });
+
+    it('an uninstall during an unrelated queued release cancels the pending Add', async () => {
+      const plugin = { kind: 'plugin' as const, ...target };
+      state.mode = 'latched';
+      await harnessRuntime.releasePluginCompanionLinks({
+        ...plugin,
+        pluginName: 'other',
+      });
+      state.mode = 'served';
+      state.duringFlush = async (): Promise<void> => {
+        await harnessRuntime.forgetItemHarnessInstalls(
+          plugin,
+          {},
+          { required: true },
+        );
+      };
+      await expect(
+        invoke(PLUGINS_CHANNELS.INSTALL_FOR_HARNESSES, WINDOW, {
+          item: plugin,
+          harnesses: ['claude'],
+        }),
+      ).resolves.toBeNull();
+      expect(state.params).toMatchObject([
+        { change: { kind: 'releaseLinks', item: { pluginName: 'other' } } },
+        { change: { kind: 'forget', item: plugin } },
+      ]);
+    });
+
+    it('an Add sends when it began, before its set-up checks', async () => {
+      state.mode = 'served';
+      const plugin = { kind: 'plugin' as const, ...target };
+      let probedAt = '';
+      state.duringProbe = (): Promise<void> => {
+        probedAt = new Date().toISOString();
+        return Promise.resolve();
+      };
+      await invoke(PLUGINS_CHANNELS.INSTALL_FOR_HARNESSES, WINDOW, {
+        item: plugin,
+        harnesses: ['claude'],
+      });
+      expect(state.operations[0]).toBe(
+        'core.catalog.plugin.installForHarnesses',
+      );
+      const sent = state.params[0] as { startedAt?: string };
+      expect(typeof sent.startedAt).toBe('string');
+      expect((sent.startedAt ?? '') <= probedAt).toBe(true);
+      expect(state.ran).toEqual([]);
+    });
+
+    it('harness interleaving matrix cancels Add before dispatch when a newer forget settles during setup', async () => {
+      state.mode = 'served';
+      const plugin = { kind: 'plugin' as const, ...target };
+      state.duringProbe = (): Promise<unknown> =>
+        harnessRuntime.forgetItemHarnessInstalls(plugin);
+      await expect(
+        invoke(PLUGINS_CHANNELS.INSTALL_FOR_HARNESSES, WINDOW, {
+          item: plugin,
+          harnesses: ['claude'],
+        }),
+      ).resolves.toBeNull();
+      expect(state.operations).toEqual([
+        'core.catalog.plugin.harnessRecords.update',
+      ]);
+      expect(state.ran).toEqual([]);
+    });
 
     it.each(
       CALLS.flatMap(([op, , call]) =>
@@ -684,7 +1628,24 @@ export function registerPluginIpcWriteOutageSuite(): void {
       },
     );
 
+    it('CAN-9911 A2: sends a share add to the daemon, and records it in main only when main runs the add', async () => {
+      state.mode = 'hostDeclined';
+      await expect(
+        Promise.resolve(
+          invoke(PLUGINS_CHANNELS.ADD, WINDOW, 'acme/market', SHARE_REF),
+        ),
+      ).resolves.toEqual({ success: false, error: MAIN_RAN });
+      expect(state.sent).toBe(1);
+      expect(state.params).toEqual([
+        expect.objectContaining({ repo: 'acme/market', fromShare: SHARE_REF }),
+      ]);
+      // The hand-back's in-process add records the ref before it fetches.
+      expect(state.ran).toEqual(['recordShare', 'addMarketplace']);
+    });
+
     it('a first-time fromShare add keeps genuine publication failures and uncertain outcomes distinct from outages', async () => {
+      // A daemon without the add's revision 3: main records, then adds.
+      state.mode = 'unadvertised';
       const genuine = new Error('Plugin catalog changed during discovery.');
       state.shareRecordError = genuine;
       await expect(
@@ -960,9 +1921,33 @@ export function registerPluginIpcWriteOutageSuite(): void {
           '../../canopy-runtime/electron-daemon-access',
           '../../lib/daemon-catalog-cache-route',
           '../../lib/preferences-store',
+          '../../lib/daemon-plugin-write-route',
         ];
         try {
           await jest.isolateModulesAsync(async () => {
+            // CAN-9911 A2: a daemon before the add's revision 3 leaves the
+            // share's add to main, which records the ref first.
+            jest.doMock(isolatedModules[5], () => {
+              const actual = jest.requireActual<typeof Writes>(
+                isolatedModules[5],
+              );
+              return {
+                ...actual,
+                daemonPluginWriteRoute: actual.createDaemonPluginWriteRoute({
+                  platform: 'win32',
+                  reachable: () => true,
+                  onFallback: () => undefined,
+                  session: () =>
+                    Promise.resolve({
+                      signal: new AbortController().signal,
+                      manifest: {
+                        has: (): boolean => true,
+                        schemaRevisions: new Map(),
+                      },
+                    } as unknown as Writes.DaemonPluginWriteClient),
+                }),
+              };
+            });
             jest.doMock(isolatedModules[0], () => ({
               registerIpcHandler: (ch: string, fn: Handler): void => {
                 localHandlers.set(ch, fn);

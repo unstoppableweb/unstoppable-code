@@ -303,10 +303,8 @@ import { buildPipelineBaseBranchEnv } from './worktree-base-branch-env';
 import { readEnvironmentConfig } from '../lib/user-environment-store';
 import { resolveEnvironmentForRuntime } from '@canopy/desktop-shared/lib/user-environment';
 import {
-  loadPipelineModelAliasPreferences,
   loadPipelinePluginCollectionPreferences,
   normalizePipelinePluginCollectionPreferences,
-  savePipelineModelAliasPreferences,
   savePipelinePluginCollectionPreferences,
 } from '@canopy/execution-engine/node/pipelines/plugin-collection-store';
 import {
@@ -382,7 +380,10 @@ import {
 } from '../automations/pipeline-run-chat-sends';
 import { getCachedClaudeAuthStatusObserved } from '../auth/provider-auth-state';
 import { resumePipelineExecutionFromMain } from './pipeline-resume-service';
-import { getEffectiveClaudeWorkerModePreferences } from '../lib/claude-tui-workers';
+import {
+  getEffectiveClaudeWorkerModePreferences,
+  isClaudePipelineWorkerTurnedOff,
+} from '../lib/claude-tui-workers';
 import { guardStoredBotPath } from '../bots/bot-entry-guard';
 import { startedWorkBotModeOrigins } from '../bots/bot-mode-origins';
 import { recordPipelineUsageEvent } from './pipeline-usage-events';
@@ -451,6 +452,10 @@ import {
   updateSharedPipelinePreservingPackage,
 } from './pipeline-package-service';
 import { listPipelinePackageInstallsInDaemon } from '../lib/daemon-pipeline-package-route';
+import {
+  loadPipelineModelAliasesInDaemon,
+  savePipelineModelAliasesInDaemon,
+} from '../lib/daemon-pipeline-preferences-route';
 import { getSharedPipelineSaveImpact } from './shared-pipeline-save-impact';
 import {
   resolvePipelineAssetExecutionOptions,
@@ -3057,20 +3062,25 @@ export function registerPipelineHandlers(): void {
       }
     },
   );
+  // CAN-9910: core-daemon reads and saves the model alias choices; main
+  // never reads or writes them in process.
   registerIpcHandler(
     PIPELINE_CHANNELS.LOAD_MODEL_ALIAS_PREFERENCES,
-    (
+    async (
       _event,
       request: LoadModelAliasPreferencesRequest,
-    ):
+    ): Promise<
       | {
           success: true;
           data: LoadModelAliasPreferencesResponse;
         }
-      | { success: false; error: string } => {
+      | { success: false; error: string }
+    > => {
       try {
         const preferences = request.pipelinePreferenceLocator
-          ? loadPipelineModelAliasPreferences(request.pipelinePreferenceLocator)
+          ? await loadPipelineModelAliasesInDaemon(
+              request.pipelinePreferenceLocator,
+            )
           : {};
         return { success: true, data: { preferences } };
       } catch (error) {
@@ -3100,18 +3110,13 @@ export function registerPipelineHandlers(): void {
             data: { ok: false, reason: 'missing-locator' },
           };
         }
-        const saved = await savePipelineModelAliasPreferences(
-          request.pipelinePreferenceLocator,
-          request.preferences,
-          'electron_main',
-          {
-            ...(request.aliasIds ? { aliasIds: request.aliasIds } : {}),
-            ...(request.basePreferences
-              ? { base: request.basePreferences }
-              : {}),
-          },
-        );
-        return { success: true, data: { ok: true, ...saved } };
+        const saved = await savePipelineModelAliasesInDaemon({
+          locator: request.pipelinePreferenceLocator,
+          preferences: request.preferences,
+          ...(request.aliasIds ? { aliasIds: request.aliasIds } : {}),
+          ...(request.basePreferences ? { base: request.basePreferences } : {}),
+        });
+        return { success: true, data: saved };
       } catch (error) {
         return {
           success: false,
@@ -3810,6 +3815,7 @@ async function retryOnLocalWorker(
         agentTerminalMode: await shouldUsePipelineAgentTerminalMode(
           getEffectivePipelinesMode(preferences),
         ),
+        claudeWorkerStrictMcp: isClaudePipelineWorkerTurnedOff(preferences),
         env: {
           ...pipelineRuntimeEnv.env,
           ...(await buildPipelinePreferenceEnv(preferences)),
@@ -3942,6 +3948,7 @@ async function retryMatrixJobOnLocalWorker(
         agentTerminalMode: await shouldUsePipelineAgentTerminalMode(
           getEffectivePipelinesMode(preferences),
         ),
+        claudeWorkerStrictMcp: isClaudePipelineWorkerTurnedOff(preferences),
         env: {
           ...pipelineRuntimeEnv.env,
           ...(await buildPipelinePreferenceEnv(preferences)),
@@ -5108,6 +5115,7 @@ async function startPipelineExecutionFromMainInternal(args: {
       agentTerminalMode: await shouldUsePipelineAgentTerminalMode(
         getEffectivePipelinesMode(preferences),
       ),
+      claudeWorkerStrictMcp: isClaudePipelineWorkerTurnedOff(preferences),
       beforeStart: (state) => {
         // Create the selected pipeline watcher in the background so dispatching
         // the run (and its modal) is not blocked waiting on watcher setup. The
@@ -5273,6 +5281,7 @@ async function rerunOnLocalWorker(
         agentTerminalMode: await shouldUsePipelineAgentTerminalMode(
           getEffectivePipelinesMode(preferences),
         ),
+        claudeWorkerStrictMcp: isClaudePipelineWorkerTurnedOff(preferences),
         env: {
           ...pipelineRuntimeEnv.env,
           ...(await buildPipelinePreferenceEnv(preferences)),

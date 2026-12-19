@@ -122,6 +122,7 @@ export {
   type SessionHostBackgroundAndQueuePort,
   type SessionHostBillingAndRoutingPort,
   type SessionHostDiagnosticRecord,
+  type SessionDisplacedClaudeTextLaunch,
   type SessionHostHelperExecutionPort,
   type SessionHostLoggingPort,
   type SessionHostObservabilityPort,

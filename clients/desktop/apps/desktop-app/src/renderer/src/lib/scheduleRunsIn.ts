@@ -1,4 +1,5 @@
 import type { ScheduledActivity } from '@canopy/desktop-shared/types';
+import { BOT_SCHEDULES_COPY } from '@canopy/ui-app/bots';
 
 /**
  * Where a schedule runs, as far as is known. Its next runs are listed only
@@ -31,4 +32,24 @@ export function scheduleRunsIn(
     activity.executionLocation === 'local'
     ? { kind: 'local' }
     : { kind: 'unknown' };
+}
+
+/**
+ * Which zone a repeating schedule's times are in, said under its fields:
+ * this computer's (named when `computerTimeZone` is given), the cloud's, or
+ * not yet known while it moves.
+ */
+export function scheduleTimeZoneNote(
+  runsIn: ScheduleRunsIn,
+  computerTimeZone?: string,
+): string {
+  if (runsIn.kind === 'local')
+    return computerTimeZone === undefined || computerTimeZone === ''
+      ? 'Times are in this computer’s time zone.'
+      : BOT_SCHEDULES_COPY.timeZone(computerTimeZone);
+  if (runsIn.kind === 'unknown')
+    return 'Next runs show once its location is known.';
+  return runsIn.timeZone === undefined
+    ? 'Runs in the cloud. The cloud sets its time zone and next runs.'
+    : `Times are in ${runsIn.timeZone}, where the cloud runs it. The cloud sets its next runs.`;
 }

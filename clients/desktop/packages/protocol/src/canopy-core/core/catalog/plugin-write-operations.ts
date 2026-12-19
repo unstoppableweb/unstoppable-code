@@ -16,6 +16,8 @@ import {
   CatalogPluginCodexCompatPrepareParamsSchema,
   CatalogPluginCodexCompatResultSchema,
   CatalogPluginCodexCompatSetDisabledParamsSchema,
+  CatalogPluginHarnessRecordsUpdateParamsSchema,
+  CatalogPluginHarnessRecordsUpdateResultSchema,
   CatalogPluginInstallBuiltInParamsSchema,
   CatalogPluginInstallBuiltInResultSchema,
   CatalogPluginInstallExternalParamsSchema,
@@ -73,6 +75,14 @@ export const CORE_CATALOG_PLUGIN_WRITE_REQUIRED_REVISIONS: Readonly<
  */
 export const CORE_CATALOG_PLUGIN_MARKETPLACE_ROW_REVISION = 2;
 
+/**
+ * Minor schema revision 3 of `core.catalog.pluginMarketplace.add` (CAN-9911
+ * A2): the add takes `fromShare`, the share ref that names the marketplace,
+ * which the daemon checks and records before any fetch. Main sends it only
+ * to a daemon that advertises the revision; an earlier one runs in process.
+ */
+export const CORE_CATALOG_PLUGIN_MARKETPLACE_ADD_SHARE_REVISION = 3;
+
 /** The marketplace writes whose replies carry catalog rows (CAN-9911 T07). */
 export const CORE_CATALOG_PLUGIN_MARKETPLACE_ROW_OPERATIONS = [
   'core.catalog.pluginMarketplace.add',
@@ -117,6 +127,8 @@ export const CORE_CATALOG_PLUGIN_WRITE_SCHEMA_REVISIONS: Readonly<
       CORE_CATALOG_PLUGIN_MARKETPLACE_ROW_REVISION,
     ]),
   ),
+  'core.catalog.pluginMarketplace.add':
+    CORE_CATALOG_PLUGIN_MARKETPLACE_ADD_SHARE_REVISION,
 };
 
 export const CORE_CATALOG_PLUGIN_WRITE_CODES = {
@@ -288,6 +300,20 @@ export const CORE_CATALOG_PLUGIN_WRITE_INSTRUCTION_DEFINITIONS =
         CORE_CATALOG_PLUGIN_WRITE_CODES.originRejected,
       ]),
     }),
+    // CAN-9911: the record writes behind One Add for every harness, of which
+    // the core daemon is the one writer. Main sends only these; it never
+    // writes a record in process.
+    'core.catalog.plugin.harnessRecords.update': defineCanopyInstruction({
+      plane: 'core',
+      domain: 'catalog',
+      version: 1,
+      placement: 'core-only',
+      idempotency: 'keyed',
+      requiredGrants: [CORE_CATALOG_PLUGIN_WRITE_GRANTS.local],
+      params: CatalogPluginHarnessRecordsUpdateParamsSchema,
+      result: CatalogPluginHarnessRecordsUpdateResultSchema,
+      error: keyedOperationErrorSchema(COMMON_WRITE_CODES),
+    }),
     'core.catalog.plugin.codexCompat.setDisabled': defineCanopyInstruction({
       plane: 'core',
       domain: 'catalog',
@@ -344,6 +370,7 @@ export const CORE_CATALOG_PLUGIN_WRITE_OPERATIONS: readonly (keyof typeof CORE_C
     'core.catalog.plugin.installBuiltIn',
     'core.catalog.plugin.installForHarnesses',
     'core.catalog.plugin.retryHarnessInstall',
+    'core.catalog.plugin.harnessRecords.update',
     'core.catalog.plugin.codexCompat.setDisabled',
     'core.catalog.plugin.codexCompat.prepare',
     'core.catalog.recommendedPlugins.apply',

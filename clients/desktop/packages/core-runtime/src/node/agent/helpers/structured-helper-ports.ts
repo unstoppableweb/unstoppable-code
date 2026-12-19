@@ -58,6 +58,19 @@ export interface StructuredHelperRoutingOptions {
   allowNoNativeAuthFallback?: boolean;
 }
 
+/**
+ * A connector read (CAN-10503): the helper may call exactly one tool of a
+ * claude.ai account connector, and its raw events go to `onEvent` only. The
+ * launch posture is execution-engine's `connector-read-helper-launch.ts`.
+ */
+export interface StructuredHelperConnectorRead {
+  /** `mcp__<server>__<tool>`, exactly as the init event lists it. */
+  readonly tool: string;
+  /** Tools and `mcp__<server>` rules kept out of the model's context. */
+  readonly disallowedTools: readonly string[];
+  readonly onEvent: (event: unknown) => void;
+}
+
 export interface StructuredHelperRequest<T> {
   kind: WorkerAgentHelperKind;
   /** The runner's own label for this helper family. */
@@ -112,6 +125,12 @@ export interface StructuredHelperRequest<T> {
    * is report-only with no MCP server either way.
    */
   isolated?: boolean;
+  /**
+   * Run as a connector read: only on a native Claude route (the host
+   * refuses any other), with its routing fixed to the selected model.
+   * Never combined with `isolated`, whose launch has no connector.
+   */
+  connectorRead?: StructuredHelperConnectorRead;
   isResult: (value: unknown) => value is T;
   onResultRejected?: (payload: unknown) => void;
 }
@@ -216,6 +235,47 @@ export class HelperWorkerUnavailableError extends Error {
     if (options && 'cause' in options) this.cause = options.cause;
   }
 }
+
+/**
+ * A connector read's route is not the signed-in Claude account itself (AI
+ * Credits, the account proxy, a model gateway, a substituted model, another
+ * harness), where the account's connectors don't exist.
+ */
+export class HelperConnectorReadRouteError extends Error {
+  constructor() {
+    super('This helper runs only on your own Claude sign-in.');
+    this.name = 'HelperConnectorReadRouteError';
+  }
+}
+
+/**
+ * Whether `route` runs `model` on the signed-in Claude account itself: the
+ * Claude-managed source (an allow-list), and none of the routed flags.
+ */
+export function isNativeClaudeHelperRoute(
+  route: HelperRouteLease,
+  model: string,
+): boolean {
+  return (
+    route.source === 'claude-managed' &&
+    route.harness === 'claude' &&
+    route.providerType === 'claude' &&
+    route.envOverride === undefined &&
+    route.codexConfig === undefined &&
+    !route.aiCreditsRouted &&
+    route.modelGatewayRouted !== true &&
+    route.accountProxyRouted !== true &&
+    (route.resolvedModel ?? model) === model &&
+    (route.sdkModel ?? model) === model
+  );
+}
+
+/**
+ * The kinds that run as a connector read, and only as one: the host refuses
+ * such a kind without `connectorRead`, and `connectorRead` on any other kind.
+ */
+export const CONNECTOR_READ_HELPER_KINDS: ReadonlySet<WorkerAgentHelperKind> =
+  new Set(['gmail_trigger_poll']);
 
 /**
  * The stored organization model policy blocks the helper's model. It

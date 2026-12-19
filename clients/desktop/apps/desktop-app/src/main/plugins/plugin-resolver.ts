@@ -139,7 +139,7 @@ import {
 import { parseFrontmatter, parseFrontmatterAndBody } from '../lib/frontmatter';
 import { harnessInstallItemKey } from '@canopy/protocol/plugins';
 import {
-  createItemHarnessInstallStore,
+  createPendingAwareHarnessInstallReader,
   itemInstalledFor,
 } from './harness-installs';
 import {
@@ -2063,8 +2063,8 @@ export async function resolvePlugins(
   };
 }
 
-/** Read-only here; the IPC handlers own writes (CAN-6816). */
-const itemHarnessInstallRecords = createItemHarnessInstallStore();
+/** Read-only here; the core daemon owns writes (CAN-6816, CAN-9911). */
+const itemHarnessInstallRecords = createPendingAwareHarnessInstallReader();
 
 async function convertedCodexPluginSkillsForClaude(
   codexPlugins: readonly {

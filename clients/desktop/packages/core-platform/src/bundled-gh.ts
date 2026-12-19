@@ -5,6 +5,7 @@ import { basename, dirname, isAbsolute, join } from 'node:path';
 import { promisify } from 'node:util';
 import type {
   GitHubCliStarOutcome,
+  GitHubCliStatusRun,
   GitHubRepositoryTarget,
 } from '@canopy/core-runtime/node/github';
 import { hostOperatingSystem } from './host-platform';
@@ -202,5 +203,39 @@ export async function starGitHubRepositoryWithGh(
     const detail = execFailureStderr(err);
     if (GH_NOT_AUTHENTICATED.test(detail)) return { kind: 'not-authenticated' };
     return { kind: 'failed', detail };
+  }
+}
+
+/**
+ * Runs `gh auth status --json hosts` once, as Electron main's status check
+ * did: 10 s, no shell, a non-repository cwd. A `null` path or ENOENT is a
+ * missing CLI; any other failure, a timeout included, is `failed`. `signal`
+ * stops `gh` and rejects with its reason, so an ended call is never read as
+ * an observation. The caller decides the environment.
+ */
+export async function readGitHubCliStatusWithGh(options: {
+  readonly ghPath: string | null;
+  readonly env: Readonly<Record<string, string | undefined>>;
+  readonly signal: AbortSignal;
+}): Promise<GitHubCliStatusRun> {
+  options.signal.throwIfAborted();
+  if (options.ghPath === null) return { kind: 'not-installed' };
+  try {
+    const { stdout } = await execFileAsync(
+      options.ghPath,
+      ['auth', 'status', '--json', 'hosts'],
+      {
+        timeout: 10_000,
+        signal: options.signal,
+        cwd: tmpdir(),
+        env: { ...options.env },
+        windowsHide: hostOperatingSystem() === 'win32',
+      },
+    );
+    return { kind: 'output', stdout };
+  } catch (err: unknown) {
+    options.signal.throwIfAborted();
+    if (execFailureCode(err) === 'ENOENT') return { kind: 'not-installed' };
+    return { kind: 'failed' };
   }
 }

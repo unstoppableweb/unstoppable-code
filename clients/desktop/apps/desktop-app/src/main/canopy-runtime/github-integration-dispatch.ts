@@ -10,10 +10,11 @@ import type {
   StarSourceRepositoryResult,
 } from '@canopy/protocol/onboarding';
 import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
+import type { CoreIntegrationDispatcher } from './core-integration-adapter';
 import {
-  queryGitHubCliStatusForLegacyIpc,
-  type CoreIntegrationDispatcher,
-} from './core-integration-adapter';
+  legacyGitHubCliStatusFromDaemon,
+  readGitHubCliStatusInDaemon,
+} from './daemon-github-cli-status-route';
 import { preserveRuntimeCauseError } from './runtime-cause-error';
 
 /*
@@ -21,17 +22,15 @@ import { preserveRuntimeCauseError } from './runtime-cause-error';
  * and `settings:star-source-repository`. Each call holds only its own grant.
  */
 
-/** `settings:github-cli-status`: the legacy GitHub CLI status, byte for byte. */
-export async function getGitHubCliStatus(
-  dispatcher: CoreIntegrationDispatcher,
-  caller: CanopyCallerDescriptor,
-): Promise<GitHubCliStatus> {
-  const { legacyResult } = await preserveRuntimeCauseError(
-    queryGitHubCliStatusForLegacyIpc(dispatcher, {
-      caller: { ...caller, grants: [CORE_INTEGRATION_GRANTS.read] },
-    }),
+/**
+ * `settings:github-cli-status`: core-daemon's GitHub CLI status in the legacy
+ * shape (CAN-9912 L6). No in-process fallback: a daemon that cannot answer
+ * fails the call.
+ */
+export async function getGitHubCliStatus(): Promise<GitHubCliStatus> {
+  return legacyGitHubCliStatusFromDaemon(
+    await preserveRuntimeCauseError(readGitHubCliStatusInDaemon()),
   );
-  return legacyResult;
 }
 
 const STAR_FAILURE_REASONS: Record<

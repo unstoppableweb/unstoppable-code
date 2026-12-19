@@ -1,6 +1,6 @@
 'use client';
 
-import type { JSX } from 'react';
+import { useState, type JSX } from 'react';
 import type { BotMode, EffectiveBotMode } from '@canopy/protocol/bots/bot-mode';
 import {
   Badge,
@@ -16,7 +16,6 @@ import {
   botModeLabel,
   botModeLimitCopy,
   botModeSourceCopy,
-  botModeUseDefaultLabel,
   type BotModeOrgScope,
 } from './bot-mode-copy';
 import {
@@ -28,12 +27,8 @@ import {
 /** What a window knows about one Bot's mode, as the dialog shows it. */
 export interface BotModeView {
   readonly effective: EffectiveBotMode;
-  /** What the Bot would use without its own mode. */
-  readonly fallback: EffectiveBotMode;
   /** The Bot's own mode; `null` uses the default. */
   readonly override: BotMode | null;
-  /** False for a built-in Bot, which always uses the default. */
-  readonly overrideSupported: boolean;
   /** The organization's limit in an organization; `null` in Personal. */
   readonly max: BotMode | null;
   /** The organization the Bot works in; `null` in Personal. */
@@ -42,7 +37,9 @@ export interface BotModeView {
 
 /**
  * The Bot's mode beside its name in the chat header: the mode's icon and
- * label, Autopilot in the danger tone. It opens the Bot mode dialog.
+ * label. Every mode, Autopilot too, is a neutral badge (CAN-10414: Autopilot
+ * reads as friendly, not as a warning; a badge never takes the accent, see
+ * docs/design/markers.md). It opens the Bot mode dialog.
  */
 export function BotModeHeaderButton({
   mode,
@@ -62,12 +59,7 @@ export function BotModeHeaderButton({
         aria-label={`Bot mode: ${botModeLabel(mode)}. Change`}
         data-testid="bot-mode-badge"
       >
-        <Badge
-          icon={BOT_MODE_ICON[mode]}
-          tone={mode === 'autopilot' ? 'danger' : 'neutral'}
-        >
-          {botModeLabel(mode)}
-        </Badge>
+        <Badge icon={BOT_MODE_ICON[mode]}>{botModeLabel(mode)}</Badge>
       </Button>
     </span>
   );
@@ -87,8 +79,9 @@ export interface BotModeDialogProps {
 
 /**
  * The Bot mode dialog: a modal over the chat, which keeps the chat and its
- * scroll underneath. "Use … default" follows the default as it changes; a
- * mode chosen here is this Bot's own. "Now" says where the mode comes from.
+ * scroll underneath. A Bot that follows the default shows the mode it has
+ * now, checked, and Done writes nothing (CAN-10414); a mode chosen here is
+ * this Bot's own. "Now" says where the mode comes from.
  */
 export function BotModeDialog({
   botName,
@@ -100,6 +93,8 @@ export function BotModeDialog({
   onChange,
   onClose,
 }: BotModeDialogProps): JSX.Element {
+  // While the Autopilot confirmation waits, its button is the primary.
+  const [autopilotPending, setAutopilotPending] = useState(false);
   return (
     <DialogModal
       title="Bot mode"
@@ -109,7 +104,7 @@ export function BotModeDialog({
       footer={
         <div className="flex justify-end">
           <Button
-            variant="primary"
+            variant={autopilotPending ? 'secondary' : 'primary'}
             size="compact"
             onClick={onClose}
             data-testid="bot-mode-dialog-done"
@@ -140,7 +135,12 @@ export function BotModeDialog({
             />
           )
         ) : (
-          <BotModeDialogBody view={view} saving={saving} onChange={onChange} />
+          <BotModeDialogBody
+            view={view}
+            saving={saving}
+            onChange={onChange}
+            onAutopilotPendingChange={setAutopilotPending}
+          />
         )}
         {saveFailed ? (
           <Notice
@@ -156,39 +156,47 @@ export function BotModeDialog({
   );
 }
 
+/**
+ * CAN-10414: the one rule for writing a Bot's mode from its dialog. While
+ * the Bot follows the default, choosing the mode it has now writes nothing,
+ * so it keeps following the default; only another mode becomes its own.
+ * Choosing what is already saved writes nothing either.
+ */
+function botModeChoiceWrites(view: BotModeView, mode: BotMode | null): boolean {
+  if (mode === view.override) return false;
+  return view.override !== null || mode !== view.effective.mode;
+}
+
 function BotModeDialogBody({
   view,
   saving,
   onChange,
+  onAutopilotPendingChange,
 }: {
   readonly view: BotModeView;
   readonly saving: boolean;
   readonly onChange: (mode: BotMode | null) => void;
+  readonly onAutopilotPendingChange: (pending: boolean) => void;
 }): JSX.Element {
-  const useDefault = {
-    label: botModeUseDefaultLabel(view.fallback, view.org),
-    description: 'Follows the default when it changes.',
-    mode: view.fallback.mode,
-  };
   return (
     <>
-      {view.overrideSupported ? (
-        <BotModeChoices
-          label="Mode"
-          value={view.override}
-          max={view.max}
-          limitCopy={view.org === null ? '' : botModeLimitCopy(view.org)}
-          disabled={saving}
-          onChange={onChange}
-          useDefault={useDefault}
-          testIdPrefix="bot-mode"
-        />
-      ) : (
-        <span className="text-s fg-secondary" data-testid="bot-mode-built-in">
-          This Bot always uses the default: {botModeLabel(view.fallback.mode)}.
-          Change the default in Settings › Permissions.
-        </span>
-      )}
+      <BotModeChoices
+        label="Mode"
+        // CAN-10414: no "Use … default" row. A Bot that follows the default
+        // shows the mode it has now; Done without a change keeps it
+        // following the default, as only a choice writes. CAN-10427: every
+        // Bot, the Orchestrator included, has its own mode.
+        value={view.override ?? view.effective.mode}
+        max={view.max}
+        limitCopy={view.org === null ? '' : botModeLimitCopy(view.org)}
+        disabled={saving}
+        onChange={(mode): void => {
+          if (botModeChoiceWrites(view, mode)) onChange(mode);
+        }}
+        testIdPrefix="bot-mode"
+        autopilotConfirm="button"
+        onAutopilotPendingChange={onAutopilotPendingChange}
+      />
       <span
         className="flex items-center gap-1.5 text-xs fg-tertiary"
         data-testid="bot-mode-effective"

@@ -90,7 +90,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { ipcMain, type IpcMainInvokeEvent } from 'electron';
 import type { CanopyCallerDescriptor } from '@canopy/protocol/canopy-core';
-import { IPC_CHANNELS, type WorktreeData } from '@canopy/desktop-shared/types';
+import {
+  IPC_CHANNELS,
+  type AppAdvisorWatcherSummary,
+  type WorktreeData,
+} from '@canopy/desktop-shared/types';
 import { settleDetachedWork } from '@canopy/desktop-shared/node/lib/detached-work';
 import { installRoutedW5GoldenStore } from './fixtures/w5-routed-golden-store';
 import { access } from 'node:fs/promises';
@@ -162,13 +166,18 @@ import { getWorktreeItemStore } from '../worktree-item-store';
 import { getWorkspaceDir } from '../paths';
 import { destructiveJournalTransport } from '../../canopy-runtime/daemon-destructive-journal-client';
 import {
+  armArchiveOnMerge,
   disarmWorkEntryAutoDeleteByUser,
   listWorkEntryAutoDeleteSnapshots,
   setWorkEntryAutoDeleteFromAgent,
 } from '../work-entry-auto-delete';
+import * as archiveOnMergeStore from '../work-entry-auto-delete/archive-on-merge';
 import { readArms } from '../work-entry-auto-delete/store';
 import * as botEntryGuard from '../../bots/bot-entry-guard';
-import { getWorkspaceWorkEntryAutoDeleteFilePath } from '../paths';
+import {
+  getArchiveOnMergeFilePath,
+  getWorkspaceWorkEntryAutoDeleteFilePath,
+} from '../paths';
 import { request } from 'node:http';
 import { createServer, type AddressInfo } from 'node:net';
 import {
@@ -184,6 +193,7 @@ async function freePort(): Promise<number> {
   await new Promise<void>((resolve) => server.close(() => resolve()));
   return typeof address === 'object' && address ? address.port : 0;
 }
+import * as preferencesStore from '../preferences-store';
 import { updatePreferencesFile } from '../preferences-store';
 
 const TEST_TIMEOUT_MS = 60_000;
@@ -6056,6 +6066,306 @@ describe('CAN-4098 worktree discard and archive revision', () => {
       },
       TEST_TIMEOUT_MS,
     );
+  });
+
+  // CAN-10089: Settings → Git "Archive on merge" reads the stored pull request
+  // state on every refresh. A merge refused once, or first seen already
+  // merged, still arms; each merge arms once, so a disarm stays.
+  describe('Archive on merge from the stored pull request state (CAN-10089)', () => {
+    const CUTOFF = '2020-01-01T00:00:00.000Z';
+    const headOf = (row: WorktreeData): string =>
+      git(checkoutOf(row), ['rev-parse', 'HEAD']);
+    const refresh = (
+      row: WorktreeData,
+      snapshot: Partial<Parameters<typeof armArchiveOnMerge>[0]> = {},
+    ): Promise<boolean> =>
+      armArchiveOnMerge({
+        workspaceId: PROJECT_ID,
+        worktreeId: row.uuid,
+        state: 'merged',
+        mergedHead: headOf(row),
+        mergedAt: new Date().toISOString(),
+        ...snapshot,
+      });
+
+    beforeEach(async () => {
+      await archiveOnMergeStore.writeArchiveOnMerge(CUTOFF, []);
+    });
+
+    it(
+      'arms a merge refused while its checkout was dirty on a later refresh, once',
+      async () => {
+        const row = await createWorktree('merge/later');
+        const stray = path.join(checkoutOf(row), 'stray.txt');
+        await writeFile(stray, 'wip');
+
+        expect(await refresh(row)).toBe(false);
+        expect(await readArms(PROJECT_ID)).toEqual([]);
+
+        await rm(stray);
+        expect(await refresh(row)).toBe(true);
+        expect(await readArms(PROJECT_ID)).toMatchObject([
+          { targetId: row.uuid, mode: 'archive', mergedHead: headOf(row) },
+        ]);
+        expect(await refresh(row)).toBe(false);
+        expect(await exists(checkoutOf(row))).toBe(true);
+      },
+      TEST_TIMEOUT_MS,
+    );
+
+    it(
+      'leaves an open pull request, a worktree created after its merge and a merge before the cutoff alone',
+      async () => {
+        const row = await createWorktree('merge/alone');
+
+        expect(await refresh(row, { state: 'open' })).toBe(false);
+        // After the cutoff, before the worktree existed: a restored worktree.
+        expect(await refresh(row, { mergedAt: '2020-06-01T00:00:00Z' })).toBe(
+          false,
+        );
+        await archiveOnMergeStore.writeArchiveOnMerge(
+          new Date(Date.now() + 60_000).toISOString(),
+          [],
+        );
+        expect(await refresh(row)).toBe(false);
+        expect(await readArms(PROJECT_ID)).toEqual([]);
+      },
+      TEST_TIMEOUT_MS,
+    );
+
+    it(
+      'leaves a merge seen while the setting was off alone after it is turned on',
+      async () => {
+        const row = await createWorktree('merge/setting-off');
+        await updatePreferencesFile((prefs) => ({
+          ...prefs,
+          archiveOnMerge: false,
+        }));
+        expect(await refresh(row)).toBe(false);
+
+        await updatePreferencesFile((prefs) => ({
+          ...prefs,
+          archiveOnMerge: true,
+        }));
+        expect(await refresh(row)).toBe(false);
+        expect(await readArms(PROJECT_ID)).toEqual([]);
+      },
+      TEST_TIMEOUT_MS,
+    );
+
+    it(
+      'records nothing when the setting is unreadable, and arms on the next refresh',
+      async () => {
+        const row = await createWorktree('merge/setting-unreadable');
+        let unreadable = true;
+        const readPreferences = preferencesStore.readPreferencesFile;
+        spies.push(
+          jest
+            .spyOn(preferencesStore, 'readPreferencesFile')
+            .mockImplementation(() =>
+              unreadable
+                ? Promise.reject(new Error('preferences unavailable'))
+                : readPreferences(),
+            ),
+        );
+
+        expect(await refresh(row)).toBe(false);
+        expect(await readArms(PROJECT_ID)).toEqual([]);
+
+        unreadable = false;
+        expect(await refresh(row)).toBe(true);
+        expect(await readArms(PROJECT_ID)).toMatchObject([
+          { targetId: row.uuid, mergedHead: headOf(row) },
+        ]);
+      },
+      TEST_TIMEOUT_MS,
+    );
+
+    it(
+      'restarts unreadable records with a later cutoff instead of arming',
+      async () => {
+        const row = await createWorktree('merge/unreadable');
+        const mergedAt = new Date().toISOString();
+        await writeFile(getArchiveOnMergeFilePath(), '{ not json');
+
+        expect(await refresh(row, { mergedAt })).toBe(false);
+        expect(await readArms(PROJECT_ID)).toEqual([]);
+        const restarted = await archiveOnMergeStore.readArchiveOnMerge();
+        expect(restarted?.handled).toEqual([]);
+        // The merge predates the restarted cutoff, so it stays unarmed.
+        expect(await refresh(row, { mergedAt })).toBe(false);
+      },
+      TEST_TIMEOUT_MS,
+    );
+
+    it(
+      'does not arm the same merge again after the user turns it off',
+      async () => {
+        const row = await createWorktree('merge/disarmed');
+
+        expect(await refresh(row)).toBe(true);
+        expect(
+          await disarmWorkEntryAutoDeleteByUser({
+            workspaceId: PROJECT_ID,
+            targetId: row.uuid,
+          }),
+        ).toBe(true);
+        expect(await refresh(row)).toBe(false);
+        expect(await readArms(PROJECT_ID)).toEqual([]);
+      },
+      TEST_TIMEOUT_MS,
+    );
+
+    it(
+      "leaves an agent's arm in charge, so turning it off isn't undone by the merge",
+      async () => {
+        const row = await createWorktree('merge/agent');
+        const busy = jest
+          .spyOn(autoArchive, 'workspaceTargetBusyReasons')
+          .mockResolvedValue(['agent']);
+        spies.push(busy);
+        const agent = {
+          workspaceId: PROJECT_ID,
+          targetId: row.uuid,
+          chatId: 'orchestrator-chat',
+          chatScope: { projectId: 'app-advisor', worktreeId: 'entry' },
+        };
+        expect(
+          await setWorkEntryAutoDeleteFromAgent({
+            ...agent,
+            enabled: true,
+            archive: true,
+          }),
+        ).toMatchObject({ ok: true });
+        busy.mockRestore();
+        const armed = await readArms(PROJECT_ID);
+
+        expect(await refresh(row)).toBe(false);
+        expect(await readArms(PROJECT_ID)).toEqual(armed);
+
+        expect(
+          await setWorkEntryAutoDeleteFromAgent({ ...agent, enabled: false }),
+        ).toMatchObject({ ok: true });
+        expect(await refresh(row)).toBe(false);
+        expect(await readArms(PROJECT_ID)).toEqual([]);
+      },
+      TEST_TIMEOUT_MS,
+    );
+
+    it(
+      'replaces the arm of an earlier merge when a later merge lands at a new head',
+      async () => {
+        const row = await createWorktree('merge/again');
+
+        expect(await refresh(row)).toBe(true);
+        git(checkoutOf(row), ['commit', '-q', '--allow-empty', '-m', 'next']);
+        expect(await refresh(row)).toBe(true);
+        expect(await readArms(PROJECT_ID)).toMatchObject([
+          { targetId: row.uuid, mergedHead: headOf(row) },
+        ]);
+      },
+      TEST_TIMEOUT_MS,
+    );
+  });
+});
+
+// CAN-10089: an arm asked for removal, so a chat-completion watcher whose
+// chat is idle and hasn't changed for 10 minutes no longer holds its target
+// (catfish and capybara waited on "1 watcher" for days). Its destination is
+// still held, and inactivity Auto Delete keeps every watcher.
+describe('chat watchers on an idle chat and an armed worktree (CAN-10089)', () => {
+  const HOUR_AGO = new Date(Date.now() - 3_600_000).toISOString();
+  const watcher = (
+    overrides: Partial<AppAdvisorWatcherSummary> = {},
+  ): AppAdvisorWatcherSummary => ({
+    id: 'watcher',
+    trigger: 'worktree_chat_completion',
+    status: 'active',
+    label: 'Coder phase done',
+    target: {
+      kind: 'worktree_chat',
+      projectId: 'canopy',
+      worktreeId: 'catfish',
+      chatId: 'coder',
+    },
+    destination: {
+      projectId: 'app-advisor',
+      worktreeId: 'entry',
+      chatId: 'orchestrator',
+    },
+    createdAt: HOUR_AGO,
+    updatedAt: HOUR_AGO,
+    ...overrides,
+  });
+  const keysOf = (
+    rows: AppAdvisorWatcherSummary[],
+    live: string[] = [],
+  ): string[] =>
+    [
+      ...autoArchive.collectWatcherTargetKeys(rows, new Map(), {
+        live: new Set(live),
+        now: Date.now(),
+      }),
+    ].sort();
+  const TARGET = 'canopy\0catfish';
+  const DESTINATION = 'app-advisor\0entry';
+
+  it('an idle chat no longer holds its target; its destination still is', () => {
+    expect(keysOf([watcher()])).toEqual([DESTINATION]);
+    expect(
+      [...autoArchive.collectWatcherTargetKeys([watcher()], new Map())].sort(),
+    ).toEqual([DESTINATION, TARGET]);
+  });
+
+  it('a live chat, a watcher changed in the last 10 minutes, a firing one and other kinds still hold', () => {
+    expect(keysOf([watcher()], ['canopy\0coder'])).toContain(TARGET);
+    expect(
+      keysOf([watcher({ updatedAt: new Date().toISOString() })]),
+    ).toContain(TARGET);
+    expect(keysOf([watcher({ status: 'firing' })])).toContain(TARGET);
+    expect(
+      keysOf([
+        watcher({
+          trigger: 'worktree_pipeline_completion',
+          target: {
+            kind: 'worktree_pipeline',
+            projectId: 'canopy',
+            worktreeId: 'catfish',
+          },
+        }),
+      ]),
+    ).toContain(TARGET);
+  });
+
+  it('an arm waits for it no longer; inactivity still does', async () => {
+    const candidate: autoArchive.AutoArchiveCandidate = {
+      surface: 'single-repo',
+      workspaceId: 'canopy',
+      workspaceName: 'Canopy',
+      targetId: 'catfish',
+      targetName: 'catfish',
+      createdAt: HOUR_AGO,
+      inactivityDays: 0,
+    };
+    const deps: Parameters<typeof autoArchive.workspaceTargetBusyReasons>[1] = {
+      listWatchers: () => Promise.resolve([watcher()]),
+      listAutomations: () =>
+        Promise.resolve({ activities: [], recentRuns: [] }),
+      isRuntimeBusy: () => Promise.resolve(false),
+      listWorkEntryChatSummaries: () => Promise.resolve([]),
+    };
+
+    expect(
+      await autoArchive.workspaceTargetBusyReasons(
+        candidate,
+        deps,
+        undefined,
+        false,
+      ),
+    ).toEqual([]);
+    expect(
+      await autoArchive.workspaceTargetBusyReasons(candidate, deps),
+    ).toEqual(['watcher']);
   });
 });
 

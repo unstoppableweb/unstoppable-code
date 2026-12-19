@@ -3,6 +3,10 @@ import { z } from 'zod';
 import { MAX_ARCHIVE_RETENTION_DAYS } from '../../../archive-retention';
 import { BotModeSchema } from '../../../bots/bot-mode';
 import {
+  BotTemplateProvenanceSchema,
+  BotTemplateRefSchema,
+} from '../../../bots/bot-templates';
+import {
   BotTriggerChangeSchema,
   BotTriggerSettingsSchema,
 } from '../../../bots/bot-triggers';
@@ -878,6 +882,10 @@ export const BotSettingsGetResultSchema = z.strictObject({
   resumeAfterUsageLimits: z.boolean(),
   /** CAN-10216: what starts the Bot from Linear, GitHub or a webhook. */
   triggers: BotTriggerSettingsSchema,
+  /** CAN-10495: whether the Bot answers Telegram messages that name it. */
+  answersTelegram: z.boolean(),
+  /** CAN-10491: the template the Bot was created from, or `null`. */
+  createdFromTemplate: BotTemplateProvenanceSchema.nullable(),
 });
 
 /** Save one section of a custom Bot's settings or instructions (`core.bots.settings.save`). */
@@ -915,6 +923,12 @@ export const BotSettingsSaveParamsSchema = z.discriminatedUnion('kind', [
     kind: z.literal('resumeAfterUsageLimits'),
     resumeAfterUsageLimits: z.boolean(),
   }),
+  /** CAN-10495: Answer Telegram messages; sets a value, never toggles. */
+  z.strictObject({
+    botId: BotIdSchema,
+    kind: z.literal('answersTelegram'),
+    answersTelegram: z.boolean(),
+  }),
   /**
    * CAN-10161: records that the one-time Autopilot card showed. The writer
    * stamps the time; a Bot already recorded keeps its first time.
@@ -931,6 +945,16 @@ export const BotSettingsSaveParamsSchema = z.discriminatedUnion('kind', [
     botId: BotIdSchema,
     kind: z.literal('triggers'),
     change: BotTriggerChangeSchema,
+  }),
+  /**
+   * CAN-10491: records the template a new Bot was created from. The writer
+   * takes the snapshot from the closed list; a Bot that already records one
+   * keeps it as stored.
+   */
+  z.strictObject({
+    botId: BotIdSchema,
+    kind: z.literal('templateProvenance'),
+    template: BotTemplateRefSchema,
   }),
 ]);
 
@@ -971,6 +995,10 @@ export const BotSettingsSaveResultSchema = z.discriminatedUnion('kind', [
     resumeAfterUsageLimits: z.boolean(),
   }),
   z.strictObject({
+    kind: z.literal('answersTelegram'),
+    answersTelegram: z.boolean(),
+  }),
+  z.strictObject({
     kind: z.literal('botModeIntroSeen'),
     botModeIntroSeenAt: z.iso.datetime(),
     /** True only when this save recorded it; false when it already was. */
@@ -979,6 +1007,11 @@ export const BotSettingsSaveResultSchema = z.discriminatedUnion('kind', [
   z.strictObject({
     kind: z.literal('triggers'),
     triggers: BotTriggerSettingsSchema,
+  }),
+  /** The provenance stored after the save, whichever write recorded it. */
+  z.strictObject({
+    kind: z.literal('templateProvenance'),
+    createdFromTemplate: BotTemplateProvenanceSchema.nullable(),
   }),
   z.strictObject({
     kind: z.literal('refused'),

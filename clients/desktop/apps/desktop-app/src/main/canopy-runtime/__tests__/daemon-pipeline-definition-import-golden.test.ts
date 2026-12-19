@@ -203,8 +203,13 @@ import {
 } from '../pipeline-definition-dispatch';
 import { createDaemonWorkspaceContextStore } from '@canopy/core-runtime/node/workspace/daemon-workspace-context';
 import { encodeStoredWorkspaceItemId } from '@canopy/core-runtime/node/workspace/workspace-item-ids';
-import type { CanopyClientStreamFrame } from '@canopy/core-client';
+import type {
+  CanopyClientInstructionOptions,
+  CanopyClientStreamFrame,
+} from '@canopy/core-client';
 import {
+  CORE_WORKSPACE_ITEM_GRANTS,
+  CORE_WORKSPACE_ITEM_INSTRUCTIONS,
   CORE_WORKSPACE_ITEM_IMPORT_INLINE_MAX_BYTES,
   type CoreWorkspaceContextEvent,
   type CoreWorkspaceContextSetParams,
@@ -218,7 +223,9 @@ import {
   type CoreWorkspaceItemImportResult,
   type CoreWorkspaceItemListParams,
   type CoreWorkspaceItemListResult,
+  type CoreWorkspaceItemUpsertParams,
 } from '@canopy/protocol/canopy-core';
+import type { CoreWorkspaceItemScopeHost } from '@canopy/core-runtime/node/workspace/workspace-items';
 import * as DaemonWorkspaceItemsRoute from '../daemon-workspace-items-route';
 import {
   createDaemonWorkspaceItemsRoute,
@@ -3549,6 +3556,10 @@ describe('workspace items and context daemon route (CAN-9912)', () => {
       params: CoreWorkspaceItemImportParams,
     ): Promise<CoreWorkspaceItemImportResult>;
     function instruction(
+      name: 'core.workspace.item.upsert',
+      params: CoreWorkspaceItemUpsertParams,
+    ): Promise<CoreWorkspaceItem>;
+    function instruction(
       name: 'core.workspace.item.delete',
       params: CoreWorkspaceItemDeleteParams,
     ): Promise<CoreWorkspaceItemDeleteResult>;
@@ -3564,10 +3575,12 @@ describe('workspace items and context daemon route (CAN-9912)', () => {
       name: string,
       input:
         | CoreWorkspaceItemImportParams
+        | CoreWorkspaceItemUpsertParams
         | CoreWorkspaceItemDeleteParams
         | CoreWorkspaceContextSetParams
         | CoreWorkspaceContextSyncAccountParams,
     ): Promise<
+      | CoreWorkspaceItem
       | CoreWorkspaceItemImportResult
       | CoreWorkspaceItemDeleteResult
       | CoreWorkspaceContextSnapshot
@@ -5309,6 +5322,7 @@ describe('workspace attachment writes fail closed on daemon outage (CAN-9913 PR 
   }): {
     readonly route: ReturnType<typeof createDaemonWorkspaceItemsRoute>;
     readonly getSession: jest.Mock;
+    readonly session: DaemonWorkspaceItemsSession;
     readonly instruction: jest.Mock;
     readonly query: jest.Mock;
   } {
@@ -5371,7 +5385,7 @@ describe('workspace attachment writes fail closed on daemon outage (CAN-9913 PR 
         ? {}
         : { failClosed: options.failClosed }),
     });
-    return { route, getSession, instruction, query };
+    return { route, getSession, session, instruction, query };
   }
 
   const unavailable = (
@@ -5525,7 +5539,129 @@ describe('workspace attachment writes fail closed on daemon outage (CAN-9913 PR 
     expect(inProcess).not.toHaveBeenCalled();
   });
 
+  it.each(['core.workspace.item.upsert', DELETE] as const)(
+    'honors the deadline and reports an unknown outcome only after forwarding %s',
+    async (operation) => {
+      const now = Date.now();
+      const clock = jest.spyOn(Date, 'now').mockReturnValue(now);
+      const controller = new AbortController();
+      const { route, instruction, getSession, session } = harness({
+        failClosed: true,
+      });
+      const { instructions } =
+        DaemonWorkspaceItemsRoute.withDaemonWorkspaceItems(
+          {
+            queries: { [GET]: jest.fn(), [LIST]: jest.fn() },
+            instructions: {
+              [IMPORT]: jest.fn(),
+              [DELETE]: jest.fn(),
+              'core.workspace.item.upsert': jest.fn(),
+            },
+          },
+          { classify: () => 'code', isInvalidScope: () => false },
+          route,
+        );
+      const dispatcher = createCanopyDispatcher({
+        profile: 'core',
+        definitions: {
+          queries: {},
+          instructions: CORE_WORKSPACE_ITEM_INSTRUCTIONS,
+          streams: {},
+        },
+        handlers: { queries: {}, instructions, streams: {} },
+      });
+      const params:
+        | CoreWorkspaceItemUpsertParams
+        | CoreWorkspaceItemDeleteParams =
+        operation === DELETE
+          ? { itemId: 'note:proj-1:plan', expectedRevision: 1 }
+          : {
+              workspaceId: 'proj-1',
+              worktreeId: null,
+              kind: 'prompt',
+              title: 'Plan',
+              content: 'Draft',
+              itemId: null,
+              artifactId: null,
+              expectedRevision: null,
+              originWorktreeId: null,
+            };
+      const deadlineAt = new Date(now + 60000).toISOString();
+      const send = (
+        idempotencyKey: string,
+        signal = controller.signal,
+      ): Promise<unknown> =>
+        dispatcher.instruction(operation, params, {
+          caller: {
+            ...localCaller({ id: 7 }),
+            grants: [CORE_WORKSPACE_ITEM_GRANTS.write],
+          },
+          metadata: { idempotencyKey, deadlineAt },
+          signal,
+        });
+      try {
+        const acquiring = Promise.withResolvers<void>();
+        const held = Promise.withResolvers<DaemonWorkspaceItemsSession>();
+        getSession.mockImplementationOnce(() => {
+          acquiring.resolve();
+          return held.promise;
+        });
+        const cancelled = new AbortController();
+        const pending = send('cancelled', cancelled.signal);
+        await acquiring.promise;
+        cancelled.abort();
+        held.resolve(session);
+        await expect(pending).rejects.toMatchObject({
+          payload: { kind: 'cancelled' },
+        });
+        // The dispatcher can answer the abort before the handler resumes.
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        expect(instruction).not.toHaveBeenCalled();
+
+        // Session setup consumes the remaining time without firing the timer.
+        getSession.mockImplementationOnce(() => {
+          clock.mockReturnValue(Date.parse(deadlineAt));
+          return Promise.resolve(session);
+        });
+        await expect(send('expired')).rejects.toMatchObject({
+          payload: { kind: 'deadline_exceeded' },
+        });
+        expect(instruction).not.toHaveBeenCalled();
+
+        clock.mockReturnValue(now);
+        instruction.mockImplementationOnce(
+          (_name, _params, options: CanopyClientInstructionOptions) => {
+            options.markDispatched?.();
+            controller.abort();
+            return Promise.reject(new Error('Reply lost'));
+          },
+        );
+        await expect(send('sent')).rejects.toMatchObject({
+          payload: {
+            kind: 'unavailable',
+            message: 'The outcome is unknown.',
+            retry: { kind: 'never' },
+          },
+        });
+        expect(instruction).toHaveBeenCalledWith(
+          operation,
+          params,
+          expect.objectContaining({
+            metadata: { idempotencyKey: 'sent', deadlineAt },
+          }),
+        );
+      } finally {
+        clock.mockRestore();
+      }
+    },
+  );
+
   it('fails closed through the window registration and keeps other callers in process', async () => {
+    // proj-1 is a code workspace; its notes and prompts are the daemon's.
+    const scopes: CoreWorkspaceItemScopeHost = {
+      classify: () => 'code',
+      isInvalidScope: () => false,
+    };
     const healthSpy = jest
       .spyOn(
         jest
@@ -5543,17 +5679,21 @@ describe('workspace attachment writes fail closed on daemon outage (CAN-9913 PR 
       const inProcessList = jest.fn(() =>
         Promise.resolve({ items: [], nextCursor: null }),
       );
-      const wrapped = DaemonWorkspaceItemsRoute.withDaemonWorkspaceItems({
-        queries: {
-          [GET]: inProcessGet as never,
-          [LIST]: inProcessList,
+      const inProcessUpsert = jest.fn();
+      const wrapped = DaemonWorkspaceItemsRoute.withDaemonWorkspaceItems(
+        {
+          queries: {
+            [GET]: inProcessGet as never,
+            [LIST]: inProcessList,
+          },
+          instructions: {
+            [IMPORT]: inProcessImport,
+            'core.workspace.item.upsert': inProcessUpsert,
+            [DELETE]: inProcessDelete,
+          },
         },
-        instructions: {
-          [IMPORT]: inProcessImport,
-          'core.workspace.item.upsert': jest.fn(),
-          [DELETE]: inProcessDelete,
-        },
-      });
+        scopes,
+      );
       const context = (
         caller: CanopyCallerDescriptor,
       ): Parameters<(typeof wrapped.instructions)[typeof IMPORT]>[1] => ({
@@ -5607,18 +5747,61 @@ describe('workspace attachment writes fail closed on daemon outage (CAN-9913 PR 
       expect(inProcessDelete).not.toHaveBeenCalled();
       expect(inProcessGet).not.toHaveBeenCalled();
       expect(inProcessList).not.toHaveBeenCalled();
-      // Notes and prompts stay in process for a window too (CAN-4735).
-      await expect(
-        wrapped.queries[LIST](
-          { ...listParams, kinds: ['note'] },
-          context(windowCaller),
-        ),
-      ).resolves.toEqual({ items: [], nextCursor: null });
-      expect(inProcessList).toHaveBeenCalledTimes(1);
-
-      // Remote Control bridge and agent callers never take the route.
+      // A code workspace's notes and prompts are the daemon's alone
+      // (CAN-9912): every caller's request refuses rather than run in process.
       const remoteCaller = bridgeCaller({ id: 3 }, 'phone-1');
       const agentCaller = PIPELINE_DEFINITION_AGENT_CALLER;
+      const noteId = encodeStoredWorkspaceItemId({
+        workspaceId: 'proj-1',
+        worktreeId: null,
+        kind: 'note',
+        name: 'plan',
+      });
+      if (noteId === null) throw new Error('Expected encoded note ID.');
+      for (const caller of [
+        windowCaller,
+        relayCaller,
+        remoteCaller,
+        agentCaller,
+      ]) {
+        await expect(
+          wrapped.queries[LIST](
+            { ...listParams, worktreeId: null, kinds: ['note'] },
+            context(caller),
+          ),
+        ).rejects.toMatchObject(unavailable('latched'));
+        await expect(
+          wrapped.queries[GET]({ itemId: noteId }, context(caller)),
+        ).rejects.toMatchObject(unavailable('latched'));
+        await expect(
+          wrapped.instructions['core.workspace.item.upsert'](
+            {
+              itemId: null,
+              workspaceId: 'proj-1',
+              worktreeId: null,
+              kind: 'prompt',
+              title: 'Plan',
+              content: 'Body',
+              artifactId: null,
+              expectedRevision: null,
+              originWorktreeId: null,
+            },
+            context(caller),
+          ),
+        ).rejects.toMatchObject(unavailable('latched', 'win-key'));
+        await expect(
+          wrapped.instructions[DELETE](
+            { itemId: noteId, expectedRevision: 1 },
+            context(caller),
+          ),
+        ).rejects.toMatchObject(unavailable('latched', 'win-key'));
+      }
+      expect(inProcessList).not.toHaveBeenCalled();
+      expect(inProcessGet).not.toHaveBeenCalled();
+      expect(inProcessUpsert).not.toHaveBeenCalled();
+      expect(inProcessDelete).not.toHaveBeenCalled();
+
+      // Remote Control bridge and agent callers never take the attachment route.
       const itemImport = {
         ...importParams,
         sources: [{ kind: 'item' as const, itemId: deleteParams.itemId }],
@@ -5640,7 +5823,7 @@ describe('workspace attachment writes fail closed on daemon outage (CAN-9913 PR 
       expect(inProcessImport).toHaveBeenCalledTimes(2);
       expect(inProcessDelete).toHaveBeenCalledTimes(2);
       expect(inProcessGet).toHaveBeenCalledTimes(2);
-      expect(inProcessList).toHaveBeenCalledTimes(3);
+      expect(inProcessList).toHaveBeenCalledTimes(2);
     } finally {
       healthSpy.mockRestore();
     }
@@ -10168,6 +10351,229 @@ describe('Cowork window settings saves decided only by core-daemon (CAN-9913 S1a
     beforeAll(async () => {
       chatProjects = await import('../../ipc/chat-projects');
     }, 60_000);
+
+    /** The registered chat-project:update handler for `caller`. */
+    async function chatProjectUpdate(
+      caller: CanopyCallerDescriptor,
+    ): Promise<(event: unknown, request: unknown) => Promise<unknown>> {
+      const electron = await import('electron');
+      const handlers = new Map<
+        string,
+        (event: unknown, request: unknown) => Promise<unknown>
+      >();
+      const handle = jest
+        .spyOn(electron.ipcMain, 'handle')
+        .mockImplementation(((
+          channel: string,
+          handler: (event: unknown, request: unknown) => Promise<unknown>,
+        ) => {
+          handlers.set(channel, handler);
+        }) as never);
+      const mockedRegister = jest.mocked(registerIpcHandler);
+      const previousImpl = mockedRegister.getMockImplementation();
+      mockedRegister.mockImplementation(
+        jest.requireActual<{ registerIpcHandler: typeof registerIpcHandler }>(
+          '../../ipc/register',
+        ).registerIpcHandler,
+      );
+      try {
+        chatProjects.registerChatProjectHandlers({
+          dispatcher: dispatcher as never,
+          resolveCaller: () => caller,
+        });
+      } finally {
+        if (previousImpl) mockedRegister.mockImplementation(previousImpl);
+        else mockedRegister.mockReset();
+        handle.mockRestore();
+      }
+      const handler = handlers.get(IPC_CHANNELS.chatProjectUpdate);
+      if (!handler) throw new Error('chat-project:update handler missing');
+      return handler;
+    }
+
+    function decodedRejection(
+      rejection: unknown,
+    ): ReturnType<typeof decodeIpcAppError> {
+      if (!(rejection instanceof Error))
+        throw new Error('Expected a rejection');
+      return decodeIpcAppError(
+        formatIpcLegacyError(
+          IPC_CHANNELS.chatProjectUpdate,
+          `${rejection.name}: ${rejection.message}`,
+        ),
+      );
+    }
+
+    // CAN-10263: a Cowork save's explicit default plugins reach only the
+    // daemon, from a window or a bridge, with the default plugins rules.
+    it.each(['window', 'bridge'] as const)(
+      "sends a %s's explicit default plugins only to the daemon, with the plugin defaults outage rules",
+      async (client) => {
+        const caller =
+          client === 'window'
+            ? windowCaller
+            : bridgeCaller(new FakeSender(12), 'controller');
+        const plugins = { collectionIds: [], skillRefs: [], pluginRefs: [] };
+        const pluginsInstruction = jest.fn((name: string, params: unknown) => {
+          CORE_GUARDED_SETTINGS_INSTRUCTION_DEFINITIONS[
+            'core.workspace.plugins.update'
+          ].params.parse(params);
+          expect(name).toBe('core.workspace.plugins.update');
+          return Promise.resolve({ workspaceId: projectId, written: true });
+        });
+        const route = (options: {
+          reachable?: boolean;
+          busy?: boolean;
+        }): void => {
+          unregister();
+          unregister = registerDaemonWorktreeSettingsRoute(
+            createDaemonWorktreeSettingsRoute({
+              platform: 'win32',
+              reachable: () => options.reachable !== false,
+              session: () =>
+                options.busy
+                  ? Promise.reject(new Error('busy'))
+                  : Promise.resolve({
+                      instruction: pluginsInstruction,
+                      signal: new AbortController().signal,
+                      manifest: {
+                        has: (kind: string, name: string): boolean =>
+                          kind === 'operations' &&
+                          name === 'core.workspace.plugins.update',
+                      },
+                    } as unknown as DaemonWorktreeSettingsClient),
+              refused: (error) =>
+                error instanceof Error && error.message === 'busy',
+              unreachableReason: () => null,
+              readWorktreeRevision: () => Promise.resolve(null),
+            }),
+          );
+        };
+        const handler = await chatProjectUpdate(caller);
+        const save = { projectId, defaultPluginSelections: plugins };
+        const sender = {
+          sender: { id: 12, isDestroyed: (): boolean => false },
+        };
+        const before = readFileSync(manifestPath, 'utf8');
+        const prepare = jest.spyOn(
+          WorkspacePersistence,
+          'prepareDaemonPluginDefaultsSave',
+        );
+
+        try {
+          route({ reachable: false });
+          const outage = await handler(sender, save).catch((e: unknown) => e);
+          expect(decodedRejection(outage)?.appError).toMatchObject({
+            code: 'external.background_service_unavailable',
+          });
+          route({ busy: true });
+          const busy = await handler(sender, save).catch((e: unknown) => e);
+          expect(decodedRejection(busy)?.appError).toMatchObject({
+            code: 'external.service_unavailable',
+          });
+          expect(pluginsInstruction).not.toHaveBeenCalled();
+
+          route({});
+          pluginsInstruction.mockRejectedValueOnce(new Error('lost reply'));
+          const lost = await handler(sender, save).catch((e: unknown) => e);
+          expect(decodedRejection(lost)?.appError).toMatchObject({
+            code: 'external.state_changed',
+          });
+          await handler(sender, save);
+          expect(pluginsInstruction).toHaveBeenCalledTimes(2);
+          const keys = pluginsInstruction.mock.calls.map(
+            (call) =>
+              (call as unknown[])[2] as {
+                metadata: { idempotencyKey: string };
+              },
+          );
+          // Main holds no key: the resend is a new decision, with its own
+          // preimage, so a seen key's receipt is never replayed.
+          expect(keys[1]?.metadata.idempotencyKey).not.toBe(
+            keys[0]?.metadata.idempotencyKey,
+          );
+          expect(prepare).toHaveBeenCalledTimes(2);
+          expect(dispatcher.instruction).not.toHaveBeenCalled();
+          expect(instruction).not.toHaveBeenCalled();
+          // The fake daemon wrote nothing, and nothing was written in process.
+          expect(readFileSync(manifestPath, 'utf8')).toBe(before);
+        } finally {
+          prepare.mockRestore();
+        }
+      },
+    );
+
+    // CAN-10263: the settings part's daemon rewrites the manifest after main
+    // read it; the plugins part hashes the bytes on disk, not main's earlier
+    // read, so the daemon's preimage check takes it.
+    it("hashes the plugins part's preimage from the bytes the settings part's daemon wrote", async () => {
+      const { createHash } = await import('node:crypto');
+      const sha = (raw: string): string =>
+        createHash('sha256').update(raw).digest('hex');
+      const order: string[] = [];
+      const preimages: boolean[] = [];
+      const daemon = jest.fn(
+        (
+          name: string,
+          _params: unknown,
+          call: { metadata: { pluginDefaultsPreimage?: string } },
+        ) => {
+          order.push(name);
+          const raw = readFileSync(manifestPath, 'utf8');
+          if (name === 'core.workspace.plugins.update') {
+            preimages.push(call.metadata.pluginDefaultsPreimage === sha(raw));
+            return Promise.resolve({ workspaceId: projectId, written: true });
+          }
+          const document = JSON.parse(raw) as { cowork: object };
+          writeFileSync(
+            manifestPath,
+            JSON.stringify({
+              ...document,
+              cowork: { ...document.cowork, description: 'Daemon wrote' },
+            }),
+          );
+          return Promise.resolve({ workspaceId: projectId });
+        },
+      );
+      unregister();
+      unregister = registerDaemonWorktreeSettingsRoute(
+        createDaemonWorktreeSettingsRoute({
+          platform: 'win32',
+          session: () =>
+            Promise.resolve({
+              instruction: daemon,
+              signal: new AbortController().signal,
+              manifest: {
+                has: (kind: string, name: string): boolean =>
+                  kind === 'operations' &&
+                  (name === operation ||
+                    name === 'core.workspace.plugins.update'),
+              },
+            } as unknown as DaemonWorktreeSettingsClient),
+          unreachableReason: () => null,
+          readWorktreeRevision: () => Promise.resolve(null),
+        }),
+      );
+      // Main reads the manifest first, as a window does before its save.
+      await readWorkspaceConfig(projectId);
+      const handler = await chatProjectUpdate(windowCaller);
+      await handler(
+        { sender: { id: 11, isDestroyed: (): boolean => false } },
+        {
+          projectId,
+          description: 'Daemon wrote',
+          defaultPluginSelections: {
+            collectionIds: [],
+            skillRefs: [],
+            pluginRefs: [],
+          },
+        },
+      );
+      expect(order).toEqual([operation, 'core.workspace.plugins.update']);
+      expect(preimages).toEqual([true]);
+      expect(dispatcher.instruction).not.toHaveBeenCalled();
+    });
+
     it.each(['latched', 'connection_lost', 'lost reply'] as const)(
       'presents a %s Cowork save as external.background_service_unavailable',
       async (outage) => {
@@ -10185,38 +10591,7 @@ describe('Cowork window settings saves decided only by core-daemon (CAN-9913 S1a
             }),
           );
         }
-        const electron = await import('electron');
-        const handlers = new Map<
-          string,
-          (event: unknown, request: unknown) => Promise<unknown>
-        >();
-        const handle = jest
-          .spyOn(electron.ipcMain, 'handle')
-          .mockImplementation(((
-            channel: string,
-            handler: (event: unknown, request: unknown) => Promise<unknown>,
-          ) => {
-            handlers.set(channel, handler);
-          }) as never);
-        const mockedRegister = jest.mocked(registerIpcHandler);
-        const previousImpl = mockedRegister.getMockImplementation();
-        mockedRegister.mockImplementation(
-          jest.requireActual<{ registerIpcHandler: typeof registerIpcHandler }>(
-            '../../ipc/register',
-          ).registerIpcHandler,
-        );
-        try {
-          chatProjects.registerChatProjectHandlers({
-            dispatcher: dispatcher as never,
-            resolveCaller: () => windowCaller,
-          });
-        } finally {
-          if (previousImpl) mockedRegister.mockImplementation(previousImpl);
-          else mockedRegister.mockReset();
-          handle.mockRestore();
-        }
-        const handler = handlers.get(IPC_CHANNELS.chatProjectUpdate);
-        if (!handler) throw new Error('chat-project:update handler missing');
+        const handler = await chatProjectUpdate(windowCaller);
         const save = { projectId, description: `After ${outage}` };
         const rejection = await handler(
           { sender: { id: 11, isDestroyed: (): boolean => false } },
@@ -10348,6 +10723,28 @@ describe('Cowork window settings saves decided only by core-daemon (CAN-9913 S1a
       },
     );
     expect(session).not.toHaveBeenCalled();
+    // CAN-10263: its explicit default plugins skip the dispatcher; a daemon
+    // without the operation refuses them with nothing written in process.
+    const before = readFileSync(manifestPath, 'utf8');
+    const unserved = await remote
+      .admitCoworkDefaultPlugins({
+        workspaceId: projectId,
+        defaultPluginSelections: {
+          collectionIds: [],
+          skillRefs: [],
+          pluginRefs: [],
+        },
+      })()
+      .catch((error: unknown) => error);
+    expect(unserved).toMatchObject({
+      payload: {
+        kind: 'capability_unavailable',
+        code: 'core.workspace.metadata.daemonUnserved',
+      },
+    });
+    expect(remoteDispatch).toHaveBeenCalledTimes(1);
+    expect(instruction).not.toHaveBeenCalled();
+    expect(readFileSync(manifestPath, 'utf8')).toBe(before);
   });
 });
 
@@ -11196,4 +11593,534 @@ curatedPosix('daemon curated workflow catalog (CAN-9910)', () => {
       }
     },
   );
+});
+
+/*
+ * core.pipeline.installPin.{resolve,verify} (CAN-9910): the daemon
+ * reads a schedule's shared workflow pin (and, for a package, the manifest
+ * it names) under its cloud account, for the proven desktop peer only.
+ */
+import {
+  canonicalizePipelinePackageManifest,
+  PIPELINE_PACKAGE_CLIENT_VERSION,
+  PIPELINE_PACKAGE_VERSION,
+} from '@canopy/protocol/pipelines';
+import type * as PackageService from '../../pipelines/pipeline-package-service';
+
+curatedPosix('daemon shared workflow install pin (CAN-9910)', () => {
+  it('pins and verifies both distribution modes and refuses moved or foreign packages', async () => {
+    const rawPipeline = 'name: Pinned\njobs: {}\n';
+    const contentHash = createHash('sha256').update(rawPipeline).digest('hex');
+    const manifest = {
+      version: PIPELINE_PACKAGE_VERSION,
+      pipelineContentHash: contentHash,
+      resources: [],
+      bindings: [],
+      environmentRequirements: [],
+      totalFiles: 0,
+      totalBytes: 0,
+    };
+    const digestOf = (value: typeof manifest): string =>
+      'pp:v1:' +
+      createHash('sha256')
+        .update(canonicalizePipelinePackageManifest(value))
+        .digest('base64url');
+    const digest = digestOf(manifest);
+    const owner = { type: 'user', id: 'test-account', name: 'Test' };
+    const detail = (
+      extra: Record<string, unknown>,
+    ): Record<string, unknown> => ({
+      id: 'wf-1',
+      name: 'Pinned',
+      description: '',
+      icon: 'file',
+      version: '1',
+      triggerTypes: ['dispatch'],
+      createdBy: { id: 'test-account', name: 'Test' },
+      owner,
+      createdAt: '2026-12-01T00:00:00.000Z',
+      updatedAt: '2026-12-01T00:00:00.000Z',
+      canUpdate: true,
+      canDelete: true,
+      rawPipeline,
+      contentHash,
+      ...extra,
+    });
+    const packageSummary = {
+      digest,
+      version: 1,
+      totalFiles: 0,
+      totalBytes: 0,
+      resources: [],
+      environmentRequirements: [],
+    };
+    let shared: Record<string, unknown> = detail({});
+    let served: unknown = { digest, manifest };
+    const calls: string[] = [];
+    const server = createCloudServer((req, res) => {
+      req.resume();
+      req.on('end', () => {
+        res.setHeader('content-type', 'application/json');
+        if (req.url?.startsWith('/.well-known/')) return res.end('{}');
+        if (req.url?.endsWith('/account'))
+          return res.end('{"id":"test-account"}');
+        if (req.url?.startsWith('/api/v1/experiments/'))
+          return res.end('{"choices":{}}');
+        calls.push(
+          `${req.method} ${req.url} ${req.headers.authorization ?? '-'} v${String(req.headers['x-pipeline-package-version'])}`,
+        );
+        if (req.url?.startsWith('/api/v1/pipelines/wf-1/package')) {
+          // An older deployment names the package version it still serves.
+          if (req.headers['x-pipeline-package-version'] !== '5')
+            return res.writeHead(426).end(
+              JSON.stringify({
+                code: 'pipeline_package_client_upgrade_required',
+                requiredPackageVersion: 5,
+              }),
+            );
+          return res.end(JSON.stringify(served));
+        }
+        // Cloud finds a UUID in any case and answers its canonical form.
+        if (req.url?.toLowerCase() === '/api/v1/desktop-app/pipelines/wf-1')
+          return res.end(JSON.stringify(shared));
+        res.writeHead(404);
+        res.end('{"error":"Not found"}');
+      });
+    });
+    const root = await realpathAsync(
+      await mkdtempAsync(join(tmpdir(), 'pin-')),
+    );
+    try {
+      await new Promise<void>((resolve) =>
+        server.listen(0, '127.0.0.1', resolve),
+      );
+      const address = server.address();
+      if (!address || typeof address === 'string')
+        throw new Error('No listening port');
+      const cloud = {
+        baseUrl: 'http://127.0.0.1:' + address.port,
+        wellKnownNamespace: 'canopy',
+        apiNamespace: 'desktop-app',
+      };
+      const ownerSecret = randomBytes(32);
+      const kit = createFakeSecretProtection({ backend: 'macos_keychain' });
+      const daemon = await startCanopyDaemon({
+        dataRoot: root,
+        runtimeMode: 'dev',
+        buildVersion: 'test',
+        brandId: 'canopy',
+        secureDataRoot: join(root, 'secure'),
+        coworkManagedDirName: '.canopy',
+        environment: process.env,
+        ownerSecret,
+        secretProtectionFor: () => kit.port,
+        cloudAccount: { cloud, activationSelected: true },
+      });
+      try {
+        const dataRootHash = createHash('sha256').update(root).digest('hex');
+        const secret = await readFileAsync(daemon.descriptor.tokenRef, 'utf8');
+        for (const peer of [false, true]) {
+          const client = await connectCanopyClient({
+            endpoint: {
+              kind: 'socket',
+              path: daemon.descriptor.endpoint.path,
+              auth: { secret, dataRootHash },
+            },
+            ...(peer && {
+              desktopPeerProof: (id: string): string =>
+                createCanopyDesktopPeerProof(ownerSecret, id, dataRootHash),
+            }),
+            clientName: 'pipeline-install-pin',
+            clientVersion: '0',
+            definitions: {
+              queries: {
+                ...CANOPY_RUNTIME_QUERY_DEFINITIONS,
+                ...CORE_PIPELINE_SHARED_QUERY_DEFINITIONS,
+              },
+              instructions: {
+                ...CORE_TRANSPORT_INSTRUCTION_DEFINITIONS,
+                ...CORE_CLOUD_ACCOUNT_CUSTODY_INSTRUCTION_DEFINITIONS,
+              },
+              streams: {},
+            },
+          });
+          try {
+            await client.instruction('core.client.lease.acquire', {
+              clientInstanceId: 'pin-' + peer,
+              interfaceKind: 'desktop',
+              label: 'Install pin',
+              interactive: false,
+              foreground: false,
+              renewalIntervalMs: 1000,
+              _meta: { idempotencyKey: 'pin-lease-' + peer },
+            });
+            const manifestResult = CoreRuntimeManifestGetResultSchema.parse(
+              await client.query('core.runtime.manifest.get', {}),
+            );
+            for (const name of [
+              'core.pipeline.installPin.resolve',
+              'core.pipeline.installPin.verify',
+            ])
+              expect(
+                manifestResult.operations.some(
+                  (op) => op.available && op.name === name,
+                ),
+              ).toBe(peer);
+            if (!peer) continue;
+            const apiKey = 'csk-pipeline-pin-test';
+            await client.instruction(
+              'core.integration.cloudAccount.provision',
+              {
+                entry: {
+                  apiKey,
+                  account: {
+                    id: 'test-account',
+                    name: 'Test',
+                    email: 'test@example.com',
+                    role: 'ADMIN',
+                  },
+                  authMode: 'oauth',
+                  credentialSource: 'oauth_desktop',
+                  createdAt: '2026-12-01T00:00:00.000Z',
+                  updatedAt: '2026-12-01T00:00:00.000Z',
+                },
+                endpointAuthority: cloudAccountEndpointAuthority(cloud),
+                expectedCredentialDigest: null,
+                expectedCredentialGeneration: 0,
+              },
+            );
+            const binding = {
+              credentialGeneration: 1,
+              _meta: { expectedCloudAccountId: 'test-account' },
+            };
+            const resolve = (): Promise<unknown> =>
+              client.query('core.pipeline.installPin.resolve', {
+                remoteId: 'wf-1',
+                ...binding,
+              });
+            const verify = (installPin: {
+              pipelineContentHash: string;
+              distributionMode: 'package' | 'definition_only';
+              packageDigest?: string;
+            }): Promise<unknown> =>
+              client.query('core.pipeline.installPin.verify', {
+                remoteId: 'wf-1',
+                installPin,
+                ...binding,
+              });
+            const target = { name: 'Pinned', owner };
+            // Another account is refused before any Cloud call.
+            await expect(
+              client.query('core.pipeline.installPin.resolve', {
+                remoteId: 'wf-1',
+                ...binding,
+                _meta: { expectedCloudAccountId: 'other' },
+              }),
+            ).rejects.toMatchObject({
+              payload: { kind: 'failed_precondition' },
+            });
+            expect(calls).toHaveLength(0);
+            // A definition share pins its YAML hash.
+            const definitionPin = {
+              pipelineContentHash: contentHash,
+              distributionMode: 'definition_only' as const,
+            };
+            expect(await resolve()).toEqual({
+              status: 'pinned',
+              ...target,
+              installPin: definitionPin,
+              rawPipeline,
+            });
+            expect(calls).toEqual([
+              `GET /api/v1/desktop-app/pipelines/wf-1 Bearer ${apiKey} v${PIPELINE_PACKAGE_CLIENT_VERSION}`,
+            ]);
+            expect(await verify(definitionPin)).toEqual({
+              status: 'verified',
+              ...target,
+              installPin: definitionPin,
+            });
+            expect(
+              await verify({
+                ...definitionPin,
+                pipelineContentHash: 'b'.repeat(64),
+              }),
+            ).toEqual({ status: 'mismatch', ...target });
+            // A package share pins its digest and checks the manifest.
+            shared = detail({
+              distributionMode: 'package',
+              package: packageSummary,
+            });
+            const packagePin = {
+              pipelineContentHash: contentHash,
+              distributionMode: 'package' as const,
+              packageDigest: digest,
+            };
+            expect(await resolve()).toEqual({
+              status: 'pinned',
+              ...target,
+              installPin: packagePin,
+              rawPipeline,
+            });
+            calls.length = 0;
+            expect(await verify(packagePin)).toEqual({
+              status: 'verified',
+              ...target,
+              installPin: packagePin,
+            });
+            // The package read takes the older version a 426 names.
+            const packageRead = `GET /api/v1/pipelines/wf-1/package?expectedPackageDigest=${encodeURIComponent(digest)} Bearer ${apiKey}`;
+            expect(calls).toEqual([
+              `GET /api/v1/desktop-app/pipelines/wf-1 Bearer ${apiKey} v${PIPELINE_PACKAGE_CLIENT_VERSION}`,
+              `${packageRead} v${PIPELINE_PACKAGE_CLIENT_VERSION}`,
+              `${packageRead} v5`,
+            ]);
+            expect(await verify(definitionPin)).toEqual({
+              status: 'mismatch',
+              ...target,
+            });
+            // The served package must be the pinned one, for this workflow.
+            for (const bad of [
+              { digest: 'pp:v1:other', manifest },
+              { digest, manifest: { ...manifest, totalFiles: 1 } },
+              {
+                digest,
+                manifest: { ...manifest, pipelineContentHash: 'c'.repeat(64) },
+              },
+              { digest },
+            ]) {
+              served = bad;
+              expect(await verify(packagePin)).toEqual({
+                status: 'packageMismatch',
+                ...target,
+              });
+            }
+            // A valid package, pinned and served, for another workflow's YAML.
+            const foreign = {
+              ...manifest,
+              pipelineContentHash: 'c'.repeat(64),
+            };
+            const foreignDigest = digestOf(foreign);
+            shared = detail({
+              distributionMode: 'package',
+              package: { ...packageSummary, digest: foreignDigest },
+            });
+            served = { digest: foreignDigest, manifest: foreign };
+            expect(
+              await verify({ ...packagePin, packageDigest: foreignDigest }),
+            ).toEqual({ status: 'packageMismatch', ...target });
+            // The same workflow named in another case still pins.
+            shared = detail({});
+            await expect(
+              client.query('core.pipeline.installPin.resolve', {
+                remoteId: 'WF-1',
+                ...binding,
+              }),
+            ).resolves.toMatchObject({ status: 'pinned' });
+            // Another workflow's detail never pins this one.
+            shared = { ...detail({}), id: 'wf-2' };
+            await expect(resolve()).rejects.toMatchObject({
+              payload: {
+                kind: 'internal',
+                details: { invalidCloudResult: true },
+              },
+            });
+            // A package share without a digest has nothing to pin.
+            shared = detail({ distributionMode: 'package' });
+            expect(await resolve()).toEqual({
+              status: 'unpinnable',
+              ...target,
+            });
+            expect(
+              await verify({
+                pipelineContentHash: contentHash,
+                distributionMode: 'package',
+              }),
+            ).toEqual({ status: 'unverifiable', ...target });
+          } finally {
+            await client.close();
+          }
+        }
+      } finally {
+        await daemon.stop('test');
+      }
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await rmAsync(root, { recursive: true, force: true });
+    }
+  }, 30000);
+});
+
+/*
+ * With the daemon's cloud account selected, main's
+ * automations:shared-pipeline-pin:{resolve,verify} IPC reads the pin only
+ * through core.pipeline.installPin.*: main keeps the context check on
+ * the reported owner and its messages, and fetches nothing from the Cloud.
+ */
+describe('shared workflow pins are read through the daemon (CAN-9910)', () => {
+  const owner = { type: 'user' as const, id: 'acct', name: 'Me' };
+  const pin = {
+    pipelineContentHash: 'a'.repeat(64),
+    distributionMode: 'package' as const,
+    packageDigest: 'pp:v1:abc',
+  };
+
+  async function pins(): Promise<{
+    service: typeof PackageService;
+    resolve: jest.SpyInstance;
+    verify: jest.SpyInstance;
+    cloudGet: jest.SpyInstance;
+    context: jest.SpyInstance;
+  }> {
+    const route = await import('../../pipelines/daemon-shared-route');
+    const client = await import('../../pipelines/canopy-server-client');
+    const lanes = await import('../../pipelines/resource-lanes');
+    jest.spyOn(lanes, 'pipelineResourceContextEnabled').mockReturnValue(true);
+    jest.spyOn(lanes, 'pipelineContextSnapshot').mockResolvedValue('lane-1');
+    jest
+      .spyOn(lanes, 'assertPipelineContextSnapshot')
+      .mockResolvedValue(undefined);
+    return {
+      service: await import('../../pipelines/pipeline-package-service'),
+      resolve: jest.spyOn(route.sharedPipelineDaemon, 'resolveInstallPin'),
+      verify: jest.spyOn(route.sharedPipelineDaemon, 'verifyInstallPin'),
+      cloudGet: jest.spyOn(client, 'getSharedPipeline'),
+      context: jest
+        .spyOn(lanes, 'assertPipelineContext')
+        .mockResolvedValue(undefined),
+    };
+  }
+
+  afterEach(() => jest.restoreAllMocks());
+
+  it('resolves through the daemon and checks the owner it reports', async () => {
+    const { service, resolve, cloudGet, context } = await pins();
+    resolve.mockResolvedValueOnce({
+      status: 'pinned',
+      name: 'Pinned',
+      owner,
+      installPin: pin,
+      rawPipeline: 'name: Pinned',
+    });
+    await expect(
+      service.getSharedPipelineAutomationInstallPin('wf-1'),
+    ).resolves.toEqual({ installPin: pin, rawPipeline: 'name: Pinned' });
+    expect(resolve).toHaveBeenCalledWith('wf-1', 'lane-1');
+    expect(context).toHaveBeenCalledWith({ owner });
+    resolve.mockResolvedValueOnce({ status: 'unpinnable', name: 'Pinned' });
+    await expect(
+      service.getSharedPipelineAutomationInstallPin('wf-1'),
+    ).rejects.toThrow(
+      'The current version of "Pinned" could not be pinned. Refresh and try again.',
+    );
+    expect(cloudGet).not.toHaveBeenCalled();
+  });
+
+  it('serves the registered automations:shared-pipeline-pin IPC through core.pipeline.installPin.resolve and core.pipeline.installPin.verify', async () => {
+    const { resolve, verify, cloudGet } = await pins();
+    const automations = await import('../../automations/service');
+    jest.spyOn(automations, 'getAutomationsService').mockReturnValue({
+      setCloudScheduleRemote: jest.fn(),
+      setCloudScheduleHost: jest.fn(),
+      configure: jest.fn(),
+    } as never);
+    const electron = await import('electron');
+    const handlers = new Map<
+      string,
+      (event: unknown, request: unknown) => Promise<unknown>
+    >();
+    const handle = jest.spyOn(electron.ipcMain, 'handle').mockImplementation(((
+      channel: string,
+      handler: (event: unknown, request: unknown) => Promise<unknown>,
+    ) => {
+      handlers.set(channel, handler);
+    }) as never);
+    const mockedRegister = jest.mocked(registerIpcHandler);
+    const previousImpl = mockedRegister.getMockImplementation();
+    mockedRegister.mockImplementation(
+      jest.requireActual<{ registerIpcHandler: typeof registerIpcHandler }>(
+        '../../ipc/register',
+      ).registerIpcHandler,
+    );
+    try {
+      (await import('../../ipc/automations')).registerAutomationsHandlers({
+        getMainWindow: () => null,
+        getAppAdvisorWindow: () => null,
+      } as never);
+    } finally {
+      if (previousImpl) mockedRegister.mockImplementation(previousImpl);
+      else mockedRegister.mockReset();
+      handle.mockRestore();
+    }
+    expect(IPC_CHANNELS.automationsSharedPipelinePinResolve).toBe(
+      'automations:shared-pipeline-pin:resolve',
+    );
+    expect(IPC_CHANNELS.automationsSharedPipelinePinVerify).toBe(
+      'automations:shared-pipeline-pin:verify',
+    );
+    const event = { sender: { id: 1 } };
+    const resolveHandler = handlers.get(
+      IPC_CHANNELS.automationsSharedPipelinePinResolve,
+    );
+    const verifyHandler = handlers.get(
+      IPC_CHANNELS.automationsSharedPipelinePinVerify,
+    );
+    if (!resolveHandler || !verifyHandler)
+      throw new Error('shared-pipeline-pin handlers missing');
+    // Each sends its core.pipeline.installPin.* query through the route.
+    resolve.mockResolvedValueOnce({
+      status: 'pinned',
+      name: 'Pinned',
+      owner,
+      installPin: pin,
+      rawPipeline: 'name: Pinned',
+    });
+    await expect(resolveHandler(event, { remoteId: 'wf-1' })).resolves.toEqual({
+      installPin: pin,
+      rawPipeline: 'name: Pinned',
+    });
+    expect(resolve).toHaveBeenCalledWith('wf-1', 'lane-1');
+    verify.mockResolvedValueOnce({
+      status: 'verified',
+      name: 'Pinned',
+      owner,
+      installPin: pin,
+    });
+    await expect(
+      verifyHandler(event, { remoteId: 'wf-1', installPin: pin }),
+    ).resolves.toEqual(pin);
+    expect(verify).toHaveBeenCalledWith('wf-1', pin, 'lane-1');
+    expect(cloudGet).not.toHaveBeenCalled();
+  });
+
+  it('maps each verify answer to the error main reported', async () => {
+    const { service, verify, cloudGet, context } = await pins();
+    verify.mockResolvedValueOnce({
+      status: 'verified',
+      name: 'Pinned',
+      owner,
+      installPin: pin,
+    });
+    await expect(
+      service.verifySharedPipelineAutomationInstallPin('wf-1', pin),
+    ).resolves.toEqual(pin);
+    expect(verify).toHaveBeenCalledWith('wf-1', pin, 'lane-1');
+    expect(context).toHaveBeenCalledWith({ owner });
+    verify.mockResolvedValueOnce({ status: 'mismatch', name: 'Pinned' });
+    await expect(
+      service.verifySharedPipelineAutomationInstallPin('wf-1', pin),
+    ).rejects.toBeInstanceOf(service.SharedPipelinePinMismatchError);
+    verify.mockResolvedValueOnce({ status: 'unverifiable', name: 'Pinned' });
+    await expect(
+      service.verifySharedPipelineAutomationInstallPin('wf-1', pin),
+    ).rejects.toThrow(
+      'The pinned version of "Pinned" could not be verified. Refresh and try again.',
+    );
+    verify.mockResolvedValueOnce({ status: 'packageMismatch', name: 'Pinned' });
+    await expect(
+      service.verifySharedPipelineAutomationInstallPin('wf-1', pin),
+    ).rejects.toThrow(
+      'Shared workflow package does not match its workflow YAML',
+    );
+    expect(cloudGet).not.toHaveBeenCalled();
+  });
 });

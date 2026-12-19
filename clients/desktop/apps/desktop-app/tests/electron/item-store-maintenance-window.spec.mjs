@@ -26,6 +26,7 @@ import {
   closeCanopy,
   launchCanopyApp,
   platformElectronArgs,
+  prepareIsolatedProviderState,
   resolveE2eMainEntryPath,
   resolveLaunchRuntimeRoot,
 } from './launchCanopy.mjs';
@@ -186,6 +187,9 @@ test('a launch under a held window exits 1 with its refusal and changes no store
   // Spawned directly: Playwright's launch cannot report an exit this early.
   // Same runtime root as launchCanopy (the lane's staged daemon, if any).
   const runtimeRoot = resolveLaunchRuntimeRoot();
+  // The per-run HOME, login profile and `security` stub that
+  // buildElectronEnv points at, as launchCanopy prepares them.
+  prepareIsolatedProviderState(data);
   const launch = run(
     electronPath,
     [...platformElectronArgs(data), resolveE2eMainEntryPath(runtimeRoot)],

@@ -808,8 +808,9 @@ function scopeOf(params: unknown): CanopyWorkspaceScope | undefined {
 
 /**
  * Hosted worktree writes (`core.worktree.hooks.setPaused`, CAN-8885;
- * `core.worktree.branch.rename`, CAN-3820) name their worktree in top-level
- * params rather than a nested `scope`.
+ * `core.worktree.branch.rename`, CAN-3820; `core.worktree.repair`,
+ * CAN-10303) name their worktree in top-level params rather than a nested
+ * `scope`.
  */
 function worktreeWriteScopeOf(
   params: unknown,
@@ -1086,7 +1087,9 @@ export function createMutationFenceGuard(options: {
   return async (operation, params) => {
     const hookPause = HOOK_PAUSE_OPERATIONS.has(operation);
     const branchRename = operation === 'core.worktree.branch.rename';
-    const worktreeWrite = hookPause || branchRename;
+    // CAN-10303: a repair's checkouts and root files are its worktree's.
+    const repair = operation === 'core.worktree.repair';
+    const worktreeWrite = hookPause || branchRename || repair;
     if (
       !worktreeWrite &&
       !operation.startsWith('worker.filesystem.') &&
@@ -1148,7 +1151,7 @@ export function createMutationFenceGuard(options: {
         options.lookupWorktreeRoot,
       );
     } catch (error) {
-      if (hookPause && namesNoWorktree(error))
+      if ((hookPause || repair) && namesNoWorktree(error))
         throw hookPauseNotFound(scope, operation);
       if (branchRename && namesNoWorktree(error))
         throw branchRenameCheckoutUnavailable(error);

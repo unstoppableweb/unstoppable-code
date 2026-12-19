@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { access, cp, mkdir, stat } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import {
@@ -9,6 +9,15 @@ import {
   type ExternalProjectDestination,
 } from '@canopy/core-runtime/node/workspace/create-orchestration';
 import { readCodexRolloutSeedItems } from '@canopy/execution-engine/node/codex-runtime';
+import { CanopyOutcomeUnknownError } from '@canopy/core-client/outcome';
+import { CanopyOperationError } from '@canopy/core-runtime';
+import type { ChatScopeImportTabsResult } from '../canopy-runtime/daemon-chat-scope-import-tabs-route';
+import {
+  CORE_CHAT_SCOPE_IMPORT_TABS_MAX_BYTES,
+  CORE_CHAT_SCOPE_IMPORT_TABS_MAX_MESSAGES,
+  CORE_CHAT_SCOPE_IMPORT_TABS_MAX_TABS,
+  coreChatScopeImportTabsBytes,
+} from '@canopy/protocol/canopy-core';
 import {
   IPC_CHANNELS,
   type ChatSessionImportedEvent,
@@ -23,6 +32,7 @@ import {
 } from '@canopy/desktop-shared/types';
 import { publishCodexReconstructionSeed } from '@canopy/core-runtime/node/agent/providers/codex';
 import { upsertPersistedChatTabs } from '../lib/chat-tab-dispatch-utils';
+import { isChatStateConstructionAdmitted } from '../services/chat-state-construction-gate';
 import {
   claudeProjectDirCandidates,
   getClaudeCodeProjectsDir,
@@ -423,6 +433,11 @@ export interface ChatImportOutcome {
   messages: string[];
   /** Sessions that became persisted tabs, for the ledger. */
   imported: ImportedChatRecord[];
+  /**
+   * A save whose outcome stayed unknown: its tabs may have landed, so the
+   * destination and its ledger record stay until a Retry settles them.
+   */
+  unresolved?: boolean;
 }
 
 function sortNewestFirst(
@@ -833,37 +848,60 @@ async function importChats(args: {
     workspace.id,
     destination.worktreeId,
   );
-  const prepared = await prepareChatImports({
-    plan,
-    runner: args.runner,
-    cwd: destination.cwd,
-    attachmentsDir,
-    outcome,
-    onProgress: args.onProgress,
-  });
+  const prepared = (
+    await prepareChatImports({
+      plan,
+      runner: args.runner,
+      cwd: destination.cwd,
+      attachmentsDir,
+      outcome,
+      onProgress: args.onProgress,
+    })
+  ).map(({ session, tab }) => ({
+    session,
+    tab: {
+      ...tab,
+      id: importedChatTabId(workspace.id, destination.worktreeId, session),
+    },
+  }));
   if (prepared.length === 0) {
     if (!reused) await rollbackChatDestination(workspace, worktreeId);
     return outcome;
   }
 
-  // One read and one write for the whole batch: per-tab upserts rewrite the
-  // entire transcript-bearing file each time, which is quadratic in payload.
-  try {
-    await upsertPersistedChatTabs({
-      projectId: workspace.id,
-      worktreeId: destination.worktreeId,
-      tabs: prepared.map(({ tab }) => tab),
-      // A reused destination keeps whatever tab the user last had active.
-      ...(reused ? {} : { activeTabId: prepared[0].tab.id }),
-    });
-  } catch (error) {
-    outcome.chatsSkipped += prepared.length;
-    outcome.retryableSkips += prepared.length;
-    outcome.messages.push(`Chats could not be saved: ${errorMessage(error)}.`);
-    if (!reused) await rollbackChatDestination(workspace, worktreeId);
+  const save = await saveImportedChatTabs({
+    projectId: workspace.id,
+    worktreeId: destination.worktreeId,
+    tabs: prepared.map(({ tab }) => tab),
+    // A reused destination keeps whatever tab the user last had active.
+    ...(reused ? {} : { activeTabId: prepared[0].tab.id }),
+  });
+  const savedIds = new Set(save.saved.map((tab) => tab.id));
+  if (save.oversized.length > 0) {
+    const count = save.oversized.length;
+    outcome.chatsSkipped += count;
+    outcome.messages.push(
+      `${count} ${count === 1 ? 'chat was' : 'chats were'} too large to save.`,
+    );
+  }
+  // Every other unsaved tab can be retried: a failed call's, or one a
+  // replayed call no longer finds.
+  const unsaved = prepared.length - save.saved.length - save.oversized.length;
+  outcome.chatsSkipped += unsaved;
+  outcome.retryableSkips += unsaved;
+  if (save.failure)
+    outcome.messages.push(
+      `Chats could not be saved: ${errorMessage(save.failure.error)}.`,
+    );
+  if (save.failure?.uncertain) outcome.unresolved = true;
+  if (save.saved.length === 0) {
+    // A save whose outcome is unknown may have landed, so its destination stays.
+    if (!reused && !save.failure?.uncertain)
+      await rollbackChatDestination(workspace, worktreeId);
     return outcome;
   }
   for (const { session, tab } of prepared) {
+    if (!savedIds.has(tab.id)) continue;
     if (tab.readOnly) outcome.chatsReadOnly += 1;
     else outcome.chatsImported += 1;
     outcome.imported.push(
@@ -899,6 +937,203 @@ async function importChats(args: {
   // many repositories at once, so nothing a repository defines runs until
   // the user starts it from the worktree's script menu.
   return outcome;
+}
+
+/**
+ * One session's tab id in one destination, the same on every run (CAN-9908):
+ * a Retry after a save whose outcome was unknown re-sends the same tabs under
+ * the same key, so the daemon answers the first result, or refuses ids it
+ * already holds, and never writes a second copy.
+ */
+export function importedChatTabId(
+  projectId: string,
+  worktreeId: string,
+  session: Pick<DiscoveredSession, 'provider' | 'id'>,
+): string {
+  const hex = createHash('sha256')
+    .update(
+      JSON.stringify([
+        'external-import-tab',
+        projectId,
+        worktreeId,
+        session.provider,
+        session.id,
+      ]),
+    )
+    .digest('hex');
+  // A UUID's shape, version 5 style, from the digest.
+  const variant = ((parseInt(hex[16], 16) & 0x3) | 0x8).toString(16);
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-5${hex.slice(13, 16)}-${variant}${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
+}
+
+/**
+ * A batch's key: its destination and its tabs' contents, so a Retry of the
+ * same request reuses it (and the daemon replays it), while a request whose
+ * transcripts changed gets a new key instead of a key conflict.
+ */
+function importTabsBatchKey(
+  projectId: string,
+  worktreeId: string,
+  tabs: readonly PersistedChatTab[],
+): string {
+  const hash = createHash('sha256').update(
+    JSON.stringify(['external-import-batch', projectId, worktreeId]),
+  );
+  for (const tab of tabs) hash.update('\n').update(JSON.stringify(tab));
+  return hash.digest('hex');
+}
+
+/** The tab ids an `already_exists` refusal names as held, if any. */
+function heldChatIds(error: unknown): Set<string> {
+  if (
+    !(error instanceof CanopyOperationError) ||
+    error.payload.kind !== 'already_exists'
+  )
+    return new Set();
+  const details: unknown = error.payload.details;
+  const chatIds: unknown =
+    typeof details === 'object' && details !== null
+      ? Reflect.get(details, 'chatIds')
+      : undefined;
+  return new Set(
+    Array.isArray(chatIds)
+      ? chatIds.filter((id): id is string => typeof id === 'string')
+      : [],
+  );
+}
+
+interface ImportedChatTabsSave {
+  /** The tabs that landed. */
+  readonly saved: PersistedChatTab[];
+  /** Tabs over one daemon call's byte or message cap, never sent. */
+  readonly oversized: PersistedChatTab[];
+  /** What stopped the rest; `uncertain` when they may have landed. */
+  readonly failure?: { readonly error: unknown; readonly uncertain: boolean };
+}
+
+/**
+ * Saves the prepared tabs. While main composes its chat state service this
+ * is one read and one write for the whole batch (per-tab upserts rewrite the
+ * entire transcript-bearing file each time, which is quadratic in payload).
+ * When the daemon hosts chats, main builds no service and the tabs go to
+ * `core.chat.scope.importTabs` instead (CAN-9908), in calls under its tab and
+ * byte caps; each call is its own transaction, so a later call's failure
+ * keeps the earlier calls' tabs.
+ */
+async function saveImportedChatTabs(args: {
+  projectId: string;
+  worktreeId: string;
+  tabs: PersistedChatTab[];
+  activeTabId?: string;
+}): Promise<ImportedChatTabsSave> {
+  if (isChatStateConstructionAdmitted()) {
+    try {
+      await upsertPersistedChatTabs(args);
+      return { saved: args.tabs, oversized: [] };
+    } catch (error) {
+      return {
+        saved: [],
+        oversized: [],
+        failure: { error, uncertain: false },
+      };
+    }
+  }
+  const { createChatScopeImportTabsRoute } =
+    await import('../canopy-runtime/daemon-chat-scope-import-tabs-route');
+  const route = createChatScopeImportTabsRoute();
+  const { batches, oversized } = importTabBatches(args.tabs);
+  const saved: PersistedChatTab[] = [];
+  const scope = { projectId: args.projectId, worktreeId: args.worktreeId };
+  // No activation is sent: the daemon activates the first imported tab in a
+  // scope with no active chat and otherwise keeps the user's, so the request
+  // does not depend on this run's view of the destination and a Retry
+  // re-sends exactly the same one.
+  const send = (tabs: PersistedChatTab[]): Promise<ChatScopeImportTabsResult> =>
+    route.importTabs(scope, tabs, {
+      idempotencyKey: importTabsBatchKey(args.projectId, args.worktreeId, tabs),
+    });
+  for (const batch of batches) {
+    let pending = batch;
+    try {
+      let result: ChatScopeImportTabsResult;
+      try {
+        result = await send(pending);
+      } catch (error) {
+        // Tab ids are stable per destination and session, and only this
+        // import mints them, so ids the scope already holds landed in an
+        // earlier attempt whose reply was lost (its transcript may have
+        // grown since). Count them, then send the rest once.
+        const held = heldChatIds(error);
+        const landed = pending.filter((tab) => held.has(tab.id));
+        if (landed.length === 0) throw error;
+        saved.push(...landed);
+        pending = pending.filter((tab) => !held.has(tab.id));
+        if (pending.length === 0) continue;
+        result = await send(pending);
+      }
+      if (result.outcome !== 'applied')
+        return {
+          saved,
+          oversized,
+          failure: {
+            error: new Error('A protected chat refused the import'),
+            uncertain: false,
+          },
+        };
+      const landed = new Set(result.importedChatIds);
+      saved.push(...pending.filter((tab) => landed.has(tab.id)));
+    } catch (error) {
+      return {
+        saved,
+        oversized,
+        failure: {
+          error,
+          uncertain: error instanceof CanopyOutcomeUnknownError,
+        },
+      };
+    }
+  }
+  return { saved, oversized };
+}
+
+/**
+ * Splits tabs, in order, into `core.chat.scope.importTabs` calls under its
+ * tab and byte caps (the byte cap counts the tabs array's JSON). A tab that
+ * alone exceeds the byte cap, or the message cap, is set aside. Exported for
+ * its golden.
+ */
+export function importTabBatches(tabs: readonly PersistedChatTab[]): {
+  batches: PersistedChatTab[][];
+  oversized: PersistedChatTab[];
+} {
+  const batches: PersistedChatTab[][] = [];
+  const oversized: PersistedChatTab[] = [];
+  let batch: PersistedChatTab[] = [];
+  /** The JSON size of `batch` as an array: brackets, tabs and commas. */
+  let bytes = 2;
+  for (const tab of tabs) {
+    const tabBytes = coreChatScopeImportTabsBytes(tab);
+    if (
+      tabBytes + 2 > CORE_CHAT_SCOPE_IMPORT_TABS_MAX_BYTES ||
+      tab.messages.length > CORE_CHAT_SCOPE_IMPORT_TABS_MAX_MESSAGES
+    ) {
+      oversized.push(tab);
+      continue;
+    }
+    if (
+      batch.length > 0 &&
+      (batch.length === CORE_CHAT_SCOPE_IMPORT_TABS_MAX_TABS ||
+        bytes + 1 + tabBytes > CORE_CHAT_SCOPE_IMPORT_TABS_MAX_BYTES)
+    ) {
+      batches.push(batch);
+      batch = [];
+      bytes = 2;
+    }
+    bytes += (batch.length > 0 ? 1 : 0) + tabBytes;
+    batch.push(tab);
+  }
+  if (batch.length > 0) batches.push(batch);
+  return { batches, oversized };
 }
 
 /** Joins per-chat notes, keeping the first few verbatim and counting the rest. */
@@ -1038,7 +1273,9 @@ async function importOne(args: {
     };
   }
   const touched = chats.imported.length > 0;
-  if (!touched) await dropProvisionalEntry();
+  // An unresolved save keeps the entry that names its destination, so a
+  // Retry lands there instead of in a second one.
+  if (!touched && !chats.unresolved) await dropProvisionalEntry();
   if (touched) {
     try {
       await recordExternalProjectSessionImports({

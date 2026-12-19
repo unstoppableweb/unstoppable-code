@@ -56,7 +56,11 @@ import {
 import { useAutomationScope } from '@/hooks/useAutomationScope';
 import { useBotsListFocusStore } from '@/stores/botsListFocusStore';
 import { useLabsExperimentEnabled } from '@/stores/labsExperimentsStore';
-import { useSidebarStore } from '@/stores/sidebarStore';
+import {
+  desktopSidebarSectionsStore,
+  useDesktopSidebarSections,
+} from '@/stores/sidebarSectionsStore';
+import { sidebarSectionCollapseKey } from '@canopy/app-state';
 import { openBotFromSidebar } from './openBot';
 import { LegacyTaskMigrationPendingEntries } from './LegacyTaskMigrationPendingEntries';
 import { useLegacyTaskMigration } from './useLegacyTaskMigration';
@@ -178,7 +182,9 @@ export function useDesktopBotsSidebar(
 ): DesktopBotsSidebar {
   const visible = useBotsSectionVisible();
   const snapshot = useSharedBotsSnapshot();
-  const collapsed = useSidebarStore((s) => s.orchestratorCollapsed);
+  const collapsed = useDesktopSidebarSections(
+    (s) => s.rendered.collapsed[sidebarSectionCollapseKey('bots')] === true,
+  );
   const client = useOptionalCanopyClient();
   const [writeFailure, setWriteFailure] =
     useState<BotsWriteFailureReason | null>(null);
@@ -363,7 +369,7 @@ export function useDesktopBotsSidebar(
   const { open: openNewBot } = newBot;
   const onNewBot = useCallback((): void => openNewBot(), [openNewBot]);
   const onCollapsedChange = useCallback((next: boolean): void => {
-    useSidebarStore.getState().setOrchestratorCollapsed(next);
+    void desktopSidebarSectionsStore.setSectionCollapsed('bots', next);
   }, []);
   // A migration main still holds is listed under the Orchestrator's row
   // until it finishes, even once its task left the Orchestrator's

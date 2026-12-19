@@ -1,17 +1,27 @@
 import { CanopyOperationError } from '@canopy/core-runtime';
 import {
   PUBLICATION_COMMENT_ERROR_CODES,
+  PUBLICATION_SHARE_ERROR_CODES,
   type CORE_PUBLICATION_COMMENT_THREAD_INSTRUCTION_DEFINITIONS,
+  type PublicationCommentEvent,
+  type PublicationCommentListResult,
+  type PublicationCommentMarkSeenParams,
   type PublicationCommentMutationResult,
 } from '@canopy/protocol/canopy-core';
 import type { z } from 'zod';
+import { logMainProcessWarn } from './main-process-logging';
 import { daemonUnreachableReason } from '../canopy-runtime/electron-daemon-connection';
 import type { ElectronDaemonClient } from '../canopy-runtime/electron-daemon-host';
 import {
   readCanopyCloudAccountWithStatus,
+  subscribeCanopyCloudAccountChanges,
   type CanopyCloudAccountReadResult,
 } from './canopy-cloud-account-store';
-import { runOnDaemon } from './daemon-integration-credential-seam-route';
+import type { ElectronDaemonSession } from '../canopy-runtime/electron-daemon-connection';
+import {
+  getIntegrationCredentialSession,
+  runOnDaemon,
+} from './daemon-integration-credential-seam-route';
 
 /*
  * CAN-10301 (A1): the shared-run comment writes (the runs:comments create,
@@ -325,4 +335,437 @@ export async function sendPublicationCommentWrite(
     else deps.landed.set(id, new WeakRef(taker));
     throw error;
   }
+}
+
+/*
+ * CAN-10301 (A2): core-daemon is the single writer of the shared-run comments
+ * registry and runs its poller. Main reads a chat's comments and marks them
+ * seen there, watches a run on share and stops on unshare, asks for an early
+ * poll on window focus, and relays the daemon's comment events to its
+ * windows as runs:comments:updated. Every call rides the
+ * integration-credential session; a daemon main cannot reach is a typed
+ * failure, never an in-process registry write.
+ */
+
+/** The daemon calls the registry reads and watch make; tests replace them. */
+export interface PublicationCommentWatchDeps {
+  readonly signedInAccountId: () => Promise<string | undefined>;
+  readonly onDaemon: <T>(
+    keyed: boolean,
+    run: (client: ElectronDaemonClient) => Promise<T>,
+  ) => Promise<T>;
+  /** A watch or unwatch the daemon did not take (review 5). */
+  readonly reportWatchFailure?: (operation: string, error: unknown) => void;
+  /** How long a watch or unwatch may take; 10 s by default (review 6). */
+  readonly watchDeadlineMs?: number;
+  /** The clock the early-poll throttle reads; `Date.now` by default. */
+  readonly now?: () => number;
+}
+
+const WATCH_DEADLINE_MS = 10_000;
+
+/**
+ * Runs a watch or unwatch within `ms`, session acquisition included: a
+ * daemon that never answers fails the call, so a finished share or unshare
+ * still settles (review 6).
+ */
+function withinDeadline<T>(
+  ms: number,
+  work: (signal: AbortSignal) => Promise<T>,
+): Promise<T> {
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const expired = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      controller.abort();
+      reject(new Error(`No answer from the daemon within ${ms} ms.`));
+    }, ms);
+    timer.unref?.();
+  });
+  return Promise.race([work(controller.signal), expired]).finally(() => {
+    clearTimeout(timer);
+  });
+}
+
+// List and the relay read the account this way; A1's writes keep their own
+// read, which falls back in process for an id-less credential.
+const COMMENT_ACCOUNT = relayAccountOf(
+  readCanopyCloudAccountWithStatus,
+  refreshCommentAccount,
+);
+
+const WATCH_DEPS: PublicationCommentWatchDeps = {
+  signedInAccountId: COMMENT_ACCOUNT,
+  onDaemon: runOnDaemon,
+  reportWatchFailure: (operation, error) => {
+    logMainProcessWarn(`[shared-run-comments] ${operation} failed`, error);
+  },
+};
+
+/**
+ * Whether a markSeen refusal is the daemon's own "no watched run" answer,
+ * which reads as nothing seen and nothing unread. Any other not_found, such
+ * as one for an expired lease, is an error the caller must see, so the
+ * renderer records the failed mark (review 5).
+ */
+export function isNotWatchedMark(error: unknown): boolean {
+  return (
+    error instanceof CanopyOperationError &&
+    error.payload.kind === 'not_found' &&
+    error.payload.code === PUBLICATION_SHARE_ERROR_CODES.NOT_FOUND
+  );
+}
+
+export interface SharedRunCommentChatRef {
+  readonly projectId: string;
+  readonly worktreeId: string;
+  readonly chatId: string;
+}
+
+/** A chat's comments and its seen marker, read by the daemon. */
+export async function listPublicationComments(
+  chat: SharedRunCommentChatRef,
+  request: {
+    readonly signal?: AbortSignal;
+    /** The caller's deadline, so the daemon ends its hosted read then. */
+    readonly deadlineAt?: string;
+  } = {},
+  deps: PublicationCommentWatchDeps = WATCH_DEPS,
+): Promise<PublicationCommentListResult> {
+  let expectedCloudAccountId: string | undefined;
+  try {
+    expectedCloudAccountId = await deps.signedInAccountId();
+  } catch (error) {
+    throw new CanopyOperationError(
+      {
+        kind: 'unavailable',
+        message: 'Your cloud account could not be read. Try again.',
+        retry: { kind: 'same_request' },
+      },
+      error,
+    );
+  }
+  const params = {
+    projectId: chat.projectId,
+    worktreeId: chat.worktreeId,
+    chatId: chat.chatId,
+  };
+  return deps.onDaemon(false, (client) =>
+    client.query('core.publication.comment.list', params, {
+      ...(expectedCloudAccountId || request.deadlineAt
+        ? {
+            metadata: {
+              ...(expectedCloudAccountId ? { expectedCloudAccountId } : {}),
+              // The daemon aborts its hosted read at the caller's deadline,
+              // not only at its own port timeout (review 7).
+              ...(request.deadlineAt ? { deadlineAt: request.deadlineAt } : {}),
+            },
+          }
+        : {}),
+      ...(request.signal ? { signal: request.signal } : {}),
+    }),
+  );
+}
+
+/** Marks a run's comments seen in the daemon's registry, under `key`. */
+export function markPublicationCommentsSeen(
+  params: PublicationCommentMarkSeenParams,
+  request: {
+    readonly idempotencyKey: string;
+    /** Throws to send nothing; runs once the session is held (review 4). */
+    readonly beforeSend?: () => void;
+  },
+  deps: PublicationCommentWatchDeps = WATCH_DEPS,
+): Promise<{ seenRevision: number; unreadCount: number }> {
+  const { idempotencyKey } = request;
+  return deps.onDaemon(true, async (client) => {
+    request.beforeSend?.();
+    return client.instruction('core.publication.comment.markSeen', params, {
+      metadata: { idempotencyKey },
+    });
+  });
+}
+
+/** Watches a shared run's comments; false when the daemon did not take it. */
+export function watchPublicationComments(
+  target: SharedRunCommentChatRef & { readonly externalId: string },
+  deps: PublicationCommentWatchDeps = WATCH_DEPS,
+): Promise<boolean> {
+  const params = {
+    projectId: target.projectId,
+    worktreeId: target.worktreeId,
+    chatId: target.chatId,
+    externalId: target.externalId,
+  };
+  return withinDeadline(deps.watchDeadlineMs ?? WATCH_DEADLINE_MS, (signal) =>
+    deps.onDaemon(false, (client) =>
+      client.instruction('core.publication.comment.watch', params, { signal }),
+    ),
+  ).then(
+    () => true,
+    (error: unknown) => {
+      deps.reportWatchFailure?.('core.publication.comment.watch', error);
+      return false;
+    },
+  );
+}
+
+/** Stops watching a chat's run; false when the daemon did not answer. */
+export function unwatchPublicationComments(
+  chat: SharedRunCommentChatRef,
+  deps: PublicationCommentWatchDeps = WATCH_DEPS,
+): Promise<boolean> {
+  const params = {
+    projectId: chat.projectId,
+    worktreeId: chat.worktreeId,
+    chatId: chat.chatId,
+  };
+  return withinDeadline(deps.watchDeadlineMs ?? WATCH_DEADLINE_MS, (signal) =>
+    deps.onDaemon(false, (client) =>
+      client.instruction('core.publication.comment.unwatch', params, {
+        signal,
+      }),
+    ),
+  ).then(
+    () => true,
+    (error: unknown) => {
+      deps.reportWatchFailure?.('core.publication.comment.unwatch', error);
+      return false;
+    },
+  );
+}
+
+/** At most one early poll request a minute, from focus and lists alike. */
+const POLL_REQUEST_MIN_MS = 60_000;
+// Per deps: production shares WATCH_DEPS, so one throttle for the process.
+const lastPollRequestAt = new WeakMap<PublicationCommentWatchDeps, number>();
+
+/**
+ * Window focus and the comments dialog's list ask the daemon for an early
+ * comment poll. Main sends at most one a minute (CAN-10301 A3), so a burst
+ * of focus changes or lists never becomes a burst of calls; the daemon
+ * throttles to one a minute again. Best effort: the five-minute poll runs
+ * regardless. The poll stays unkeyed: a repeat inside that minute starts
+ * nothing, so a key would add no safety, and older mains send none.
+ */
+export function requestPublicationCommentPoll(
+  deps: PublicationCommentWatchDeps = WATCH_DEPS,
+): Promise<void> {
+  const now = (deps.now ?? Date.now)();
+  const last = lastPollRequestAt.get(deps);
+  if (last !== undefined && now - last < POLL_REQUEST_MIN_MS)
+    return Promise.resolve();
+  lastPollRequestAt.set(deps, now);
+  // Bounded like watch: every window focus sends one, so a daemon that
+  // never answers can't pile them up (review 6 sweep).
+  return withinDeadline(deps.watchDeadlineMs ?? WATCH_DEADLINE_MS, (signal) =>
+    deps.onDaemon(false, (client) =>
+      client.instruction('core.publication.comment.poll', {}, { signal }),
+    ),
+  ).then(
+    () => undefined,
+    () => undefined,
+  );
+}
+
+const EVENTS_KEY = 'publication-comments:events';
+const RELAY_RETRY_MS = 30_000;
+
+export interface PublicationCommentRelayDeps {
+  readonly session: () => Promise<ElectronDaemonSession<ElectronDaemonClient>>;
+  /** The signed-in account the stream names; none when signed out. */
+  readonly account: () => Promise<string | undefined>;
+  /** Calls `listener` on every sign-in, sign-out or account switch. */
+  readonly onAccountChange: (listener: () => void) => () => void;
+  readonly retryMs?: number;
+}
+
+/**
+ * The account comments are read as: the signed-in account id, or none when
+ * signed out. A read that failed throws, so the relay retries the stream
+ * instead of opening it as signed out (review 3). A credential stored without
+ * an account id (a legacy key sign-in) is never read as signed out either: it
+ * is refreshed once through `refresh`, the periodic cycle's single-flight
+ * account refresh, and still without an id the read is a retryable
+ * unavailable (review 7).
+ */
+export function relayAccountOf(
+  read: () => Promise<CanopyCloudAccountReadResult>,
+  refresh: () => Promise<unknown>,
+): () => Promise<string | undefined> {
+  return async (): Promise<string | undefined> => {
+    const first = await read();
+    const id = signedInAccountIdOf(first);
+    if (id !== undefined || !holdsCredential(first)) return id;
+    await Promise.resolve()
+      .then(() => refresh())
+      .catch(() => undefined);
+    const after = signedInAccountIdOf(await read());
+    if (after !== undefined) return after;
+    throw new CanopyOperationError({
+      kind: 'unavailable',
+      message: 'Your cloud account is still being checked. Try again.',
+      retry: { kind: 'same_request' },
+    });
+  };
+}
+
+/** Whether a read found a stored credential, whatever its account id. */
+function holdsCredential(read: CanopyCloudAccountReadResult): boolean {
+  return read.status === 'ok' && (read.entry?.apiKey.trim().length ?? 0) > 0;
+}
+
+/** Main's account refresh, the one its startup and periodic cycle run. */
+function refreshCommentAccount(): Promise<unknown> {
+  return import('../ipc/settings').then((module) =>
+    module.refreshCanopyCloudAccountWithOutcome(),
+  );
+}
+
+/**
+ * Relays the daemon's comment events to `emit` until the returned stop is
+ * called. The stream reopens on every new daemon lease, and a session that
+ * cannot be opened or closes is retried, so a daemon restart loses only the
+ * events polled while it was down (the list reads the state).
+ */
+export function startPublicationCommentRelay(
+  emit: (event: PublicationCommentEvent) => void,
+  deps: PublicationCommentRelayDeps = {
+    session: getIntegrationCredentialSession,
+    account: COMMENT_ACCOUNT,
+    onAccountChange: (listener) =>
+      subscribeCanopyCloudAccountChanges(() => {
+        listener();
+      }),
+  },
+): () => void {
+  let stopped = false;
+  let stream: AbortController | null = null;
+  let retry: ReturnType<typeof setTimeout> | null = null;
+  let unregister: (() => void) | null = null;
+  let current: ElectronDaemonClient | null = null;
+  // Streams opened so far: a retry that finds a newer one backs off.
+  let opens = 0;
+
+  // The stream names the signed-in account, so the daemon polls only for it
+  // and only while this relay listens (review 2).
+  const open = (client: ElectronDaemonClient): void => {
+    stream?.abort();
+    if (stopped) return;
+    // A replacement stream (lease recovery, an account change) supersedes
+    // any retry an earlier stream armed: that retry would only abort this
+    // one and drop a frame in flight on it (review 12).
+    if (retry) clearTimeout(retry);
+    retry = null;
+    opens += 1;
+    current = client;
+    const controller = new AbortController();
+    stream = controller;
+    void (async (): Promise<void> => {
+      try {
+        const account = await deps.account();
+        if (controller.signal.aborted) return;
+        const handle = await client.openStream(
+          'core.publication.comment.events',
+          {},
+          {
+            signal: controller.signal,
+            ...(account
+              ? { metadata: { expectedCloudAccountId: account } }
+              : {}),
+          },
+        );
+        // Every handle this relay opened is closed exactly once: the
+        // connection counts each close as a stream gone (review 6). Every
+        // exit aborts the controller (a new lease, an account change, stop,
+        // or the reopen below after a stream ends or fails), and the
+        // listener closes the handle then. Superseded while it opened, the
+        // listener would never fire, so it is closed here.
+        if (controller.signal.aborted) {
+          handle.close();
+          return;
+        }
+        controller.signal.addEventListener('abort', () => handle.close(), {
+          once: true,
+        });
+        for await (const frame of handle.frames)
+          // A frame dequeued after an account change or a new lease aborted
+          // the stream was read for the account before: it is dropped
+          // (review 8).
+          if (frame.kind === 'item' && !controller.signal.aborted)
+            emit(frame.item);
+      } catch {
+        // Unreachable or replaced: the lease reopens it, or the retry does.
+      } finally {
+        // A stream that failed to open or ended while still current is
+        // opened again, since its lease may never change (review 1).
+        if (stream === controller && !controller.signal.aborted && !stopped) {
+          controller.abort();
+          stream = null;
+          schedule();
+        }
+      }
+    })();
+  };
+
+  const schedule = (): void => {
+    if (stopped || retry) return;
+    retry = setTimeout(() => {
+      retry = null;
+      void connect();
+    }, deps.retryMs ?? RELAY_RETRY_MS);
+    retry.unref?.();
+  };
+
+  const connect = async (): Promise<void> => {
+    if (stopped) return;
+    const seen = opens;
+    let session: ElectronDaemonSession<ElectronDaemonClient>;
+    try {
+      session = await deps.session();
+    } catch {
+      schedule();
+      return;
+    }
+    if (stopped) return;
+    // Lease recovery installed a newer stream while this retry acquired a
+    // session: it stands (review 12).
+    if (opens !== seen) return;
+    unregister?.();
+    unregister = session.lease.register(EVENTS_KEY, (_lease, connected) => {
+      open(connected);
+    });
+    // The abort retry first: a cached session may be reconnecting, and its
+    // client getter throws until the new lease lands (review 2).
+    session.signal.addEventListener('abort', schedule, { once: true });
+    if (session.signal.aborted) {
+      schedule();
+      return;
+    }
+    let client: ElectronDaemonClient;
+    try {
+      client = session.client;
+    } catch {
+      schedule();
+      return;
+    }
+    open(client);
+  };
+
+  // A sign-in, sign-out or switch reopens the stream under the account now.
+  const offAccount = deps.onAccountChange(() => {
+    if (current) open(current);
+  });
+
+  void connect();
+  return (): void => {
+    stopped = true;
+    offAccount();
+    if (retry) clearTimeout(retry);
+    retry = null;
+    unregister?.();
+    unregister = null;
+    stream?.abort();
+    stream = null;
+  };
 }

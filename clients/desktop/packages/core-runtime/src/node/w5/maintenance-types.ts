@@ -20,7 +20,7 @@ export type W5MaintenanceRefusal =
   | 'host-active'
   /** An earlier maintenance record or the host list is unprovable. */
   | 'cohort-ambiguous'
-  /** Windows has no host registration yet (deferred until Windows maintenance qualification). */
+  /** Windows has no host registration: refused there unless offline migration's reopen or daemon recovery's root-presence fence (not restore) admits it. */
   | 'platform-unsupported'
   | W5MaintenanceDecisionRefusal;
 

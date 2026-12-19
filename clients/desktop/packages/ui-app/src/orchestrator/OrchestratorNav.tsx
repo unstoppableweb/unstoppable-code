@@ -103,6 +103,9 @@ export function OrchestratorNav({
                   itemGap="hairline"
                   commands={itemGroupCommands}
                   unitLabel={{ singular: 'work entry', plural: 'work entries' }}
+                  labelFor={(id) =>
+                    entries.find((entry) => entry.id === id)?.title
+                  }
                   renderRow={(id, menu) => {
                     const entry = entries.find((entry) => entry.id === id);
                     return entry ? (

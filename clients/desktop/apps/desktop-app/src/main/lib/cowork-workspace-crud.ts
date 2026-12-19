@@ -687,7 +687,7 @@ function coworkSettingsRunner(
 }
 
 /** A refused decision: nothing landed, so no refresh is owed. */
-export function isRefusedCoworkSettingsDecision(error: unknown): boolean {
+function isRefusedCoworkSettingsDecision(error: unknown): boolean {
   return (
     error instanceof CoworkWorkspaceRecordRefusedError ||
     error instanceof W5RevisionConflictError ||
@@ -745,13 +745,18 @@ export function admitCoworkSettingsDaemonSave(
 /**
  * Runs main's pre-decision host effects before a daemon-decided
  * `core.workspace.cowork.update` (CAN-9912): canonicalizes legacy account MCP
- * refs in incoming presets, stamps every Work Entry's recency when Auto Delete
- * turns on, and normalizes legacy chats when preset-derived plugin defaults
- * change. Caller holds {@link withCoworkSettingsHold}.
+ * refs in incoming presets, and normalizes legacy chats when preset-derived
+ * plugin defaults change. With a daemon older than revision 3
+ * (`stampsWorkEntryBaseline` false) it also stamps every Work Entry's recency
+ * when Auto Delete turns on (compatibility debt until CAN-8315). The config
+ * is read only for a save that may need either (CAN-10387). A resend reruns
+ * it for an older daemon than its first attempt's, so it must stay safe to
+ * repeat. Caller holds {@link withCoworkSettingsHold}.
  */
 export async function prepareCoworkSettingsDaemonSave(
   workspaceId: string,
   settings: CoworkSettingsPatch,
+  daemon: { readonly stampsWorkEntryBaseline: boolean },
 ): Promise<CoworkSettingsPatch> {
   const presets = settings.presets
     ? await Promise.all(
@@ -769,6 +774,15 @@ export async function prepareCoworkSettingsDaemonSave(
     ...settings,
     ...(presets !== undefined ? { presets } : {}),
   };
+  // Without these fields the stored and next values match, so neither the
+  // default preset nor Auto Delete can change.
+  const mayChangeDefaults =
+    prepared.presets !== undefined || prepared.defaultPresetId !== undefined;
+  const mayTurnOnAutoDelete =
+    !daemon.stampsWorkEntryBaseline &&
+    (prepared.archiveRetentionDays !== undefined ||
+      prepared.autoArchiveDays !== undefined);
+  if (!mayChangeDefaults && !mayTurnOnAutoDelete) return prepared;
   const { config, authority } = await readWorkspaceConfigDetailed(workspaceId);
   if (authority !== 'ok' || config.type !== 'cowork') return prepared;
 
@@ -800,6 +814,7 @@ export async function prepareCoworkSettingsDaemonSave(
   if (prepared.startPage === null) delete nextCowork.startPage;
 
   if (
+    mayTurnOnAutoDelete &&
     resolveAutoArchiveDays(
       'cowork',
       prevCowork.archiveRetentionDays,
@@ -846,13 +861,6 @@ export async function prepareCoworkSettingsDaemonSave(
   }
 
   return prepared;
-}
-
-/** Post-save cache reconciliation after a daemon-decided Cowork settings save. */
-export function reconcileCoworkSettingsAfterDaemonSave(
-  workspaceId: string,
-): Promise<void> {
-  return reconcileCoworkSettings(workspaceId, false);
 }
 
 async function reconcileCoworkSettings(

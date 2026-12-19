@@ -7,6 +7,7 @@ export * from './agent-subagent-control';
 export * from './agent-providers';
 export * from './antigravity-runtime';
 export * from './agent-usage-limits';
+export * from './agent-provider-usage';
 export * from './agent-session-events';
 export * from './agent-claude-worker';
 export * from './catalog';

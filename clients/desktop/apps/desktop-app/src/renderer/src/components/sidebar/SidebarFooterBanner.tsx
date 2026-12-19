@@ -1,5 +1,9 @@
 import { ControlButton } from '@canopy/ui-shared/components';
-import { SidebarFooterBannerSurface } from '@canopy/ui-shared/components';
+import {
+  SidebarFooterBannerCornerGlyph,
+  SidebarFooterBannerExpandableSurface,
+  SidebarFooterBannerSurface,
+} from '@canopy/ui-shared/components';
 import { type JSX, type ReactNode } from 'react';
 import { Button, HoverCard, Tooltip } from '@canopy/ui-shared/components';
 import { useLabsExperimentEnabled } from '@/stores/labsExperimentsStore';
@@ -33,6 +37,19 @@ interface SidebarFooterBannerProps {
    * buttons so the markup stays valid (no nested buttons).
    */
   trailingAction?: SidebarFooterBannerAction;
+  /**
+   * Lets a `status` banner turn in place into a taller card: while
+   * `expanded`, `content` replaces the banner row on the same surface, and
+   * the height eases between the two. One corner button serves both states:
+   * `trailingAction` while collapsed, `collapseAction` (which folds the card
+   * back) while open; its glyph turns from a close into a minus. Only valid
+   * together with `onClick` and `trailingAction`.
+   */
+  expansion?: {
+    expanded: boolean;
+    content: ReactNode;
+    collapseAction: SidebarFooterBannerAction;
+  };
 }
 
 /**
@@ -49,14 +66,19 @@ export function SidebarFooterBanner({
   testId,
   title,
   trailingAction,
+  expansion,
 }: SidebarFooterBannerProps): JSX.Element {
-  const tall = useLabsExperimentEnabled('sidebar');
+  const tallSidebar = useLabsExperimentEnabled('sidebar');
+  // An expandable banner is always the 32px one: its corner button (close,
+  // then minimize) needs room to sit 4px in from the top, side and bottom.
+  const tall = tallSidebar || expansion !== undefined;
   if (onClick && trailingAction) {
-    return (
+    const row = (
       <SidebarFooterBannerSurface
         split
         tall={tall}
-        surface={surface}
+        // An expandable banner draws its surface on the card around the row.
+        surface={expansion ? undefined : surface}
         data-testid={`${testId}-row`}
       >
         {/* `data-banner-primary` lets the consumer scope row-level hover
@@ -80,30 +102,80 @@ export function SidebarFooterBanner({
             presentation="sidebar-banner-primary"
             data-testid={testId}
             data-banner-primary
+            aria-expanded={expansion ? expansion.expanded : undefined}
           >
             {children}
           </ControlButton>
         </HoverCard>
-        {/* The shared 28px quiet icon button sits 2px from the banner's
-            trailing edge (-mr-1.5 against the banner's pr-2), which puts the
-            glyph center 16px from the content edge — the same center line
-            as the account row's 32px RailIconButton glyphs. */}
-        <Tooltip
-          label={trailingAction.title ?? trailingAction.ariaLabel}
-          className="-mr-1.5"
-        >
-          <Button
-            variant="ghost"
-            size="sm"
-            iconOnly
-            onClick={trailingAction.onClick}
-            aria-label={trailingAction.ariaLabel}
-            data-testid={trailingAction.testId}
+        {/* The 24px quiet icon button sits as far in from the banner's
+            trailing edge as from its top and bottom: 4px in the 32px banner
+            (-mr-1 against its pr-2), 2px in the 28px one (-mr-1.5), which
+            has no room for 4px. Its corners nest inside the banner's: row
+            radius minus the inset. An expandable banner keeps the slot empty:
+            its card draws one corner button over both states instead. */}
+        {expansion ? (
+          <span
+            aria-hidden="true"
+            className={`h-6 w-6 shrink-0 ${tall ? '-mr-1' : '-mr-1.5'}`}
+          />
+        ) : (
+          <Tooltip
+            label={trailingAction.title ?? trailingAction.ariaLabel}
+            className={tall ? '-mr-1' : '-mr-1.5'}
           >
-            {trailingAction.icon}
-          </Button>
-        </Tooltip>
+            <Button
+              variant="ghost"
+              size="xs"
+              iconOnly
+              iconShape={tall ? 'nested' : 'nested-banner'}
+              onClick={trailingAction.onClick}
+              aria-label={trailingAction.ariaLabel}
+              data-testid={trailingAction.testId}
+            >
+              {trailingAction.icon}
+            </Button>
+          </Tooltip>
+        )}
       </SidebarFooterBannerSurface>
+    );
+    if (!expansion) {
+      return row;
+    }
+    // The corner button sits where the banner's close was and stays there
+    // while the card opens: close when collapsed, minimize when open, its
+    // glyph turning from one into the other.
+    const cornerAction = expansion.expanded
+      ? expansion.collapseAction
+      : trailingAction;
+    return (
+      <SidebarFooterBannerExpandableSurface
+        data-testid={`${testId}-card`}
+        expanded={expansion.expanded}
+        header={row}
+        cornerAction={
+          <div
+            className={`absolute ${tall ? 'right-1 top-1' : 'right-0.5 top-0.5'}`}
+          >
+            <Tooltip label={cornerAction.title ?? cornerAction.ariaLabel}>
+              <Button
+                variant="ghost"
+                size="xs"
+                iconOnly
+                iconShape={tall ? 'nested' : 'nested-banner'}
+                onClick={cornerAction.onClick}
+                aria-label={cornerAction.ariaLabel}
+                data-testid={cornerAction.testId}
+              >
+                <SidebarFooterBannerCornerGlyph
+                  shape={expansion.expanded ? 'minus' : 'close'}
+                />
+              </Button>
+            </Tooltip>
+          </div>
+        }
+      >
+        {expansion.content}
+      </SidebarFooterBannerExpandableSurface>
     );
   }
 

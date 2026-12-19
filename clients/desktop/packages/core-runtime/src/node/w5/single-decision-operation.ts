@@ -19,8 +19,11 @@ export interface W5SingleDecisionInput<Source extends string> {
   storage?: readonly W5StorageTarget[];
   /**
    * Admission that a keyed attempt runs under its reservation, after `admit`
-   * and before `execute`, so same-key attempts never run it concurrently, as
-   * redeeming a one-time reference needs. A thrown `Error` releases the key.
+   * and before `execute`, so same-key attempts never run it concurrently and
+   * a replay never runs it, as redeeming a one-time reference needs. It may
+   * have an effect that is safe to repeat and to leave behind a refused
+   * decision (the Cowork save's Work Entry stamp, CAN-10387). A thrown
+   * `Error` releases the key.
    */
   reservedAdmit?: () => Promise<void>;
 }
@@ -133,7 +136,7 @@ export function createW5SingleDecisionOperation<Source extends string>(
                 return outcome;
               },
             );
-          // Read-only admission under the reservation: its errors release it.
+          // Admission under the reservation: its errors release it.
           const refused = (error: unknown): never => {
             throw error instanceof Error
               ? attempt.validationError(error)

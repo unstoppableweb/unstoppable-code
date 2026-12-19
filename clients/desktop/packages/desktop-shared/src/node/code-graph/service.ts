@@ -1,5 +1,5 @@
 import type { CodeGraphBuildOptions } from '../../types/code-graph';
-import { existsSync, mkdirSync, statSync } from 'node:fs';
+import { mkdirSync, statSync } from 'node:fs';
 import { CodeGraphEngine } from '@canopy/code-graph/engine';
 import {
   ensureCodeGraphDatabaseCurrent,
@@ -11,6 +11,11 @@ import type {
   CodeGraphRepositoryInput,
   CodeGraphStatus,
 } from '../../types/code-graph';
+import {
+  codeGraphWorktreeKey as keyFor,
+  claimCodeGraphWorktreeGateRetire,
+  getCodeGraphWorktreeGate,
+} from './lifecycle';
 import {
   getWorktreeCodeGraphDbPath,
   getWorktreeCodeGraphDir,
@@ -52,10 +57,6 @@ export interface CodeGraphWorktreeDescriptor {
   worktreeRootPath?: string;
 }
 
-function keyFor(workspaceId: string, worktreeId: string): string {
-  return `${workspaceId}/${worktreeId}`;
-}
-
 function fileIdentity(filePath: string): string | undefined {
   try {
     const stats = statSync(filePath, { bigint: true });
@@ -90,6 +91,10 @@ function fileIdentity(filePath: string): string | undefined {
  * the graph (the desktop build host) therefore never writes it at the same
  * time.
  *
+ * The maps and the close gate live on the process's one
+ * {@link CodeGraphWorktreeGate} (lifecycle.ts); Electron main uses only that
+ * module's lifecycle view, so it never bundles the engine.
+ *
  * Close guarantee: when `closeWorktree`/`closeAll` resolves, every engine this
  * service opened for the key up to that point has been closed — the close
  * evicts both map entries synchronously, drains the old queue tail, and then
@@ -108,14 +113,16 @@ function fileIdentity(filePath: string): string | undefined {
  * with the new descriptor — that reconciliation is not solved here.
  */
 export class CodeGraphWorktreeService {
-  private readonly engines = new Map<string, Promise<CodeGraphEngine>>();
-  private readonly buildQueues = new Map<string, Promise<void>>();
-  private readonly closing = new Map<string, Promise<void>>();
-  /** The `dev:ino` of the database file each engine opened. */
-  private readonly engineFiles = new WeakMap<CodeGraphEngine, string>();
+  // Captured once: work queued on this service always drains and closes
+  // through the same gate, even if a test reset installs a new one meanwhile.
+  private readonly gate = getCodeGraphWorktreeGate();
+  private readonly engines = this.gate.engines;
+  private readonly buildQueues = this.gate.buildQueues;
+  private readonly closing = this.gate.closing;
+  private readonly engineFiles = this.gate.engineFiles;
 
   public hasGraph(workspaceId: string, worktreeId: string): boolean {
-    return existsSync(getWorktreeCodeGraphDbPath(workspaceId, worktreeId));
+    return this.gate.hasGraph(workspaceId, worktreeId);
   }
 
   public async getEngine(
@@ -214,43 +221,19 @@ export class CodeGraphWorktreeService {
     workspaceId: string,
     worktreeId: string,
   ): Promise<void> {
-    await this.closeByKey(keyFor(workspaceId, worktreeId));
+    await this.gate.closeWorktree(workspaceId, worktreeId);
   }
 
-  /**
-   * Closes the cached reader and prevents a new one from opening while an
-   * external operation replaces the worktree database. The replacement runs
-   * under the same close gate used by getEngine/buildOrUpdate, so readers can
-   * only reopen after the new database is fully installed.
-   */
   public async withWorktreeClosed<T>(
     workspaceId: string,
     worktreeId: string,
     operation: () => Promise<T>,
   ): Promise<T> {
-    return this.runWhileClosed(keyFor(workspaceId, worktreeId), operation);
+    return this.gate.withWorktreeClosed(workspaceId, worktreeId, operation);
   }
 
   public async closeAll(): Promise<void> {
-    const keys = new Set<string>([
-      ...Array.from(this.engines.keys()),
-      ...Array.from(this.buildQueues.keys()),
-      ...Array.from(this.closing.keys()),
-    ]);
-    // allSettled (not Promise.all) so one key's close failure never abandons
-    // the others' close work — every engine's fds still get released — then
-    // rethrow the first failure so the caller still learns something broke.
-    const results = await Promise.allSettled(
-      Array.from(keys, (key) => this.closeByKey(key)),
-    );
-    const firstRejection = results.find(
-      (result): result is PromiseRejectedResult => result.status === 'rejected',
-    );
-    if (firstRejection !== undefined) {
-      throw firstRejection.reason instanceof Error
-        ? firstRejection.reason
-        : new Error(String(firstRejection.reason));
-    }
+    await this.gate.closeAll();
   }
 
   // Cache check + open, with no close-gate. Callers must either be gated on
@@ -336,100 +319,12 @@ export class CodeGraphWorktreeService {
     if (identity !== undefined) this.engineFiles.set(engine, identity);
     return engine;
   }
-
-  private closeByKey(key: string): Promise<void> {
-    return this.runWhileClosed(key, () => Promise.resolve());
-  }
-
-  private runWhileClosed<T>(
-    key: string,
-    operation: () => Promise<T>,
-  ): Promise<T> {
-    // Chain behind any in-flight close for this key so overlapping closes
-    // also cover engines opened by builds that were gated on the earlier
-    // close. With no in-flight close, performClose is invoked directly so its
-    // capture-and-evict prefix runs synchronously within this call.
-    const previousClose = this.closing.get(key);
-    const closed =
-      previousClose === undefined
-        ? this.performClose(key)
-        : previousClose.then(() => this.performClose(key));
-    const run = closed.then(operation);
-    // The registered marker must never reject (getEngine/buildOrUpdate await
-    // it); the caller still sees performClose failures through `run`.
-    const marker = run.then(
-      () => undefined,
-      () => undefined,
-    );
-    this.closing.set(key, marker);
-    void marker.then(() => {
-      if (this.closing.get(key) === marker) {
-        this.closing.delete(key);
-      }
-    });
-    return run;
-  }
-
-  private async performClose(key: string): Promise<void> {
-    // Capture, then evict BOTH map entries synchronously before awaiting
-    // anything. A buildOrUpdate issued after this point finds no queue and
-    // seeds its fresh queue behind `closing`, and public getEngine waits for
-    // `closing`, so no new work can adopt an engine this close will shut down.
-    const pendingBuild = this.buildQueues.get(key);
-    const enginePromise = this.engines.get(key);
-    this.buildQueues.delete(key);
-    this.engines.delete(key);
-
-    if (pendingBuild !== undefined) {
-      // The stored tail never rejects (see buildOrUpdate), so this always
-      // resolves once every build already chained for this key settles.
-      await pendingBuild;
-    }
-
-    // A build already chained on the old queue may have re-opened and
-    // re-cached an engine while the tail drained (its body bypasses the
-    // close-gate). Work issued mid-close cannot have — it is queued behind
-    // this close — so any cache entry present now belongs to old-queue work.
-    // Sweep it too: nothing this service opened for the key survives.
-    const reopened = this.engines.get(key);
-    if (reopened !== undefined) {
-      this.engines.delete(key);
-    }
-
-    // Close BOTH captured engines even if the first close throws — otherwise a
-    // throwing `enginePromise` close would leak the reopened engine's open fds.
-    // Collect any errors, then rethrow the first so the failure still surfaces.
-    const firstError = await this.closeEngineCollectingError(enginePromise);
-    const secondError = await this.closeEngineCollectingError(reopened);
-    const failure = firstError ?? secondError;
-    if (failure !== undefined) {
-      throw failure;
-    }
-  }
-
-  private async closeEngineCollectingError(
-    enginePromise: Promise<CodeGraphEngine> | undefined,
-  ): Promise<Error | undefined> {
-    if (enginePromise === undefined) {
-      return undefined;
-    }
-    let engine: CodeGraphEngine;
-    try {
-      engine = await enginePromise;
-    } catch {
-      // The open itself failed; there is nothing open to close.
-      return undefined;
-    }
-    try {
-      engine.close();
-      return undefined;
-    } catch (error) {
-      return error instanceof Error ? error : new Error(String(error));
-    }
-  }
 }
 
 let instance: CodeGraphWorktreeService | null = null;
+// The gate's test reset is ours alone, so it always runs after `instance` is
+// dropped below and never leaves a cached service on a retired gate.
+const retireGateForTests = claimCodeGraphWorktreeGateRetire();
 
 export function getCodeGraphWorktreeService(): CodeGraphWorktreeService {
   if (instance === null) {
@@ -445,9 +340,6 @@ export function getCodeGraphWorktreeService(): CodeGraphWorktreeService {
  * fresh instance. Await it in test teardown before removing fixture dirs.
  */
 export async function resetCodeGraphWorktreeServiceForTests(): Promise<void> {
-  const current = instance;
   instance = null;
-  if (current !== null) {
-    await current.closeAll();
-  }
+  await retireGateForTests();
 }

@@ -38,7 +38,10 @@ import {
   providerSetupForDestination,
 } from '../remote-projection/provider-setup-status';
 import { invalidateCodexSpeedCatalog } from '../model-routing/codex-account-models';
-import { getObservabilityService } from '../observability';
+import {
+  getObservabilityService,
+  peekObservabilityService,
+} from '../observability';
 import {
   logMainProcessInfo,
   logMainProcessWarn,
@@ -59,6 +62,7 @@ import {
   readProviderAuthStateOnDaemon,
   selectDaemonProviderAuth,
 } from './daemon-provider-auth-route';
+import { beginCodexAccountTransition } from './codex-account-transition';
 
 const execFileAsync = promisify(execFile);
 
@@ -909,6 +913,14 @@ async function enqueueProviderInvalidation(
   reason: string,
   activeTurnPolicy: 'interrupt' | 'preserve',
 ): Promise<void> {
+  // Withhold the old Codex account's cached usage as soon as the change is
+  // known, not only after its sessions retire: the shared app-server can
+  // still answer for it while they drain (CAN-9909).
+  const endCodexTransition =
+    provider === 'codex' ? beginCodexAccountTransition() : null;
+  if (endCodexTransition) {
+    peekObservabilityService()?.noteCodexAccountTransition();
+  }
   const previous = invalidationInFlight.get(provider) ?? Promise.resolve();
   const next = previous
     .catch(() => undefined)
@@ -933,7 +945,13 @@ async function enqueueProviderInvalidation(
     }
     // Models and speeds are per account: the old account's Codex catalog
     // must not outlive its sessions.
-    if (provider === 'codex') invalidateCodexSpeedCatalog('auth-transition');
+    if (endCodexTransition) {
+      invalidateCodexSpeedCatalog('auth-transition');
+      endCodexTransition();
+      // A read made while the old sessions drained may still describe the
+      // previous account: fence again and read the new one after cutover.
+      peekObservabilityService()?.noteCodexAccountTransition();
+    }
   }
 }
 
@@ -1542,6 +1560,8 @@ export function verifiedCodexAccountStatus(
 export async function commitVerifiedCodexAccount(
   verified: AgentProviderAuthStatus,
 ): Promise<AgentProviderAuthStatus> {
+  // Withhold the old account's cached usage before anything awaits.
+  peekObservabilityService()?.noteCodexAccountTransition();
   const fingerprint =
     verified.authFingerprint ?? fingerprintCodexAuthStatus(verified);
   try {
@@ -1599,6 +1619,7 @@ export async function checkCodexAuthStatusObserved(
       // A catalog refetched while old workers drained could still describe
       // the previous account; start over now that they are gone.
       invalidateCodexSpeedCatalog('auth-transition');
+      peekObservabilityService()?.noteCodexAccountTransition();
     }
     // With no owner to record it, a routine check answers unknown unprobed.
     if (

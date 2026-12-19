@@ -505,6 +505,53 @@ type SettleRecovery = (
 export const RUN_START_RECOVERY_WAIT_MS = 60_000;
 
 /**
+ * Test-only override of {@link RUN_START_RECOVERY_WAIT_MS} (CAN-9907). Kept on
+ * the Jest sandbox global so it survives `jest.resetModules()` relaunches.
+ */
+const RUN_START_RECOVERY_WAIT_TEST_OVERRIDE = Symbol.for(
+  'canopy.test.runStartRecoveryWaitMs',
+);
+
+function runningUnderJest(): boolean {
+  return process.env.JEST_WORKER_ID !== undefined;
+}
+
+/** The override a Jest suite set, if any. Only ever read under Jest. */
+function runStartRecoveryWaitOverride(): number | undefined {
+  const stored: unknown = Reflect.get(
+    globalThis,
+    RUN_START_RECOVERY_WAIT_TEST_OVERRIDE,
+  );
+  return typeof stored === 'number' ? stored : undefined;
+}
+
+/**
+ * Shortens a run start's recovery wait for a Jest suite (CAN-9907); `undefined`
+ * restores the default. Returns the override it replaced, so a caller can put
+ * it back. Throws outside Jest, and the wait ignores any override outside
+ * Jest, so a packaged app always waits {@link RUN_START_RECOVERY_WAIT_MS}.
+ */
+export function setRunStartRecoveryWaitForTests(
+  waitMs: number | undefined,
+): number | undefined {
+  if (!runningUnderJest())
+    throw new Error('setRunStartRecoveryWaitForTests is test-only');
+  if (waitMs !== undefined && (!Number.isInteger(waitMs) || waitMs <= 0))
+    throw new Error(`Invalid run start recovery wait: ${waitMs}`);
+  const previous = runStartRecoveryWaitOverride();
+  if (waitMs === undefined)
+    Reflect.deleteProperty(globalThis, RUN_START_RECOVERY_WAIT_TEST_OVERRIDE);
+  else Reflect.set(globalThis, RUN_START_RECOVERY_WAIT_TEST_OVERRIDE, waitMs);
+  return previous;
+}
+
+/** The wait a run start uses when its caller names none. */
+export function runStartRecoveryWaitMs(): number {
+  if (!runningUnderJest()) return RUN_START_RECOVERY_WAIT_MS;
+  return runStartRecoveryWaitOverride() ?? RUN_START_RECOVERY_WAIT_MS;
+}
+
+/**
  * How long a run start waits for an install of this process that covers its
  * definition (CAN-7359). An install records each file and, for shared
  * installs, its receipt with the cloud, so it can take minutes.
@@ -2081,7 +2128,7 @@ export function createPipelineInstallJournal<
    */
   function whenPipelineDefinitionRecovered(
     definitionId: string,
-    waitMs: number = RUN_START_RECOVERY_WAIT_MS,
+    waitMs: number = runStartRecoveryWaitMs(),
   ): Promise<PipelineDefinitionRecovery> {
     void whenPipelineInstallsRecovered();
     return new Promise<PipelineDefinitionRecovery>((resolve) => {

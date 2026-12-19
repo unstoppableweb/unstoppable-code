@@ -4,6 +4,15 @@ import {
   SIDEBAR_ROW_LEADING_SLOT_CLASSNAME,
 } from '@canopy/ui-shared/components';
 
+/**
+ * An empty Projects list outside an organization. It says what is missing;
+ * the Projects header's "+", revealed while the list is empty, adds one.
+ */
+export const NO_PROJECTS_YET_LABEL = 'No projects yet';
+
+/** An empty Chats section outside an organization; its header "+" adds one. */
+export const NO_CHATS_YET_LABEL = 'No chats yet';
+
 export interface SidebarNoneFoundRowProps {
   readonly 'data-testid'?: string;
   /** The label alone, for automation that measures where it starts. */

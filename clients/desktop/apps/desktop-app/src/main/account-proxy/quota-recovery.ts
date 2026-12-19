@@ -34,9 +34,18 @@ interface RecoveryDependencies {
   resolveItems: (
     entries: UsageLimitedChatEntry[],
   ) => Promise<ResumeQueueItem[]>;
+  /**
+   * The account a chat is pinned to on the entry's connection, if any
+   * (CAN-10365); the chat resumes only when that account can serve.
+   */
+  pinnedAuthIndex?: (entry: UsageLimitedChatEntry) => Promise<string | null>;
 }
 
-/** A reset is a reason to refresh, never proof that an upstream accepts work. */
+/**
+ * A reset is a reason to refresh, never proof that an upstream accepts work.
+ * With `pinnedAuthIndex`, only that account's own state counts: a chat
+ * pinned to an account (CAN-10365) waits for it, not for any other.
+ */
 export function canResumeAccountProxyChat(
   entry: Pick<
     UsageLimitedChatEntry,
@@ -44,6 +53,7 @@ export function canResumeAccountProxyChat(
   >,
   status: AccountProxyStatus,
   now: number,
+  pinnedAuthIndex?: string,
 ): boolean {
   if (
     !entry.accountProxyConnectionId ||
@@ -58,6 +68,8 @@ export function canResumeAccountProxyChat(
     return false;
   return status.accounts.some((account) => {
     if (account.provider !== entry.provider) return false;
+    if (pinnedAuthIndex !== undefined && account.authIndex !== pinnedAuthIndex)
+      return false;
     // Quota percentages are passive response headers. An active account may
     // have recovered externally even while those counters still say 100%.
     if (isAccountProxyAccountReady(account)) return true;
@@ -185,13 +197,18 @@ export class AccountProxyQuotaRecovery {
           (entry) => `${resumeTargetKey(entry.target)}:${entry.interruptionId}`,
         ),
     );
-    const eligible = interrupted.filter(
-      (entry) =>
-        canResumeAccountProxyChat(entry, status, now) &&
-        !attempted.has(
+    const eligible: UsageLimitedChatEntry[] = [];
+    for (const entry of interrupted) {
+      if (
+        attempted.has(
           `${resumeTargetKey({ kind: 'chat', ...entry })}:${entry.detectedAt}`,
-        ),
-    );
+        )
+      )
+        continue;
+      const pinned = (await this.deps.pinnedAuthIndex?.(entry)) ?? undefined;
+      if (canResumeAccountProxyChat(entry, status, now, pinned))
+        eligible.push(entry);
+    }
     const readyPipelines = pipelineInterruptions.filter(
       (entry) =>
         entry.requirements.length > 0 &&

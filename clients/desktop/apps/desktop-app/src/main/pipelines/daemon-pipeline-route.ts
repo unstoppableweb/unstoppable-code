@@ -67,6 +67,11 @@ import {
   desktopPipelineParent,
 } from './daemon-pipeline-children';
 import { getDesktopNodeRuntime } from '../lib/node-runtime';
+import {
+  classifyWithDesktopNodeRuntime,
+  needsClaudeWorkerFallback,
+  type DesktopNodeRuntime,
+} from './daemon-pipeline-classification';
 import { PIPELINE_OWNER_MCP_ROUTES_MAX } from './pipeline-owner-mcp';
 import { readPreferencesFile } from '../lib/preferences-store';
 import {
@@ -337,8 +342,8 @@ interface LaunchModelAliases {
     string,
     PipelineModelAliasTarget['pluginSource']
   >;
-  /** Some alias names an Agent, which its steps resolve again. */
-  readonly agents: boolean;
+  /** Aliases naming Agents, which their steps resolve again. */
+  readonly agents: ReadonlySet<string>;
 }
 
 /**
@@ -440,7 +445,7 @@ async function resolveLaunchModelAliases(
     preferences = resolveExecutionModelAliasPreferences(pipeline, options);
   } catch {
     // Unreadable preferences: no alias resolves, so its steps run in process.
-    return { resolutions: {}, agents: false };
+    return { resolutions: {}, agents: new Set() };
   }
   const resolveAgent = options.runtime.resolvePipelineAgentModelAlias;
   const scope = {
@@ -457,7 +462,7 @@ async function resolveLaunchModelAliases(
     string,
     PipelineModelAliasTarget['pluginSource']
   > = {};
-  let agents = false;
+  const agents = new Set<string>();
   for (const alias of pipeline.model_aliases) {
     const target = await resolvePipelineModelAliasTarget(
       alias,
@@ -468,7 +473,7 @@ async function resolveLaunchModelAliases(
     if (!target) continue;
     resolutions[alias.id] = { base: target.base, plugins: target.plugins };
     if (target.pluginSource) pluginSources[alias.id] = target.pluginSource;
-    agents ||= target.agent;
+    if (target.agent) agents.add(alias.id);
   }
   return {
     ...(preferences && { preferences }),
@@ -717,15 +722,17 @@ export async function buildDaemonPipelineLaunch(
       },
     );
   };
-  let desktopNodeRuntime:
-    | Awaited<ReturnType<typeof getDesktopNodeRuntime>>
-    | undefined;
-  let classification = classify(options.runtime);
-  if (!classification.eligible && classification.reason === 'tsx_runtime') {
-    // Classification stays synchronous; validate the lazy host payload before retrying.
-    desktopNodeRuntime = await getDesktopNodeRuntime();
-    classification = classify({ ...options.runtime, ...desktopNodeRuntime });
-  }
+  const firstWalk = classifyWithDesktopNodeRuntime(
+    () => options.runtime,
+    classify,
+  );
+  let desktopNodeRuntime: DesktopNodeRuntime | undefined;
+  let classification: DaemonPipelineClassification;
+  if ('lookup' in firstWalk) {
+    // Only a tsx retry awaits; the second walk and the launch share its continuation.
+    desktopNodeRuntime = await firstWalk.lookup;
+    classification = firstWalk.complete(desktopNodeRuntime);
+  } else classification = firstWalk.classification;
   if (!classification.eligible)
     return { ok: false, reason: classification.reason };
   admitPipelineLaunchFreshPins(nativeModelSelections);
@@ -737,8 +744,17 @@ export async function buildDaemonPipelineLaunch(
   }
   const hasModelSteps = classification.modelSteps > 0;
   // D6: the terminal worker runs in Electron main. Plugin collection and
-  // model alias preferences reach the host in the launch (CAN-5832).
-  if (hasModelSteps && options.agentTerminalMode === true)
+  // model alias preferences reach the host in the launch (CAN-5832). A run
+  // whose turned-off worker keeps its strict MCP boundary stays here too: the
+  // daemon host has no such option (CAN-9909).
+  if (
+    hasModelSteps &&
+    (options.agentTerminalMode === true ||
+      (options.claudeWorkerStrictMcp === true &&
+        nativeModelSelections.some((selection) =>
+          needsClaudeWorkerFallback(selection, aliases?.agents),
+        )))
+  )
     return { ok: false, reason: 'terminal_mode' };
   if (requiresNodeRuntime && !desktopNodeRuntime)
     desktopNodeRuntime = await getDesktopNodeRuntime();
@@ -780,7 +796,7 @@ export async function buildDaemonPipelineLaunch(
       ownerBound: true,
     }),
     ...(hasModelSteps &&
-      modelStepLaunch(options, classification, aliases?.agents === true)),
+      modelStepLaunch(options, classification, Boolean(aliases?.agents.size))),
     ...(hasModelSteps &&
       aliases && {
         ...(aliases.preferences && {
@@ -1380,7 +1396,19 @@ async function startPipelineRoute(
       ownerBound: ownerBound && hostActions !== undefined,
       modelSteps: ownsModelRun,
       commitHooks: commitHooksPending,
+      ...(launch.pipelineLaunch.nodeProcess !== undefined &&
+        launch.pipelineLaunch.tsxRuntime !== undefined && {
+          desktopNodeRuntime: true,
+        }),
     });
+    // The catalog the daemon resolves this run's models with (CAN-9909).
+    await (
+      await import('./daemon-pipeline-launch-catalog')
+    ).recordDaemonLaunchCatalog(
+      executionsDir,
+      executionId,
+      launch.pipelineLaunch.modelCatalog,
+    );
     const state = await loadExecutionState(executionId, executionsDir);
     if (!state) throw pipelineStartFailedError(new Error(NO_STORED_STATE));
     const host = await import('./pipeline-worker-host');
@@ -1456,6 +1484,19 @@ interface DaemonRunMark {
   readonly modelSteps: boolean;
   /** The app runs its commit steps' precommit-failure hooks (CAN-6012 D3). */
   readonly commitHooks: boolean;
+  /**
+   * The launch carried the desktop's own Node/TSX runtime (CAN-9909): the
+   * daemon runs the run's Node and TSX steps with it, also after a control.
+   * Absent on a mark written before this flag, which is then not trusted to
+   * carry one.
+   */
+  readonly desktopNodeRuntime?: true;
+  /**
+   * The mark exists but can't be read as one this app writes (CAN-9909):
+   * its flags are then all false, never trusted, and the run is still the
+   * daemon's.
+   */
+  readonly damaged?: true;
 }
 
 /** `<executionsDir>/<executionId>/host/daemon-run.json`: this app sent the run to the daemon. */
@@ -1478,28 +1519,91 @@ async function markDaemonRun(
 ): Promise<void> {
   const file = daemonRunMarkerPath(executionsDir, executionId);
   await mkdir(path.dirname(file), { recursive: true });
-  await writeFile(file, `${JSON.stringify({ version: 1, ...mark })}\n`, {
-    mode: 0o600,
-  });
+  const { ownerBound, modelSteps, commitHooks, desktopNodeRuntime } = mark;
+  await writeFile(
+    file,
+    `${JSON.stringify({
+      version: 1,
+      ownerBound,
+      modelSteps,
+      commitHooks,
+      ...(desktopNodeRuntime && { desktopNodeRuntime }),
+    })}\n`,
+    { mode: 0o600 },
+  );
 }
 
-/** The run's mark, from its durable file; null when this app never sent it to the daemon. */
+/** The keys `markDaemonRun` writes. */
+const DAEMON_RUN_MARK_KEYS: ReadonlySet<string> = new Set([
+  'version',
+  'ownerBound',
+  'modelSteps',
+  'commitHooks',
+  'desktopNodeRuntime',
+]);
+
+const DAMAGED_DAEMON_RUN_MARK: DaemonRunMark = {
+  ownerBound: false,
+  modelSteps: false,
+  commitHooks: false,
+  damaged: true,
+};
+
+/**
+ * The run's mark, from its durable file; null only when the file is absent,
+ * when this app never sent the run to the daemon. A mark that can't be read
+ * or isn't exactly the shape `markDaemonRun` writes is damaged (CAN-9909).
+ */
 export async function readDaemonRunMark(
   executionsDir: string,
   executionId: string,
 ): Promise<DaemonRunMark | null> {
-  const parsed: unknown = await readFile(
-    daemonRunMarkerPath(executionsDir, executionId),
-    'utf8',
+  let text: string;
+  try {
+    text = await readFile(
+      daemonRunMarkerPath(executionsDir, executionId),
+      'utf8',
+    );
+  } catch (error) {
+    // Only an absent file means unmarked; any other read failure is damage.
+    return typeof error === 'object' &&
+      error !== null &&
+      Reflect.get(error, 'code') === 'ENOENT'
+      ? null
+      : DAMAGED_DAEMON_RUN_MARK;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return DAMAGED_DAEMON_RUN_MARK;
+  }
+  if (
+    typeof parsed !== 'object' ||
+    parsed === null ||
+    Array.isArray(parsed) ||
+    // Only the keys `markDaemonRun` writes: anything else, `damaged`
+    // included, is damage, never a flag to trust.
+    Object.keys(parsed).some((key) => !DAEMON_RUN_MARK_KEYS.has(key))
   )
-    .then((text): unknown => JSON.parse(text))
-    .catch(() => null);
-  if (typeof parsed !== 'object' || parsed === null) return null;
-  const flag = (name: string): boolean => Reflect.get(parsed, name) === true;
+    return DAMAGED_DAEMON_RUN_MARK;
+  const ownerBound: unknown = Reflect.get(parsed, 'ownerBound');
+  const modelSteps: unknown = Reflect.get(parsed, 'modelSteps');
+  const commitHooks: unknown = Reflect.get(parsed, 'commitHooks');
+  const desktopNodeRuntime: unknown = Reflect.get(parsed, 'desktopNodeRuntime');
+  if (
+    Reflect.get(parsed, 'version') !== 1 ||
+    typeof ownerBound !== 'boolean' ||
+    typeof modelSteps !== 'boolean' ||
+    typeof commitHooks !== 'boolean' ||
+    (desktopNodeRuntime !== undefined && desktopNodeRuntime !== true)
+  )
+    return DAMAGED_DAEMON_RUN_MARK;
   return {
-    ownerBound: flag('ownerBound'),
-    modelSteps: flag('modelSteps'),
-    commitHooks: flag('commitHooks'),
+    ownerBound,
+    modelSteps,
+    commitHooks,
+    ...(desktopNodeRuntime === true && { desktopNodeRuntime }),
   };
 }
 
@@ -1767,7 +1871,12 @@ export async function controlPipelineInDaemon(
       throw error;
     }
     const id = result.execution.executionId;
-    if (id !== executionId) await markDaemonRun(executionsDir, id, mark);
+    if (id !== executionId) {
+      await markDaemonRun(executionsDir, id, mark);
+      await (
+        await import('./daemon-pipeline-launch-catalog')
+      ).copyDaemonLaunchCatalog(executionsDir, executionId, id);
+    }
     const state = await loadExecutionState(id, executionsDir);
     if (!state) throw pipelineControlFailedError(new Error(NO_STORED_STATE));
     // A new follower carries the run on, or, for a run the control left

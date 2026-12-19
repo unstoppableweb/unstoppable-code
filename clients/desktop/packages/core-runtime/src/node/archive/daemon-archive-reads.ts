@@ -1,6 +1,7 @@
 import { join } from 'node:path';
 import {
   ARCHIVE_GRANTS,
+  CORE_ARCHIVE_CHAT_READ_QUERY_DEFINITIONS,
   CORE_ARCHIVE_QUERY_DEFINITIONS,
 } from '@canopy/protocol/canopy-core';
 import {
@@ -83,5 +84,26 @@ export function createCoreArchiveListReadModule(
       instructions: {},
       streams: {},
     },
+  });
+}
+
+/** The archived container chat reads' handlers; the daemon composes them (CAN-9912). */
+export type CoreArchiveChatReadHandlers = CanopyDispatcherHandlerMap<
+  typeof CORE_ARCHIVE_CHAT_READ_QUERY_DEFINITIONS
+>;
+
+/** An archived container's chat list and viewer tab (CAN-9912), read-only. */
+export function createCoreArchiveChatReadModule(
+  queries: CoreArchiveChatReadHandlers,
+): RuntimeModule {
+  return defineRuntimeModule({
+    name: 'core.archive.chatReads',
+    plane: 'core',
+    definitions: {
+      queries: CORE_ARCHIVE_CHAT_READ_QUERY_DEFINITIONS,
+      instructions: {},
+      streams: {},
+    },
+    handlers: { queries, instructions: {}, streams: {} },
   });
 }

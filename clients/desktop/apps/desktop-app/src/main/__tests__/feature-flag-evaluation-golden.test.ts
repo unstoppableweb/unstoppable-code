@@ -2411,6 +2411,34 @@ describe('Labs experiments on core-daemon (CAN-9905)', () => {
     await guest.stop();
   });
 
+  it('retries failed account choices with backoff and no custody notice', async () => {
+    const daemon = connectDaemon();
+    daemon.publish('');
+    await daemon.evaluator.initialize();
+    const custody: Custody = { account: { id: 'acct-r' }, refuseGets: true };
+    const labs = await attachCustodyLabs(daemon, custody);
+    try {
+      await until(
+        () => Promise.resolve(labs.service.getSnapshot()),
+        (s) => s.choicesReady,
+      );
+      expect(labs.sent).toHaveLength(1);
+      custody.refuseGets = false;
+      const started = Date.now();
+      await eventually(
+        () => labs.sent.length,
+        (count) => count === 2,
+      );
+      expect(Date.now() - started).toBeGreaterThanOrEqual(4_000);
+      expect(labs.sent[1]).toMatchObject({
+        method: 'GET',
+        expectedAccountId: 'acct-r',
+      });
+    } finally {
+      await labs.stop();
+    }
+  });
+
   it('recovers from an unreadable account at startup without another account event', async () => {
     const daemon = connectDaemon();
     daemon.publish('');

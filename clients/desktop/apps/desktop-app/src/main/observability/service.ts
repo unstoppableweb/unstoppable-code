@@ -3709,6 +3709,8 @@ export interface ObservabilityReadRouteState {
 }
 
 export class ObservabilityService {
+  private readonly codexAccountListeners = new Set<() => void>();
+  private codexAccountUsagePending = false;
   private readonly listeners = new Set<
     (event: AgentObservabilityUpdateEvent) => void
   >();
@@ -4165,6 +4167,47 @@ export class ObservabilityService {
     return (): void => {
       this.listeners.delete(listener);
     };
+  }
+
+  /**
+   * The native Codex sign-in changed (`account/updated`, or a transition
+   * main applied; see {@link noteCodexAccountTransition}). Listeners run
+   * before the replacement usage read starts, while the overview still holds
+   * the previous account's Codex summary (CAN-9909); see
+   * {@link isCodexAccountUsagePending}.
+   */
+  onCodexAccountUpdated(listener: () => void): () => void {
+    this.codexAccountListeners.add(listener);
+    return (): void => {
+      this.codexAccountListeners.delete(listener);
+    };
+  }
+
+  /**
+   * Whether the Codex summary may still describe the account before the last
+   * sign-in change: true until a usage read of the new account settles.
+   */
+  isCodexAccountUsagePending(): boolean {
+    return this.codexAccountUsagePending;
+  }
+
+  /**
+   * A Codex sign-in change main applied itself (a managed or terminal
+   * sign-in, or a confirmed auth transition), which `account/updated` on the
+   * admin connection may never report. Fences the cached Codex summary and
+   * reads the new account's usage (CAN-9909).
+   */
+  noteCodexAccountTransition(): void {
+    this.fenceCodexAccountUsage();
+    this.resetCodexMonitor();
+    void this.refreshCodexUsage();
+  }
+
+  private fenceCodexAccountUsage(): void {
+    this.codexAccountUsagePending = true;
+    for (const listener of Array.from(this.codexAccountListeners)) {
+      listener();
+    }
   }
 
   /** Current usage overview without copying the audit history. */
@@ -11172,6 +11215,7 @@ export class ObservabilityService {
       if (!this.isCurrentProviderUsageRefresh('codex', refreshVersion)) {
         return;
       }
+      this.codexAccountUsagePending = false;
       this.usageProviders.codex = {
         ...this.usageProviders.codex,
         ...buildCodexAccountUsageSummary(account),
@@ -11216,6 +11260,7 @@ export class ObservabilityService {
       if (!this.isCurrentProviderUsageRefresh('codex', refreshVersion)) {
         return;
       }
+      this.codexAccountUsagePending = false;
       const accountSummary =
         error instanceof CodexRateLimitsReadError
           ? buildCodexAccountUsageSummary(error.account)
@@ -11387,7 +11432,11 @@ export class ObservabilityService {
       },
     };
     unsubscribes.push(
-      admin.onAccountUpdated(() => {
+      admin.onAccountUpdated((notification) => {
+        // Routing discovery for the same signed-in owner is no account change.
+        if (notification.reason !== 'workspaceRoutingReady') {
+          this.fenceCodexAccountUsage();
+        }
         this.resetCodexMonitor(monitor);
         void this.refreshCodexUsage();
       }),

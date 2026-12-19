@@ -56,6 +56,7 @@ import type {
 import {
   CODE_REVIEW_CHAT_PROJECT_ID,
   PIPELINE_EDITOR_PROJECT_ID,
+  PLAN_EXPLORE_CHAT_PROJECT_ID,
   SHARED_CONTAINER_VIEWER_PROJECT_ID,
 } from '@canopy/protocol/chat-targets';
 import type {
@@ -2589,7 +2590,13 @@ export class ChatStateV2Repository {
       chatScopeWithoutWorktreeRows(projectId, worktreeId) !== null
     )
       return true;
-    if (projectId === CODE_REVIEW_CHAT_PROJECT_ID)
+    // Nor does a plan explore scope (CAN-9908 G7): the daemon never creates
+    // its store, so a registered plan whose storage is gone reads as absent
+    // and its wipe still applies.
+    if (
+      projectId === CODE_REVIEW_CHAT_PROJECT_ID ||
+      projectId === PLAN_EXPLORE_CHAT_PROJECT_ID
+    )
       return anyPathExists([
         entry.paths.tabs,
         entry.paths.archives,

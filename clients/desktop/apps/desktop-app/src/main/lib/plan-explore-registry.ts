@@ -215,6 +215,15 @@ export function getPlanExploreTargetSync(
   return target ? withCurrentWorktreeId(target) : null;
 }
 
+/**
+ * Whether the registry holds a row for this exact plan id: the daemon serves
+ * its chats (CAN-9908 G7, core-daemon chat-plan-explore-registry.ts), so the
+ * cleanup sweep's chat deletion goes to the daemon while the row exists.
+ */
+export function hasPlanExploreTargetRowSync(planId: string): boolean {
+  return getPlanExploreTargetSync(planId) !== null;
+}
+
 export type RemovePlanExploreTargetResult =
   | 'removed'
   | 'absent'

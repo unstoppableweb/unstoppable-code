@@ -11,7 +11,6 @@ import {
 import { useClaudeMods } from '@canopy/ui-app/capability';
 import { desktopMemorySyncClient } from '@/client/ipc-local-memory-client';
 import { useBotAlwaysAllowSettingShown } from '@/components/bots/useBotAlwaysAllowSettingShown';
-import { isDesktopSharedSidebarEnabled } from '@/components/sidebar/desktop-shared-sidebar-flag';
 import { useAiCreditsAvailability } from '@/hooks/useAiCreditsAvailability';
 import { useCanopyOrgProjectsEnabled } from '@/hooks/useCanopyOrgProjectsEnabled';
 import { useDesktopSharedArtifactsEnabled } from '@/hooks/useDesktopSharedArtifactsHost';
@@ -168,7 +167,7 @@ export function useSettingsSearchFacts(): SettingsSearchFacts {
     telemetrySharing,
     hostedServicesLink: getBrandHostedServicesUrl() !== null,
     remoteSignedIn,
-    oneWindow: localWindow && isDesktopSharedSidebarEnabled(),
+    oneWindow: localWindow,
     providers: offered,
     defaultThinking: prefs !== null && defaultThinkingRowShown(prefs),
     creditsModel:

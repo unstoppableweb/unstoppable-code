@@ -1749,6 +1749,8 @@ function ScheduleBody({
         hideNextRun={
           activity !== null && workflowScheduleStop(activity) !== undefined
         }
+        // Its times are in the zone where it runs (CAN-10511).
+        runsIn={scheduleRunsIn(activity, moving)}
         onChange={(next, meta): void =>
           meta.origin === 'mount' ? onMount(next) : onChange(next)
         }

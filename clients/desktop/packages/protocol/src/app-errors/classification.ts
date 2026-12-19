@@ -105,6 +105,7 @@ const classificationCodes: Record<AppErrorCode, true> = {
   'external.sign_in_required': true,
   'external.state_changed': true,
   'external.project_change_maybe_saved': true,
+  'external.worktree_branch_rename_maybe_done': true,
   'external.message_action_in_progress': true,
   'external.message_changed': true,
   'external.disk_full': true,

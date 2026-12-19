@@ -22,7 +22,9 @@ import { createHash } from 'node:crypto';
 import {
   appendFileSync,
   existsSync,
+  mkdirSync,
   readFileSync,
+  statSync,
   writeFileSync,
 } from 'node:fs';
 import path from 'node:path';
@@ -91,6 +93,13 @@ const isNamed = (value) =>
   typeof value === 'string' &&
   value.trim() !== '' &&
   !PLACEHOLDER.test(value.trim());
+// The Judge log prints config text, so a line break in it could start a
+// line the Actions runner reads as a workflow command.
+const isControl = (character) => {
+  const code = character.codePointAt(0);
+  return code < 0x20 || code === 0x7f;
+};
+const hasControl = (value) => Array.from(value).some(isControl);
 
 /**
  * A regression a person accepted for one PR: the signals, who approved it,
@@ -182,6 +191,10 @@ function validateMatched(matched) {
   for (const signal of matched.signals) {
     if (!isNamed(signal.label) || !isNamed(signal.unit))
       fail(`matched signal ${signal.id} needs a label and a unit`);
+    if ([signal.id, signal.label, signal.unit].some(hasControl))
+      fail(
+        `matched signal ${JSON.stringify(signal.id)} id, label and unit must not hold control characters`,
+      );
     // A zero floor would let any significant wobble block a PR.
     if (!(signal.minEffectAbsolute > 0))
       fail(`matched signal ${signal.id} needs a positive minEffectAbsolute`);
@@ -802,153 +815,510 @@ const flagText = (flag, commitRange) =>
 
 const cell = (value) => (value === null || value === undefined ? '-' : value);
 
-export function formatGateSummary(report) {
+const shown = (value) =>
+  Number.isFinite(value) ? String(roundMetric(value)) : '-';
+const shownP = (value) => (Number.isFinite(value) ? value.toPrecision(2) : '-');
+
+/** Each run of control characters, CR and LF included, as one space. */
+function oneLine(value) {
+  let line = '';
+  let inControl = false;
+  for (const character of String(value)) {
+    if (!isControl(character)) line += character;
+    else if (!inControl) line += ' ';
+    inControl = isControl(character);
+  }
+  return line;
+}
+
+// ---------------------------------------------------------------------------
+// Log output. Everything this script prints goes through `logSink`: text from
+// artifacts, the config or argv can then never start a workflow command.
+
+/**
+ * Text on one log line. After the line is joined, no `::` (workflow command)
+ * or `##[` (legacy command) is left anywhere in it, so no fragments can
+ * combine into a command.
+ */
+export const logLine = (value) =>
+  oneLine(value)
+    .replace(/:(?=:)/g, ': ')
+    .replaceAll('##[', '# #[');
+/** A workflow-command message, escaped as the Actions runner unescapes it. */
+export const commandData = (value) =>
+  String(value)
+    .replaceAll('%', '%25')
+    .replaceAll('\r', '%0D')
+    .replaceAll('\n', '%0A');
+/** A workflow-command property value, which also may not hold `:` or `,`. */
+export const commandProperty = (value) =>
+  commandData(value).replaceAll(':', '%3A').replaceAll(',', '%2C');
+const COMMANDS = new Set(['error', 'warning', 'notice']);
+/** One annotation line: a fixed command, escaped properties and message. */
+export function workflowCommand(name, properties, message) {
+  if (!COMMANDS.has(name)) throw new Error(`Unknown workflow command ${name}`);
+  const props = Object.entries(properties)
+    .map(([key, value]) => {
+      if (!/^[a-z]+$/.test(key)) throw new Error(`Bad property ${key}`);
+      return `${key}=${commandProperty(value)}`;
+    })
+    .join(',');
+  return `::${name}${props ? ` ${props}` : ''}::${commandData(message)}`;
+}
+
+/**
+ * The only writer to stdout and stderr in this script. Plain text is printed
+ * through `logLine`, an annotation through `workflowCommand`. Tests swap
+ * `write` to capture what would be printed.
+ */
+export const logSink = {
+  // console, as before, so a closed pipe (`| head`) is not a crash.
+  write: (stream, line) =>
+    stream === 'err' ? console.error(line) : console.log(line),
+  // One line each: text with line breaks is flattened, never split, so no
+  // fragment of it starts a line.
+  out(text) {
+    this.write('out', logLine(text));
+  },
+  err(text) {
+    this.write('err', logLine(text));
+  },
+  command(name, properties, message) {
+    this.write('out', workflowCommand(name, properties, message));
+  },
+};
+
+// ---------------------------------------------------------------------------
+// Step summary. Only `summaryMd` builds it: every value it interpolates is
+// escaped for Markdown and HTML unless `summaryMd` or `mdCode` built it.
+
+// Bound individual inputs before escaping so one long value leaves room for
+// other rows. Cut before building Markdown, never inside a fence or escape.
+const MAX_VALUE_LENGTH = 128 * 1024;
+/** `length`, or one less so the cut never splits a surrogate pair. */
+const cutAt = (text, length) =>
+  /[\uD800-\uDBFF]/.test(text[length - 1]) &&
+  /[\uDC00-\uDFFF]/.test(text[length])
+    ? length - 1
+    : length;
+function summaryLine(value) {
+  const text = String(value);
+  return oneLine(
+    text.length > MAX_VALUE_LENGTH
+      ? `${text.slice(0, cutAt(text, MAX_VALUE_LENGTH)).toWellFormed()}… (value truncated)`
+      : text,
+  );
+}
+
+const HTML_ESCAPES = { '&': '&amp;', '<': '&lt;', '>': '&gt;' };
+/** Escape emphasis, links and HTML in text that holds no URL-like run. */
+const escapeText = (text) =>
+  text
+    .replace(
+      /[&<>\\|`[\]()!*_~]/g,
+      (character) => HTML_ESCAPES[character] ?? `\\${character}`,
+    )
+    // cmark-gfm recognizes email addresses even after decoding escapes.
+    // Isolate each run of @ signs in a code span.
+    .replace(/@+/g, '`$&`');
+// GitHub's cmark-gfm autolinks `scheme://` and `www.` runs even with the
+// colon or dot escaped, so each such run is a code span instead. A run stops
+// at whitespace, a pipe and link or tag punctuation, which stay escaped text;
+// that keeps pipes out of the span, where a table cell would need `\|`.
+// Matching only from the start of a run keeps the scan linear.
+const URL_LIKE =
+  /(?<![^\s|[\]()<>])[^\s|[\]()<>]*(?::\/\/|www\.)[^\s|[\]()<>]*/gi;
+/** Text shown as typed, with nothing rendered and nothing autolinked. */
+export const summaryText = (value) => {
+  const text = summaryLine(value);
+  let markdown = '';
+  let from = 0;
+  for (const match of text.matchAll(URL_LIKE)) {
+    markdown += escapeText(text.slice(from, match.index));
+    markdown += codeSpans(match[0], { tableCell: false });
+    from = match.index + match[0].length;
+  }
+  return markdown + escapeText(text.slice(from));
+};
+
+class Markdown {
+  constructor(text) {
+    this.text = text;
+  }
+}
+const markdownValue = (value) =>
+  value instanceof Markdown ? value.text : summaryText(value);
+/** Step-summary Markdown, with every interpolated value escaped. */
+export const summaryMd = (strings, ...values) =>
+  new Markdown(
+    strings.reduce(
+      (text, part, index) =>
+        `${text}${markdownValue(values[index - 1])}${part}`,
+    ),
+  );
+/** A code span, shown exactly as given; nothing inside it renders. */
+/** The longest run of backticks in `text`, by one linear scan. */
+function longestBacktickRun(text) {
+  let longest = 0;
+  let run = 0;
+  for (let index = 0; index < text.length; index += 1) {
+    run = text[index] === '`' ? run + 1 : 0;
+    if (run > longest) longest = run;
+  }
+  return longest;
+}
+
+// cmark-gfm, which renders the step summary, reads a backtick string of more
+// than 80 as literal text, not a fence; stay well under that.
+export const MAX_CODE_FENCE = 16;
+
+/** One code span around `text`, which shows exactly as given. */
+function codeSpan(text, { tableCell }) {
+  // A fence longer than any backtick run inside, so none can close it.
+  const fence = '`'.repeat(longestBacktickRun(text) + 1);
+  // CommonMark strips one ASCII space at each end unless every character
+  // is an ASCII space. Other whitespace counts as content. Padding also
+  // keeps a backtick at either end from merging with the fence.
+  let inner = text;
+  if (
+    inner.startsWith('`') ||
+    inner.endsWith('`') ||
+    (inner.startsWith(' ') && inner.endsWith(' ') && /[^ ]/.test(inner))
+  )
+    inner = ` ${inner} `;
+  // GFM reads a table cell's `\|` as a literal pipe, inside code spans too.
+  if (tableCell) inner = inner.replaceAll('|', '\\|');
+  return `${fence}${inner}${fence}`;
+}
+
+/**
+ * Code spans for `text` with no fence wider than MAX_CODE_FENCE. In a table
+ * cell a backslash right before a pipe would pair with the pipe's escape,
+ * and no code span can show it, so it is the `&#92;` entity between spans.
+ */
+function codeSpans(text, { tableCell }) {
+  let markdown = '';
+  let from = 0;
+  const flush = (to) => {
+    if (to > from) markdown += codeSpan(text.slice(from, to), { tableCell });
+  };
+  const wide = longestBacktickRun(text) + 1 > MAX_CODE_FENCE;
+  for (let index = 0; index < text.length; index += 1) {
+    // Outside code spans a backslash makes each backtick literal in two
+    // bytes, even next to the next span's opening fence.
+    if (wide && text[index] === '`') {
+      flush(index);
+      markdown += '\\`';
+      from = index + 1;
+    } else if (tableCell && text[index] === '\\' && text[index + 1] === '|') {
+      flush(index);
+      markdown += '&#92;';
+      from = index + 1;
+    }
+  }
+  flush(text.length);
+  return markdown;
+}
+
+/**
+ * Code: shown exactly as given, and nothing inside it renders (no link,
+ * autolink, emphasis or tag). In a table cell each pipe is escaped as `\|`,
+ * which GFM reads as a literal pipe inside code spans too.
+ */
+export function mdCode(value, { tableCell = false } = {}) {
+  const text = summaryLine(value);
+  if (text === '') return summaryMd`-`;
+  return new Markdown(codeSpans(text, { tableCell }));
+}
+const BLANK = summaryMd``;
+const SUMMARY_LIMIT = 1024 * 1024;
+const SUMMARY_NOTICE = '\nSummary truncated to fit the 1 MiB step limit.\n';
+/**
+ * The summary document; anything not built by `summaryMd` is refused.
+ * `used` is what the summary file already holds, from earlier steps.
+ */
+function summaryDocument(lines, { used = 0 } = {}) {
+  // Actions drops the entire summary once the file passes 1 MiB, so the
+  // document never takes the file past it. It stops between complete lines
+  // to keep the verdict and any spans intact: as many lines as fit with the
+  // notice, else the verdict (the first line) alone, else nothing.
+  const texts = lines.map((line) => {
+    if (!(line instanceof Markdown))
+      throw new TypeError('A step-summary line must be built with summaryMd');
+    return `${line.text}\n`;
+  });
+  const budget = SUMMARY_LIMIT - used;
+  const whole = texts.join('');
+  if (Buffer.byteLength(whole) <= budget) return whole;
+  let summary = '';
+  let size = Buffer.byteLength(SUMMARY_NOTICE);
+  for (const text of texts) {
+    size += Buffer.byteLength(text);
+    if (size > budget) break;
+    summary += text;
+  }
+  if (summary !== '') return summary + SUMMARY_NOTICE;
+  return texts.length && Buffer.byteLength(texts[0]) <= budget ? texts[0] : '';
+}
+/** Bytes already in the summary file; none when it is missing or unreadable. */
+function summaryBytesUsed(summaryPath) {
+  try {
+    return statSync(summaryPath).size;
+  } catch {
+    return 0;
+  }
+}
+const printSummary = (summary) => {
+  for (const line of summary.replace(/\n$/, '').split('\n')) logSink.out(line);
+};
+const summaryWarning = (message) =>
+  logSink.write(
+    'err',
+    workflowCommand(
+      'warning',
+      { title: 'Retained-worktrees step summary' },
+      message,
+    ),
+  );
+/**
+ * The only writer of the step summary: appended to the summary file, or
+ * printed to the log as plain log lines when there is none. `render` builds
+ * the document for the bytes the file already holds. A file with no room
+ * for even the verdict is left as it is, and a failed append is a warning:
+ * either way the summary goes to the log instead, and the verdict, report
+ * and exit code never depend on it.
+ */
+function writeSummary(summaryPath, render) {
+  if (!summaryPath) return printSummary(render({ used: 0 }));
+  const used = summaryBytesUsed(summaryPath);
+  const summary = render({ used });
+  if (summary === '') {
+    summaryWarning(
+      `The step summary ${summaryPath} is full (${used} bytes); the verdict is in the log instead`,
+    );
+    return printSummary(render({ used: 0 }).split('\n', 1)[0]);
+  }
+  try {
+    appendFileSync(summaryPath, summary);
+  } catch (error) {
+    summaryWarning(
+      `Could not append the step summary to ${summaryPath}: ${error instanceof Error ? error.message : String(error)}`,
+    );
+    printSummary(render({ used: 0 }));
+  }
+}
+
+export function formatGateSummary(report, { used = 0 } = {}) {
   const lines = [
-    `## Retained-worktrees gate: ${report.passed ? 'pass' : 'FAIL'}`,
-    '',
+    summaryMd`## Retained-worktrees gate: ${report.passed ? 'pass' : 'FAIL'}`,
+    BLANK,
   ];
   const flagged = report.flags.filter((flag) => flag.outcome === 'flagged');
-  for (const error of report.errors) lines.push(`- Error: ${error}`);
-  for (const failure of report.failures) lines.push(`- Failed: ${failure}`);
+  for (const error of report.errors) lines.push(summaryMd`- Error: ${error}`);
+  for (const failure of report.failures)
+    lines.push(summaryMd`- Failed: ${failure}`);
   for (const flag of flagged)
-    lines.push(`- Warning: ${flagText(flag, report.commitRange)}`);
+    lines.push(summaryMd`- Warning: ${flagText(flag, report.commitRange)}`);
   if (report.errors.length || report.failures.length || flagged.length)
-    lines.push('');
+    lines.push(BLANK);
   const { counts, cpu } = report;
-  lines.push('### Counts (counters profile, median of runs)', '');
+  lines.push(summaryMd`### Counts (counters profile, median of runs)`, BLANK);
   if (counts.ceilingsRecorded === false)
     lines.push(
-      `No ceilings recorded for ${counts.platform}; nothing gates.`,
-      '',
+      summaryMd`No ceilings recorded for ${counts.platform}; nothing gates.`,
+      BLANK,
     );
   if (counts.incompatibilities?.length)
     lines.push(
-      `Ceilings were recorded with a different ${counts.incompatibilities.join(', ')}.`,
-      '',
+      summaryMd`Ceilings were recorded with a different ${counts.incompatibilities.join(', ')}.`,
+      BLANK,
     );
   lines.push(
-    '| Counter | Status | Median | Min | Max | Ceiling | Outcome |',
-    '| --- | --- | --- | --- | --- | --- | --- |',
+    summaryMd`| Counter | Status | Median | Min | Max | Ceiling | Outcome |`,
+    summaryMd`| --- | --- | --- | --- | --- | --- | --- |`,
   );
   const registered = counts.rows.filter((row) => row.status !== 'unregistered');
   for (const row of registered)
     lines.push(
-      `| \`${row.key.replace(`${report.scenario}.work.retained.`, '')}\` | ${row.status} | ${row.median} | ${row.min} | ${row.max} | ${cell(row.ceiling)} | ${row.varies ? 'nondeterministic' : row.outcome} |`,
+      summaryMd`| ${mdCode(row.key.replace(`${report.scenario}.work.retained.`, ''), { tableCell: true })} | ${row.status} | ${row.median} | ${row.min} | ${row.max} | ${cell(row.ceiling)} | ${row.varies ? 'nondeterministic' : row.outcome} |`,
     );
   const unregistered = counts.rows.length - registered.length;
   if (unregistered > 0)
     lines.push(
-      '',
-      `${unregistered} more counts, such as the stale signal by source, are reported, never judged; see the breakdown.`,
+      BLANK,
+      summaryMd`${unregistered} more counts, such as the stale signal by source, are reported, never judged; see the breakdown.`,
     );
   if (report.flags.length) {
     lines.push(
-      '',
-      '### Watched counts',
-      '',
-      '| Count | Median | Warns above | Outcome | Why |',
-      '| --- | --- | --- | --- | --- |',
+      BLANK,
+      summaryMd`### Watched counts`,
+      BLANK,
+      summaryMd`| Count | Median | Warns above | Outcome | Why |`,
+      summaryMd`| --- | --- | --- | --- | --- |`,
     );
     for (const flag of report.flags)
       lines.push(
-        `| \`${flag.metric}\` | ${cell(flag.median)} | ${flag.above} | ${flag.outcome} | ${flag.reason} |`,
+        summaryMd`| ${mdCode(flag.metric, { tableCell: true })} | ${cell(flag.median)} | ${flag.above} | ${flag.outcome} | ${flag.reason} |`,
       );
   }
-  lines.push('', '### Main CPU (baseline profile, % of one core)', '');
-  if (cpu.outcome === 'not-run') lines.push('Not measured in this run.');
+  lines.push(
+    BLANK,
+    summaryMd`### Main CPU (baseline profile, % of one core)`,
+    BLANK,
+  );
+  if (cpu.outcome === 'not-run')
+    lines.push(summaryMd`Not measured in this run.`);
   else {
     lines.push(
-      `Gate: ${cpu.gate}. Judged phase: ${cpu.phase}, threshold ${cpu.thresholdPercent}%. Outcome: ${cpu.outcome}. Calibration: ${cpu.calibrationState}${cpu.calibration ? ` (${cpu.calibration.medianMs} ms)` : ''}.`,
-      '',
-      '| Phase | Median | Min | Max |',
-      '| --- | --- | --- | --- |',
+      summaryMd`Gate: ${cpu.gate}. Judged phase: ${cpu.phase}, threshold ${cpu.thresholdPercent}%. Outcome: ${cpu.outcome}. Calibration: ${cpu.calibrationState}${cpu.calibration ? summaryMd` (${cpu.calibration.medianMs} ms)` : BLANK}.`,
+      BLANK,
+      summaryMd`| Phase | Median | Min | Max |`,
+      summaryMd`| --- | --- | --- | --- |`,
     );
     for (const [phase, values] of Object.entries(cpu.phases))
       lines.push(
-        `| ${phase} | ${cell(values?.median)} | ${cell(values?.min)} | ${cell(values?.max)} |`,
+        summaryMd`| ${phase} | ${cell(values?.median)} | ${cell(values?.min)} | ${cell(values?.max)} |`,
       );
-    for (const error of cpu.errors) lines.push('', `- CPU run error: ${error}`);
+    for (const error of cpu.errors)
+      lines.push(BLANK, summaryMd`- CPU run error: ${error}`);
   }
-  lines.push('', '### Breakdown (median over count runs)');
+  lines.push(BLANK, summaryMd`### Breakdown (median over count runs)`);
   for (const [label, rows] of Object.entries(report.breakdown)) {
-    lines.push('', `#### ${label}`, '');
+    lines.push(BLANK, summaryMd`#### ${label}`, BLANK);
     if (rows.length === 0) {
-      lines.push('Nothing counted.');
+      lines.push(summaryMd`Nothing counted.`);
       continue;
     }
-    lines.push('| Source | Median | Min | Max |', '| --- | --- | --- | --- |');
+    lines.push(
+      summaryMd`| Source | Median | Min | Max |`,
+      summaryMd`| --- | --- | --- | --- |`,
+    );
     for (const row of rows.slice(0, 15))
       lines.push(
-        `| \`${row.key}\` | ${row.median} | ${row.min} | ${row.max} |`,
+        summaryMd`| ${mdCode(row.key, { tableCell: true })} | ${row.median} | ${row.min} | ${row.max} |`,
       );
   }
-  return `${lines.join('\n')}\n`;
+  return summaryDocument(lines, { used });
 }
 
-const shown = (value) =>
-  Number.isFinite(value) ? String(roundMetric(value)) : '-';
+/**
+ * The verdict, as plain lines for the log and the annotation, if any. The
+ * CLI prints it through `logSink` before any write that could throw.
+ */
+function matchedVerdict(report) {
+  const lines = [
+    `Retained worktrees matched gate: ${report.passed ? 'PASS' : 'FAIL'}${report.gate === 'report' ? ' (report only)' : ''}`,
+  ];
+  for (const error of report.errors) lines.push(`  Error: ${error}`);
+  for (const signal of report.signals)
+    lines.push(
+      `  ${signal.id} ${signal.verdict.toUpperCase()}${signal.accepted ? ' (accepted)' : ''} | p50 ${shown(signal.baseline.p50)} -> ${shown(signal.candidate.p50)} ${signal.unit} | adjusted p ${shownP(signal.adjustedPValue)}`,
+    );
+  const annotation =
+    !report.passed && report.failures.length > 0
+      ? {
+          name: 'error',
+          properties: { title: 'Retained worktrees matched gate' },
+          message: `Regressed signals: ${report.failures.join(', ')}`,
+        }
+      : null;
+  return { lines, annotation };
+}
+
+/** The verdict exactly as `logSink` prints it. */
+export function matchedVerdictLines(report) {
+  const { lines, annotation } = matchedVerdict(report);
+  return [
+    ...lines.map(logLine),
+    ...(annotation
+      ? [
+          workflowCommand(
+            annotation.name,
+            annotation.properties,
+            annotation.message,
+          ),
+        ]
+      : []),
+  ];
+}
+
+function printMatchedVerdict(report) {
+  const { lines, annotation } = matchedVerdict(report);
+  for (const line of lines) logSink.out(line);
+  if (annotation)
+    logSink.command(annotation.name, annotation.properties, annotation.message);
+}
 
 /** With `repositoryUrl`, as in CI's job summary, the baseline's run links. */
-export function formatMatchedSummary(report, { repositoryUrl = null } = {}) {
+export function formatMatchedSummary(
+  report,
+  { repositoryUrl = null, used = 0 } = {},
+) {
   const outcome = report.passed
     ? report.gate === 'report' &&
       (report.failures.length > 0 || report.errors.length > 0)
-      ? 'pass (report only)'
+      ? summaryMd`pass (report only)`
       : 'pass'
     : 'FAIL';
-  const lines = [`## Retained-worktrees matched gate: ${outcome}`, ''];
+  const lines = [
+    summaryMd`## Retained-worktrees matched gate: ${outcome}`,
+    BLANK,
+  ];
   lines.push(
-    `\`${report.scenario}\`, profile ${report.profile} (${report.retainedWorktrees} retained worktrees), idle window. Baseline ${report.builds.baseline?.slice(0, 11) ?? '-'}, candidate ${report.builds.candidate?.slice(0, 11) ?? '-'}; ${report.samples.baseline} and ${report.samples.candidate} interleaved sample(s). Gate: ${report.gate}. A signal fails only when REGRESSED; inconclusive passes.`,
-    '',
+    summaryMd`${mdCode(report.scenario)}, profile ${report.profile} (${report.retainedWorktrees} retained worktrees), idle window. Baseline ${report.builds.baseline?.slice(0, 11) ?? '-'}, candidate ${report.builds.candidate?.slice(0, 11) ?? '-'}; ${report.samples.baseline} and ${report.samples.candidate} interleaved sample(s). Gate: ${report.gate}. A signal fails only when REGRESSED; inconclusive passes.`,
+    BLANK,
   );
-  for (const error of report.errors) lines.push(`- Error: ${error}`);
+  for (const error of report.errors) lines.push(summaryMd`- Error: ${error}`);
   for (const signal of report.signals) {
     if (signal.verdict !== 'regressed') continue;
-    const change = `p50 ${shown(signal.baseline.p50)} -> ${shown(signal.candidate.p50)} ${signal.unit}`;
+    const change = summaryMd`p50 ${shown(signal.baseline.p50)} -> ${shown(signal.candidate.p50)} ${signal.unit}`;
     if (signal.accepted) {
       const { approver, approvedOn, followUp } = signal.accepted;
       lines.push(
-        `- Accepted: ${signal.label} REGRESSED (${change}), accepted for PR #${report.pr} by ${approver} on ${approvedOn}; follow-up ${followUp.ticket} due ${followUp.due}.`,
+        summaryMd`- Accepted: ${signal.label} REGRESSED (${change}), accepted for PR #${report.pr} by ${approver} on ${approvedOn}; follow-up ${followUp.ticket} due ${followUp.due}.`,
       );
     } else
       lines.push(
-        `- ${report.gate === 'block' ? 'Failed' : 'Reported'}: ${signal.label} REGRESSED (${change}). To merge anyway, add an accepted regression${report.pr ? ` for PR #${report.pr}` : ''} with a named approver and a dated follow-up to retained-worktrees-gate.json.`,
+        summaryMd`- ${report.gate === 'block' ? 'Failed' : 'Reported'}: ${signal.label} REGRESSED (${change}). To merge anyway, add an accepted regression${report.pr ? summaryMd` for PR #${report.pr}` : BLANK} with a named approver and a dated follow-up to retained-worktrees-gate.json.`,
       );
   }
-  for (const note of report.notes) lines.push(`- Note: ${note}`);
+  for (const note of report.notes) lines.push(summaryMd`- Note: ${note}`);
   if (
     report.errors.length ||
     report.signals.some((s) => s.verdict === 'regressed') ||
     report.notes.length
   )
-    lines.push('');
+    lines.push(BLANK);
   if (report.signals.length > 0) {
     lines.push(
-      '| Signal | Verdict | Baseline p50 | Candidate p50 | Baseline p75 | Candidate p75 | Floor (p50) | Adjusted p | Why |',
-      '| --- | --- | --- | --- | --- | --- | --- | --- | --- |',
+      summaryMd`| Signal | Verdict | Baseline p50 | Candidate p50 | Baseline p75 | Candidate p75 | Floor (p50) | Adjusted p | Why |`,
+      summaryMd`| --- | --- | --- | --- | --- | --- | --- | --- | --- |`,
     );
     for (const signal of report.signals)
       lines.push(
-        `| ${signal.label} (${signal.unit}) | ${signal.verdict === 'inconclusive' ? 'inconclusive' : signal.verdict.toUpperCase()} | ${shown(signal.baseline.p50)} | ${shown(signal.candidate.p50)} | ${shown(signal.baseline.p75)} | ${shown(signal.candidate.p75)} | ${shown(signal.floors?.p50)} | ${Number.isFinite(signal.adjustedPValue) ? signal.adjustedPValue.toPrecision(2) : '-'} | ${signal.reason ?? '-'} |`,
+        summaryMd`| ${signal.label} (${signal.unit}) | ${signal.verdict === 'inconclusive' ? 'inconclusive' : signal.verdict.toUpperCase()} | ${shown(signal.baseline.p50)} | ${shown(signal.candidate.p50)} | ${shown(signal.baseline.p75)} | ${shown(signal.candidate.p75)} | ${shown(signal.floors?.p50)} | ${shownP(signal.adjustedPValue)} | ${signal.reason ?? '-'} |`,
       );
-    lines.push('');
+    lines.push(BLANK);
   }
   const develop = report.developBaseline;
+  // A run id is digits only (validated), so the link target is fixed text.
+  const runId = String(develop?.run ?? '');
   const run =
-    develop?.side && repositoryUrl
-      ? `[run ${develop.run}](${repositoryUrl}/actions/runs/${develop.run})`
-      : `run ${develop?.run}`;
+    develop?.side && repositoryUrl && /^\d+$/.test(runId)
+      ? new Markdown(
+          `[run ${runId}](${encodeURI(`${repositoryUrl}/actions/runs/${runId}`).replace(/[()]/g, encodeURIComponent)})`,
+        )
+      : summaryMd`run ${develop?.run}`;
   const from = develop?.side
-    ? `the ${develop.side} side of ${run} against ${develop.pairedCommit.slice(0, 11)}`
-    : 'A/A';
+    ? summaryMd`the ${develop.side} side of ${run} against ${develop.pairedCommit.slice(0, 11)}`
+    : summaryMd`A/A`;
   lines.push(
     develop
-      ? `Develop baseline: ${develop.commit.slice(0, 11)} on ${develop.measuredOn ?? develop.recordedOn} (${develop.host}${develop.note ? `; ${develop.note}` : ''}), ${from}, ${develop.samplesPerSide} samples per side, ${develop.verdict}; main CPU at idle p50 ${develop.signals.mainCpuIdlePercent[develop.side ?? 'candidate'].p50}%.`
-      : 'Develop baseline: not recorded yet.',
+      ? summaryMd`Develop baseline: ${develop.commit.slice(0, 11)} on ${develop.measuredOn ?? develop.recordedOn} (${develop.host}${develop.note ? summaryMd`; ${develop.note}` : BLANK}), ${from}, ${develop.samplesPerSide} samples per side, ${develop.verdict}; main CPU at idle p50 ${develop.signals.mainCpuIdlePercent[develop.side ?? 'candidate'].p50}%.`
+      : summaryMd`Develop baseline: not recorded yet.`,
   );
-  return `${lines.join('\n')}\n`;
+  return summaryDocument(lines, { used });
 }
-
 function parseArgs(argv) {
   const options = { counts: [], cpu: [] };
   let list = null;
@@ -985,6 +1355,11 @@ function parseArgs(argv) {
 const readJson = (path) => JSON.parse(readFileSync(path, 'utf8'));
 /** A run that wrote no result is judged as not run, not skipped. */
 const readRun = (path) => (existsSync(path) ? readJson(path) : null);
+/** A run that failed before creating its output dir still gets a report. */
+function writeJson(file, value) {
+  mkdirSync(path.dirname(file), { recursive: true });
+  writeFileSync(file, `${JSON.stringify(value, null, 2)}\n`);
+}
 
 /** The interleaved driver's workload arguments for a matched run. */
 export function matchedDriverArgs(config) {
@@ -1004,18 +1379,49 @@ export function matchedDriverArgs(config) {
 }
 
 /**
- * `matched`: judge the interleaved driver's `baseline.json` and
- * `candidate.json`. With `--record-baseline`, an A/A run of unchanged develop,
- * or with `--side` that side of the run, is written to the config as
- * `matched.baseline`.
+ * Refuses a bad `matched` invocation before anything is judged, printed or
+ * written: --note, --side and --run describe a recorded baseline, and --side
+ * needs both --run and --note, as `developBaselineRecord` also checks.
  */
-function mainMatched(options) {
+export function validateMatchedOptions(options) {
   if (!options.dir) fail('matched needs --dir <interleaved output dir>');
+  for (const flag of ['note', 'side', 'run'])
+    if (options[flag] !== undefined && !options.recordBaseline)
+      fail(`--${flag} describes a recorded baseline; add --record-baseline`);
+  if (options.run !== undefined && options.side === undefined)
+    fail('--run names the run behind --side; add --side');
+  if (options.side !== undefined) {
+    if (!MATCHED_SIDES.includes(options.side))
+      fail(`--side must be one of ${MATCHED_SIDES.join(', ')}`);
+    if (!isRunId(options.run))
+      fail('--side needs --run, the numeric id of the run it came from');
+    if (options.note === undefined)
+      fail('--side needs --note, the host and why this run was used');
+  }
+  if (options.note !== undefined) {
+    if (!isNamed(options.note))
+      fail(
+        '--note needs the host and why this run was used, not a placeholder',
+      );
+    if (hasControl(options.note))
+      fail('--note must not hold control characters');
+  }
   let pr = null;
   if (options.pr !== undefined) {
     pr = Number(options.pr);
     if (!Number.isInteger(pr) || pr < 1) fail('--pr needs a PR number');
   }
+  return { pr };
+}
+
+/**
+ * Judges `matched` from an interleaved run's output dir, `baseline.json` and
+ * `candidate.json`. With `--record-baseline`, an A/A run of unchanged develop,
+ * or with `--side` that side of the run, is written to the config as
+ * `matched.baseline`.
+ */
+function mainMatched(options) {
+  const { pr } = validateMatchedOptions(options);
   const configPath = options.config ?? GATE_CONFIG_PATH;
   const config = readGateConfig(configPath);
   const sides = Object.fromEntries(
@@ -1027,18 +1433,13 @@ function mainMatched(options) {
   const report = judgeMatched({ ...sides, config, pr });
   const { GITHUB_SERVER_URL: server, GITHUB_REPOSITORY: repository } =
     process.env;
-  const summary = formatMatchedSummary(report, {
-    repositoryUrl: server && repository ? `${server}/${repository}` : null,
-  });
-  if (options.summary) appendFileSync(options.summary, summary);
-  else console.log(summary);
-  if (options.output)
-    writeFileSync(options.output, `${JSON.stringify(report, null, 2)}\n`);
-  for (const flag of ['note', 'side', 'run'])
-    if (options[flag] !== undefined && !options.recordBaseline)
-      fail(`--${flag} describes a recorded baseline; add --record-baseline`);
-  if (options.run !== undefined && options.side === undefined)
-    fail('--run names the run behind --side; add --side');
+  const repositoryUrl = server && repository ? `${server}/${repository}` : null;
+  // The verdict comes first, so a failed write below cannot hide it.
+  if (!options.recordBaseline) printMatchedVerdict(report);
+  writeSummary(options.summary, ({ used }) =>
+    formatMatchedSummary(report, { repositoryUrl, used }),
+  );
+  if (options.output) writeJson(options.output, report);
   if (options.recordBaseline) {
     const raw = readJson(configPath);
     raw.matched.baseline = developBaselineRecord(report, sides, {
@@ -1047,7 +1448,7 @@ function mainMatched(options) {
       run: options.run ?? null,
     });
     writeFileSync(configPath, `${JSON.stringify(raw, null, 2)}\n`);
-    console.log(
+    logSink.out(
       `[perf] recorded the develop baseline in ${configPath}; run pnpm run prettier:dirty:fix`,
     );
     return 0;
@@ -1062,12 +1463,13 @@ export function main(argv) {
     if (!options.output) fail('calibrate needs --output');
     const calibration = runCalibration();
     writeFileSync(options.output, `${JSON.stringify(calibration, null, 2)}\n`);
-    console.log(`[perf] calibration: ${calibration.medianMs} ms`);
+    logSink.out(`[perf] calibration: ${calibration.medianMs} ms`);
     return 0;
   }
   if (command === 'matched') return mainMatched(options);
   if (command === 'matched-args') {
-    console.log(matchedDriverArgs(readGateConfig(options.config)).join('\n'));
+    for (const arg of matchedDriverArgs(readGateConfig(options.config)))
+      logSink.out(arg);
     return 0;
   }
   if (command !== 'judge')
@@ -1081,13 +1483,15 @@ export function main(argv) {
     inputs: readWorkRatchetInputs(),
     commitRange: options['commit-range'] ?? null,
   });
-  const summary = formatGateSummary(report);
-  if (options.summary) appendFileSync(options.summary, summary);
-  else console.log(summary);
+  writeSummary(options.summary, ({ used }) =>
+    formatGateSummary(report, { used }),
+  );
   const flagged = report.flags.filter((flag) => flag.outcome === 'flagged');
   for (const flag of flagged)
-    console.log(
-      `::warning title=Retained-worktrees watched count::${flagText(flag, report.commitRange)}`,
+    logSink.command(
+      'warning',
+      { title: 'Retained-worktrees watched count' },
+      flagText(flag, report.commitRange),
     );
   // The workflow names the merge window for a flagged nightly run too.
   if (process.env.GITHUB_OUTPUT)
@@ -1095,16 +1499,19 @@ export function main(argv) {
       process.env.GITHUB_OUTPUT,
       `flagged=${flagged.length > 0}\n`,
     );
-  if (options.output)
-    writeFileSync(options.output, `${JSON.stringify(report, null, 2)}\n`);
+  if (options.output) writeJson(options.output, report);
   return report.passed ? 0 : 1;
 }
 
-if (process.argv[1] === fileURLToPath(import.meta.url)) {
+/** The CLI: exit 0 pass, 1 fail, 2 for a bad invocation or a throw. */
+export function runCli(argv) {
   try {
-    process.exitCode = main(process.argv.slice(2));
+    return main(argv);
   } catch (error) {
-    console.error(error instanceof Error ? error.message : String(error));
-    process.exitCode = 2;
+    logSink.err(error instanceof Error ? error.message : String(error));
+    return 2;
   }
 }
+
+if (process.argv[1] === fileURLToPath(import.meta.url))
+  process.exitCode = runCli(process.argv.slice(2));

@@ -379,6 +379,15 @@ function createRequest(
       ['firstWorkspaceOnly'],
       'The first-project create is unavailable on this host.',
     );
+  // Revision 3's creation token (CAN-9912): only core-daemon's Cowork create
+  // keeps one.
+  if (params.creationToken !== undefined)
+    return unserved(
+      params.revision === undefined
+        ? ['creationToken']
+        : ['creationToken', 'revision'],
+      'A creation token is unavailable on this host.',
+    );
   // Revision 2's project id claim (CAN-6093): a desktop project's id is
   // derived, so neither the revision nor the claim is served.
   const claimFields = (['workspaceId', 'revision'] as const).filter(

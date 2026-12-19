@@ -41,10 +41,11 @@ import {
 } from './repository';
 
 // core-daemon's Work Entry reorder and pin for the proven peer (CAN-9912 L6
-// W5): a co-writer beside main, under the registry lockfile and retired
-// marker. Its read-only list reads the same file without the lock, as main
-// does: every install is an atomic rename. A title or status update stays in
-// main, under the runtime-start reservation and the archive lock.
+// W5) and the Cowork Auto Delete baseline (CAN-10387): a co-writer beside
+// main, under the registry lockfile and retired marker. Its read-only list
+// reads the same file without the lock, as main does: every install is an
+// atomic rename. A title or status update stays in main, under the
+// runtime-start reservation and the archive lock.
 
 export const W5_HOSTED_WORK_ENTRY_OPERATIONS = [
   'core.workEntry.reorder',
@@ -131,16 +132,26 @@ function listRefusal(error: unknown): never {
   );
 }
 
-export function createW5WorkEntryHandlers(
+export interface W5WorkEntryHost {
+  readonly handlers: Pick<
+    ReturnType<typeof createWorkEntryLifecycleHandlers>,
+    'core.workEntry.reorder' | 'core.workEntry.update'
+  > & {
+    'core.workEntry.list': (
+      params: CoreWorkEntryListParams,
+    ) => Promise<CoreWorkEntryListResult>;
+  };
+  /**
+   * Main's `touchAllWorkEntries`: stamps every row's `lastTouchedAt` with
+   * `touchedAt`, under the registry lock, for a Cowork save that turns Auto
+   * Delete on (CAN-10387). A retired, missing or unindexed workspace refuses.
+   */
+  touchAll(workspaceId: string, touchedAt: string): Promise<void>;
+}
+
+export function createW5WorkEntryHost(
   options: W5WorkEntryHostOptions,
-): Pick<
-  ReturnType<typeof createWorkEntryLifecycleHandlers>,
-  'core.workEntry.reorder' | 'core.workEntry.update'
-> & {
-  'core.workEntry.list': (
-    params: CoreWorkEntryListParams,
-  ) => Promise<CoreWorkEntryListResult>;
-} {
+): W5WorkEntryHost {
   // As Electron main's `getWorkspaceWorkEntriesFilePath`.
   const registryPath = (workspaceId: string): string =>
     join(
@@ -327,35 +338,53 @@ export function createW5WorkEntryHandlers(
   const { 'core.workEntry.reorder': reorder, 'core.workEntry.update': update } =
     createWorkEntryLifecycleHandlers(host);
   return {
-    'core.workEntry.reorder': reorder,
-    // A pin only. A title or status is refused before the key is taken.
-    'core.workEntry.update': async (params, context) => {
-      if (
-        params.pinned === undefined ||
-        params.title !== undefined ||
-        params.status !== undefined
-      )
-        throw new CanopyOperationError({
-          kind: 'failed_precondition',
-          message:
-            'core-daemon updates only a Work Entry pin; Electron main updates its title and status.',
-          retry: { kind: 'never' },
-        });
-      return update(params, context);
+    handlers: {
+      'core.workEntry.reorder': reorder,
+      // A pin only. A title or status is refused before the key is taken.
+      'core.workEntry.update': async (params, context) => {
+        if (
+          params.pinned === undefined ||
+          params.title !== undefined ||
+          params.status !== undefined
+        )
+          throw new CanopyOperationError({
+            kind: 'failed_precondition',
+            message:
+              'core-daemon updates only a Work Entry pin; Electron main updates its title and status.',
+            retry: { kind: 'never' },
+          });
+        return update(params, context);
+      },
+      // A missing registry lists empty; an unreadable one refuses.
+      async 'core.workEntry.list'({ workspaceId }) {
+        const read = await host
+          .resolveWorkspace(workspaceId)
+          .then(() => repository.readWithRevision(workspaceId))
+          .catch(listRefusal);
+        return {
+          entries: read.file.entries.map((row) => ({ ...row })),
+          ...(read.file.firstTaskCommitted === true && {
+            firstTaskCommitted: true as const,
+          }),
+          revision: read.revision,
+        };
+      },
     },
-    // A missing registry lists empty; an unreadable one refuses.
-    async 'core.workEntry.list'({ workspaceId }) {
-      const read = await host
-        .resolveWorkspace(workspaceId)
-        .then(() => repository.readWithRevision(workspaceId))
-        .catch(listRefusal);
-      return {
-        entries: read.file.entries.map((row) => ({ ...row })),
-        ...(read.file.firstTaskCommitted === true && {
-          firstTaskCommitted: true as const,
-        }),
-        revision: read.revision,
-      };
+    async touchAll(workspaceId, touchedAt) {
+      const timestamp = Date.parse(touchedAt);
+      if (!Number.isFinite(timestamp))
+        throw new Error('Invalid work entry lastTouchedAt');
+      const normalized = new Date(timestamp).toISOString();
+      await repository.transact(workspaceId, async (tx) => {
+        const file = await tx.read();
+        await tx.write({
+          ...file,
+          entries: file.entries.map((entry) => ({
+            ...entry,
+            lastTouchedAt: normalized,
+          })),
+        });
+      });
     },
   };
 }

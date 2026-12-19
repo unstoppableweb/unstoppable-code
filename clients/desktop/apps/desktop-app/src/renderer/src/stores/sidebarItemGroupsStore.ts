@@ -5,6 +5,7 @@ import {
   projectSidebarPlacementOrders,
   moveSidebarItemMembership,
   type SidebarPlacementSnapshot,
+  type SidebarPlacementState,
   type SidebarPlacementStore,
 } from '@canopy/app-state';
 import {
@@ -21,12 +22,15 @@ import {
   type SidebarItemGroupMoveRequest,
 } from '@canopy/protocol/sidebar';
 import type { SessionViewModel } from '@canopy/app-core';
+import type { SidebarItem } from '@canopy/desktop-shared/types';
 import type {
   SidebarItemGroupPendingPlacement,
   SidebarItemGroupView,
 } from '@canopy/ui-app/sidebar';
 import { useWorkspaceContextStore } from './workspaceContextStore';
 import { useProjectsStore } from './projectsStore';
+import { useBranchGroupingPreferenceStore } from './branchGroupingPreferenceStore';
+import { sidebarGroupStackUnits } from '@canopy/desktop-shared/lib/worktree-grouping';
 import {
   getWorkEntrySnapshotRevision,
   useStandaloneChatStore,
@@ -79,70 +83,40 @@ function saveInScope<T>(
   });
 }
 
-const generations = new Map<string, number>();
-const mutationQueues = new Map<string, Promise<unknown>>();
-const pendingCreationConfirmations = new Map<
-  string,
-  Map<string, string | null>
->();
+/*
+ * App Advisor's list (the Orchestrator nav) still holds its groups here, with
+ * the rows it moves into a group retained at their old slot until its work
+ * entries reload: its nav does not read a placement order yet. Every project
+ * scope, code and Cowork, goes through a placement store below instead.
+ */
+let advisorGeneration = 0;
+let advisorQueue: Promise<unknown> | undefined;
+const ADVISOR_KEY = 'app-advisor';
+const ADVISOR_SCOPE: SidebarItemGroupScope = { appAdvisor: true };
 
 /**
- * Every move into a group, in order, per scope. Kept beside the store, not in
- * `byScope`: other consumers read `byScope` as registry-shaped groups, and
- * only the sidebar needs this, while its row order is stale. A later move can
- * be anchored on the slot an earlier one made, so the sidebar replays them
- * all; once the order includes a row, its entries no longer move it.
+ * Every move into a group, in order. A later move can be anchored on the
+ * slot an earlier one made, so the nav replays them all; once its order
+ * includes a row, its entries no longer move it.
  */
 interface PlacementRequest {
   groupId: string;
   placement: SidebarItemGroupPendingPlacement;
 }
-const placementRequests = new Map<string, PlacementRequest[]>();
+let advisorPlacementRequests: PlacementRequest[] = [];
 /** Bounds a long session; dropped entries have long been overtaken. */
 const PLACEMENT_REQUEST_LIMIT = 100;
 
-function recordPlacementRequest(key: string, request: PlacementRequest): void {
-  const requests = [...(placementRequests.get(key) ?? []), request];
-  placementRequests.set(key, requests.slice(-PLACEMENT_REQUEST_LIMIT));
-}
-
-function forgetPlacementRequests(key: string, itemId: string): void {
-  const requests = placementRequests.get(key);
-  if (requests)
-    placementRequests.set(
-      key,
-      requests.filter((request) => request.placement.itemId !== itemId),
-    );
-}
-
-/** Drops requests for rows that are no longer members of their group. */
-function prunePlacementRequests(
-  key: string,
-  groups: readonly SidebarItemGroup[],
-): void {
-  const requests = placementRequests.get(key);
-  if (!requests) return;
-  placementRequests.set(
-    key,
-    requests.filter((request) =>
-      groups
-        .find((group) => group.id === request.groupId)
-        ?.memberIds.includes(request.placement.itemId),
-    ),
-  );
-}
-
 function placementRequestsFor(
-  key: string,
   groupId: string,
 ): SidebarItemGroupPendingPlacement[] {
-  return (placementRequests.get(key) ?? [])
+  return advisorPlacementRequests
     .filter((request) => request.groupId === groupId)
     .map((request) => request.placement);
 }
 
 function confirmMembership(
-  groups: SidebarItemGroupView[],
+  groups: readonly SidebarItemGroup[],
   destinationGroupId: string | null,
   itemId: string,
 ): SidebarItemGroup[] {
@@ -151,7 +125,7 @@ function confirmMembership(
     destinationGroupId !== null &&
     !groups.some((group) => group.id === destinationGroupId)
   )
-    return groups;
+    return [...groups];
   return groups
     .map((group) => {
       const memberIds =
@@ -170,76 +144,38 @@ function confirmMembership(
     .filter(isSidebarItemGroupRetained);
 }
 
-function nextGeneration(key: string): number {
-  const generation = (generations.get(key) ?? 0) + 1;
-  generations.set(key, generation);
-  return generation;
+function errorMessage(error: unknown): string {
+  return error instanceof Error
+    ? error.message
+    : 'Sidebar item groups are unavailable';
 }
 
-function isCoworkScope(scope: SidebarItemGroupScope): boolean {
-  if (scope.appAdvisor) return false;
-  const project = useProjectsStore
-    .getState()
-    .projects.find((candidate) => candidate.id === scope.workspaceLocalId);
-  if (project) return project.type === 'cowork';
-  const entries = useStandaloneChatStore.getState();
-  return (
-    entries.activeChatProjectId === scope.workspaceLocalId ||
-    entries.sidebarEntriesByProject?.[scope.workspaceLocalId] !== undefined
+async function readAdvisorGroups(): Promise<void> {
+  const generation = ++advisorGeneration;
+  const groups = await window.api.sidebarItemGroups.list(ADVISOR_SCOPE);
+  if (generation !== advisorGeneration) return;
+  // Drops requests for rows that are no longer members of their group.
+  advisorPlacementRequests = advisorPlacementRequests.filter((request) =>
+    groups
+      .find((group) => group.id === request.groupId)
+      ?.memberIds.includes(request.placement.itemId),
   );
-}
-
-async function refreshOrder(scope: SidebarItemGroupScope): Promise<void> {
-  if (scope.appAdvisor)
-    await useStandaloneChatStore.getState().refreshWorkEntries('app-advisor');
-  else if (isCoworkScope(scope))
-    await useStandaloneChatStore
-      .getState()
-      .refreshWorkEntries(scope.workspaceLocalId);
-  else await useProjectsStore.getState().loadProjects({ silent: true });
-}
-
-async function readGroups(scope: SidebarItemGroupScope): Promise<void> {
-  const key = sidebarItemGroupScopeKey(scope);
-  const placement = coworkPlacements.get(key);
-  if (placement) {
-    placement.reconcile();
-    return;
-  }
-  const generation = nextGeneration(key);
-  const groups = await window.api.sidebarItemGroups.list(scope);
-  if (generations.get(key) !== generation) return;
-  const confirmations = pendingCreationConfirmations.get(key);
-  let projected = groups;
-  confirmations?.forEach((destinationGroupId, itemId) => {
-    projected = confirmMembership(projected, destinationGroupId, itemId);
-  });
-  pendingCreationConfirmations.delete(key);
-  prunePlacementRequests(key, projected);
   useSidebarItemGroupsStore.setState((state) => ({
-    byScope: { ...state.byScope, [key]: projected },
+    byScope: { ...state.byScope, [ADVISOR_KEY]: groups },
   }));
 }
 
-async function mutate<T>(
-  scope: SidebarItemGroupScope,
+async function mutateAdvisor<T>(
   optimistic: (groups: SidebarItemGroup[]) => SidebarItemGroup[],
   operation: () => Promise<T>,
   confirmed?: (groups: SidebarItemGroup[], result: T) => SidebarItemGroup[],
 ): Promise<T> {
-  const key = sidebarItemGroupScopeKey(scope);
-  const placement = coworkPlacement(scope);
-  if (placement)
-    return placement.changeGroups(
-      optimistic,
-      () => saveInScope(scope, operation),
-      confirmed,
-    );
   const run = async (): Promise<T> => {
     const store = useSidebarItemGroupsStore;
-    if (store.getState().byScope[key] === undefined) await readGroups(scope);
-    nextGeneration(key); // A read started before this intent cannot erase optimism.
-    const before = store.getState().byScope[key] ?? [];
+    if (store.getState().byScope[ADVISOR_KEY] === undefined)
+      await readAdvisorGroups();
+    advisorGeneration += 1; // A read started before this intent cannot erase optimism.
+    const before = store.getState().byScope[ADVISOR_KEY] ?? [];
     const copies = before.map((group) => ({
       ...group,
       memberIds: [...group.memberIds],
@@ -247,7 +183,7 @@ async function mutate<T>(
     store.setState((state) => ({
       byScope: {
         ...state.byScope,
-        [key]: optimistic(copies).map((group) => {
+        [ADVISOR_KEY]: optimistic(copies).map((group) => {
           const previous = before.find((item) => item.id === group.id);
           const membershipChanged =
             previous &&
@@ -273,228 +209,259 @@ async function mutate<T>(
             : next;
         }),
       },
-      errors: { ...state.errors, [key]: undefined },
+      errors: { ...state.errors, [ADVISOR_KEY]: undefined },
     }));
     let result: T;
     try {
-      result = await saveInScope(scope, operation);
+      result = await saveInScope(ADVISOR_SCOPE, operation);
     } catch (error) {
-      nextGeneration(key);
+      advisorGeneration += 1;
       store.setState((state) => ({
-        byScope: { ...state.byScope, [key]: before },
-        errors: {
-          ...state.errors,
-          [key]:
-            error instanceof Error
-              ? error.message
-              : 'Sidebar item groups are unavailable',
-        },
+        byScope: { ...state.byScope, [ADVISOR_KEY]: before },
+        errors: { ...state.errors, [ADVISOR_KEY]: errorMessage(error) },
       }));
-      // An order-first write may be durable even when membership failed. Refetch
-      // both owners; retaining the optimistic snapshot would fabricate success.
-      await Promise.allSettled([readGroups(scope), refreshOrder(scope)]);
+      // An order-first write may be durable even when membership failed.
+      await Promise.allSettled([
+        readAdvisorGroups(),
+        useStandaloneChatStore.getState().refreshWorkEntries(ADVISOR_KEY),
+      ]);
       throw error;
     }
     if (confirmed)
       store.setState((state) => ({
         byScope: {
           ...state.byScope,
-          [key]: confirmed(state.byScope[key] ?? [], result),
+          [ADVISOR_KEY]: confirmed(state.byScope[ADVISOR_KEY] ?? [], result),
         },
       }));
-    // The command committed. A failed projection refresh must not fabricate a
-    // failed mutation or invite the caller to retry an already applied intent.
-    // Retain the old visual anchor until the canonical row order is present.
-    const orderRefresh = await Promise.allSettled([refreshOrder(scope)]);
-    const groupRefresh = await Promise.allSettled([readGroups(scope)]);
-    const refreshed = [...orderRefresh, ...groupRefresh];
+    // The command committed; a failed refresh must not report a failed move.
+    const refreshed = await Promise.allSettled([
+      useStandaloneChatStore.getState().refreshWorkEntries(ADVISOR_KEY),
+      readAdvisorGroups(),
+    ]);
     const failure = refreshed.find((item) => item.status === 'rejected');
     if (failure?.status === 'rejected')
       store.setState((state) => ({
         errors: {
           ...state.errors,
-          [key]:
-            failure.reason instanceof Error
-              ? failure.reason.message
-              : 'Sidebar item groups are unavailable',
+          [ADVISOR_KEY]: errorMessage(failure.reason),
         },
       }));
     return result;
   };
-  const previous = mutationQueues.get(key) ?? Promise.resolve();
-  const next = previous.catch(() => undefined).then(run);
-  mutationQueues.set(key, next);
+  const next = (advisorQueue ?? Promise.resolve())
+    .catch(() => undefined)
+    .then(run);
+  advisorQueue = next;
   try {
     return await next;
   } finally {
-    if (mutationQueues.get(key) === next) mutationQueues.delete(key);
+    if (advisorQueue === next) advisorQueue = undefined;
   }
 }
 
+function isCoworkScope(scope: SidebarItemGroupScope): boolean {
+  if (scope.appAdvisor) return false;
+  const project = useProjectsStore
+    .getState()
+    .projects.find((candidate) => candidate.id === scope.workspaceLocalId);
+  if (project) return project.type === 'cowork';
+  const entries = useStandaloneChatStore.getState();
+  return (
+    entries.activeChatProjectId === scope.workspaceLocalId ||
+    entries.sidebarEntriesByProject?.[scope.workspaceLocalId] !== undefined
+  );
+}
+
+/** Each scope's group edits, optimistic until the writer answers. */
+const groupEdits = {
+  create:
+    (
+      request: SidebarItemGroupCreateRequest,
+    ): ((groups: SidebarItemGroup[]) => SidebarItemGroup[]) =>
+    (groups) => {
+      for (const group of groups)
+        group.memberIds = group.memberIds.filter((id) => id !== request.itemId);
+      const remainingGroups = groups.filter(isSidebarItemGroupRetained);
+      const color = request.color ?? nextSidebarItemGroupColor(remainingGroups);
+      const label = resolveSidebarItemGroupLabel({
+        name: request.name,
+        labelHidden: request.labelHidden,
+        others: remainingGroups,
+      });
+      return [
+        ...remainingGroups,
+        {
+          id: 'grp-pending',
+          name: label.name,
+          color,
+          ...(label.labelHidden ? { labelHidden: true } : {}),
+          collapsed: false,
+          memberIds: [request.itemId],
+        },
+      ];
+    },
+  created: (
+    groups: SidebarItemGroup[],
+    created: SidebarItemGroup,
+  ): SidebarItemGroup[] =>
+    groups.map((group) =>
+      group.id === 'grp-pending'
+        ? { ...created, memberIds: [...created.memberIds] }
+        : group,
+    ),
+  update:
+    (
+      request: SidebarItemGroupUpdateRequest,
+    ): ((groups: SidebarItemGroup[]) => SidebarItemGroup[]) =>
+    (groups) => {
+      const group = groups.find(
+        (candidate) => candidate.id === request.groupId,
+      );
+      if (group) {
+        // An empty group owns its editor until the host confirms removal.
+        if (request.keepWhenEmpty === false && group.memberIds.length === 0)
+          return groups;
+        if (
+          request.name !== undefined ||
+          request.labelHidden !== undefined ||
+          request.color !== undefined
+        ) {
+          const label = resolveSidebarItemGroupLabel({
+            name: request.name,
+            labelHidden: request.labelHidden,
+            previous: group,
+            others: groups.filter((candidate) => candidate.id !== group.id),
+          });
+          group.name = label.name;
+          group.color = request.color ?? group.color;
+          if (label.labelHidden) group.labelHidden = true;
+          else delete group.labelHidden;
+        }
+        if (request.collapsed !== undefined)
+          group.collapsed = request.collapsed;
+        if (request.keepWhenEmpty === true) group.keepWhenEmpty = true;
+        else if (request.keepWhenEmpty === false) delete group.keepWhenEmpty;
+      }
+      // Anchors are live rows too; dropping one would move an empty group.
+      return normalizeSidebarItemGroups(groups, {
+        liveItemIds: groups.flatMap((candidate) => [
+          ...candidate.memberIds,
+          ...(candidate.emptyAnchorId ? [candidate.emptyAnchorId] : []),
+        ]),
+      });
+    },
+  updated: (
+    request: SidebarItemGroupUpdateRequest,
+  ): ((groups: SidebarItemGroup[]) => SidebarItemGroup[]) | undefined =>
+    request.keepWhenEmpty === false
+      ? (groups) =>
+          groups.filter(
+            (group) =>
+              group.id !== request.groupId || group.memberIds.length > 0,
+          )
+      : undefined,
+};
+
 export const useSidebarItemGroupsStore = create<SidebarItemGroupsState>(
-  (set, get) => ({
+  (set) => ({
     byScope: {},
     orderByScope: {},
     errors: {},
     // Called only after the host's grouped creation acknowledgement, before
-    // publishing the new renderer row. In-flight older reads cannot erase it.
+    // publishing the new renderer row.
     confirmCreatedItem: (scope, destinationGroupId, itemId): void => {
-      const key = sidebarItemGroupScopeKey(scope);
-      const placement = coworkPlacements.get(key);
-      if (placement) {
-        void placement
-          .changeGroups(
+      if (scope.appAdvisor) {
+        set((state) => ({
+          byScope: {
+            ...state.byScope,
+            [ADVISOR_KEY]: confirmMembership(
+              state.byScope[ADVISOR_KEY] ?? [],
+              destinationGroupId,
+              itemId,
+            ),
+          },
+        }));
+        return;
+      }
+      // A created row arrives already ordered: only its membership is news.
+      void placementFor(scope)
+        .then((placement) =>
+          placement?.changeGroups(
             (groups) => confirmMembership(groups, destinationGroupId, itemId),
             () => Promise.resolve(),
-          )
-          .catch(() => undefined);
-        return;
-      }
-      // A created row arrives already ordered; no earlier request applies.
-      forgetPlacementRequests(key, itemId);
-      // Keep an unhydrated scope undefined so its snapshot groups remain
-      // visible. The first successful read merges acknowledged new members;
-      // it must remain eligible instead of being invalidated by this ACK.
-      if (get().byScope[key] === undefined) {
-        const confirmations =
-          pendingCreationConfirmations.get(key) ??
-          new Map<string, string | null>();
-        confirmations.set(itemId, destinationGroupId);
-        pendingCreationConfirmations.set(key, confirmations);
-        return;
-      }
-      nextGeneration(key);
-      set((state) => ({
-        byScope: {
-          ...state.byScope,
-          [key]: confirmMembership(
-            state.byScope[key] ?? [],
-            destinationGroupId,
-            itemId,
-          ).map((group) => {
-            const previous = state.byScope[key]?.find(
-              (item) => item.id === group.id,
-            );
-            return group.id === destinationGroupId && previous
-              ? {
-                  ...group,
-                  retainedMemberIds:
-                    previous.retainedMemberIds ?? previous.memberIds,
-                }
-              : group;
-          }),
-        },
-      }));
+          ),
+        )
+        .catch(() => undefined);
     },
     hydrate: async (scope): Promise<void> => {
-      // Main broadcasts a change as soon as a local write commits, before the
-      // canonical row order reloads. Reading then would drop the retained
-      // anchor and briefly move the group to the incoming row. Each mutation
-      // ends with its own read, so wait for the queue and read afterwards.
-      const key = sidebarItemGroupScopeKey(scope);
-      for (let pending = mutationQueues.get(key); pending; ) {
-        await pending.catch(() => undefined);
-        const next = mutationQueues.get(key);
-        pending = next === pending ? undefined : next;
+      if (scope.appAdvisor) {
+        // Main broadcasts a change as soon as a local write commits, before
+        // the canonical row order reloads. Each advisor mutation ends with its
+        // own read, so wait for the queue and read afterwards.
+        for (let pending = advisorQueue; pending; ) {
+          await pending.catch(() => undefined);
+          pending = advisorQueue === pending ? undefined : advisorQueue;
+        }
+        await readAdvisorGroups();
+        return;
       }
-      await readGroups(scope);
+      await readScopeGroups(scope);
     },
     create: (request): Promise<SidebarItemGroup> =>
-      mutate(
-        request.scope,
-        (groups) => {
-          for (const group of groups)
-            group.memberIds = group.memberIds.filter(
-              (id) => id !== request.itemId,
-            );
-          const remainingGroups = groups.filter(isSidebarItemGroupRetained);
-          const color =
-            request.color ?? nextSidebarItemGroupColor(remainingGroups);
-          const label = resolveSidebarItemGroupLabel({
-            name: request.name,
-            labelHidden: request.labelHidden,
-            others: remainingGroups,
-          });
-          return [
-            ...remainingGroups,
-            {
-              id: 'grp-pending',
-              name: label.name,
-              color,
-              ...(label.labelHidden ? { labelHidden: true } : {}),
-              collapsed: false,
-              memberIds: [request.itemId],
-            },
-          ];
-        },
-        () => window.api.sidebarItemGroups.create(request),
-        (groups, created) =>
-          groups.map((group) =>
-            group.id === 'grp-pending'
-              ? { ...created, memberIds: [...created.memberIds] }
-              : group,
+      request.scope.appAdvisor
+        ? mutateAdvisor(
+            groupEdits.create(request),
+            () => window.api.sidebarItemGroups.create(request),
+            groupEdits.created,
+          )
+        : withPlacement(request.scope, (placement) =>
+            placement.changeGroups(
+              groupEdits.create(request),
+              () =>
+                saveInScope(request.scope, () =>
+                  window.api.sidebarItemGroups.create(request),
+                ),
+              groupEdits.created,
+            ),
           ),
-      ),
     update: (request): Promise<void> =>
-      mutate(
-        request.scope,
-        (groups) => {
-          const group = groups.find(
-            (candidate) => candidate.id === request.groupId,
+      request.scope.appAdvisor
+        ? mutateAdvisor(
+            groupEdits.update(request),
+            () => window.api.sidebarItemGroups.update(request),
+            groupEdits.updated(request),
+          )
+        : withPlacement(request.scope, (placement) =>
+            placement.changeGroups(
+              groupEdits.update(request),
+              () =>
+                saveInScope(request.scope, () =>
+                  window.api.sidebarItemGroups.update(request),
+                ),
+              groupEdits.updated(request),
+            ),
+          ),
+    ungroup: (request): Promise<void> => {
+      const optimistic = (groups: SidebarItemGroup[]): SidebarItemGroup[] =>
+        groups.filter((group) => group.id !== request.groupId);
+      return request.scope.appAdvisor
+        ? mutateAdvisor(optimistic, () =>
+            window.api.sidebarItemGroups.ungroup(request),
+          )
+        : withPlacement(request.scope, (placement) =>
+            placement.changeGroups(optimistic, () =>
+              saveInScope(request.scope, () =>
+                window.api.sidebarItemGroups.ungroup(request),
+              ),
+            ),
           );
-          if (group) {
-            // An empty group owns its editor until the host confirms removal.
-            if (request.keepWhenEmpty === false && group.memberIds.length === 0)
-              return groups;
-            if (
-              request.name !== undefined ||
-              request.labelHidden !== undefined ||
-              request.color !== undefined
-            ) {
-              const label = resolveSidebarItemGroupLabel({
-                name: request.name,
-                labelHidden: request.labelHidden,
-                previous: group,
-                others: groups.filter((candidate) => candidate.id !== group.id),
-              });
-              group.name = label.name;
-              group.color = request.color ?? group.color;
-              if (label.labelHidden) group.labelHidden = true;
-              else delete group.labelHidden;
-            }
-            if (request.collapsed !== undefined)
-              group.collapsed = request.collapsed;
-            if (request.keepWhenEmpty === true) group.keepWhenEmpty = true;
-            else if (request.keepWhenEmpty === false)
-              delete group.keepWhenEmpty;
-          }
-          // Anchors are live rows too; dropping one would move an empty group.
-          return normalizeSidebarItemGroups(groups, {
-            liveItemIds: groups.flatMap((candidate) => [
-              ...candidate.memberIds,
-              ...(candidate.emptyAnchorId ? [candidate.emptyAnchorId] : []),
-            ]),
-          });
-        },
-        () => window.api.sidebarItemGroups.update(request),
-        request.keepWhenEmpty === false
-          ? (groups) =>
-              groups.filter(
-                (group) =>
-                  group.id !== request.groupId || group.memberIds.length > 0,
-              )
-          : undefined,
-      ),
-    ungroup: (request): Promise<void> =>
-      mutate(
-        request.scope,
-        (groups) => groups.filter((group) => group.id !== request.groupId),
-        () => window.api.sidebarItemGroups.ungroup(request),
-      ),
+    },
     moveItem: (request, membershipOnly = false): Promise<void> => {
-      const placementStore = coworkPlacement(request.scope);
-      if (placementStore) return placementStore.move(request, membershipOnly);
-      const key = sidebarItemGroupScopeKey(request.scope);
+      if (!request.scope.appAdvisor)
+        return withPlacement(request.scope, (placement) =>
+          placement.move(request, membershipOnly),
+        );
       // Main puts the row where the request says, or last without one.
       const placement: SidebarItemGroupPendingPlacement = {
         itemId: request.itemId,
@@ -504,8 +471,7 @@ export const useSidebarItemGroupsStore = create<SidebarItemGroupsState>(
             ? { after: request.after }
             : {}),
       };
-      return mutate(
-        request.scope,
+      return mutateAdvisor(
         (groups) => {
           const moved = moveSidebarItemMembership<SidebarItemGroupView>(
             groups,
@@ -514,83 +480,41 @@ export const useSidebarItemGroupsStore = create<SidebarItemGroupsState>(
           );
           const target = moved.find((group) => group.id === request.groupId);
           if (target && request.groupId !== null) {
-            recordPlacementRequest(key, {
-              groupId: request.groupId,
-              placement,
-            });
-            // The pending view replays the same sequence the overlay will.
-            target.pendingPlacements = placementRequestsFor(
-              key,
-              request.groupId,
-            );
+            advisorPlacementRequests = [
+              ...advisorPlacementRequests,
+              { groupId: request.groupId, placement },
+            ].slice(-PLACEMENT_REQUEST_LIMIT);
+            // The pending view replays the same sequence the nav will.
+            target.pendingPlacements = placementRequestsFor(request.groupId);
           }
           return moved.filter(isSidebarItemGroupRetained);
         },
         () => window.api.sidebarItemGroups.moveItem(request),
       ).catch((error: unknown) => {
-        // The rolled-back read prunes it if the row did not join; a failed
-        // move inside the group must not leave a request main never applied.
-        const requests = placementRequests.get(key);
-        if (requests)
-          placementRequests.set(
-            key,
-            requests.filter((entry) => entry.placement !== placement),
-          );
+        // A failed move must not leave a request main never applied.
+        advisorPlacementRequests = advisorPlacementRequests.filter(
+          (entry) => entry.placement !== placement,
+        );
         throw error;
       });
     },
     moveGroup: (request): Promise<void> =>
-      mutate(
-        request.scope,
-        (groups) => groups,
-        () => window.api.sidebarItemGroups.moveGroup(request),
-      ),
+      request.scope.appAdvisor
+        ? mutateAdvisor(
+            (groups) => groups,
+            () => window.api.sidebarItemGroups.moveGroup(request),
+          )
+        : withPlacement(request.scope, (placement) =>
+            placement.moveGroup(request),
+          ),
   }),
 );
 
 /**
- * The snapshot's row order was built from the snapshot's own membership, and
- * main rebuilds it on its own schedule. Where hydrated membership is newer,
- * keep each group at the slot that order gives it until the snapshot catches
- * up; otherwise an incoming row above the group becomes its anchor and the
- * group jumps to that row first. Once it has caught up, its order is the
- * canonical one and nothing is retained.
+ * Overlays each project scope's placed groups and row order on the snapshot.
+ * The placement store already shows every pending move at its slot, so the
+ * snapshot's own order needs no retained anchors while it catches up.
  */
-function retainSnapshotAnchors(
-  key: string,
-  groups: SidebarItemGroupView[],
-  projected: readonly SidebarItemGroup[] | undefined,
-): SidebarItemGroupView[] {
-  if (projected === undefined) return groups;
-  let changed = false;
-  const retained = groups.map((group): SidebarItemGroupView => {
-    const shown = projected.find((item) => item.id === group.id);
-    if (shown === undefined) return group;
-    const caughtUp =
-      shown.memberIds.length === group.memberIds.length &&
-      shown.memberIds.every((id) => group.memberIds.includes(id));
-    if (
-      caughtUp &&
-      group.retainedMemberIds === undefined &&
-      group.pendingPlacements === undefined
-    )
-      return group;
-    changed = true;
-    const current = { ...group };
-    delete current.retainedMemberIds;
-    delete current.pendingPlacements;
-    if (caughtUp) return current;
-    // Rows the order does not place yet go where they asked to.
-    const requested = placementRequestsFor(key, group.id);
-    return {
-      ...current,
-      retainedMemberIds: shown.memberIds,
-      ...(requested.length ? { pendingPlacements: requested } : {}),
-    };
-  });
-  return changed ? retained : groups;
-}
-
 export function overlaySidebarItemGroups(
   snapshot: SessionViewModel,
   byScope: Readonly<Record<string, SidebarItemGroupView[]>>,
@@ -599,18 +523,14 @@ export function overlaySidebarItemGroups(
   snapshot = projectSidebarPlacementOrders(snapshot, orders);
   let changed = false;
   const workspaces = (snapshot.workspaces ?? []).map((workspace) => {
-    const key = `workspace:${workspace.localId}`;
-    const hydrated = byScope[key];
+    const hydrated = byScope[`workspace:${workspace.localId}`];
     if (hydrated === undefined || hydrated === workspace.itemGroups)
       return workspace;
     changed = true;
-    return {
-      ...workspace,
-      itemGroups: retainSnapshotAnchors(key, hydrated, workspace.itemGroups),
-    };
+    return { ...workspace, itemGroups: hydrated };
   });
   const appAdvisorItemGroups =
-    byScope['app-advisor'] ?? snapshot.appAdvisorItemGroups;
+    byScope[ADVISOR_KEY] ?? snapshot.appAdvisorItemGroups;
   if (appAdvisorItemGroups !== snapshot.appAdvisorItemGroups) changed = true;
   return changed
     ? {
@@ -624,17 +544,174 @@ export function overlaySidebarItemGroups(
 type PlacementEntries = Awaited<
   ReturnType<typeof window.api.workEntries.list>
 >['entries'];
-const coworkPlacements = new Map<string, SidebarPlacementStore>();
+type CodeProject = Exclude<SidebarItem, { type: 'cowork' }>;
 
-function coworkPlacement(
-  scope: SidebarItemGroupScope,
+/** One placement store per project scope, code or Cowork, in this context. */
+const placements = new Map<string, SidebarPlacementStore>();
+const placementsStarting = new Map<string, Promise<SidebarPlacementStore>>();
+/** The latest plain group read per scope, so an older one never lands last. */
+const groupReads = new Map<string, number>();
+
+function codeProjectFor(
+  projects: readonly SidebarItem[],
+  projectId: string,
+): CodeProject | undefined {
+  const project = projects.find((candidate) => candidate.id === projectId);
+  return project && project.type !== 'cowork' ? project : undefined;
+}
+
+function codePlacementSnapshot(
+  project: CodeProject,
+  groups: readonly SidebarItemGroup[],
+): SidebarPlacementSnapshot {
+  // The writer's own branch stacks: a stack's rows move with its root, and
+  // only roots are placed (the writer treats the rest as ineligible).
+  const stackUnits = sidebarGroupStackUnits(
+    project.worktrees,
+    useBranchGroupingPreferenceStore.getState().enabled,
+  );
+  const stacked = new Set(stackUnits.flatMap((unit) => unit.slice(1)));
+  return {
+    order: project.worktrees.map((worktree) => worktree.uuid),
+    groups,
+    movableItemIds: new Set(
+      project.worktrees
+        .filter(
+          (worktree) =>
+            !worktree.pinned && !worktree.hidden && !stacked.has(worktree.uuid),
+        )
+        .map((worktree) => worktree.uuid),
+    ),
+    stackUnits,
+  };
+}
+
+/** `items` with the listed ones in `order`, each taking a listed one's slot. */
+function placeInOrder<T>(
+  items: readonly T[],
+  idOf: (item: T) => string,
+  order: readonly string[],
+): readonly T[] {
+  const rank = new Map(order.map((id, index) => [id, index]));
+  const listed = items.filter((item) => rank.has(idOf(item)));
+  const sorted = [...listed].sort(
+    (left, right) => (rank.get(idOf(left)) ?? 0) - (rank.get(idOf(right)) ?? 0),
+  );
+  if (sorted.every((item, index) => item === listed[index])) return items;
+  let next = 0;
+  return items.map((item) =>
+    rank.has(idOf(item)) ? (sorted[next++] ?? item) : item,
+  );
+}
+
+function publishPlacement(key: string, state: SidebarPlacementState): void {
+  useSidebarItemGroupsStore.setState((current) => ({
+    byScope: { ...current.byScope, [key]: [...state.rendered.groups] },
+    orderByScope: { ...current.orderByScope, [key]: state.rendered.order },
+    errors: {
+      ...current.errors,
+      [key]: state.error === undefined ? undefined : errorMessage(state.error),
+    },
+  }));
+}
+
+let stopWatchingProjects: (() => void) | undefined;
+/** Projects-store changes are unsolicited inventory for each code scope. */
+function watchCodeInventory(): void {
+  stopWatchingProjects ??= useProjectsStore.subscribe((state, previous) => {
+    if (state.projects === previous.projects) return;
+    for (const [key, placement] of Array.from(placements)) {
+      if (!key.startsWith('workspace:')) continue;
+      const projectId = key.slice('workspace:'.length);
+      const project = codeProjectFor(state.projects, projectId);
+      if (!project) continue;
+      if (
+        codeProjectFor(previous.projects, projectId)?.worktrees ===
+        project.worktrees
+      )
+        continue;
+      placement.updateInventory(
+        codePlacementSnapshot(project, placement.getState().confirmed.groups),
+      );
+    }
+  });
+}
+
+function createCodePlacement(
+  scope: { workspaceLocalId: string },
+  groups: readonly SidebarItemGroup[],
 ): SidebarPlacementStore | undefined {
-  if (scope.appAdvisor) return undefined;
   const projectId = scope.workspaceLocalId;
-  if (!isCoworkScope(scope)) return undefined;
+  const project = codeProjectFor(
+    useProjectsStore.getState().projects,
+    projectId,
+  );
+  if (!project) return undefined;
   const key = sidebarItemGroupScopeKey(scope);
-  const existing = coworkPlacements.get(key);
-  if (existing) return existing;
+  const controller = createSidebarPlacementStore(
+    codePlacementSnapshot(project, groups),
+    {
+      save: (request) =>
+        saveInScope(scope, () =>
+          window.api.sidebarItemGroups.moveItem(request),
+        ),
+      saveGroupMove: (request) =>
+        saveInScope(scope, () =>
+          window.api.sidebarItemGroups.moveGroup(request),
+        ),
+      // Only after a failed or uncertain write: there is no one-project
+      // worktree read, so the projects reload once and the groups are read.
+      read: async (): Promise<SidebarPlacementSnapshot> => {
+        await useProjectsStore
+          .getState()
+          .loadProjects({ silent: true, requireSuccess: true });
+        const read = await window.api.sidebarItemGroups.list(scope);
+        const current = codeProjectFor(
+          useProjectsStore.getState().projects,
+          projectId,
+        );
+        if (!current) throw new Error('The project is no longer listed');
+        return codePlacementSnapshot(current, read);
+      },
+      // IPC rejection alone does not prove that an order-first write did not commit.
+      classifyFailure: () => 'uncertain',
+    },
+  );
+  let applied: SidebarPlacementSnapshot | undefined;
+  controller.subscribe((state) => {
+    // An acknowledged move is the projects' order now, for every reader.
+    if (applied !== state.confirmed) {
+      applied = state.confirmed;
+      const order = state.confirmed.order;
+      useProjectsStore.setState((current) => {
+        let changed = false;
+        const projects = current.projects.map((item) => {
+          if (item.id !== projectId || item.type === 'cowork') return item;
+          const worktrees = placeInOrder(
+            item.worktrees,
+            (worktree) => worktree.uuid,
+            order,
+          );
+          if (worktrees === item.worktrees) return item;
+          changed = true;
+          return { ...item, worktrees: [...worktrees] };
+        });
+        return changed ? { projects } : current;
+      });
+    }
+    // Inventory folded in by the write-back above publishes first; show the latest.
+    publishPlacement(key, controller.getState());
+  });
+  watchCodeInventory();
+  return controller;
+}
+
+function createCoworkPlacement(
+  scope: { workspaceLocalId: string },
+  groups: readonly SidebarItemGroup[],
+): SidebarPlacementStore {
+  const projectId = scope.workspaceLocalId;
+  const key = sidebarItemGroupScopeKey(scope);
   const entriesForScope = (): PlacementEntries => {
     const state = useStandaloneChatStore.getState();
     return state.activeChatProjectId === projectId
@@ -643,10 +720,10 @@ function coworkPlacement(
   };
   const snapshot = (
     entries: PlacementEntries,
-    groups: readonly SidebarItemGroup[],
+    scopeGroups: readonly SidebarItemGroup[],
   ): SidebarPlacementSnapshot => ({
     order: entries.map((entry) => entry.id),
-    groups,
+    groups: scopeGroups,
     movableItemIds: new Set(
       entries.filter((entry) => !entry.pinned).map((entry) => entry.id),
     ),
@@ -656,24 +733,25 @@ function coworkPlacement(
     PlacementEntries
   >();
   const controller = createSidebarPlacementStore(
-    snapshot(
-      entriesForScope(),
-      useSidebarItemGroupsStore.getState().byScope[key] ?? [],
-    ),
+    snapshot(entriesForScope(), groups),
     {
       save: (request) =>
         saveInScope(scope, () =>
           window.api.sidebarItemGroups.moveItem(request),
         ),
+      saveGroupMove: (request) =>
+        saveInScope(scope, () =>
+          window.api.sidebarItemGroups.moveGroup(request),
+        ),
       read: async (): Promise<SidebarPlacementSnapshot> => {
         const revision = getWorkEntrySnapshotRevision(projectId);
-        const [response, groups] = await Promise.all([
+        const [response, read] = await Promise.all([
           window.api.workEntries.list({ projectId }),
           window.api.sidebarItemGroups.list(scope),
         ]);
         if (revision !== getWorkEntrySnapshotRevision(projectId))
           throw new Error('Sidebar entries changed during reconciliation');
-        const next = snapshot(response.entries, groups);
+        const next = snapshot(response.entries, read);
         acceptedEntries.set(next, response.entries);
         return next;
       },
@@ -681,32 +759,95 @@ function coworkPlacement(
       classifyFailure: () => 'uncertain',
     },
   );
-  // A hydration read begun before this controller must not overwrite its intents.
-  nextGeneration(key);
-  coworkPlacements.set(key, controller);
   let applied: SidebarPlacementSnapshot | undefined;
   controller.subscribe((state) => {
-    const entries = acceptedEntries.get(state.confirmed);
-    const authoritative = entries !== undefined && applied !== state.confirmed;
-    if (entries && authoritative) {
+    if (applied !== state.confirmed) {
       applied = state.confirmed;
-      useStandaloneChatStore
-        .getState()
-        .applyWorkEntriesSnapshot(projectId, entries);
+      // A read's entries replace the list; an acknowledged move reorders it.
+      const entries =
+        acceptedEntries.get(state.confirmed) ??
+        placeInOrder(
+          entriesForScope(),
+          (entry) => entry.id,
+          state.confirmed.order,
+        );
+      if (entries !== entriesForScope())
+        useStandaloneChatStore
+          .getState()
+          .applyWorkEntriesSnapshot(projectId, [...entries]);
     }
-    useSidebarItemGroupsStore.setState((current) => ({
-      byScope: {
-        ...current.byScope,
-        [key]: [...state.rendered.groups],
-      },
-      orderByScope: { ...current.orderByScope, [key]: state.rendered.order },
-      errors: {
-        ...current.errors,
-        [key]: state.error instanceof Error ? state.error.message : undefined,
-      },
-    }));
+    // Inventory folded in by the write-back above publishes first; show the latest.
+    publishPlacement(key, controller.getState());
   });
   return controller;
+}
+
+/** The scope's placement store, made on first use from its groups. */
+function placementFor(
+  scope: SidebarItemGroupScope,
+): Promise<SidebarPlacementStore | undefined> {
+  if (scope.appAdvisor) return Promise.resolve(undefined);
+  const key = sidebarItemGroupScopeKey(scope);
+  const existing = placements.get(key);
+  if (existing) return Promise.resolve(existing);
+  const starting = placementsStarting.get(key);
+  if (starting) return starting;
+  const context = writeContext;
+  const make = (
+    groups: readonly SidebarItemGroup[],
+  ): SidebarPlacementStore | undefined => {
+    if (context !== writeContext) throw new Error('Sidebar context changed');
+    const controller = isCoworkScope(scope)
+      ? createCoworkPlacement(scope, groups)
+      : createCodePlacement(scope, groups);
+    if (controller) placements.set(key, controller);
+    return controller;
+  };
+  const known = useSidebarItemGroupsStore.getState().byScope[key];
+  if (known !== undefined) return Promise.resolve(make(known));
+  const start = window.api.sidebarItemGroups
+    .list(scope)
+    .then((groups) => {
+      const made = make(groups);
+      if (!made) throw new Error('Sidebar groups are unavailable here');
+      return made;
+    })
+    .finally(() => {
+      placementsStarting.delete(key);
+    });
+  placementsStarting.set(key, start);
+  return start;
+}
+
+async function withPlacement<T>(
+  scope: SidebarItemGroupScope,
+  operation: (placement: SidebarPlacementStore) => Promise<T>,
+): Promise<T> {
+  const placement = await placementFor(scope);
+  if (!placement) throw new Error('Sidebar groups are unavailable here');
+  return operation(placement);
+}
+
+/**
+ * A pushed change reads only the scope's groups. Rows come from their own
+ * owner (the projects store, or the scope's work entries), and a placement
+ * store keeps its pending moves over both.
+ */
+async function readScopeGroups(scope: SidebarItemGroupScope): Promise<void> {
+  const key = sidebarItemGroupScopeKey(scope);
+  const context = writeContext;
+  const read = (groupReads.get(key) ?? 0) + 1;
+  groupReads.set(key, read);
+  const groups = await window.api.sidebarItemGroups.list(scope);
+  if (context !== writeContext || groupReads.get(key) !== read) return;
+  const placement = placements.get(key);
+  if (placement) {
+    placement.updateInventory({ ...placement.getState().confirmed, groups });
+    return;
+  }
+  useSidebarItemGroupsStore.setState((state) => ({
+    byScope: { ...state.byScope, [key]: groups },
+  }));
 }
 
 useWorkspaceContextStore.subscribe((state, previous) => {
@@ -717,12 +858,12 @@ useWorkspaceContextStore.subscribe((state, previous) => {
   )
     return;
   writeContext += 1;
-  generations.forEach((_generation, key) => {
-    nextGeneration(key);
-  });
-  for (const controller of Array.from(coworkPlacements.values()))
+  advisorGeneration += 1;
+  groupReads.clear();
+  for (const controller of Array.from(placements.values()))
     controller.dispose();
-  coworkPlacements.clear();
+  placements.clear();
+  placementsStarting.clear();
   useSidebarItemGroupsStore.setState({
     orderByScope: {},
     byScope: {},
@@ -735,7 +876,7 @@ export function observeCoworkSidebarEntries(
   projectId: string,
   entries: PlacementEntries,
 ): void {
-  const controller = coworkPlacements.get(
+  const controller = placements.get(
     sidebarItemGroupScopeKey({ workspaceLocalId: projectId }),
   );
   if (!controller) return;

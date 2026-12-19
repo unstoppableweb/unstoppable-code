@@ -54,6 +54,10 @@ import { resolveClaudeModAdmissionLaunch } from '@canopy/desktop-shared/node/cla
 import { mergeClaudeModAdmissionSettings } from '@canopy/execution-engine/node/plugins/claude-mod-admission';
 import { markObservedHelperTaskAiCreditsRouted } from './helper-observed-task';
 import {
+  getEffectiveClaudeWorkerModePreferences,
+  isClaudeWorkerHostUnavailable,
+} from './claude-tui-workers';
+import {
   codexStructuredHelperRunner,
   runStructuredHelper,
   structuredHelperReadOnlyPermission,
@@ -488,8 +492,22 @@ async function runClaudeSummaryQuery(
       systemPrompt,
     );
     const preferences = await readPreferencesFile().catch(() => null);
-    if (
+    // The effective mode, not the saved one: with Claude workers off (the
+    // flag, and any ownership check the shared helper adds) a saved
+    // 'terminal' must take the strict SDK path below rather than the
+    // structured helper's generic one.
+    const workerMode = preferences
+      ? getEffectiveClaudeWorkerModePreferences(preferences)
+          .canopyBackgroundProcessesMode
+      : null;
+    // A saved terminal mode the build displaced (CAN-9909) goes through the
+    // structured helper too, whose displaced Claude launch gate gives it the
+    // worker's configuration and tool checks; never the direct query below.
+    const displacedWorker =
       preferences?.canopyBackgroundProcessesMode === 'terminal' &&
+      isClaudeWorkerHostUnavailable();
+    if (
+      (workerMode === 'terminal' || displacedWorker) &&
       invocation.harness === 'claude' &&
       pluginRuntime.claudePlugins.length === 0
     ) {
@@ -529,6 +547,8 @@ async function runClaudeSummaryQuery(
         },
         permission: structuredHelperReadOnlyPermission(),
         settingSources: ['user', 'project', 'local'],
+        // Kept if the dispatcher's own mode read falls back to the SDK query.
+        strictMcpConfig: true,
       });
       return {
         generated: workerResult.value

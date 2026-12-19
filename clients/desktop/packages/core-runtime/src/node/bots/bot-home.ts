@@ -52,6 +52,13 @@ import {
   type BotTriggerSettings,
 } from '@canopy/protocol/bots/bot-triggers';
 import {
+  botTemplateProvenance,
+  isBotTriggerChangeSuggested,
+  parseBotTemplateProvenance,
+  type BotTemplateProvenance,
+  type BotTemplateRef,
+} from '@canopy/protocol/bots/bot-templates';
+import {
   BOT_SHARE_SCOPES,
   isSharedBotDocument,
   sharedBotIdForCreateKey,
@@ -1487,11 +1494,23 @@ export interface BotSettingsFile {
    */
   readonly botModeIntroSeenAt: string | null;
   /**
-   * CAN-10216: what starts the Bot from Linear, GitHub or a webhook, read
-   * through `parseBotTriggerSettings`. Written only when a source is set up;
+   * CAN-10216: what starts the Bot from Linear, GitHub, a webhook or Gmail
+   * (CAN-10501), read through `parseBotTriggerSettings`. Written only when a source is set up;
    * a write without a triggers change keeps the stored value as it was.
    */
   readonly triggers: BotTriggerSettings;
+  /**
+   * CAN-10495: whether the Bot answers Telegram messages that name it. Only
+   * `true` is stored; any other value reads as off.
+   */
+  readonly answersTelegram: boolean;
+  /**
+   * CAN-10491: the template the Bot was created from, read through
+   * `parseBotTemplateProvenance`, or `null`. Write-once: once the file holds
+   * any value (a newer app's or an unreadable one included), every write
+   * keeps it as stored.
+   */
+  readonly createdFromTemplate: BotTemplateProvenance | null;
 }
 
 export type BotShareCleanupRead =
@@ -1509,6 +1528,7 @@ export type BotSettingsPatch = Partial<
     | 'workAtOnce'
     | 'botMode'
     | 'resumeAfterUsageLimits'
+    | 'answersTelegram'
   > & {
     /** CAN-10161: records the card as shown unless it already was. */
     readonly botModeIntroSeenAt: string;
@@ -1517,6 +1537,8 @@ export type BotSettingsPatch = Partial<
      * value inside the settings write.
      */
     readonly triggersChange: BotTriggerChange;
+    /** CAN-10491: recorded only when the file holds no provenance yet. */
+    readonly createdFromTemplate: BotTemplateProvenance;
     readonly pluginSelections: ChatTabPluginSelections;
     /**
      * CAN-9774: skills and plugins added to the current selections, inside
@@ -2118,6 +2140,10 @@ export function normalizeBotSettings(
     triggers: parseBotTriggerSettings(
       isRecord(value) ? value.triggers : undefined,
     ),
+    answersTelegram: isRecord(value) && value.answersTelegram === true,
+    createdFromTemplate: parseBotTemplateProvenance(
+      isRecord(value) ? value.createdFromTemplate : undefined,
+    ),
   };
 }
 
@@ -2141,6 +2167,8 @@ export function botSettingsForWrite(
   raw: string | null,
   patch: BotSettingsPatch,
   brandInternalName?: string,
+  /** The writer's clock: Gmail's `since` when this write sets Gmail up. */
+  now: Date = new Date(),
 ): {
   readonly settings: BotSettingsFile;
   readonly text: string;
@@ -2157,12 +2185,28 @@ export function botSettingsForWrite(
   const storedTriggers: unknown = isRecord(stored)
     ? stored.triggers
     : undefined;
+  // CAN-10491: write-once. Whatever is stored stays as stored; the patch
+  // fills it only when nothing is.
+  const storedProvenance: unknown = isRecord(stored)
+    ? stored.createdFromTemplate
+    : undefined;
   // CAN-10216: triggers a newer app wrote are kept, never overwritten.
   if (
     patch.triggersChange !== undefined &&
     isNewerBotTriggerSettings(storedTriggers)
   )
     throw new BotDefinitionVersionError(undefined);
+  // CAN-10493: a template's suggested setup applies only while the Bot's
+  // stored template still suggests exactly those events; otherwise nothing
+  // is written and the reply is the triggers as stored.
+  const triggersChange =
+    patch.triggersChange !== undefined &&
+    isBotTriggerChangeSuggested(
+      current.createdFromTemplate,
+      patch.triggersChange,
+    )
+      ? patch.triggersChange
+      : undefined;
   const settings = normalizeBotSettings(
     {
       version: 1,
@@ -2191,32 +2235,48 @@ export function botSettingsForWrite(
       botMode: patch.botMode !== undefined ? patch.botMode : current.botMode,
       resumeAfterUsageLimits:
         patch.resumeAfterUsageLimits ?? current.resumeAfterUsageLimits,
+      answersTelegram: patch.answersTelegram ?? current.answersTelegram,
       // Write-once: the first time the card showed stays (CAN-10161).
       botModeIntroSeenAt:
         current.botModeIntroSeenAt ?? patch.botModeIntroSeenAt ?? null,
       triggers:
-        patch.triggersChange === undefined
+        triggersChange === undefined
           ? storedTriggers
           : botTriggerSettingsForStorage(
-              applyBotTriggerChange(current.triggers, patch.triggersChange),
+              applyBotTriggerChange(
+                current.triggers,
+                triggersChange,
+                now.toISOString(),
+              ),
             ),
+      createdFromTemplate:
+        storedProvenance === undefined
+          ? patch.createdFromTemplate
+          : storedProvenance,
     },
     brandInternalName,
   );
   // A Bot left at the defaults keeps its file as it was (CAN-10100,
-  // CAN-10151, CAN-10161, CAN-10174).
+  // CAN-10151, CAN-10161, CAN-10174, CAN-10495).
   const {
     workAtOnce,
     botMode,
     botModeIntroSeenAt,
     resumeAfterUsageLimits,
     triggers,
+    answersTelegram,
+    createdFromTemplate,
     ...rest
   } = settings;
+  // A new record is written as read; a stored one, byte for byte.
+  const writtenProvenance =
+    storedProvenance === undefined
+      ? (createdFromTemplate ?? undefined)
+      : storedProvenance;
   // CAN-10216: a write without a triggers change keeps what is stored, as
   // stored (a newer app's, or an unreadable one, included).
   const writtenTriggers =
-    patch.triggersChange === undefined
+    triggersChange === undefined
       ? storedTriggers
       : botTriggerSettingsForStorage(triggers);
   const kept = {
@@ -2224,8 +2284,12 @@ export function botSettingsForWrite(
     ...(workAtOnce === BOT_WORK_AT_ONCE_DEFAULT ? {} : { workAtOnce }),
     ...(botMode === null ? {} : { botMode }),
     ...(resumeAfterUsageLimits ? {} : { resumeAfterUsageLimits }),
+    ...(answersTelegram ? { answersTelegram } : {}),
     ...(botModeIntroSeenAt === null ? {} : { botModeIntroSeenAt }),
     ...(writtenTriggers === undefined ? {} : { triggers: writtenTriggers }),
+    ...(writtenProvenance === undefined
+      ? {}
+      : { createdFromTemplate: writtenProvenance }),
   };
   const written =
     patch.share === undefined &&
@@ -2710,6 +2774,28 @@ export interface BotSettingsStore {
   }>;
 }
 
+/**
+ * CAN-10491: records the template a new Bot was created from, for
+ * `core.bots.settings.save` kind `templateProvenance` in either host. The
+ * snapshot comes from the closed list: a ref that isn't in it at its current
+ * version is refused before anything is written. A Bot that already records
+ * a template keeps it as stored, and the answer is what is stored.
+ */
+export async function saveBotTemplateProvenance(
+  store: Pick<BotSettingsStore, 'update'>,
+  botId: BotId,
+  template: BotTemplateRef,
+): Promise<BotTemplateProvenance | null> {
+  const provenance = botTemplateProvenance(template);
+  if (provenance === undefined) throw new BotRegistryError('invalid_input');
+  const saved = await store.update(
+    botId,
+    { createdFromTemplate: provenance },
+    { durable: true },
+  );
+  return saved.createdFromTemplate;
+}
+
 export interface BotSettingsStoreDependencies {
   readonly home: BotHomeService;
   readonly brandInternalName?: string;
@@ -2720,12 +2806,15 @@ export interface BotSettingsStoreDependencies {
     contents: string,
     options?: { readonly mode?: number; readonly durable?: boolean },
   ) => Promise<void>;
+  /** The clock a triggers write stamps Gmail's `since` with. */
+  readonly now?: () => Date;
 }
 
 export function createBotSettingsStore(
   dependencies: BotSettingsStoreDependencies,
 ): BotSettingsStore {
   const { home, brandInternalName, syncDirectory } = dependencies;
+  const clock = dependencies.now ?? ((): Date => new Date());
   const settingsFilePath =
     dependencies.settingsFilePath ??
     ((botId: BotId): string => home.customBotSettingsFilePath(botId));
@@ -2866,6 +2955,7 @@ export function createBotSettingsStore(
           raw,
           patch,
           brandInternalName,
+          clock(),
         );
         observePrevious?.(previous);
         if (!existingOnly) await mkdir(dirname(filePath), { recursive: true });

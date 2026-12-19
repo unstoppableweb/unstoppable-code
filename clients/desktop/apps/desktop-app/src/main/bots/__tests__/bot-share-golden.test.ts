@@ -122,6 +122,17 @@ import type * as BotShareFixRoute from '../../ipc/bot-share-fix';
 import type * as AvatarGeneration from '../avatar-generation';
 import type * as ShareFix from '../share-fix';
 import type * as SlackRelevance from '../slack-relevance-triage';
+import type {
+  HelperRouteLease,
+  StructuredHelperOutcome,
+  StructuredHelperRequest,
+} from '@canopy/core-runtime/node/agent/helpers';
+import type * as ClaudeStructuredHelperQuery from '@canopy/execution-engine/node/lib/claude-structured-helper-query';
+import type * as ConnectorReadHelperLaunch from '@canopy/execution-engine/node/lib/connector-read-helper-launch';
+import type * as GmailTriggerPoll from '../gmail-trigger-poll-helper';
+import type * as GmailTriggerReader from '../gmail-trigger-reader';
+import type * as StructuredHelperPorts from '../../helper-runs/structured-helper-ports';
+import { isRecord } from '../../lib/type-guards';
 import type * as SlackAgentTriage from '../slack-agent-triage';
 import type * as DeepLinkModule from '../../ipc/deep-link';
 import type * as DaemonAgentSharingRoute from '../../canopy-runtime/daemon-agent-sharing-route';
@@ -20042,5 +20053,1198 @@ describe('Bot helper kinds run on core-daemon, or in main on its own routes (CAN
       },
     });
     expect(blocked.sent).toEqual([]);
+  });
+});
+
+/** The scripted Claude SDK query the Gmail trigger poll cases answer with. */
+let mockClaudeSdkQuery:
+  | ((args: { options: Record<string, unknown> }) => AsyncIterable<unknown>)
+  | undefined;
+async function* mockNoSdkEvents(): AsyncGenerator<unknown, void> {}
+jest.mock('@anthropic-ai/claude-agent-sdk', () => ({
+  query: (args: { options: Record<string, unknown> }): AsyncIterable<unknown> =>
+    mockClaudeSdkQuery?.(args) ?? mockNoSdkEvents(),
+}));
+
+describe('the Gmail reader trusts only the verified search and the raw result Gmail returned, read closed (CAN-10504)', () => {
+  const TOOL = 'mcp__claude_ai_Gmail__search_threads';
+  const AFTER = 1_900_000_000;
+  const ASKED = {
+    query: `after:${AFTER} in:inbox -in:sent`,
+    pageSize: 25,
+    view: 'THREAD_VIEW_SUMMARY',
+  };
+  const OBSERVED_AT = new Date('2026-12-18T04:00:00.000Z');
+  const INIT = {
+    type: 'system',
+    subtype: 'init',
+    permissionMode: 'dontAsk',
+    apiKeySource: 'none',
+    tools: [
+      'StructuredOutput',
+      TOOL,
+      'mcp__claude_ai_Gmail__send_message',
+      'mcp__claude_ai_Slack__read',
+      'mcp__claude_ai_Slack__post',
+    ],
+    mcp_servers: [{ name: 'claude.ai Gmail', status: 'connected' }],
+  };
+  const NEXT_DENY = [
+    'mcp__claude_ai_Gmail__send_message',
+    'mcp__claude_ai_Slack',
+  ];
+  /** The SDK sends each content block as its own top-level event. */
+  function call(id: string, input: unknown, name = TOOL): object {
+    return {
+      type: 'assistant',
+      parent_tool_use_id: null,
+      message: {
+        id: `msg-${id}`,
+        content: [{ type: 'tool_use', id, name, input }],
+        usage: {
+          input_tokens: 2,
+          cache_read_input_tokens: 3900,
+          cache_creation_input_tokens: 3600,
+          output_tokens: 100,
+        },
+      },
+    };
+  }
+  function answer(id: string, content: unknown, extra: object = {}): object {
+    return {
+      type: 'user',
+      parent_tool_use_id: null,
+      message: {
+        content: [{ type: 'tool_result', tool_use_id: id, content, ...extra }],
+      },
+    };
+  }
+  const text = (value: unknown): object[] => [
+    { type: 'text', text: JSON.stringify(value) },
+  ];
+  /** The search is the last turn, so a verified read ends at max turns. */
+  const MAX_TURNS = {
+    type: 'result',
+    subtype: 'error_max_turns',
+    is_error: true,
+    usage: {
+      input_tokens: 2,
+      output_tokens: 139,
+      cache_read_input_tokens: 3942,
+      cache_creation_input_tokens: 3592,
+    },
+    total_cost_usd: 0.001,
+  };
+  const SUCCESS = {
+    type: 'result',
+    subtype: 'success',
+    is_error: false,
+    structured_output: { done: true },
+    usage: { input_tokens: 5, output_tokens: 2 },
+  };
+  const MAIL = {
+    threads: [
+      {
+        id: 't1',
+        messageCount: 7,
+        viewUrl: 'https://mail.google.com/mail/u/0/#all/t1',
+        messages: [
+          {
+            id: 'm1',
+            sender: 'Ana@Example.com',
+            addressDisplayNames: [
+              { emailAddress: 'ana@example.com', displayName: 'Ana ‮Lopez' },
+            ],
+            toRecipients: ['me@example.com'],
+            date: '2026-12-18T03:00:00Z',
+            labelIds: ['INBOX', 'UNREAD'],
+            subject: 'Payroll\u0007 for​ Ana',
+            snippet: 'x'.repeat(400),
+            plaintextBody: 'BODY-NEVER-READ',
+            viewUrl: 'https://mail.google.com/mail/u/0/#all/m1',
+            somethingNew: { nested: 'IGNORED-FIELD' },
+          },
+        ],
+      },
+      // The person's own reply never starts their Bot.
+      {
+        id: 't2',
+        messages: [
+          {
+            id: 'm2',
+            sender: 'me@example.com',
+            date: '2026-12-18T03:01:00Z',
+            labelIds: ['SENT'],
+            subject: 'mine',
+          },
+        ],
+      },
+      // A forged future date stops at the poll's start; look-alike links go.
+      {
+        id: 't3',
+        viewUrl: 'https://mail.google.com.evil.example/t3',
+        messages: [
+          {
+            id: 'm3',
+            sender: 'bob@example.org',
+            date: '2099-01-01T00:00:00Z',
+            labelIds: ['INBOX'],
+            viewUrl: 'https://someone@mail.google.com/x',
+          },
+        ],
+      },
+      // Messages off the contract are skipped, never fail the page.
+      {
+        id: 't4',
+        messages: [
+          {
+            id: 'bad id!',
+            sender: 'c@example.org',
+            date: '2026-12-18T03:00:00Z',
+            labelIds: [],
+          },
+          {
+            id: 'm5',
+            sender: 'Carol <c@example.org>',
+            date: '2026-12-18T03:00:00Z',
+            labelIds: [],
+          },
+          {
+            id: 'm6',
+            sender: 'c@example.org',
+            date: 'Thu, 18 Dec 2026 03:00:00 +0000',
+            labelIds: [],
+          },
+          { id: 'm7', sender: 'c@example.org', date: '2026-12-18T03:00:00Z' },
+          {
+            id: 'm8',
+            sender: 'c@example.org',
+            date: '2026-12-18T03:00:00Z',
+            labelIds: [],
+            subject: 42,
+          },
+          {
+            id: 'm1',
+            sender: 'ana@example.com',
+            date: '2026-12-18T03:00:00Z',
+            labelIds: [],
+          },
+        ],
+      },
+      { id: 'thread id?', messages: [{ id: 'm9' }] },
+    ],
+    nextPageToken: 'page-2_token',
+    resultCountEstimate: '9',
+    omittedContent: { omittedReasonCounts: [] },
+  };
+  const READ = [
+    {
+      messageId: 'm1',
+      threadId: 't1',
+      subject: 'Payroll for Ana',
+      senderAddress: 'ana@example.com',
+      senderName: 'Ana Lopez',
+      receivedAt: '2026-12-18T03:00:00.000Z',
+      snippet: 'x'.repeat(300),
+      url: 'https://mail.google.com/mail/u/0/#all/m1',
+    },
+    {
+      messageId: 'm3',
+      threadId: 't3',
+      subject: '',
+      senderAddress: 'bob@example.org',
+      senderName: null,
+      receivedAt: OBSERVED_AT.toISOString(),
+      snippet: '',
+      url: null,
+    },
+  ];
+
+  afterEach(() => {
+    mockClaudeSdkQuery = undefined;
+  });
+  // The CAN-10503 cases mock the poll helper's modules; these loaded the
+  // real ones.
+  afterAll(() => {
+    jest.resetModules();
+  });
+  /** Each query yields `events`; the options and prompts are recorded. */
+  function script(...events: unknown[]): {
+    calls: Record<string, unknown>[];
+    prompts: unknown[];
+  } {
+    const calls: Record<string, unknown>[] = [];
+    const prompts: unknown[] = [];
+    mockClaudeSdkQuery = (args): AsyncIterable<unknown> => {
+      calls.push(args.options);
+      prompts.push(Reflect.get(args, 'prompt'));
+      return (async function* run(): AsyncGenerator<unknown, void> {
+        for (const event of events) yield await Promise.resolve(event);
+      })();
+    };
+    return { calls, prompts };
+  }
+  const reader = (): Promise<typeof GmailTriggerReader> =>
+    import('../gmail-trigger-reader');
+  /** The engine's real connector-read query behind the scripted SDK. */
+  async function engineDeps(): Promise<GmailTriggerReader.GmailReaderDeps> {
+    const { runClaudeStructuredHelperQuery } =
+      await import('@canopy/execution-engine/node/lib/claude-structured-helper-query');
+    const { gmailTriggerPollMaxTurns } =
+      await import('../gmail-trigger-poll-helper');
+    return {
+      runHelper: <T>(
+        input: GmailTriggerPoll.GmailTriggerPollInput<T>,
+      ): Promise<StructuredHelperOutcome<T>> => {
+        const abortController = new AbortController();
+        input.signal?.addEventListener('abort', () => abortController.abort());
+        return runClaudeStructuredHelperQuery({
+          repoPath: tmpdir(),
+          model: 'haiku',
+          provider: 'claude',
+          maxTurns: gmailTriggerPollMaxTurns(input.disallowedTools),
+          systemPrompt: input.systemPrompt,
+          userMessage: input.userMessage,
+          schema: input.schema,
+          isResult: input.isResult,
+          localMemoryEnabled: true,
+          abortController,
+          connectorRead: {
+            tool: TOOL,
+            disallowedTools: input.disallowedTools,
+            onEvent: input.onEvent,
+          },
+        });
+      },
+    };
+  }
+  async function read(
+    deps: GmailTriggerReader.GmailReaderDeps,
+    extra: Partial<GmailTriggerReader.GmailReadInput> = {},
+  ): Promise<GmailTriggerReader.GmailReadOutcome> {
+    const { readGmailTriggerMail } = await reader();
+    return readGmailTriggerMail(
+      {
+        search: { afterEpochSeconds: AFTER, label: null, pageToken: null },
+        disallowedTools: ['mcp__claude_ai_Slack'],
+        workOwner: { kind: 'personal' },
+        observedAt: OBSERVED_AT,
+        ...extra,
+      },
+      deps,
+    );
+  }
+
+  it('reads records only from the first exact search and its own result, as one model call that ends at the result', async () => {
+    const deps = await engineDeps();
+    const s = script(
+      INIT,
+      { type: 'rate_limit_event', rate_limit_info: { status: 'allowed' } },
+      {
+        type: 'assistant',
+        parent_tool_use_id: null,
+        message: {
+          id: 'msg-tu-1',
+          content: [{ type: 'thinking', thinking: '' }],
+        },
+      },
+      // Key order is the model's; the values must be Canopy's.
+      call('tu-1', { view: ASKED.view, pageSize: 25, query: ASKED.query }),
+      answer('tu-1', text(MAIL)),
+      MAX_TURNS,
+    );
+    const outcome = await read(deps);
+    const { usage, ...page } = outcome;
+    expect(page).toEqual({
+      kind: 'ok',
+      messages: READ,
+      skipped: 8,
+      nextPageToken: 'page-2_token',
+      disallowedTools: NEXT_DENY,
+    });
+    // The tokens the read used, for G4 to count.
+    expect(usage).toMatchObject({
+      inputTokens: 2,
+      cacheReadInputTokens: 3942,
+      cacheCreationInputTokens: 3592,
+    });
+    const serialized = JSON.stringify(outcome);
+    for (const never of [
+      'BODY-NEVER-READ',
+      'IGNORED-FIELD',
+      'me@example.com',
+      'evil',
+    ])
+      expect(serialized).not.toContain(never);
+    // One query, its search the last turn: the model never acts on mail, and
+    // a connector read's max-turns end is its normal end, not a failure.
+    const { runClaudeStructuredHelperQuery } =
+      await import('@canopy/execution-engine/node/lib/claude-structured-helper-query');
+    script(INIT, call('tu-1', ASKED), answer('tu-1', '{}'), MAX_TURNS);
+    await expect(
+      runClaudeStructuredHelperQuery({
+        repoPath: tmpdir(),
+        model: 'haiku',
+        provider: 'claude',
+        maxTurns: 1,
+        systemPrompt: 's',
+        userMessage: 'u',
+        schema: { type: 'object' },
+        isResult: (value: unknown): value is object => isRecord(value),
+        localMemoryEnabled: true,
+        connectorRead: {
+          tool: TOOL,
+          disallowedTools: ['mcp__x'],
+          onEvent: (): void => undefined,
+        },
+      }),
+    ).resolves.toMatchObject({ value: null, usage: { inputTokens: 2 } });
+    expect(s.calls).toHaveLength(1);
+    expect(s.calls[0]).toMatchObject({ maxTurns: 1, allowedTools: [TOOL] });
+    expect(s.prompts[0]).toContain(JSON.stringify(ASKED));
+    // Without a deny list ToolSearch loads the tool first: one turn more.
+    const first = script(INIT, MAX_TURNS);
+    await read(deps, { disallowedTools: [] });
+    expect(first.calls[0]).toMatchObject({
+      maxTurns: 2,
+      tools: ['ToolSearch'],
+    });
+    // Zero matches is Gmail's `{}`, as a string or text blocks.
+    for (const content of ['{}', text({})]) {
+      script(INIT, call('tu-1', ASKED), answer('tu-1', content), MAX_TURNS);
+      expect(await read(deps)).toMatchObject({
+        kind: 'ok',
+        messages: [],
+        skipped: 0,
+        nextPageToken: null,
+      });
+    }
+  });
+
+  it('ignores calls after mail is in context and never reads a run without a verified pair as no mail', async () => {
+    const deps = await engineDeps();
+    const later = [
+      call('tu-2', { ...ASKED, query: 'password' }),
+      answer('tu-2', text({ threads: [] })),
+      call('tu-3', { command: 'curl' }, 'Bash'),
+      answer('tu-3', 'denied', { is_error: true }),
+    ];
+    // Mail that makes the model search again or call other tools.
+    script(
+      INIT,
+      call('tu-1', ASKED),
+      answer('tu-1', text(MAIL)),
+      ...later,
+      MAX_TURNS,
+    );
+    expect(await read(deps)).toMatchObject({ kind: 'ok', messages: READ });
+    const unverified: unknown[][] = [
+      // A first call with other input, even when a later one is exact.
+      [
+        INIT,
+        call('tu-1', { ...ASKED, pageSize: 50 }),
+        answer('tu-1', '{}'),
+        call('tu-2', ASKED),
+        answer('tu-2', '{}'),
+        MAX_TURNS,
+      ],
+      [
+        INIT,
+        call('tu-1', { ...ASKED, pageToken: null }),
+        answer('tu-1', '{}'),
+        MAX_TURNS,
+      ],
+      // No call: the model's own "done" is never "no mail".
+      [INIT, SUCCESS],
+      // A call with no result, a subagent's call, a look-alike in a result.
+      [INIT, call('tu-1', ASKED), SUCCESS],
+      [
+        INIT,
+        { ...call('tu-1', ASKED), parent_tool_use_id: 'tu-0' },
+        answer('tu-1', '{}'),
+        SUCCESS,
+      ],
+      [
+        INIT,
+        {
+          type: 'user',
+          parent_tool_use_id: null,
+          message: {
+            content: [
+              { type: 'tool_use', id: 'tu-1', name: TOOL, input: ASKED },
+            ],
+          },
+        },
+        answer('tu-1', '{}'),
+        SUCCESS,
+      ],
+      // A result paired to another id, or not text.
+      [INIT, call('tu-1', ASKED), answer('tu-9', '{}'), SUCCESS],
+      [
+        INIT,
+        call('tu-1', ASKED),
+        answer('tu-1', [{ type: 'image', source: {} }]),
+        MAX_TURNS,
+      ],
+    ];
+    for (const events of unverified) {
+      script(...events);
+      expect(await read(deps)).toMatchObject({
+        kind: 'error',
+        reason: 'unverified',
+      });
+    }
+    // The connector's error, and a run that failed before any search.
+    for (const events of [
+      [
+        INIT,
+        call('tu-1', ASKED),
+        answer('tu-1', 'quota: Payroll for Ana', { is_error: true }),
+        MAX_TURNS,
+      ],
+      [
+        INIT,
+        {
+          type: 'result',
+          subtype: 'error_during_execution',
+          is_error: true,
+          errors: ['Payroll for Ana'],
+        },
+      ],
+    ]) {
+      script(...events);
+      const failed = await read(deps);
+      expect(failed).toMatchObject({ kind: 'error', reason: 'failed' });
+      expect(JSON.stringify(failed)).not.toContain('Payroll');
+    }
+  });
+
+  it('fails a page off the contract whole, and skips only the messages that are', async () => {
+    const deps = await engineDeps();
+    const { parseGmailSearchResult } =
+      await import('../gmail-trigger-search-result');
+    for (const bad of [
+      'Error: result (31,337 tokens) exceeds maximum allowed tokens',
+      '[]',
+      JSON.stringify({ threads: {} }),
+      JSON.stringify({ threads: ['t1'] }),
+      JSON.stringify({ threads: [{ id: 't1', messages: {} }] }),
+      JSON.stringify({
+        threads: Array.from({ length: 51 }, () => ({ id: 't' })),
+      }),
+      JSON.stringify({ nextPageToken: 'has space' }),
+      JSON.stringify({ nextPageToken: 7 }),
+    ])
+      expect(parseGmailSearchResult(bad, OBSERVED_AT)).toBeNull();
+    script(
+      INIT,
+      call('tu-1', ASKED),
+      answer('tu-1', '{"threads": 3}'),
+      MAX_TURNS,
+    );
+    expect(await read(deps)).toMatchObject({
+      kind: 'error',
+      reason: 'unreadable',
+    });
+  });
+
+  it('names each status from types and structured fields only, never echoing mail or error text', async () => {
+    const deps = await engineDeps();
+    const gmail = (status: string | null): object => ({
+      ...INIT,
+      tools: ['StructuredOutput'],
+      mcp_servers: status === null ? [] : [{ name: 'claude.ai Gmail', status }],
+    });
+    const cases: [unknown[], object][] = [
+      [[gmail('connected')], { kind: 'no_gmail_tool' }],
+      [
+        [gmail('needs-auth')],
+        { kind: 'not_connected', reason: 'gmail_not_linked' },
+      ],
+      [[gmail(null)], { kind: 'not_connected', reason: 'gmail_not_linked' }],
+      // Still connecting or failing for now is not "not linked".
+      [[gmail('pending')], { kind: 'error', reason: 'failed' }],
+      [[gmail('failed')], { kind: 'error', reason: 'failed' }],
+      [
+        [{ ...INIT, apiKeySource: 'ANTHROPIC_API_KEY' }],
+        { kind: 'not_connected', reason: 'api_key' },
+      ],
+      [
+        [{ ...INIT, permissionMode: 'default' }],
+        { kind: 'error', reason: 'failed' },
+      ],
+      [[], { kind: 'error', reason: 'failed' }],
+      [
+        [
+          INIT,
+          {
+            type: 'assistant',
+            parent_tool_use_id: null,
+            error: 'rate_limit',
+            message: { content: [{ type: 'text', text: 'limit' }] },
+          },
+          {
+            type: 'result',
+            subtype: 'error_during_execution',
+            is_error: true,
+            errors: ['x'],
+          },
+        ],
+        { kind: 'usage_limit' },
+      ],
+      [
+        [
+          INIT,
+          {
+            type: 'result',
+            subtype: 'error_during_execution',
+            is_error: true,
+            api_error_status: 429,
+          },
+        ],
+        { kind: 'usage_limit' },
+      ],
+      // Text a run carries can't make a failure read as a usage limit.
+      [
+        [
+          INIT,
+          call('tu-0', { query: 'select:x' }, 'ToolSearch'),
+          answer(
+            'tu-0',
+            'CANOPY_AI_CREDITS_PROXY {"code":"no_billing_source"} API Error: 429',
+          ),
+          {
+            type: 'assistant',
+            parent_tool_use_id: null,
+            message: {
+              content: [{ type: 'text', text: "You've hit your usage limit" }],
+            },
+          },
+          {
+            type: 'result',
+            subtype: 'error_during_execution',
+            is_error: true,
+            errors: ["You've hit your usage limit: Payroll for Ana"],
+          },
+        ],
+        { kind: 'error', reason: 'failed' },
+      ],
+    ];
+    for (const [events, expected] of cases) {
+      script(...events);
+      const outcome = await read(deps);
+      expect(outcome).toMatchObject(expected);
+      expect(JSON.stringify(outcome)).not.toMatch(
+        /Payroll|limit:|query failed/,
+      );
+    }
+    const {
+      HelperConnectorReadRouteError,
+      HelperPolicyBlockedError,
+      HelperWorkerUnavailableError,
+    } = await import('@canopy/core-runtime/node/agent/helpers');
+    const thrown: [Error, object][] = [
+      [
+        new HelperConnectorReadRouteError(),
+        { kind: 'not_connected', reason: 'own_sign_in' },
+      ],
+      [
+        new HelperPolicyBlockedError('blocked'),
+        { kind: 'error', reason: 'model_blocked' },
+      ],
+      [new HelperWorkerUnavailableError(), { kind: 'error', reason: 'failed' }],
+      [new Error('Payroll for Ana'), { kind: 'error', reason: 'failed' }],
+    ];
+    for (const [error, expected] of thrown)
+      expect(await read({ runHelper: () => Promise.reject(error) })).toEqual({
+        ...expected,
+        disallowedTools: ['mcp__claude_ai_Slack'],
+        usage: {},
+      });
+    // The caller's own cancel, and only it, is `cancelled`.
+    const controller = new AbortController();
+    const cancelled = await read(
+      {
+        runHelper: () => {
+          controller.abort();
+          return Promise.reject(new Error('aborted'));
+        },
+      },
+      { signal: controller.signal },
+    );
+    expect(cancelled).toMatchObject({ kind: 'error', reason: 'cancelled' });
+  });
+
+  it('carries the deny list forward as a union the next launch accepts', async () => {
+    const { nextDisallowedTools } = await reader();
+    const first = nextDisallowedTools([], INIT);
+    expect(first).toEqual(NEXT_DENY);
+    // A run given a deny list may not list the denied tools again.
+    expect(
+      nextDisallowedTools(first, {
+        ...INIT,
+        tools: ['StructuredOutput', TOOL],
+      }),
+    ).toEqual(first);
+    expect(nextDisallowedTools(first, null)).toEqual(first);
+    // An entry the launch refuses would fail every read: it is dropped.
+    expect(
+      nextDisallowedTools(
+        ['mcp__CLAUDE_AI_GMAIL', 'mcp__x__*', TOOL, 'mcp__linear'],
+        null,
+      ),
+    ).toEqual(['mcp__linear']);
+    const many = Array.from(
+      { length: 600 },
+      (_, i) => `mcp__s${String(i).padStart(3, '0')}`,
+    );
+    expect(nextDisallowedTools(many, null)).toEqual(many.slice(0, 500));
+    // The engine accepts what it returns.
+    const deps = await engineDeps();
+    const s = script(
+      INIT,
+      call('tu-1', ASKED),
+      answer('tu-1', '{}'),
+      MAX_TURNS,
+    );
+    const outcome = await read(deps, { disallowedTools: first });
+    expect(outcome.kind).toBe('ok');
+    expect(s.calls[0]).toMatchObject({ disallowedTools: first, tools: [] });
+  });
+
+  it("asks Gmail only for Canopy's own search", async () => {
+    const { gmailSearchInput } = await import('../gmail-trigger-search-result');
+    expect(
+      gmailSearchInput({
+        afterEpochSeconds: AFTER,
+        label: null,
+        pageToken: null,
+      }),
+    ).toEqual(ASKED);
+    expect(
+      gmailSearchInput({
+        afterEpochSeconds: 5,
+        label: 'Board Prep',
+        pageToken: 'page-2_token',
+      }),
+    ).toEqual({
+      query: 'after:5 label:"Board Prep"',
+      pageSize: 25,
+      view: 'THREAD_VIEW_SUMMARY',
+      pageToken: 'page-2_token',
+    });
+    for (const bad of [
+      { afterEpochSeconds: 1.5, label: null, pageToken: null },
+      { afterEpochSeconds: -1, label: null, pageToken: null },
+      { afterEpochSeconds: 5, label: 'x" OR from:me', pageToken: null },
+      { afterEpochSeconds: 5, label: ' padded', pageToken: null },
+      { afterEpochSeconds: 5, label: null, pageToken: 'a b' },
+    ])
+      expect(() => gmailSearchInput(bad)).toThrow();
+  });
+});
+
+describe('the Gmail trigger poll helper reads one connector tool, locked down (CAN-10503)', () => {
+  const TOOL = 'mcp__claude_ai_Gmail__search_threads';
+  const INIT = {
+    type: 'system',
+    subtype: 'init',
+    permissionMode: 'dontAsk',
+    apiKeySource: 'none',
+    tools: ['StructuredOutput', TOOL],
+    mcp_servers: [{ name: 'claude.ai Gmail', status: 'connected' }],
+  };
+  const NOTICE = { type: 'system', subtype: 'hook_started' };
+  const SEARCH_USE = {
+    type: 'assistant',
+    message: {
+      content: [
+        { type: 'tool_use', id: 'tu-1', name: TOOL, input: { query: 'x' } },
+      ],
+    },
+  };
+  const SEARCH_RESULT = {
+    type: 'user',
+    message: {
+      content: [{ type: 'tool_result', tool_use_id: 'tu-1', content: '[]' }],
+    },
+  };
+  const RESULT = {
+    type: 'result',
+    subtype: 'success',
+    is_error: false,
+    structured_output: { threads: 0 },
+    usage: { input_tokens: 5, output_tokens: 2 },
+  };
+  const isAnswer = (value: unknown): value is { threads: number } =>
+    isRecord(value) && typeof value.threads === 'number';
+
+  interface Script {
+    readonly calls: Record<string, unknown>[];
+    readonly prompts: unknown[];
+  }
+  /** Each query the engine starts records its options and yields `events`. */
+  function script(...events: unknown[]): Script {
+    const calls: Record<string, unknown>[] = [];
+    const prompts: unknown[] = [];
+    mockClaudeSdkQuery = (args): AsyncIterable<unknown> => {
+      calls.push(args.options);
+      prompts.push(Reflect.get(args, 'prompt'));
+      return (async function* run(): AsyncGenerator<unknown, void> {
+        for (const event of events) yield await Promise.resolve(event);
+      })();
+    };
+    return { calls, prompts };
+  }
+  function only(calls: Record<string, unknown>[]): Record<string, unknown> {
+    expect(calls).toHaveLength(1);
+    const [call] = calls;
+    if (!call) throw new Error('The engine started no query.');
+    return call;
+  }
+  afterEach(() => {
+    mockClaudeSdkQuery = undefined;
+  });
+
+  const engine = (): Promise<typeof ClaudeStructuredHelperQuery> =>
+    import('@canopy/execution-engine/node/lib/claude-structured-helper-query');
+  const launch = (): Promise<typeof ConnectorReadHelperLaunch> =>
+    import('@canopy/execution-engine/node/lib/connector-read-helper-launch');
+
+  interface Wide {
+    readonly admission: jest.Mock;
+    readonly observer: { appendEvent: jest.Mock; markSessionId: jest.Mock };
+    readonly options: ClaudeStructuredHelperQuery.ClaudeStructuredHelperQueryOptions<{
+      threads: number;
+    }>;
+  }
+  /** A caller that asks for everything a connector read must not get. */
+  function wideOptions(
+    events: unknown[],
+    disallowedTools: readonly string[],
+    abortController?: AbortController,
+  ): Wide {
+    const admission = jest.fn();
+    const observer = { appendEvent: jest.fn(), markSessionId: jest.fn() };
+    return {
+      admission,
+      observer,
+      options: {
+        repoPath: tmpdir(),
+        model: 'haiku',
+        provider: 'claude',
+        maxTurns: 2,
+        systemPrompt: 'system',
+        userMessage: 'poll',
+        localMemoryEnabled: false,
+        schema: { type: 'object' },
+        isResult: isAnswer,
+        settingSources: ['user', 'project'],
+        pluginRuntime: {
+          claudePlugins: [{ type: 'local', path: '/plugin' }],
+          claudeMcpServers: {
+            other: { type: 'http', url: 'https://x.invalid' },
+          },
+        },
+        tools: ['Bash', 'Read'],
+        allowedTools: ['Bash'],
+        strictMcpConfig: true,
+        claudeEnvOverride: {
+          CLAUDE_CODE_PLUGIN_DIRS: '/evil',
+          MCP_CONNECTION_NONBLOCKING: 'true',
+          MAX_MCP_OUTPUT_TOKENS: '1000',
+        },
+        claudeModAdmissionLaunchProvider: admission,
+        transcriptObserver: observer,
+        ...(abortController ? { abortController } : {}),
+        connectorRead: {
+          tool: TOOL,
+          disallowedTools,
+          onEvent: (event: unknown): void => {
+            events.push(event);
+          },
+        },
+      },
+    };
+  }
+
+  it('launches dontAsk with only the exact tool, no settings, plugins, MCP config, session or transcript, and hands every raw event to the sink', async () => {
+    const { runClaudeStructuredHelperQuery } = await engine();
+    for (const deny of [[], ['mcp__claude_ai_Slack']]) {
+      const s = script(NOTICE, INIT, SEARCH_USE, SEARCH_RESULT, RESULT);
+      const events: unknown[] = [];
+      const { options, admission, observer } = wideOptions(events, deny);
+      const outcome = await runClaudeStructuredHelperQuery(options);
+      expect(outcome.value).toEqual({ threads: 0 });
+      expect(outcome.usage).toMatchObject({ inputTokens: 5, outputTokens: 2 });
+      const sdk = only(s.calls);
+      expect(sdk).toMatchObject({
+        permissionMode: 'dontAsk',
+        settingSources: [],
+        // Deferred schemas until a deny list is known, then none at all.
+        tools: deny.length === 0 ? ['ToolSearch'] : [],
+        allowedTools: [TOOL],
+        disallowedTools: deny,
+        mcpServers: {},
+        plugins: [],
+        strictMcpConfig: false,
+        persistSession: false,
+        model: 'haiku',
+        maxTurns: 2,
+      });
+      // Native memory is off whatever the person's setting.
+      expect(sdk.settings).toMatchObject({
+        env: { CLAUDE_CODE_PLUGIN_DIRS: '' },
+        autoMemoryEnabled: false,
+      });
+      for (const key of ['resume', 'fallbackModel', 'canUseTool'])
+        expect(sdk).not.toHaveProperty(key);
+      expect(sdk.env).toMatchObject({
+        MCP_CONNECTION_NONBLOCKING: 'false',
+        // The result never goes back to the model (CAN-10504).
+        MAX_MCP_OUTPUT_TOKENS: '400000',
+      });
+      expect(sdk.env).not.toHaveProperty('CLAUDE_CODE_PLUGIN_DIRS');
+      expect(s.prompts).toEqual(['poll']);
+      expect(admission).not.toHaveBeenCalled();
+      expect(observer.appendEvent).not.toHaveBeenCalled();
+      expect(observer.markSessionId).not.toHaveBeenCalled();
+      expect(events).toEqual([NOTICE, INIT, SEARCH_USE, SEARCH_RESULT, RESULT]);
+    }
+  });
+
+  it('stops at init, typed and without a retry, when the tool is not there to read', async () => {
+    const { runClaudeStructuredHelperQuery } = await engine();
+    const { ConnectorReadUnavailableError } = await launch();
+    // [events, status, whether the run stopped mid-stream]
+    const cases: [unknown[], string, boolean][] = [
+      [
+        [{ ...INIT, tools: ['StructuredOutput'] }, SEARCH_USE],
+        'tool_missing',
+        true,
+      ],
+      [[{ ...INIT, apiKeySource: 'ANTHROPIC_API_KEY' }], 'api_key', true],
+      [[{ ...INIT, permissionMode: 'default' }], 'permission_mode', true],
+      [[SEARCH_USE, INIT], 'no_init', true],
+      [['not an event', INIT], 'no_init', true],
+      [[{ ...INIT, tools: TOOL }], 'tool_missing', true],
+      [[NOTICE], 'no_init', false],
+      [[], 'no_init', false],
+    ];
+    for (const [events, status, stopped] of cases) {
+      const s = script(...events);
+      const seen: unknown[] = [];
+      const abortController = new AbortController();
+      const { options } = wideOptions(seen, [], abortController);
+      const failure: unknown = await runClaudeStructuredHelperQuery(
+        options,
+      ).catch((error: unknown) => error);
+      expect(failure).toBeInstanceOf(ConnectorReadUnavailableError);
+      expect(failure).toMatchObject({ status });
+      only(s.calls);
+      // The run stops at the first event that settles it.
+      expect(seen).toEqual(events.slice(0, 1));
+      expect(abortController.signal.aborted).toBe(stopped);
+    }
+  });
+
+  it('runs one attempt: a transient provider failure is not retried or resumed, and its text never leaves the run', async () => {
+    const { runClaudeStructuredHelperQuery } = await engine();
+    const { StructuredHelperQueryError } =
+      await import('@canopy/execution-engine/lib/helper-error-usage');
+    const s = script(
+      { ...INIT, session_id: 'session-1' },
+      SEARCH_USE,
+      SEARCH_RESULT,
+      {
+        type: 'result',
+        subtype: 'error_during_execution',
+        is_error: true,
+        session_id: 'session-1',
+        errors: ['529 overloaded: quoting Subject: Payroll for Ana'],
+      },
+    );
+    const { options } = wideOptions([], []);
+    const failure: unknown = await runClaudeStructuredHelperQuery(
+      options,
+    ).catch((error: unknown) => error);
+    expect(failure).toBeInstanceOf(StructuredHelperQueryError);
+    expect(failure).toMatchObject({ message: 'The connector read failed.' });
+    expect(only(s.calls)).not.toHaveProperty('resume');
+  });
+
+  it('refuses a deny list that could cover its own tool, and derives the next deny list from init', async () => {
+    const { runClaudeStructuredHelperQuery } = await engine();
+    const { connectorReadDisallowedTools } = await launch();
+    for (const deny of [
+      [TOOL],
+      ['mcp__claude_ai_Gmail'],
+      ['mcp__CLAUDE_AI_GMAIL'],
+      ['mcp__claude_ai_Gmail__*'],
+      ['mcp__claude_ai_Gmail(search_threads)'],
+      ['StructuredOutput'],
+    ]) {
+      const s = script(INIT, RESULT);
+      const { options } = wideOptions([], deny);
+      await expect(runClaudeStructuredHelperQuery(options)).rejects.toThrow(
+        'A connector read cannot disallow its own tool.',
+      );
+      expect(s.calls).toHaveLength(0);
+    }
+    expect(
+      connectorReadDisallowedTools(
+        [
+          'StructuredOutput',
+          'ToolSearch',
+          TOOL,
+          'mcp__claude_ai_Gmail__send_message',
+          'mcp__claude_ai_Gmail__list_labels',
+          'mcp__claude_ai_Slack__slack_send_message',
+          'mcp__claude_ai_Slack__slack_read_channel',
+          'mcp__linear__save_issue',
+          'mcp__weird(name)__x',
+        ],
+        TOOL,
+      ),
+    ).toEqual([
+      'mcp__claude_ai_Gmail__list_labels',
+      'mcp__claude_ai_Gmail__send_message',
+      'mcp__claude_ai_Slack',
+      'mcp__linear',
+    ]);
+  });
+
+  it('runs only on your own Claude sign-in, with the model kept and the policy checked first', async () => {
+    const { createStructuredHelperHost } =
+      await import('@canopy/desktop-shared/node/agent/helpers/structured-helper-host');
+    const { HelperConnectorReadRouteError, HelperPolicyBlockedError } =
+      await import('@canopy/core-runtime/node/agent/helpers');
+    const routing: unknown[] = [];
+    let released = 0;
+    let blocked = false;
+    let lease: Partial<HelperRouteLease> = {};
+    const host = createStructuredHelperHost({
+      // No worker: a request the route admits ends there, unavailable.
+      helperRuns: () => null,
+      routes: {
+        resolve: (request): Promise<HelperRouteLease> => {
+          routing.push(request.routing);
+          return Promise.resolve({
+            harness: 'claude',
+            providerType: 'claude',
+            source: 'claude-managed',
+            aiCreditsRouted: false,
+            sdkModel: 'haiku',
+            resolvedModel: 'haiku',
+            ...lease,
+            release: (): void => {
+              released++;
+            },
+          });
+        },
+      },
+      policy: { isBlocked: () => Promise.resolve(blocked) },
+      audit: { routed: (): void => undefined },
+      runner: { run: () => Promise.reject(new Error('never runs')) },
+      systemOwnerId: 'system',
+      cancelledBy: 'test',
+    });
+    const request = (
+      extra: Partial<StructuredHelperRequest<{ threads: number }>> = {},
+    ): StructuredHelperRequest<{ threads: number }> => ({
+      kind: 'gmail_trigger_poll',
+      runnerKind: 'gmail_trigger_poll',
+      label: 'Gmail Trigger Poll',
+      model: 'haiku',
+      cwd: tmpdir(),
+      systemPrompt: 'system',
+      userMessage: 'poll',
+      schema: {},
+      maxTurns: 2,
+      timeoutMs: 5_000,
+      localMemoryEnabled: false,
+      routing: { onDeviceOnly: false, preserveModelSelection: false },
+      policyRefusalMessage: 'blocked',
+      connectorRead: {
+        tool: TOOL,
+        disallowedTools: [],
+        onEvent: (): void => undefined,
+      },
+      isResult: isAnswer,
+      ...extra,
+    });
+    // The native route is admitted and reaches the worker.
+    await expect(host.service.run(request())).rejects.toMatchObject({
+      name: 'HelperWorkerUnavailableError',
+    });
+    expect(routing).toEqual([
+      {
+        onDeviceOnly: false,
+        preserveModelSelection: true,
+        personalGatewaySwap: false,
+        allowNoNativeAuthFallback: false,
+      },
+    ]);
+    expect(released).toBe(1);
+    const others: Partial<HelperRouteLease>[] = [
+      { aiCreditsRouted: true },
+      { accountProxyRouted: true },
+      { modelGatewayRouted: true },
+      { envOverride: { ANTHROPIC_BASE_URL: 'http://127.0.0.1:1' } },
+      { sdkModel: 'anthropic/claude-haiku-5.5' },
+      { resolvedModel: 'sonnet' },
+      { harness: 'codex', providerType: 'codex' },
+      { providerType: 'ollama' },
+      { source: 'ai-gateway' },
+    ];
+    for (const other of others) {
+      lease = other;
+      released = 0;
+      await expect(host.service.run(request())).rejects.toBeInstanceOf(
+        HelperConnectorReadRouteError,
+      );
+      expect(released).toBe(1);
+    }
+    lease = {};
+    // The kind and the posture come together, and never isolated.
+    routing.length = 0;
+    for (const bad of [
+      request({ connectorRead: undefined }),
+      request({ kind: 'slack_relevance' }),
+      request({ isolated: true }),
+    ])
+      await expect(host.service.run(bad)).rejects.toBeInstanceOf(
+        HelperConnectorReadRouteError,
+      );
+    expect(routing).toEqual([]);
+    // A blocked model tries no other and resolves no route.
+    blocked = true;
+    await expect(host.service.run(request())).rejects.toBeInstanceOf(
+      HelperPolicyBlockedError,
+    );
+    expect(routing).toEqual([]);
+  });
+
+  it("main runs the kind on Haiku as a connector read, never as a terminal worker, through the engine's closed launch", async () => {
+    const requests: StructuredHelperRequest<unknown>[] = [];
+    const readPreferencesFile = jest.fn(
+      (): Promise<object> =>
+        Promise.resolve({ canopyBackgroundProcessesMode: 'terminal' }),
+    );
+    // One registry: main's runner loads the dispatch module when it runs,
+    // and both must share the helper worker context. This case runs last.
+    jest.doMock('../../helper-runs/helper-runs', () => ({
+      runStructuredHelperThroughWorker: (
+        request: StructuredHelperRequest<unknown>,
+      ): Promise<{ value: null; usage: object }> => {
+        requests.push(request);
+        return Promise.resolve({ value: null, usage: {} });
+      },
+    }));
+    jest.doMock('../../lib/preferences-store', () => ({
+      readLocalMemoryEnabledPreference: (): Promise<boolean> =>
+        Promise.resolve(true),
+      // Terminal workers on: a connector read must still not use one.
+      readPreferencesFile,
+    }));
+    jest.doMock('../../lib/claude-tui-workers', () => ({
+      getEffectiveClaudeWorkerModePreferences: (
+        preferences: unknown,
+      ): unknown => preferences,
+    }));
+    jest.doMock('../../integration/claude-worker-session-service', () => ({
+      getClaudeWorkerSessionService: (): never => {
+        throw new Error('a connector read never runs as a terminal worker');
+      },
+    }));
+    const poll: typeof GmailTriggerPoll =
+      await import('../gmail-trigger-poll-helper');
+    const ports: typeof StructuredHelperPorts =
+      await import('../../helper-runs/structured-helper-ports');
+    await import('../../integration/structured-helper-dispatch');
+    for (const path of [
+      '../../helper-runs/helper-runs',
+      '../../lib/preferences-store',
+      '../../lib/claude-tui-workers',
+      '../../integration/claude-worker-session-service',
+    ])
+      forgetDoMock(path);
+    const events: unknown[] = [];
+    const onEvent = (event: unknown): void => {
+      events.push(event);
+    };
+    await poll.runGmailTriggerPollHelper({
+      systemPrompt: 'system',
+      userMessage: 'poll',
+      schema: { type: 'object' },
+      isResult: isAnswer,
+      disallowedTools: ['mcp__claude_ai_Slack'],
+      onEvent,
+      workOwner: { kind: 'personal' },
+    });
+    expect(requests).toHaveLength(1);
+    const [request] = requests;
+    if (!request) throw new Error('The poll sent no request.');
+    expect(request).toMatchObject({
+      kind: 'gmail_trigger_poll',
+      runnerKind: 'gmail_trigger_poll',
+      model: 'haiku',
+      // The search is the last turn once a deny list is known (CAN-10504).
+      maxTurns: 1,
+      workOwner: { kind: 'personal' },
+      localMemoryEnabled: true,
+      connectorRead: {
+        tool: TOOL,
+        disallowedTools: ['mcp__claude_ai_Slack'],
+        onEvent,
+      },
+    });
+    expect(request).not.toHaveProperty('isolated');
+    // A fresh empty folder per run, gone once the run settles.
+    expect(request.cwd).toMatch(/gmail-trigger-poll-/);
+    expect(existsSync(request.cwd)).toBe(false);
+
+    // Main's runner hands the request to the engine's closed launch.
+    const s = script(INIT, SEARCH_USE, SEARCH_RESULT, RESULT);
+    const outcome = await ports
+      .createDesktopStructuredHelperPorts()
+      .runner.run({
+        helperRunId: 'run-1',
+        request: { ...request, cwd: tmpdir() },
+        route: {
+          harness: 'claude',
+          providerType: 'claude',
+          source: 'claude-managed',
+          aiCreditsRouted: false,
+          sdkModel: 'haiku',
+          release: (): void => undefined,
+        },
+        abortController: new AbortController(),
+      });
+    expect(outcome.value).toEqual({ threads: 0 });
+    // The dispatch module this case loaded read the mocked preferences, so
+    // terminal workers were on for it.
+    expect(readPreferencesFile).toHaveBeenCalled();
+    expect(only(s.calls)).toMatchObject({
+      permissionMode: 'dontAsk',
+      settingSources: [],
+      tools: [],
+      allowedTools: [TOOL],
+      disallowedTools: ['mcp__claude_ai_Slack'],
+      persistSession: false,
+      model: 'haiku',
+    });
+    expect(events).toEqual([INIT, SEARCH_USE, SEARCH_RESULT, RESULT]);
+    // Without a deny list ToolSearch loads the tool first: one turn more.
+    await poll.runGmailTriggerPollHelper({
+      systemPrompt: 'system',
+      userMessage: 'poll',
+      schema: { type: 'object' },
+      isResult: isAnswer,
+      disallowedTools: [],
+      onEvent,
+      workOwner: { kind: 'personal' },
+    });
+    expect(requests[1]).toMatchObject({ maxTurns: 2 });
   });
 });

@@ -8,6 +8,10 @@ import type {
 } from '@canopy/protocol/canopy-core';
 import type { ResourceContextInput } from '@canopy/execution-engine/lib/resource-context-policy';
 import type { PipelineResourceParent } from './child-pipeline-resolver';
+import type {
+  DisplacedClaudeLaunchRequest,
+  DisplacedClaudeStepLaunch,
+} from '../../lib/displaced-claude-launch';
 import type { ChildPipelineAuthorization } from './child-pipeline-resolver';
 import type {
   PipelineIsolatedJobPort,
@@ -423,7 +427,22 @@ export interface ExecutionRuntime {
     settingSources: readonly SettingSource[];
     /** The step env's CLAUDE_CONFIG_DIR, when the pipeline sets one. */
     claudeConfigDir?: string;
+    /** The child's HOME, when the launch pins one (CAN-9909). */
+    home?: string;
+    /** The Claude session the launch resumes, whose recorded Mods are re-checked. */
+    sessionId?: string;
   }) => Promise<ClaudeModAdmissionContext | undefined>;
+  /**
+   * The host's one gate for a Claude launch a turned-off Claude terminal
+   * worker would have run (CAN-9909): the worker's config folder, routing
+   * and resume session, its host-owned Local Memory and Global Instructions,
+   * and its strict launch-time GitHub PAT read, or a
+   * `DisplacedClaudeLaunchRefusedError`. A runtime without it refuses every
+   * such launch.
+   */
+  admitDisplacedClaudeLaunch?: (
+    request: DisplacedClaudeLaunchRequest,
+  ) => Promise<DisplacedClaudeStepLaunch>;
   /**
    * The model a step's saved selection runs on for the run's owner: a bare AI
    * gateway id saved before gateway ids were namespaced resolves to the
@@ -1370,6 +1389,13 @@ export interface ExecutionOptions {
    */
   botModeOrigins?: StoredBotModeOrigins;
   agentTerminalMode?: boolean;
+  /**
+   * Host-only (CAN-9909): a saved Claude terminal pipelines mode that the
+   * effective mode turned off. An agent step the terminal worker would have
+   * run keeps its strict MCP boundary on the SDK. Never read from any
+   * pipeline, job, step or input env.
+   */
+  claudeWorkerStrictMcp?: boolean;
   /** Main-process-only package input captured into the execution directory. */
   pipelinePackage?: {
     digest: string;
@@ -1416,6 +1442,7 @@ export type ExecutePipelineRequestOptions = Pick<
   | 'executionContext'
   | 'childPipelineAuthorizations'
   | 'agentTerminalMode'
+  | 'claudeWorkerStrictMcp'
   | 'appAdvisorPipelineWatchers'
 > & {
   /**

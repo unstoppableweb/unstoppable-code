@@ -948,6 +948,8 @@ export interface SidebarCoworkWorkspaceRowProps {
    * organization, where both sections read the same when empty (CAN-3550).
    */
   listsNoneFoundWhenEmpty?: boolean;
+  /** The empty row's line. Unset keeps `None found`. */
+  emptyLabel?: string;
   /**
    * Opens the Move to organization dialog for this project. The host passes
    * it only for a Personal Cowork project that can move, and keeps the
@@ -963,8 +965,7 @@ export interface SidebarCoworkWorkspaceRowProps {
 
 /**
  * Work Entry list row for a single Cowork workspace, rendered inline in the
- * unified `SidebarWorkspacesSection` list alongside git `ProjectSection`
- * rows. Lists the workspace's Work Entries flat in recency order (the list
+ * shared rail's Projects list alongside git project rows. Lists the workspace's Work Entries flat in recency order (the list
  * IPC orders by `lastMessageAt ?? createdAt` desc — no date group headers),
  * with a legacy read-only "Archived" subgroup, a new-work-entry button, and
  * settings popovers. Each cowork workspace participates in the same
@@ -984,6 +985,7 @@ function SidebarCoworkWorkspaceRowImpl({
   maxEntries,
   excludeFromWorkspaceList,
   listsNoneFoundWhenEmpty = false,
+  emptyLabel,
   onMoveToOrganizationRequested,
   workEntryMultiSelect,
 }: SidebarCoworkWorkspaceRowProps): JSX.Element {
@@ -2019,6 +2021,7 @@ function SidebarCoworkWorkspaceRowImpl({
           <SidebarNoneFoundRow
             data-testid={`sidebar-cowork-project-${item.id}-empty`}
             labelTestId={`sidebar-cowork-project-${item.id}-empty-label`}
+            label={emptyLabel}
           />
         </div>
       )}

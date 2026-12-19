@@ -24,12 +24,13 @@ export const MOBILE_CONTROLLER_CHANNELS = [
   'app-advisor:watchers-list',
   'app-advisor:window-command',
   'app-advisor:window-renderer-ready',
-  // A cue, without a payload, to read the Orchestrator's name and avatar
-  // again from `bots:list` (CAN-10020).
+  // A cue, without a payload, to read the Bots' names and avatars again
+  // from `bots:list` (CAN-10020).
   'bots:changed',
   // The Orchestrator's Primary chat ID, which Home opens (BOTS-20), and its
-  // name and avatar (`PhoneOrchestratorIdentity`). The phone reads no other
-  // Bot field and sends no custom Bot.
+  // name and avatar (`PhoneOrchestratorIdentity`), then the active custom
+  // Bots the menu lists under Agents (`PhoneCustomBot`). The phone sends no
+  // Bot field.
   'bots:list',
   'chat-project:list',
   'chat-search:catalog',
@@ -434,6 +435,10 @@ export const MOBILE_CONTROLLER_CHANNELS = [
  *   archive's steps (`bots:archive`, `bots:unarchive`,
  *   `bots:archive-progress`, CAN-8299), sent only to a host that announces
  *   `features.botsArchive`; the archive stops all of the Bot's activity first.
+ * - A custom Bot's triggers (CAN-10466): `bots:triggers:read`, read only and
+ *   by the Bot's id, from a host that announces `features.botTriggers`: each
+ *   source's stored events and Linear label, and only whether the webhook
+ *   has a URL. The URL, its token and id stay on the computer.
  * - Suggested Bots (CAN-9877): `organization-suggested-bots:list`, read only
  *   from a host that announces `features.suggestedBots`: the ids and names of
  *   the Bots the browser's organization suggests that this person hasn't
@@ -489,6 +494,7 @@ export const BROWSER_CONTROLLER_CHANNELS: readonly string[] = [
   'bots:archive',
   'bots:archive-progress',
   'bots:list',
+  'bots:triggers:read',
   'bots:unarchive',
   'chat:cancel',
   'chat:command',

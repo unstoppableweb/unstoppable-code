@@ -98,6 +98,7 @@ import { loadSkills } from '../skills/skill-service';
 import { normalizeInstalledAt } from '@canopy/protocol/installed-items';
 import { loadMarketplaces } from '../plugins/plugin-service';
 import { getMcpServersIndexFilePath } from '../lib/paths';
+import type { McpServerCallOptions } from '../lib/daemon-mcp-server-route';
 import { isErrnoException } from '../lib/type-guards';
 import {
   offeredPluginHarnesses,
@@ -2413,13 +2414,15 @@ export async function addRemoteControlMarketplace(
  * `setInstalledMcpConfigEnabled`, which saves through the renderer's
  * validation/save path (including the trailing portal MCP projection
  * refresh), because the browser's copy of the server is redacted and must
- * never round-trip back.
+ * never round-trip back. `options` carries the IPC caller kind to the
+ * background service's route.
  */
 export async function setRemoteControlMcpConfigEnabled(
   serverId: string,
   configId: string,
   enabled: boolean,
   validateCurrent?: () => Promise<void>,
+  options?: McpServerCallOptions,
 ): Promise<RemoteControlMcpSetConfigEnabledResult> {
   requireRemoteControlMcpServerId(serverId);
   requirePlainId(configId, 'MCP config id');
@@ -2445,6 +2448,7 @@ export async function setRemoteControlMcpConfigEnabled(
       configId,
       enabled,
       validateCurrent,
+      options,
     );
   } catch (error) {
     if (error instanceof McpConfigNotFoundError) {

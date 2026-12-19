@@ -1082,6 +1082,17 @@ function utilityWorkerPlugin(define: Record<string, string>): Plugin {
             outfile: 'shared-bot-update-logic.js',
           },
           {
+            // Per-chat account pins, loaded on first use by
+            // account-proxy/chat-pins-lazy.ts (CAN-10365). Main's proxy
+            // service, paths, writes and logging come in through
+            // setChatPinsIo.
+            entry: resolve(
+              repoRoot,
+              'apps/desktop-app/src/main/account-proxy/chat-pins.ts',
+            ),
+            outfile: 'chat-pins.js',
+          },
+          {
             // Bot proposals, loaded on first use by lib/bot-proposals-lazy.ts
             // (CAN-10058). The file holds the three proposals modules only and
             // takes every other module from main (build/main-module-leaf.ts).

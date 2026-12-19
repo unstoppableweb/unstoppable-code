@@ -73,7 +73,9 @@ export const HOST_FEATURES: NonNullable<HelloResult['features']> = {
  * them; hosted controllers never list them. The organization's suggested
  * Bots are for web Remote Control's Bots list only (CAN-9877): a desktop
  * window reads its own computer's, with the full view. `bots:changed` is a
- * phone's cue to read the Orchestrator's avatar again (CAN-10020).
+ * phone's cue to read the Orchestrator's avatar again (CAN-10020). A
+ * custom Bot's triggers are for web Remote Control's read-only Bot settings
+ * only (CAN-10466): a desktop window shows its own computer's.
  */
 const NON_DESKTOP_CHANNELS: ReadonlySet<string> = new Set([
   VOICE_CALL_SIGNAL_CHANNEL,
@@ -81,6 +83,7 @@ const NON_DESKTOP_CHANNELS: ReadonlySet<string> = new Set([
   REMOTE_IPC_CHANNELS.organizationSuggestedBotsList,
   REMOTE_IPC_CHANNELS.organizationSuggestedBotsChanged,
   IPC_CHANNELS.botsChanged,
+  REMOTE_IPC_CHANNELS.botsTriggersRead,
 ]);
 
 /**
@@ -177,6 +180,7 @@ const ARGUMENT_CHECKED_INVOKES: ReadonlySet<string> = new Set([
   REMOTE_IPC_CHANNELS.activityReadChatWorkflowRun,
   REMOTE_IPC_CHANNELS.activityReadChatWorkflowAgentTranscript,
   REMOTE_IPC_CHANNELS.organizationSuggestedBotsList,
+  REMOTE_IPC_CHANNELS.botsTriggersRead,
   REMOTE_IPC_CHANNELS.slackInterestListTerms,
   REMOTE_IPC_CHANNELS.slackInterestRemoveTerm,
   REMOTE_IPC_CHANNELS.chatCommand,
@@ -342,8 +346,9 @@ export function controllerPushWithheld(
 /**
  * The sender name of each first-party server caller (CAN-7604). The root's
  * signature over the v2 delegation vouches for it, so it shows as verified.
+ * Bot mode origins read the owner's own chat apps by these names (CAN-10434).
  */
-const FIRST_PARTY_CLIENT_NAMES: Readonly<
+export const FIRST_PARTY_CLIENT_NAMES: Readonly<
   Record<HostedFirstPartyClient, string>
 > = {
   slack: 'Slack',

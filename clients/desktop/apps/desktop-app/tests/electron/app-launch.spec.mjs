@@ -2,6 +2,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   truncateSync,
   writeFileSync,
 } from 'node:fs';
@@ -9,6 +10,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { expect, test } from '@playwright/test';
 import { closeCanopy, launchCanopy } from './launchCanopy.mjs';
+import { seededWorktreeIdentity } from './seededWorktreeIdentity.mjs';
+import { ENV_PROBE_CANARY_NAMES } from './fixtures/env-probe-names.mjs';
+import { checkHostReceipt } from './fixtures/env-probe-facts.mjs';
 
 async function getWindowViewportSize(window) {
   return window.evaluate(() => ({
@@ -515,6 +519,231 @@ test('launches the built Electron shell', async ({}, testInfo) => {
   }
   expect(existsSync(userDataDir)).toBe(false);
   expect(existsSync(secureDir)).toBe(false);
+});
+
+// Names a launch must never pass to the app or to anything it starts
+// (ENV_PROBE_CANARY_NAMES, shared with the probe). The test sets each one on
+// its own environment first, so a launch that copies the test process
+// environment fails here. The values are canaries, not credentials.
+const ENV_PROBE_CANARY = 'env-probe-canary-not-a-credential';
+
+/** Checks one probe record's facts; every message names a fact, no value. */
+function expectIsolatedEnvironment(facts, where) {
+  // A receipt that inspected fewer names proves nothing: require the full
+  // fixed list before the absence checks.
+  expect(facts.inspectedNames, `${where}: inspected names`).toEqual([
+    ...ENV_PROBE_CANARY_NAMES,
+  ]);
+  // The OAuth case first: a fake CLAUDE_CODE_OAUTH_TOKEN set in the test
+  // process must not reach this process.
+  expect(
+    facts.presentNames.includes('CLAUDE_CODE_OAUTH_TOKEN'),
+    `${where}: fake CLAUDE_CODE_OAUTH_TOKEN present`,
+  ).toBe(false);
+  expect(facts.presentNames, `${where}: inherited names`).toEqual([]);
+  expect(facts.claudeConfigState, `${where}: CLAUDE_CONFIG_DIR`).toBe('inside');
+  if (process.platform === 'linux') {
+    // Linux keeps the harness session's HOME (docs/ui-automation.md).
+    expect(facts.homeIsSession, `${where}: session HOME`).toBe(true);
+    return;
+  }
+  expect(facts.homeState, `${where}: HOME`).toBe('inside');
+  if (process.platform === 'darwin') {
+    expect(facts.xdgConfigState, `${where}: XDG_CONFIG_HOME`).toBe('inside');
+    expect(facts.securityStubFirst, `${where}: security stub`).toBe(true);
+  }
+  if (process.platform === 'win32') {
+    expect(facts.userProfileState, `${where}: USERPROFILE`).toBe('inside');
+    expect(facts.appDataState, `${where}: APPDATA`).toBe('inside');
+    expect(facts.localAppDataState, `${where}: LOCALAPPDATA`).toBe('inside');
+  }
+}
+
+test('a fake CLAUDE_CODE_OAUTH_TOKEN and every other inherited credential stay out of the app, its utility fork and its Claude CLI, which get an isolated home', async () => {
+  test.setTimeout(180_000);
+  const probe = path.join(
+    import.meta.dirname,
+    'fixtures',
+    'env-probe-claude.mjs',
+  );
+  // A config root outside the run root that a launch must not keep.
+  const outside = path.join(os.tmpdir(), 'env-probe-outside-run-root');
+  const canaries = {
+    ...Object.fromEntries(
+      ENV_PROBE_CANARY_NAMES.map((name) => [name, ENV_PROBE_CANARY]),
+    ),
+    CLAUDE_CONFIG_DIR: outside,
+    ...(process.platform === 'darwin' ? { XDG_CONFIG_HOME: outside } : {}),
+  };
+  const saved = Object.keys(canaries).map((name) => [name, process.env[name]]);
+  let launched;
+  try {
+    Object.assign(process.env, canaries);
+    // The launcher owns the run root, so a failed launch gets its own
+    // failure cleanup and keeps its original error.
+    launched = await launchCanopy({
+      seedDemoWorkspaces: true,
+      demoWorkspaceApps: ['ts-pnpm-vite'],
+      env: {
+        CLAUDE_CODE_EXECUTABLE: probe,
+        ...(process.platform === 'linux'
+          ? { CANOPY_E2E_ENV_PROBE_SESSION_HOME: process.env.HOME }
+          : {}),
+      },
+    });
+  } finally {
+    for (const [name, value] of saved) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  }
+  const { electronApp, demoSeed, userDataDir } = launched;
+  // The probe writes here: CANOPY_DATA_DIR, the run root.
+  const root = path.resolve(userDataDir);
+  const record = path.join(userDataDir, 'env-probe.ndjson');
+  try {
+    // 1. The app: main's own environment.
+    const app = await electronApp.evaluate(
+      (_electron, input) => {
+        const path = process.getBuiltinModule('node:path');
+        const fs = process.getBuiltinModule('node:fs');
+        const env = process.env;
+        const inside = (value) => {
+          if (typeof value !== 'string' || value.length === 0) return false;
+          const relative = path.relative(input.root, path.resolve(value));
+          return (
+            relative.length > 0 &&
+            !relative.startsWith('..') &&
+            !path.isAbsolute(relative)
+          );
+        };
+        const firstSecurity = (env.PATH ?? '')
+          .split(path.delimiter)
+          .filter((directory) => directory.length > 0)
+          .map((directory) => path.join(directory, 'security'))
+          .find((candidate) => {
+            try {
+              fs.accessSync(candidate, fs.constants.X_OK);
+              return true;
+            } catch {
+              return false;
+            }
+          });
+        const state = (value) =>
+          typeof value !== 'string' || value.length === 0
+            ? 'unset'
+            : inside(value)
+              ? 'inside'
+              : 'outside';
+        return {
+          environReadable: true,
+          homeState: state(env.HOME),
+          claudeConfigState: state(env.CLAUDE_CONFIG_DIR),
+          xdgConfigState: state(env.XDG_CONFIG_HOME),
+          userProfileState: state(env.USERPROFILE),
+          appDataState: state(env.APPDATA),
+          localAppDataState: state(env.LOCALAPPDATA),
+          homeIsSession:
+            input.sessionHome !== undefined && env.HOME === input.sessionHome,
+          securityStubFirst: inside(firstSecurity),
+          inspectedNames: [...input.names],
+          presentNames: input.names.filter((name) => env[name] !== undefined),
+        };
+      },
+      {
+        root,
+        names: ENV_PROBE_CANARY_NAMES,
+        sessionHome:
+          process.platform === 'linux' ? process.env.HOME : undefined,
+      },
+    );
+    expectIsolatedEnvironment(app, 'app');
+
+    // 2. A utility fork with no `env` option, as the execution host starts
+    // the Claude process host: it inherits main's environment.
+    const forkExit = await electronApp.evaluate(
+      ({ utilityProcess }, probePath) =>
+        new Promise((resolve) => {
+          const child = utilityProcess.fork(probePath, [], {
+            serviceName: 'env-probe',
+            stdio: 'ignore',
+          });
+          child.once('exit', resolve);
+        }),
+      probe,
+    );
+    expect(forkExit).toBe(0);
+
+    // 3. The Claude CLI that SDK discovery starts through the real Claude
+    // process host. The probe stands in for the CLI and also reads its
+    // parent, the host's utility process, where the platform allows it.
+    const window = await electronApp.firstWindow();
+    await window.waitForFunction(
+      () => typeof window.api?.discoverWorktreeEnv === 'function',
+    );
+    const workspaceId = demoSeed.workspaces[0].id;
+    const worktree = seededWorktreeIdentity(
+      userDataDir,
+      workspaceId,
+      'demo-main',
+    );
+    await window.evaluate(
+      (request) => window.api.discoverWorktreeEnv(request),
+      {
+        projectId: workspaceId,
+        worktreeId: worktree.id,
+        providerType: 'claude',
+      },
+    );
+    const readRecords = () =>
+      existsSync(record)
+        ? readFileSync(record, 'utf8')
+            .split('\n')
+            .filter((line) => line.length > 0)
+            .map((line) => JSON.parse(line))
+        : [];
+    await expect
+      .poll(
+        () =>
+          readRecords().filter((entry) => entry.role === 'claude-child').length,
+        { timeout: 60_000 },
+      )
+      .toBeGreaterThan(0);
+    const records = readRecords();
+    const forks = records.filter((entry) => entry.role === 'utility-fork');
+    const children = records.filter((entry) => entry.role === 'claude-child');
+    expect(forks).toHaveLength(1);
+    expectIsolatedEnvironment(forks[0].self, 'utility fork');
+    for (const child of children) {
+      expectIsolatedEnvironment(child.self, 'claude child');
+      // Named limit (docs/ui-automation.md): on Windows the host process is
+      // not inspected; reading another process's environment needs native
+      // code the probe does not have.
+      if (process.platform === 'win32') continue;
+      // The real Claude process host: read from the CLI's parent.
+      const host = child.parent;
+      expect(host, 'claude child: parent readable').not.toBeNull();
+      expect(host.isUtilityProcess, 'parent: utility process').toBe(true);
+      // macOS must read the host (fails closed). Linux: a readable block gets
+      // the strong checks; an unreadable one is named limit 5 and must be
+      // asserted explicitly (Chromium keeps the process title in that block).
+      if (checkHostReceipt(host, process.platform) === 'linux-limit') {
+        expect(host.environReadable, 'Claude process host: readable').toBe(
+          false,
+        );
+        test.info().annotations.push({
+          type: 'named limit 5',
+          description:
+            'Linux: the Claude process host environment is not readable from outside; covered by the utility-fork receipt.',
+        });
+        continue;
+      }
+      expectIsolatedEnvironment(host, 'Claude process host');
+    }
+  } finally {
+    await closeCanopy(electronApp, userDataDir);
+  }
+  expect(existsSync(userDataDir)).toBe(false);
 });
 
 test('can skip applying the default viewport size', async () => {

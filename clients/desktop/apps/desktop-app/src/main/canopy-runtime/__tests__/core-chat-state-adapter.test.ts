@@ -14,6 +14,7 @@ import { createDesktopRuntime } from '../desktop-runtime';
 import * as ipcRegistration from '../../ipc/register';
 import { registerWindowChatState } from '../../ipc/register-window-chat-state';
 import type { DaemonChatScopeWrite as Write } from '../daemon-chat-scope-route';
+import type { DaemonChatScopeImportTabs } from '../daemon-chat-scope-import-tabs-route';
 import type { ChatLiveTurnRouteOptions } from '../daemon-chat-live-turns-route';
 import type * as TurnCancelRoute from '../core-chat-turn-adapter';
 import type { CanopyErrorPayload } from '@canopy/protocol/canopy-core';
@@ -2960,6 +2961,139 @@ describe('chat scope flush and deletion fence route (CAN-9199 S27a)', () => {
     expect(calls).toEqual([]);
   });
 
+  it("owns a plan explore scope on the daemon only for a plan id with a row in main's plan explore registry, exact, while plan-explore-chat is not indexed (CAN-9908 G7)", async () => {
+    const { daemonOwnsChatScope, daemonServesChatScope } =
+      await import('../daemon-chat-scope-owner');
+    const { PLAN_EXPLORE_CHAT_PROJECT_ID } =
+      await import('@canopy/protocol/chat-targets');
+    const rows = new Set(['plan-1']);
+    const hasPlanExploreRow = (planId: string): boolean => rows.has(planId);
+    const noCodeReviewRow = (): boolean => false;
+    const unindexed = (): null => null;
+    const plan = {
+      projectId: PLAN_EXPLORE_CHAT_PROJECT_ID,
+      worktreeId: 'plan-1',
+    };
+    // Platform-independent: main's registry decides on every OS.
+    expect(
+      daemonServesChatScope(
+        plan,
+        unindexed,
+        noCodeReviewRow,
+        hasPlanExploreRow,
+      ),
+    ).toBe(true);
+    expect(
+      daemonOwnsChatScope(
+        plan,
+        unindexed,
+        () => false,
+        noCodeReviewRow,
+        hasPlanExploreRow,
+      ),
+    ).toBe(true);
+    for (const unserved of [
+      // No row in main's registry: the scope stays in process.
+      { projectId: PLAN_EXPLORE_CHAT_PROJECT_ID, worktreeId: 'plan-2' },
+      { projectId: PLAN_EXPLORE_CHAT_PROJECT_ID, worktreeId: 'PLAN-1' },
+      // Another letter case of the sentinel names a second key.
+      { projectId: 'PLAN-EXPLORE-CHAT', worktreeId: 'plan-1' },
+      { projectId: 'Plan-Explore-Chat', worktreeId: 'plan-1' },
+      // A workflow scope never is the daemon's.
+      {
+        projectId: PLAN_EXPLORE_CHAT_PROJECT_ID,
+        worktreeId: 'wf-00000000-0000-4000-8000-000000000001',
+      },
+    ]) {
+      expect(
+        daemonServesChatScope(
+          unserved,
+          unindexed,
+          noCodeReviewRow,
+          (planId) => rows.has(planId) || planId.startsWith('wf-'),
+        ),
+      ).toBe(false);
+      expect(
+        daemonOwnsChatScope(
+          unserved,
+          unindexed,
+          () => true,
+          noCodeReviewRow,
+          hasPlanExploreRow,
+        ),
+      ).toBe(false);
+    }
+    // main indexes plan-explore-chat as a user workspace: it stays in process.
+    expect(
+      daemonServesChatScope(
+        plan,
+        () => 'single-repo',
+        noCodeReviewRow,
+        hasPlanExploreRow,
+      ),
+    ).toBe(false);
+  });
+
+  it('routes a registered plan to the daemon only while the daemon fence admits its legacy files, by the same rule as the daemon gate (CAN-9908 G7 review run 1 I1)', async () => {
+    const { planExploreServedByDaemonSync } =
+      await import('../daemon-chat-scope-owner');
+    const { mkdir, mkdtemp, realpath, rm, writeFile } =
+      await import('node:fs/promises');
+    const { tmpdir } = await import('node:os');
+    const path = await import('node:path');
+    const root = await realpath(
+      await mkdtemp(path.join(tmpdir(), 'chat-g7-plan-route-')),
+    );
+    const previous = process.env.CANOPY_DATA_DIR;
+    process.env.CANOPY_DATA_DIR = root;
+    try {
+      const plans = path.join(root, 'plan-explore-chats');
+      const manifests = path.join(root, 'chat-storage-manifests');
+      await mkdir(plans, { recursive: true });
+      await mkdir(manifests, { recursive: true });
+      const row = { projectId: 'project-1', worktreeId: 'wt-1' };
+      await writeFile(
+        path.join(plans, 'registry.json'),
+        JSON.stringify({
+          version: 1,
+          targets: {
+            'plan-ok': row,
+            'plan-bak': row,
+            'plan-legacy': row,
+            'plan-journal': row,
+          },
+        }),
+      );
+      for (const planId of ['plan-ok', 'plan-bak', 'plan-journal'])
+        await writeFile(
+          path.join(manifests, `plan-explore-chats-${planId}.json`),
+          '{}',
+        );
+      for (const planId of ['plan-ok', 'plan-bak', 'plan-legacy'])
+        await writeFile(path.join(plans, `${planId}.json`), '{}');
+      await writeFile(path.join(plans, 'plan-bak.json.bak'), '{}');
+      await mkdir(path.join(root, 'chat-journals'), { recursive: true });
+      await writeFile(
+        path.join(root, 'chat-journals', 'plan-journal.jsonl'),
+        '',
+      );
+      expect(planExploreServedByDaemonSync('plan-ok')).toBe(true);
+      // The daemon would refuse these: they stay main's.
+      for (const planId of [
+        'plan-bak',
+        'plan-legacy',
+        'plan-journal',
+        'plan-unregistered',
+        'registry',
+      ])
+        expect(planExploreServedByDaemonSync(planId)).toBe(false);
+    } finally {
+      if (previous === undefined) delete process.env.CANOPY_DATA_DIR;
+      else process.env.CANOPY_DATA_DIR = previous;
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it('decides a chat scope before the workspace registry is complete only when it can never be served (CAN-10128)', async () => {
     const { daemonChatScopeDecided } =
       await import('../daemon-chat-scope-route');
@@ -4787,5 +4921,155 @@ describe('code review chat scopes under the daemon route (CAN-9909 8a-H SC-5a)',
         .catch(() => undefined);
       expect(order).toEqual(['core.chat.snapshot.get']);
     });
+  });
+});
+
+describe('CAN-9908: prepared tabs through core.chat.scope.importTabs on the chat scope import tabs route', () => {
+  const scope = { projectId: 'project-tabs', worktreeId: 'worktree-1' };
+  const tab = {
+    id: 'tab-1',
+    title: 'Imported',
+    createdAt: '2026-12-18T00:00:00.000Z',
+    messages: [],
+  };
+
+  beforeEach(async () => {
+    const { registerWorkspaceTypes } =
+      await import('../../lib/workspace-registry');
+    registerWorkspaceTypes(new Map([[scope.projectId, 'single-repo']]));
+  });
+
+  afterEach(async () => {
+    const { registerWorkspaceTypes } =
+      await import('../../lib/workspace-registry');
+    registerWorkspaceTypes(new Map());
+  });
+
+  function recordingImport(answer: (call: number) => unknown): {
+    calls: unknown[];
+    importTabs: DaemonChatScopeImportTabs;
+  } {
+    const calls: unknown[] = [];
+    return {
+      calls,
+      importTabs: (params, attempt) => {
+        attempt.markReached();
+        attempt.markDispatched();
+        const call = calls.push(params);
+        // A thrown answer is the call's rejection.
+        return Promise.resolve().then(
+          () => answer(call) as Awaited<ReturnType<DaemonChatScopeImportTabs>>,
+        );
+      },
+    };
+  }
+
+  it('refuses before any send unless the daemon route serves the scope, and sends the canonical scope, tabs, active tab and key once it does', async () => {
+    const {
+      createChatScopeImportTabsRoute,
+      CHAT_SCOPE_IMPORT_UNSERVED_REASON,
+    } = await import('../daemon-chat-scope-import-tabs-route');
+    const applied = { outcome: 'applied', importedChatIds: ['tab-1'] };
+    const { calls, importTabs } = recordingImport(() => applied);
+    const unserved = {
+      payload: {
+        kind: 'capability_unavailable',
+        details: { reason: CHAT_SCOPE_IMPORT_UNSERVED_REASON },
+      },
+    };
+    await expect(
+      createChatScopeImportTabsRoute({
+        route: () => 'in_process',
+        importTabs,
+      }).importTabs(scope, [tab], { idempotencyKey: 'k' }),
+    ).rejects.toMatchObject(unserved);
+    const route = createChatScopeImportTabsRoute({
+      route: () => 'daemon',
+      platform: () => 'win32',
+      importTabs,
+    });
+    await expect(
+      route.importTabs({ projectId: 'bot--tabs', worktreeId: 'home' }, [tab], {
+        idempotencyKey: 'k',
+      }),
+    ).rejects.toMatchObject(unserved);
+    expect(calls).toEqual([]);
+    await expect(
+      route.importTabs(scope, [tab], {
+        activeTabId: 'tab-1',
+        idempotencyKey: 'k1',
+      }),
+    ).resolves.toEqual(applied);
+    await expect(
+      route.importTabs(scope, [tab], { idempotencyKey: 'k2' }),
+    ).resolves.toEqual(applied);
+    expect(calls).toEqual([
+      {
+        scope,
+        tabs: [tab],
+        activeTabId: 'tab-1',
+        _meta: { idempotencyKey: 'k1' },
+      },
+      { scope, tabs: [tab], _meta: { idempotencyKey: 'k2' } },
+    ]);
+  });
+
+  it('retries a lost reply once under the same key, keeps the outcome unknown when the retry proves nothing, and types a daemon refusal', async () => {
+    const { createChatScopeImportTabsRoute } =
+      await import('../daemon-chat-scope-import-tabs-route');
+    const { CanopyOutcomeUnknownError } =
+      await import('@canopy/core-client/outcome');
+    const { CanopyClientError } = await import('@canopy/core-client');
+    const { CanopyOperationError } = await import('@canopy/core-runtime');
+    const options = {
+      route: () => 'daemon' as const,
+      platform: () => 'linux' as const,
+    };
+    const applied = { outcome: 'applied', importedChatIds: ['tab-1'] };
+
+    const lostOnce = recordingImport((call) => {
+      if (call === 1) throw new CanopyOutcomeUnknownError();
+      return applied;
+    });
+    await expect(
+      createChatScopeImportTabsRoute({
+        ...options,
+        importTabs: lostOnce.importTabs,
+      }).importTabs(scope, [tab], { idempotencyKey: 'same' }),
+    ).resolves.toEqual(applied);
+    expect(lostOnce.calls).toHaveLength(2);
+    expect(lostOnce.calls[1]).toEqual(lostOnce.calls[0]);
+
+    // A retry that fails before the daemon answers (a restarted daemon
+    // forgets the key) proves nothing, so the first unknown outcome stays.
+    const lostTwice = recordingImport((call) => {
+      if (call === 1) throw new CanopyOutcomeUnknownError();
+      throw new Error('daemon restarted');
+    });
+    await expect(
+      createChatScopeImportTabsRoute({
+        ...options,
+        importTabs: lostTwice.importTabs,
+      }).importTabs(scope, [tab], { idempotencyKey: 'same' }),
+    ).rejects.toBeInstanceOf(CanopyOutcomeUnknownError);
+    expect(lostTwice.calls).toHaveLength(2);
+
+    const refused = recordingImport(() => {
+      throw new CanopyClientError({
+        kind: 'already_exists',
+        message: 'The chat scope already holds a chat the operation names.',
+        details: { reason: 'chat_exists' },
+        retry: { kind: 'never' },
+      });
+    });
+    const error = await createChatScopeImportTabsRoute({
+      ...options,
+      importTabs: refused.importTabs,
+    })
+      .importTabs(scope, [tab], { idempotencyKey: 'k' })
+      .catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(CanopyOperationError);
+    expect(error).toMatchObject({ payload: { kind: 'already_exists' } });
+    expect(refused.calls).toHaveLength(1);
   });
 });

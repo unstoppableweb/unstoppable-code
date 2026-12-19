@@ -6,7 +6,6 @@ import {
 import { logMainProcessWarn } from './main-process-logging';
 import { BrowserWindow, dialog } from 'electron';
 import { join } from 'node:path';
-import { hostPlatformOperatingSystem } from '@canopy/core-platform';
 import {
   W5RecoveryStatusSchema,
   type W5RecoveryStatus,
@@ -34,6 +33,7 @@ import { runElectronW5Maintenance } from '../canopy-runtime/electron-w5-recovery
 import {
   consumeW5RecoveryRequest,
   requirePrivateW5RecoveryRuntime,
+  w5RecoveryDataRoot,
   w5RecoveryResultPath,
 } from './w5-recovery-request';
 import { shouldShowUiAutomationWindow } from './ui-automation-window';
@@ -176,13 +176,13 @@ async function record(
 
 /** Before W11 admission, any default host, normal windows or background clients. */
 export async function runDesktopW5RecoveryLaunch(
-  dataRoot: string,
+  configuredDataRoot: string,
 ): Promise<boolean> {
+  // One spelling for the request, launch argv, handoff hash and result.
+  const dataRoot = await w5RecoveryDataRoot(configuredDataRoot);
   let parent: BrowserWindow | undefined;
   let status: W5RecoveryStatus;
   try {
-    if (hostPlatformOperatingSystem() === 'win32')
-      throw Object.assign(new Error(), { reason: 'platform-unsupported' });
     const intent = await consumeW5RecoveryRequest(dataRoot);
     if (!intent) return true;
     if (!isW5RecoveryAvailable())

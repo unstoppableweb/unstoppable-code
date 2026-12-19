@@ -1,3 +1,4 @@
+import { hostPlatformOperatingSystem } from '@canopy/core-platform';
 import {
   CanopyOperationError,
   defineRuntimeModule,
@@ -6,9 +7,8 @@ import {
 } from '@canopy/core-runtime';
 import { publishCodexReconstructionSeed } from '@canopy/core-runtime/node/agent/providers/codex/reconstruction-seed-writer';
 import {
-  assertStorageWriteAllowed,
-  STORAGE_OWNERSHIP,
   StorageWriteRefusedError,
+  type StorageHostPlatform,
   type StorageOwnershipRow,
 } from '@canopy/core-runtime/storage';
 import {
@@ -18,16 +18,27 @@ import {
 
 /*
  * Codex reconstruction seeds on core-daemon (CAN-9909 P4a), on macOS, Linux
- * and Windows. Only the launching desktop's proven peer may publish. Inert
- * until the compiled row names the daemon the seeds' writer (P4a cut 3):
- * until then every publish is refused with nothing written, and Electron
- * main keeps writing seeds through desktop-shared.
+ * and Windows. Only the launching desktop's proven peer may publish. The
+ * daemon is the seeds' single writer: Electron main publishes through this
+ * operation, and the writer refuses (nothing written) on a host whose
+ * compiled row does not name the daemon.
  */
+
+function hostPlatform(): StorageHostPlatform {
+  try {
+    return hostPlatformOperatingSystem();
+  } catch {
+    // An unknown host decides the row as written (writer-authority).
+    return null;
+  }
+}
 
 function createDaemonCodexReconstructionSeeds(
   dataRoot: string,
   /** Tests only: the compiled storage rows otherwise. */
   ownership?: readonly StorageOwnershipRow[],
+  /** Decides a row scoped by platform; this host's unless given. */
+  platform: StorageHostPlatform = hostPlatform(),
 ): { readonly module: RuntimeModule } {
   const module = defineRuntimeModule({
     name: 'core.agent.codexReconstructionSeed',
@@ -52,16 +63,12 @@ function createDaemonCodexReconstructionSeeds(
               retry: { kind: 'never' },
             });
           try {
-            // Inert until the row names the daemon its writer (P4a cut 3).
-            assertStorageWriteAllowed(
-              'codex_reconstruction_seeds',
-              'daemon',
-              ownership ?? STORAGE_OWNERSHIP,
-            );
             return {
               seedId: await publishCodexReconstructionSeed(
                 dataRoot,
                 params.items,
+                ownership,
+                platform,
               ),
             };
           } catch (error) {

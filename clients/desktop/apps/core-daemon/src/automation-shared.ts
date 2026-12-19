@@ -1,4 +1,9 @@
-import { defineRuntimeModule, type RuntimeModule } from '@canopy/core-runtime';
+import {
+  CanopyOperationError,
+  defineRuntimeModule,
+  type CanopyHandlerContext,
+  type RuntimeModule,
+} from '@canopy/core-runtime';
 import type {
   DaemonCloudAccountServices,
   DaemonCloudEndpoint,
@@ -13,6 +18,9 @@ import {
   CORE_AUTOMATION_SHARED_QUERY_DEFINITIONS,
 } from '@canopy/protocol/canopy-core';
 import { createDaemonCloudShareTransport } from './pipeline-shared';
+
+/** The server capability the curated catalog needs (canopy-server list). */
+const CATALOG_CAPABILITY = 'automation-catalog-v1';
 
 /*
  * CAN-9910: shared automations and public links, one signed cloud
@@ -40,6 +48,67 @@ export function createDaemonAutomationSharedModule(
     ...family,
     catalog: 'curated-automations',
   });
+  /*
+   * CAN-9910: the catalog capability, checked against the account the daemon
+   * holds, so main neither discovers nor stores capabilities for the catalog.
+   * A held list without it (or no list) re-probes the account; the refresher
+   * stores what it finds. Only a probe that saved a list still without it
+   * refuses. An unconfirmed probe (offline, a 401, custody) leaves the
+   * decision to the read, whose fence and status say what happened, and an
+   * account other than the caller's is never probed for it: the read's own
+   * fence refuses it.
+   */
+  let probing:
+    | { readonly generation: number; readonly outcome: Promise<string | null> }
+    | undefined;
+  async function assertCatalog(
+    ctx: CanopyHandlerContext,
+    generation: number,
+  ): Promise<void> {
+    const held = async (): Promise<boolean | null> => {
+      const read = await services.authority.read();
+      if (
+        read.kind !== 'ok' ||
+        read.credentialGeneration !== generation ||
+        !read.record ||
+        read.record.accountId !== ctx.metadata.expectedCloudAccountId
+      )
+        return null;
+      const capabilities = read.record.entry['capabilities'];
+      return (
+        Array.isArray(capabilities) && capabilities.includes(CATALOG_CAPABILITY)
+      );
+    };
+    if ((await held()) !== false) return;
+    ctx.signal.throwIfAborted();
+    // Reads that miss together share one probe per generation, kept until
+    // the probe itself settles (each of its requests is bounded by the
+    // probe's own timeout) and never cancelled by one caller leaving.
+    let outcome =
+      probing?.generation === generation ? probing.outcome : undefined;
+    if (!outcome) {
+      outcome = services.refresher.refresh().then(
+        (result) => result.outcome,
+        () => null,
+      );
+      const entry = { generation, outcome };
+      probing = entry;
+      void outcome.finally(() => {
+        if (probing === entry) probing = undefined;
+      });
+    }
+    const settled = await outcome;
+    ctx.signal.throwIfAborted();
+    // A superseded save confirms nothing: a newer write may hold the list.
+    if (settled !== 'applied') return;
+    if ((await held()) !== false) return;
+    // A bare refusal: main reports it, never serving its cached page for it.
+    throw new CanopyOperationError({
+      kind: 'capability_unavailable',
+      message: 'Cloud does not support the workflow catalog.',
+      retry: { kind: 'never' },
+    });
+  }
   return defineRuntimeModule({
     name: 'core.automation.shared',
     plane: 'core',
@@ -63,6 +132,7 @@ export function createDaemonAutomationSharedModule(
           { credentialGeneration, limit = 25, ...filters },
           ctx,
         ) => {
+          await assertCatalog(ctx, credentialGeneration);
           const query = new URLSearchParams({ limit: String(limit) });
           for (const key of [
             'q',
@@ -85,15 +155,17 @@ export function createDaemonAutomationSharedModule(
         'core.automation.curated.get': async (
           { key, credentialGeneration },
           ctx,
-        ) =>
-          parse(
+        ) => {
+          await assertCatalog(ctx, credentialGeneration);
+          return parse(
             AutomationCuratedDetailSchema,
             await curated.fresh(
               ctx,
               credentialGeneration,
               '/' + encodeURIComponent(key),
             ),
-          ),
+          );
+        },
         'core.automation.shared.list': async (
           { credentialGeneration, ifNoneMatch, ...filters },
           ctx,

@@ -14,6 +14,16 @@ const SAME_REQUEST_RETRY = { kind: 'same_request' } as const;
 export const DAEMON_LEASE_REQUIRED_MESSAGE =
   'This operation requires a live client lease on this connection.';
 
+/**
+ * Code-free answers to an admitted call whose lease ended or moved while it
+ * ran: the handler may already have committed (CAN-9911, CAN-10242).
+ */
+export const DAEMON_LEASE_FENCED_MESSAGES = {
+  released: 'The client lease was released.',
+  evicted: 'The client lease expired.',
+  moved: 'The client lease moved to another connection.',
+} as const;
+
 export class CanopyOperationError extends Error {
   public readonly payload: CanopyErrorPayload;
   public readonly runtimeCause: unknown;

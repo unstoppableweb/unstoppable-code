@@ -109,6 +109,7 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useEffectEvent,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -303,6 +304,7 @@ import {
 import { TurnGroupRenderer } from './TurnGroupRenderer';
 import { BotApprovalWaitingStrip } from './BotApprovalWaitingStrip';
 import { DesktopBotModeNudge } from '@/components/bots/DesktopBotModeNudge';
+import { DesktopBotModeIntroInline } from '@/components/bots/DesktopBotModeIntroHost';
 import {
   DisplayedTranscriptContext,
   useDisplayedTranscriptHandle,
@@ -347,6 +349,30 @@ const CHAT_TURN_FOCUS_MAX_PAGE_LOADS = 64;
  * the rows cost little, and a first send from Home shows its prompt at once.
  */
 const TRANSCRIPT_ROWS_DEFER_MIN_MESSAGES = 4;
+
+// A hint for a return to the same immutable page. Never retain a chat,
+// its DOM, or subscriber state. A changed page gets a fresh measurement.
+const transcriptTailStarts = new WeakMap<
+  readonly TurnGroupOrMessage[],
+  number
+>();
+const MAX_OPENING_SECTIONS = 6;
+
+function measureTranscriptTail(
+  list: HTMLElement,
+  viewportHeight: number,
+  count: number,
+): number | undefined {
+  const rows = list.querySelectorAll<HTMLElement>('[data-chat-sticky-section]');
+  if (rows.length !== count) return undefined;
+  const top = rows[count - 1].getBoundingClientRect().bottom - viewportHeight;
+  // Include the partly visible section at the top. A viewport that needs
+  // more sections, or already fits the history, gets the regular mount.
+  for (let i = count - 1; i > 0 && i >= count - MAX_OPENING_SECTIONS; --i) {
+    if (rows[i].getBoundingClientRect().top <= top) return i;
+  }
+  return undefined;
+}
 
 interface TranscriptMessageAnchor {
   chatId: string;
@@ -1960,8 +1986,9 @@ export function ChatMessageList({
   // window of its full height at the restored offset, so the rows land where
   // they would have and the content observer settles the position before
   // that frame is drawn.
+  const transcriptKey = `${worktreeTarget?.projectId ?? ''}/${worktreeTarget?.worktreeId ?? ''}/${chatId}`;
   const transcriptRowsMounted = useMountedAfterFirstPaint(
-    `${worktreeTarget?.projectId ?? ''}/${worktreeTarget?.worktreeId ?? ''}/${chatId}`,
+    transcriptKey,
     messages.length >= TRANSCRIPT_ROWS_DEFER_MIN_MESSAGES,
   );
   const pinUserMessages = useContext(PinUserMessagesContext);
@@ -2379,6 +2406,54 @@ export function ChatMessageList({
     if (!saved) return Number.MAX_SAFE_INTEGER;
     return saved.atBottom ? Number.MAX_SAFE_INTEGER : saved.top;
   }, [scrollTarget]);
+  const pendingChatTurnFocus = useNavigationStore(
+    (s) => s.pendingChatTurnFocus,
+  );
+  // Only an idle, bottom-following transcript can open at its last screen.
+  // Restores, deep links, search and interactions can need any row at once.
+  const canShowTail =
+    !virtualizationEnabled &&
+    trailingTurnSettled &&
+    !materializeTranscriptItems &&
+    !searchActive &&
+    !pendingChatTurnFocus &&
+    readingItemId === undefined &&
+    retainedInteractionIndexes.length === 0 &&
+    !botChat &&
+    stickySections.length > MAX_OPENING_SECTIONS &&
+    initialTranscriptOffset === Number.MAX_SAFE_INTEGER;
+  const tailStart = canShowTail
+    ? transcriptTailStarts.get(turnGroups)
+    : undefined;
+  // A taller or wider panel, or an expanded prompt that collapsed
+  // on remount can make the remembered screen too short. Check the real
+  // content once, before letting the browser present that partial frame.
+  const tailFillsViewport = useCallback((): boolean => {
+    const viewport = scrollRef.current;
+    const content = contentRef.current;
+    if (!viewport || !content) return false;
+    const height = viewport.clientHeight;
+    return height > 0 && content.clientHeight >= height;
+  }, []);
+  // Keep the frame responsive. Mount the actual visible sections at the
+  // normal time, then prepend the rest with the same keys after that paint.
+  const fullPageMounted = useMountedAfterFirstPaint(
+    transcriptKey,
+    tailStart !== undefined,
+    { waiting: !transcriptRowsMounted, canDefer: tailFillsViewport },
+  );
+  const showingTail = transcriptRowsMounted && !fullPageMounted;
+  const renderedSections = showingTail
+    ? stickySections.slice(tailStart)
+    : stickySections;
+  const rememberTail = useEffectEvent(
+    (el: HTMLElement, height: number): void => {
+      if (!transcriptRowsMounted || !fullPageMounted || !canShowTail) return;
+      const start = measureTranscriptTail(el, height, stickySections.length);
+      if (start !== undefined) transcriptTailStarts.set(turnGroups, start);
+      else transcriptTailStarts.delete(turnGroups);
+    },
+  );
   const estimateTranscriptSectionSize = useCallback(
     (index: number): number =>
       estimateTranscriptSectionHeight(stickySections[index]?.items ?? []),
@@ -2807,6 +2882,7 @@ export function ChatMessageList({
         return;
       }
       // Layout is clean inside a resize observation, so these reads are free.
+      rememberTail(el, viewportHeight);
       rememberTranscriptViewportRect(activeScrollTargetRef.current, {
         width: el.offsetWidth,
         height: el.offsetHeight,
@@ -3625,9 +3701,6 @@ export function ChatMessageList({
     ],
   );
 
-  const pendingChatTurnFocus = useNavigationStore(
-    (s) => s.pendingChatTurnFocus,
-  );
   const transcriptHydrated = worktreeTarget
     ? hydratedKeys.has(
         `${worktreeTarget.projectId}/${worktreeTarget.worktreeId}`,
@@ -3775,7 +3848,8 @@ export function ChatMessageList({
     // chat later, but a turn that merely sits on an older page must not be
     // discarded before that page was requested.
     // Rows drawn a frame after the chat have nothing to scroll to before.
-    if (!transcriptHydrated || !transcriptRowsMounted) return;
+    if (!transcriptHydrated || !transcriptRowsMounted || !fullPageMounted)
+      return;
     const { userMessageId, nonce } = pendingChatTurnFocus;
     const consume = (): void => {
       turnFocusLoadRef.current = null;
@@ -3826,6 +3900,7 @@ export function ChatMessageList({
     stickySections,
     transcriptHydrated,
     transcriptRowsMounted,
+    fullPageMounted,
     turnFocusLoadGeneration,
     worktreeTarget,
   ]);
@@ -4389,6 +4464,9 @@ export function ChatMessageList({
           viewportClassName="overflow-x-hidden pl-4 pr-[calc(1rem-var(--chat-scrollbar-inset,0px))] pt-2 pb-2"
           viewportProps={{
             'data-testid': 'chat-message-list-scroll',
+            // Let the bottom pin own the offset while older rows join.
+            // A rewrapping prompt must not anchor the viewport above it.
+            style: showingTail ? { overflowAnchor: 'none' } : undefined,
             onClickCapture: (event) => {
               if (
                 event.target instanceof Element &&
@@ -4423,14 +4501,17 @@ export function ChatMessageList({
                 height so the restored offset already holds. */}
             {!transcriptRowsMounted && !virtualizationEnabled ? null : (
               <>
-                {/* Keep the loading lane stable: changing its height outside the
-                  virtual window would move an otherwise correctly anchored row. */}
-                {pagingControls && <div className="h-9">{pagingControls}</div>}
+                {/* Keep the loading lane stable outside the virtual window.
+                    On a partial page its observer would sit close enough
+                    to the viewport to fetch older pages unintentionally. */}
+                {!showingTail && pagingControls && (
+                  <div className="h-9">{pagingControls}</div>
+                )}
                 {turnGroups.length === 0 &&
                   forkDividerIndex === -1 &&
                   forkedFrom && <ForkedFromLink forkedFrom={forkedFrom} />}
                 {!virtualizationEnabled ? (
-                  stickySections.map((section) => (
+                  renderedSections.map((section) => (
                     <Stack key={section.key} gap="inline">
                       {section.startIndex === 0 &&
                         forkDividerIndex === -1 &&
@@ -4543,6 +4624,24 @@ export function ChatMessageList({
                       chatId,
                     }}
                     messages={messages}
+                  />
+                ) : null}
+                {/* The one-time Bot modes tip, among this chat's messages
+                  rather than pinned above the chat (CAN-10161, CAN-10414).
+                  Only a live, writable, open chat records or shows it. */}
+                {worktreeTarget &&
+                chatId &&
+                isBotProjectId(worktreeTarget.projectId) ? (
+                  <DesktopBotModeIntroInline
+                    projectId={worktreeTarget.projectId}
+                    chatId={chatId}
+                    live={
+                      !readOnlyScope &&
+                      !tabReadOnly &&
+                      chatIsOpen &&
+                      !archivedContainerId &&
+                      !standaloneHistory
+                    }
                   />
                 ) : null}
                 {/* The approval-streak card under those rows (CAN-10160). */}

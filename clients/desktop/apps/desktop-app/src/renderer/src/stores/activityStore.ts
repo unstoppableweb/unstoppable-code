@@ -191,7 +191,7 @@ interface ImportModalRequest {
  * Target worktree for the split-PR pre-flight modal. All four launch
  * surfaces (worktree-row menu item, PR activity panel primary button, PR
  * status bar button, and the post-failure "Plan new split" button — see
- * `WorktreeItem.tsx`, `PullRequestSection.tsx`, `PrStatusBar.tsx`) call
+ * `DesktopSharedSidebarHost.tsx`, `PullRequestSection.tsx`, `PrStatusBar.tsx`) call
  * `openSplitPreflight` instead of invoking `planSplitPr` directly, so the
  * modal always gates the workflow start regardless of which surface the user
  * clicked. `SplitPreflightModalHost` (mounted once in `App.tsx`, mirroring

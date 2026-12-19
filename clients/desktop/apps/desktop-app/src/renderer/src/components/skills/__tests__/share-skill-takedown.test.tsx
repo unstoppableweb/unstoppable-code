@@ -65,6 +65,10 @@ import type {
 import { ShareCollectionModal } from '../../collections/ShareCollectionModal';
 import { SharePipelineModal } from '../../pipeline/SharePipelineModal';
 import { ShareSkillModal } from '../ShareSkillModal';
+import {
+  useOpenSkillSuggestions,
+  useSkillSuggestionStore,
+} from '@/stores/skillSuggestionStore';
 
 declare global {
   var IS_REACT_ACT_ENVIRONMENT: boolean | undefined;
@@ -1724,3 +1728,54 @@ describe('a model preset share keeps the audience it saved (CAN-10113)', () => {
     });
   });
 });
+
+it.each(['refused', 'rejected'])(
+  'clears organization suggestions when a refresh is %s (CAN-9911)',
+  async (failure) => {
+    function OpenSuggestions(): JSX.Element {
+      const rows = useOpenSkillSuggestions(true);
+      return <div>{rows?.map((row) => row.title)}</div>;
+    }
+
+    const previous = window.skillSuggestions;
+    const list = jest.fn().mockResolvedValueOnce({
+      success: true,
+      data: [
+        {
+          id: 's1',
+          title: 'Team report',
+          owner: { kind: 'organization', organizationId: 'org-1' },
+        },
+      ],
+    });
+    const refresh = Promise.withResolvers<{ success: false }>();
+    list.mockReturnValueOnce(refresh.promise);
+    const onChanged = jest.fn<() => void, [(event: object) => void]>(
+      () => (): void => undefined,
+    );
+    Object.assign(window, { skillSuggestions: { list, onChanged } });
+    container = document.createElement('div');
+    root = createRoot(container);
+    try {
+      await act(async () => {
+        root.render(<OpenSuggestions />);
+        await Promise.resolve();
+      });
+      expect(container.textContent).toBe('Team report');
+      // Leaving the organization invalidates the previously listed rows.
+      act(() => onChanged.mock.calls[0][0]({}));
+      expect(list).toHaveBeenCalledTimes(2);
+      expect(container.textContent).toBe('');
+      expect(useSkillSuggestionStore.getState().suggestions).toBeNull();
+      await act(async () => {
+        if (failure === 'refused') refresh.resolve({ success: false });
+        else refresh.reject(new Error('Disconnected'));
+        await Promise.resolve();
+      });
+      expect(container.textContent).toBe('');
+      expect(useSkillSuggestionStore.getState().suggestions).toEqual([]);
+    } finally {
+      Object.assign(window, { skillSuggestions: previous });
+    }
+  },
+);

@@ -381,6 +381,18 @@ export function createElectronExecutionRuntime(
       resolvePipelinePluginCollections(collections, preferences),
     resolveClaudeModAdmissionContext: (request) =>
       resolveClaudeModAdmissionContext(request),
+    // CAN-9909: the one gate for a step a turned-off Claude worker would
+    // have run, loaded only when one asks. The step reads its GitHub PAT
+    // with the worker's own strict launch read right before spawning: a
+    // saved token that can't be read refuses the step instead of the
+    // best-effort injector silently omitting it.
+    admitDisplacedClaudeLaunch: async (request) =>
+      (
+        await import('../integration/displaced-claude-launch-gate')
+      ).admitDisplacedClaudeLaunch(
+        request,
+        readGitHubPatEnvironmentForAgentStep,
+      ),
     resolveClaudeCompatibleInvocation,
     resolveModelHarnessInvocation: resolveDesktopPipelineHarnessInvocation,
     resolveAiCreditsRouting: resolveDesktopPipelineAiCreditsRouting,

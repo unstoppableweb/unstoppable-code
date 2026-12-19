@@ -1,8 +1,9 @@
 import { randomUUID } from 'node:crypto';
-import type {
-  CanopyHandlerContext,
-  RuntimeInstructionGuard,
-  RuntimeModule,
+import {
+  CanopyOperationError,
+  type CanopyHandlerContext,
+  type RuntimeInstructionGuard,
+  type RuntimeModule,
 } from '@canopy/core-runtime';
 import {
   CATALOG_READ_SELECTION_PEER_GRANT,
@@ -15,7 +16,12 @@ import {
   type CatalogSelectionPolicy,
   type CatalogSnapshotSources,
 } from '@canopy/core-runtime/node/catalog/catalog-read-selection-host';
-import type { CoreCatalogHost } from '@canopy/core-runtime/node/catalog/host';
+import {
+  readCatalogChatSelectionLayers,
+  type CoreCatalogHost,
+} from '@canopy/core-runtime/node/catalog/host';
+import type { CoreInvocableInventoryHost } from '@canopy/core-runtime/node/catalog/invocable-inventory-handlers';
+import { createWorktreeSlashCommandsReader } from '@canopy/core-runtime/node/worktree/worktree-slash-commands';
 import type { CollectionStore } from '@canopy/core-runtime/node/catalog/collection-store';
 import { readDaemonMcpServersIndex } from '@canopy/core-runtime/node/catalog/plugin-read-storage';
 import type { OperationServicePort } from '@canopy/core-runtime/node/operations';
@@ -25,15 +31,23 @@ import type { W5ReceiptStore } from '@canopy/core-runtime/node/w5/keyed-operatio
 import { createW5DaemonMetadataBinding } from '@canopy/core-runtime/node/w5/workspace-metadata/daemon-binding';
 import { createW5HostedWorktreeSettingsModule } from '@canopy/core-runtime/node/w5/workspace-metadata/worktree-settings-module';
 import {
+  CORE_CATALOG_PLUGIN_WRITE_CODES,
   CoreWorkspacePluginsUpdateResultSchema,
-  WORKER_PIPELINE_OWNER_SERVED_REVISIONS,
+  workerPipelineOwnerRequestRevision,
   pluginEntryId,
+  type CatalogPluginCodexCompatPrepareParams,
+  type CatalogPluginCodexCompatResult,
+  type CoreCatalogInvocableInventoryErrorCode,
+  type InvocableInventoryEnableRef,
   type WorkerPipelineOwnerRequest,
   type WorkerPipelineOwnerResult,
 } from '@canopy/protocol/canopy-core';
 import type { ChatTabPluginSelections } from '@canopy/protocol/plugins/selections';
 import type { InstalledItemRef } from '@canopy/protocol/installed-items';
-import type { RemoteControlPluginCatalogCollection } from '@canopy/protocol/remote-control/shell';
+import {
+  REMOTE_CONTROL_CATALOG_RESULT_MAX_BYTES,
+  type RemoteControlPluginCatalogCollection,
+} from '@canopy/protocol/remote-control/shell';
 import { STANDALONE_CHAT_PROJECT_ID } from '@canopy/protocol/chat-targets';
 import type { ChatStateV2Repository } from '@canopy/core-runtime/node/chat/state/services/chat-state-v2-repository';
 // CAN-9911 T05, Ruling 00:27: this file is the daemon's ONLY importer of
@@ -61,6 +75,13 @@ import {
   desktopSharedWorkspaceConfigNormalizer,
 } from './canopy-json-source';
 import type { DaemonPreferenceDocument } from './preferences';
+// CAN-9911 chatList: the composer menu merge rules, as Electron main ran them.
+import {
+  appendEnableRef,
+  buildSlashInventoryCommands,
+  inventoryRowNeedsResolution,
+  type SlashInventoryCommand,
+} from '@canopy/desktop-shared/lib/slash-invocable-inventory';
 
 /*
  * CAN-9911 T05: core.catalog.snapshot.get, .selection.get and
@@ -150,6 +171,14 @@ export interface DaemonCatalogSelectionOptions {
   ) => Promise<{
     isDisabled(ref: InstalledItemRef): boolean;
   }>;
+  readonly attachChatList?: (
+    list: InvocableChatList,
+    resolve: InvocableChatResolve,
+  ) => void;
+  readonly prepareCodexCompat?: (
+    params: CatalogPluginCodexCompatPrepareParams,
+    context: CanopyHandlerContext,
+  ) => Promise<CatalogPluginCodexCompatResult>;
   readonly factsDeadlineMs?: number;
   readonly warn?: (message: string, details: unknown) => void;
   /**
@@ -213,13 +242,14 @@ const codexDisabledBySources = new WeakMap<
 async function raiseMainFacts(
   options: DaemonCatalogSelectionOptions,
   request: Omit<MainFactsRequest, 'action'>,
+  signal?: AbortSignal,
 ): Promise<MainFacts> {
   const { owner } = options;
   if (
     !owner.ownerSubscribed() ||
     !owner.broker.servesOwner(
       MAIN_FACTS,
-      WORKER_PIPELINE_OWNER_SERVED_REVISIONS[MAIN_FACTS],
+      workerPipelineOwnerRequestRevision({ action: MAIN_FACTS, ...request }) ?? 1, // prettier-ignore
     )
   )
     throw unavailable();
@@ -239,7 +269,7 @@ async function raiseMainFacts(
         deadlineAt: new Date(Date.now() + deadlineMs).toISOString(),
         request: { action: MAIN_FACTS, ...request },
       },
-      AbortSignal.timeout(deadlineMs),
+      AbortSignal.any([AbortSignal.timeout(deadlineMs), ...(signal ? [signal] : [])]), // prettier-ignore
     );
   } catch (error) {
     // A lost owner subscription (PipelineHostUnavailableError), a timeout
@@ -258,7 +288,11 @@ async function raiseMainFacts(
         !Array.isArray(facts.snapshot.codexDisabledPluginRefs))) ||
     (request.accountConnections && facts.accountConnections === undefined) ||
     (request.organization !== null && facts.organization === undefined) ||
-    (request.chatTabs != null && !Array.isArray(facts.chatTabs))
+    (request.chatTabs != null && !Array.isArray(facts.chatTabs)) ||
+    (request.invocableChat && facts.invocableChat === undefined) ||
+    (request.invocableSkillRefs && !Array.isArray(facts.excludedSkillKeys)) ||
+    (request.invocableCompatPrepare &&
+      facts.invocableCompatPrepared === undefined)
   )
     throw unavailable();
   return facts;
@@ -478,6 +512,10 @@ async function chatLayerWorkspaceId(
 export function createDaemonCatalogSelection(
   options: DaemonCatalogSelectionOptions,
 ): RuntimeModule {
+  options.attachChatList?.(
+    createDaemonInvocableChatList(options),
+    createDaemonInvocableChatResolve(options),
+  );
   return createCatalogReadSelectionModule({
     host: createCatalogReadSelectionHost(daemonPorts(options), (scope) =>
       chatLayerWorkspaceId(options.dataRoot, scope),
@@ -488,6 +526,337 @@ export function createDaemonCatalogSelection(
     requiredGrant: CATALOG_READ_SELECTION_PEER_GRANT,
     ...(options.pluginPublish && { pluginPublish: options.pluginPublish }),
   });
+}
+
+export type InvocableChatList = NonNullable<
+  CoreInvocableInventoryHost['listForChat']
+>;
+type ChatOption = Awaited<ReturnType<InvocableChatList>>['commands'][number];
+type Discovery = NonNullable<MainFacts['invocableChat']>['discovery'];
+
+const chatListRefusal = (kind: 'not_found' | 'invalid_argument', code: CoreCatalogInvocableInventoryErrorCode, message: string): CanopyOperationError => new CanopyOperationError({ kind, code, message, retry: { kind: 'never' } }); // prettier-ignore
+
+/** The pre-effect plugin-write declines main runs in process (daemon-plugin-write-route). */
+const handedBackToMain = (error: unknown): boolean =>
+  error instanceof CanopyOperationError &&
+  error.payload.kind === 'capability_unavailable' &&
+  (error.payload.code === CORE_CATALOG_PLUGIN_WRITE_CODES.hostDeclined ||
+    error.payload.code === CORE_CATALOG_PLUGIN_WRITE_CODES.hostUnattached);
+
+/** A local skill source names a host folder; it never crosses the wire. */
+const portableCategory = (label: string | undefined): string | undefined =>
+  label && !/^(?:\/|[A-Za-z]:[\\/]|\\\\)/.test(label) ? label : undefined;
+
+/** One inventory-backed menu row as the Remote Control editor lists it. */
+function inventoryOption(command: SlashInventoryCommand): ChatOption {
+  const entry = command.inventoryEntry;
+  const category = portableCategory(command.category);
+  const pluginName =
+    entry?.enableRef.kind === 'plugin'
+      ? entry.enableRef.pluginName.trim()
+      : undefined;
+  const memberName = pluginName
+    ? entry?.sourceName?.trim() ||
+      command.name.slice(command.name.indexOf(':') + 1).trim()
+    : undefined;
+  return {
+    name: command.name,
+    ...(pluginName ? { pluginName } : {}),
+    ...(memberName ? { memberName } : {}),
+    ...(command.displayName !== undefined
+      ? { displayName: command.displayName }
+      : {}),
+    description: command.description,
+    insertText: command.insertText,
+    ...(category ? { category } : {}),
+    section: command.section === 'available' ? 'available' : 'discovered',
+    ...(entry ? { entryId: entry.id } : {}),
+    ...(inventoryRowNeedsResolution(command)
+      ? { requiresResolution: true }
+      : {}),
+  };
+}
+
+/**
+ * `core.catalog.invocableInventory.chatList` (CAN-9911): one chat's composer
+ * `/` menu, as Electron main's editor service assembled it. Main answers only
+ * what it alone reads, read-only: the chat tab while it owns chats (with an
+ * Agent's selections merged after its context check), the derived providers,
+ * the Mod forecast, Codex's disabled plugins and its skill authorization. The
+ * chat's plugin overlay, the inventory, Collections, worktree discovery and
+ * the menu merge run here.
+ */
+type ChatTarget = {
+  scope: { workspaceId: string; worktreeId: string };
+  chatId: string;
+  providerType?: string;
+};
+type ChatTab = NonNullable<MainFacts['chatTabs']>[number];
+
+async function readInvocableChat(
+  options: DaemonCatalogSelectionOptions,
+  { scope, chatId, providerType }: ChatTarget,
+  enableRef?: InvocableInventoryEnableRef,
+): Promise<{ chat: NonNullable<MainFacts['invocableChat']>; tab: ChatTab }> {
+  const facts = await raiseMainFacts(options, {
+    snapshot: false,
+    accountConnections: false,
+    organization: null,
+    chatTabs: scope,
+    invocableChat: { ...scope, chatId, ...(enableRef && { enableRef }) },
+  });
+  const chat = facts.invocableChat;
+  const tab = facts.chatTabs?.find(({ id }) => id === chatId);
+  if (!chat || !tab)
+    throw chatListRefusal(
+      'not_found',
+      'core.catalog.invocableInventory.chatNotFound',
+      'The chat was not found.',
+    );
+  if (providerType !== undefined && providerType !== chat.provider)
+    throw chatListRefusal(
+      'invalid_argument',
+      'core.catalog.invocableInventory.providerMismatch',
+      'providerType does not match the chat.',
+    );
+  return { chat, tab };
+}
+
+async function chatEffectiveSelections(
+  options: DaemonCatalogSelectionOptions,
+  ports: CatalogReadSelectionPorts,
+  { scope, chatId }: ChatTarget,
+  tab: ChatTab,
+  selections: ChatTab['pluginSelections'],
+): Promise<ChatTabPluginSelections> {
+  const layerId = await chatLayerWorkspaceId(options.dataRoot, scope);
+  const tabs = [{ ...tab, pluginSelections: selections }];
+  return (
+    await readCatalogChatSelectionLayers(
+      { ...ports, readChatTabs: () => Promise.resolve({ tabs }) },
+      { ...scope, chatId },
+      layerId,
+    )
+  ).effective;
+}
+
+export type InvocableChatResolve = NonNullable<
+  CoreInvocableInventoryHost['resolveForChat']
+>;
+
+/** `core.catalog.invocableInventory.chatResolve` (CAN-9911): one row's text and enabling selections. */
+function createDaemonInvocableChatResolve(
+  options: DaemonCatalogSelectionOptions,
+): InvocableChatResolve {
+  const ports = daemonPorts(options);
+  return async (params, { load, resolve, context }) => {
+    const first = await readInvocableChat(options, params);
+    const { extraDisabledPluginRefs } = first.chat;
+    const inventory = await load({
+      providerType: first.chat.provider,
+      ...(extraDisabledPluginRefs.length > 0 && { extraDisabledPluginRefs }),
+    });
+    const entry = inventory.entries.find(({ id }) => id === params.entryId);
+    if (!entry)
+      throw chatListRefusal(
+        'not_found',
+        'core.catalog.invocableInventory.itemUnavailable',
+        'The selected item is no longer available.',
+      );
+    const ref = entry.enableRef;
+    if (entry.requiresCodexCompatPrepare && ref.kind === 'plugin') {
+      try {
+        if (!options.prepareCodexCompat) throw unavailable();
+        const { marketplaceId, pluginName } = ref;
+        let prepared: { success: boolean; error?: string };
+        try {
+          prepared = await options.prepareCodexCompat(
+            { marketplaceId, pluginName, _meta: { idempotencyKey: randomUUID() } }, // prettier-ignore
+            context,
+          );
+        } catch (declined) {
+          // Only the declines main's plugin-write route hands back today.
+          if (!handedBackToMain(declined) || context.signal.aborted)
+            throw declined;
+          const facts = await raiseMainFacts(
+            options,
+            {
+              snapshot: false,
+              accountConnections: false,
+              organization: null,
+              invocableCompatPrepare: { marketplaceId, pluginName },
+            },
+            context.signal,
+          );
+          prepared = { success: facts.invocableCompatPrepared === true };
+        }
+        if (!prepared.success) throw unavailable(prepared.error);
+      } catch (cause) {
+        throw new CanopyOperationError(
+          {
+            kind: 'failed_precondition',
+            code: 'core.catalog.invocableInventory.prepareFailed',
+            message: 'Could not enable the selected item.',
+            retry: { kind: 'never' },
+          },
+          { cause },
+        );
+      }
+    }
+    // One snapshot after preparation: a provider names items by their place.
+    const { chat, tab } = await readInvocableChat(options, params, ref);
+    const effective = await chatEffectiveSelections(options, ports, params, tab, chat.localSelections); // prettier-ignore
+    const withRow = appendEnableRef(effective, ref);
+    const enables =
+      withRow.skillRefs.length !== effective.skillRefs.length ||
+      withRow.pluginRefs.length !== effective.pluginRefs.length;
+    const selections = enables
+      ? await chatEffectiveSelections(options, ports, params, tab, chat.enabledLocalSelections) // prettier-ignore
+      : effective;
+    const { invocableResolve } = await raiseMainFacts(options, {
+      snapshot: false,
+      accountConnections: false,
+      organization: null,
+      invocableResolve: {
+        ...params.scope,
+        chatId: params.chatId,
+        providerType: chat.provider,
+        entry,
+        selections,
+      },
+    });
+    if (!invocableResolve) throw unavailable();
+    const { insertText, invocationKey } = await resolve(invocableResolve);
+    if (!enables) return { insertText, invocationKey };
+    const current = tab.pluginSelections ?? {
+      collectionIds: [],
+      skillRefs: [],
+      pluginRefs: [],
+    };
+    return {
+      insertText,
+      invocationKey,
+      enable: {
+        pluginSelections: appendEnableRef(current, ref),
+        expectedPluginSelections: current,
+      },
+    };
+  };
+}
+
+function createDaemonInvocableChatList(
+  options: DaemonCatalogSelectionOptions,
+): InvocableChatList {
+  const ports = daemonPorts(options);
+  const readWorktreeDiscovery = createWorktreeSlashCommandsReader(options);
+  return async (params, load) => {
+    const { scope } = params;
+    const { chat, tab } = await readInvocableChat(options, params);
+    const inventory = await load({
+      providerType: chat.provider,
+      ...(chat.extraDisabledPluginRefs.length > 0 && {
+        extraDisabledPluginRefs: chat.extraDisabledPluginRefs,
+      }),
+    });
+    // One ref per skill, whichever providers list it.
+    const skillRefs = [
+      ...new Map(
+        inventory.entries.flatMap(({ enableRef }) =>
+          enableRef.kind === 'skill'
+            ? [[`${enableRef.sourceId}/${enableRef.skillName}`, { sourceId: enableRef.sourceId, skillName: enableRef.skillName }] as const] // prettier-ignore
+            : [],
+        ),
+      ).values(),
+    ];
+    const [excluded, layers, worktree] = await Promise.all([
+      skillRefs.length === 0
+        ? undefined
+        : raiseMainFacts(options, {
+            snapshot: false,
+            accountConnections: false,
+            organization: null,
+            invocableSkillRefs: skillRefs,
+          }).then((facts) => new Set(facts.excludedSkillKeys)),
+      chatEffectiveSelections(
+        options,
+        ports,
+        params,
+        tab,
+        chat.localSelections,
+      ),
+      params.readWorktreeDiscovery
+        ? readWorktreeDiscovery(scope).catch(() => undefined)
+        : undefined,
+    ]);
+    const effective = layers;
+    const members = await Promise.all(
+      effective.collectionIds.map(async (id) =>
+        options.collections?.readMembers(id).catch(() => null),
+      ),
+    );
+    const matches = (discovery: Discovery): boolean =>
+      discovery?.discovered === true &&
+      (!chat.discoveryProviderType ||
+        (discovery.providerType ?? 'claude') === chat.discoveryProviderType);
+    const discovered =
+      ((matches(chat.discovery) ? chat.discovery : matches(worktree) ? worktree : undefined)?.commands ?? []) // prettier-ignore
+        .filter(({ name }) => name.length > 0)
+        .sort((a, b) => a.name.localeCompare(b.name));
+    const lists = buildSlashInventoryCommands({
+      entries: inventory.entries.filter(
+        ({ enableRef }) =>
+          enableRef.kind !== 'skill' ||
+          !excluded?.has(`${enableRef.sourceId}/${enableRef.skillName}`),
+      ),
+      discoveredCommands: discovered.map((command) => ({
+        description: '',
+        ...command,
+      })),
+      selections: effective,
+      collectionRefs: {
+        skillRefs: members.flatMap((member) => member?.skills ?? []),
+        pluginRefs: members.flatMap((member) => member?.plugins ?? []),
+      },
+      isDiscovering: false,
+    });
+    const commands: ChatOption[] = [
+      ...discovered.map(
+        (command): ChatOption => ({ ...command, section: 'discovered' }),
+      ),
+      ...lists.promotedInventoryCommands.map(inventoryOption),
+      ...lists.availableInventoryCommands.map(inventoryOption),
+    ];
+    type Result = Awaited<ReturnType<InvocableChatList>>;
+    const result = (
+      rows: ChatOption[],
+      truncated: boolean,
+      notice: boolean,
+    ): Result => ({
+      commands: rows,
+      stale: inventory.stale,
+      rebuilding: inventory.rebuilding,
+      ...(inventory.builtAt && { builtAt: inventory.builtAt }),
+      ...(truncated && { truncated: true as const }),
+      ...(notice && chat.skippedMods && { skippedMods: chat.skippedMods }),
+    });
+    const fits = (value: unknown): boolean =>
+      Buffer.byteLength(JSON.stringify(value), 'utf8') <=
+      REMOTE_CONTROL_CATALOG_RESULT_MAX_BYTES;
+    // The forecast is a notice: over budget it goes first, never a menu row.
+    for (const candidate of [
+      result(commands, false, true),
+      result(commands, false, false),
+    ])
+      if (fits(candidate)) return candidate;
+    let low = 0;
+    let high = commands.length;
+    while (low < high) {
+      const mid = Math.ceil((low + high) / 2);
+      if (fits(result(commands.slice(0, mid), true, false))) low = mid;
+      else high = mid - 1;
+    }
+    return result(commands.slice(0, low), true, false);
+  };
 }
 
 export { CATALOG_READ_SELECTION_PEER_GRANT };

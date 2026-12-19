@@ -343,6 +343,7 @@ import { getExecutionObservabilityIngest } from '../observability/ingest';
 import { getChatQueueService } from '../services/chat-queue-service';
 import { getChatStateService } from '../services/chat-state-service';
 import { notifyLedgerContainerArchived } from '../ledger/lifecycle';
+import { endLiveShareOfRemovedEntry } from '../live-share/entry-removal';
 import {
   elapsedMilliseconds,
   recordWorktreeStatsTiming,
@@ -4867,7 +4868,8 @@ function consumeSetupCancellationOnError(
  * worktree record's removal for a deletion. `record` identifies the
  * incarnation by its creation time: the manifest, which carries the verified
  * original one, or the deletion's setup reference. The participant returns at
- * once, so no archive lock is held while it waits on Ledger storage.
+ * once, so no archive lock is held while it waits on Ledger storage. The
+ * worktree's live share ends too (CAN-10455), whatever the record.
  */
 function notifyLedgerOfWorktreeArchive(
   workspaceId: string,
@@ -4875,6 +4877,7 @@ function notifyLedgerOfWorktreeArchive(
   record: { readonly createdAt: string } | null,
   retained: boolean,
 ): void {
+  endLiveShareOfRemovedEntry({ projectId: workspaceId, entryId: worktreeId });
   // Without a persisted record no incarnation is known; startup
   // reconciliation settles any scope left behind.
   if (!record?.createdAt) return;

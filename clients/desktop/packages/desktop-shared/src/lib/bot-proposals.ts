@@ -5,6 +5,10 @@ import type {
 import type { BotGlyph } from '@canopy/protocol/bot-glyph';
 import type { BotMode } from '@canopy/protocol/bots/bot-mode';
 import type {
+  BotTemplateProvenance,
+  BotTemplateRef,
+} from '@canopy/protocol/bots/bot-templates';
+import type {
   BotTriggerChange,
   BotTriggerSettings,
 } from '@canopy/protocol/bots/bot-triggers';
@@ -262,6 +266,15 @@ export interface BotCreateRequest {
   instructions?: string;
 }
 
+/**
+ * New Bot's own request (CAN-10491): `template` names the built-in template
+ * the Bot starts from. Main checks it against the closed list and records it
+ * once; the window sends only its id and version.
+ */
+export interface NewBotCreateRequest extends BotCreateRequest {
+  template?: BotTemplateRef;
+}
+
 /** Why main refused or could not finish a New Bot create. */
 export type BotCreateFailureReason =
   | 'name_conflict'
@@ -278,6 +291,12 @@ export type BotCreateResponse =
       bot: BotRecord;
       /** False when the Bot exists but the edited instructions weren't saved. */
       instructionsSaved: boolean;
+      /**
+       * CAN-10491: only when the request named a template. False when the
+       * Bot exists but doesn't record that template yet; replaying the same
+       * request records it once.
+       */
+      templateSetupSaved?: boolean;
     }
   | { ok: false; reason: BotCreateFailureReason };
 
@@ -495,6 +514,13 @@ export interface BotSettingsView {
   resumeAfterUsageLimits: boolean;
   /** CAN-10216: what starts the Bot from Linear, GitHub or a webhook. */
   triggers: BotTriggerSettings;
+  /** CAN-10495: whether the Bot answers Telegram messages that name it. */
+  answersTelegram: boolean;
+  /**
+   * CAN-10493: the template the Bot was created from, as recorded then
+   * (its trigger suggestions show in the Triggers tab), or `null`.
+   */
+  createdFromTemplate: BotTemplateProvenance | null;
 }
 
 /** CAN-9953: the person's Always allow Bot changes, for every Bot. */
@@ -502,7 +528,10 @@ export interface BotAlwaysAllowView {
   enabled: boolean;
 }
 
-/** One part of a custom Bot's settings, saved on its own. */
+/**
+ * One part of a custom Bot's settings, saved on its own. The Orchestrator
+ * takes `botMode` only, with a mode (CAN-10427).
+ */
 export type BotSettingsSaveRequest =
   | { botId: string; kind: 'instructions'; content: string; revision: string }
   | {
@@ -529,6 +558,8 @@ export type BotSettingsSaveRequest =
     }
   /** CAN-10216: one change to the Bot's triggers. */
   | { botId: string; kind: 'triggers'; change: BotTriggerChange }
+  /** CAN-10495: Answer Telegram messages. */
+  | { botId: string; kind: 'answersTelegram'; answersTelegram: boolean }
   /** CAN-9953: Settings' Always allow Bot changes, for every Bot. */
   | { kind: 'always_allow'; enabled: boolean };
 
@@ -548,6 +579,7 @@ export type BotSettingsSaveResponse =
   | { kind: 'always_allow'; enabled: boolean }
   /** CAN-10216: every trigger as saved. */
   | { kind: 'triggers'; triggers: BotTriggerSettings }
+  | { kind: 'answersTelegram'; answersTelegram: boolean }
   /**
    * CAN-9525: a retention, plugins or Work at once save refused because the settings file
    * couldn't be read (it may hold a share record). Nothing was written.
@@ -556,7 +588,7 @@ export type BotSettingsSaveResponse =
 
 export interface BotsApi extends BotsEventsApi, BotShareApi {
   /** Creates a Bot as this computer's person; never reachable remotely. */
-  create(request: BotCreateRequest): Promise<BotCreateResponse>;
+  create(request: NewBotCreateRequest): Promise<BotCreateResponse>;
   /** Moves a legacy Orchestrator task into a new Bot; never reachable remotely. */
   migrateLegacyTask(
     request: LegacyTaskMigrationRequest,
@@ -579,8 +611,8 @@ export interface BotsApi extends BotsEventsApi, BotShareApi {
   /** CAN-9953: whether Always allow Bot changes is on. Rejects on failure. */
   loadAlwaysAllow(): Promise<BotAlwaysAllowView>;
   /**
-   * Saves one part of a custom Bot's settings, or Always allow Bot changes.
-   * Rejects on failure.
+   * Saves one part of a custom Bot's settings (the Orchestrator's own mode
+   * too), or Always allow Bot changes. Rejects on failure.
    */
   saveSettings(
     request: BotSettingsSaveRequest,

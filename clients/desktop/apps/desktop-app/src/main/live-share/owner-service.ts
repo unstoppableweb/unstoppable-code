@@ -12,13 +12,20 @@ import type {
   LiveShareOwnerResult,
   LiveShareOwnerState,
 } from '@canopy/protocol/live-share';
-import type { LiveShareHostShare } from '@canopy/protocol/canopy-core';
+import type {
+  LiveShareHostEndedShare,
+  LiveShareHostShare,
+  LiveShareHostShareEndParams,
+} from '@canopy/protocol/canopy-core';
 import {
+  endLiveShareHostSharesInDaemon,
   getLiveShareHostShareInDaemon,
+  listLiveShareHostEndedSharesInDaemon,
   putLiveShareHostShareInDaemon,
   putLiveShareHostViewerInDaemon,
   removeLiveShareHostShareInDaemon,
   removeLiveShareHostViewerInDaemon,
+  settleLiveShareHostEndedShareInDaemon,
 } from '../canopy-runtime/daemon-live-share-route';
 import type { LiveShareHosting } from './hosting';
 import type { LiveShareWebCore } from './web-core-calls';
@@ -34,6 +41,12 @@ import type { LiveShareWebCore } from './web-core-calls';
  *
  * Share create never names an organization: the server derives it from the
  * entry's workspace (D28, CAN-10169; see liveShareCreateParams).
+ *
+ * Archiving or deleting an entry ends its share (CAN-10455), the same way
+ * round: the host list and the grants' sessions first, then the web. The
+ * host records the web delete it owes as it ends the share, and it is retried
+ * at startup, after each hosting refresh and on a backoff until the web
+ * takes it or reports the share gone. Unarchiving brings nothing back.
  */
 
 export interface LiveShareOwnerServiceOptions {
@@ -68,6 +81,12 @@ export interface LiveShareHostList {
     ownerAccountId: string;
   }): Promise<unknown>;
   removeShare(shareId: string): Promise<unknown>;
+  /** Ends an entry's (or a project's) shares; each is then owed a web delete. */
+  endShare(
+    params: LiveShareHostShareEndParams,
+  ): Promise<readonly LiveShareHostShare[]>;
+  endedShares(): Promise<readonly LiveShareHostEndedShare[]>;
+  settleEndedShare(shareId: string): Promise<unknown>;
   /** `label` names the viewer's messages: the email the owner entered. */
   putViewer(shareId: string, viewerId: string, label: string): Promise<unknown>;
   removeViewer(shareId: string, viewerId: string): Promise<unknown>;
@@ -77,13 +96,24 @@ const DAEMON_HOST_LIST: LiveShareHostList = {
   get: getLiveShareHostShareInDaemon,
   putShare: putLiveShareHostShareInDaemon,
   removeShare: removeLiveShareHostShareInDaemon,
+  endShare: endLiveShareHostSharesInDaemon,
+  endedShares: listLiveShareHostEndedSharesInDaemon,
+  settleEndedShare: settleLiveShareHostEndedShareInDaemon,
   putViewer: putLiveShareHostViewerInDaemon,
   removeViewer: removeLiveShareHostViewerInDaemon,
 };
 
-function entryKey(entry: LiveShareEntryRef): string {
+function entryKey(
+  entry: Pick<LiveShareEntryRef, 'projectId' | 'entryId'>,
+): string {
   return `${entry.projectId}\0${entry.entryId}`;
 }
+
+/** The first retry of a web delete that failed, doubling to the most. */
+const ENDED_RETRY_FIRST_MS = 60_000;
+const ENDED_RETRY_MAX_MS = 30 * 60_000;
+/** Web deletes per pass inside the owner's queue; the rest follow. */
+const ENDED_DELETES_PER_PASS = 16;
 
 function errorField(
   error: unknown,
@@ -141,6 +171,14 @@ export class LiveShareOwnerService {
     { owner: string | null | undefined; state: LiveShareOwnerState }
   >();
 
+  /** Ends the host list refused (core-daemon unreachable), tried again. */
+  private readonly unended = new Map<string, LiveShareHostShareEndParams>();
+  private retryQueued: Promise<void> | null = null;
+  /** Ends waiting on their hosting refresh, whose hook then retries nothing. */
+  private ending = 0;
+  private retryTimer: ReturnType<typeof setTimeout> | null = null;
+  private retryDelayMs = ENDED_RETRY_FIRST_MS;
+
   constructor(private readonly options: LiveShareOwnerServiceOptions) {
     this.host = options.hostList ?? DAEMON_HOST_LIST;
   }
@@ -190,6 +228,157 @@ export class LiveShareOwnerService {
     viewerId: string,
   ): Promise<LiveShareOwnerResult> {
     return this.serial(() => this.removeNow(entry, viewerId));
+  }
+
+  /**
+   * The entry was archived or deleted, or with no `entryId` its project was
+   * deleted: its share ends (CAN-10455). Never throws and never blocks on
+   * the web past this computer's own end of access; an entry that isn't
+   * shared costs no web call.
+   */
+  endEntry(params: LiveShareHostShareEndParams): Promise<void> {
+    return this.serial(() => this.endNow(params)).catch(this.logFailure);
+  }
+
+  /**
+   * Retries the web deletes ended shares still owe, as their owner: at
+   * startup and after each hosting refresh. A share the web no longer has
+   * counts as deleted. Never rejects.
+   */
+  retryEndedShares(): Promise<void> {
+    // An end in progress deletes on the web itself once its refresh is done.
+    if (this.ending > 0) return Promise.resolve();
+    this.retryQueued ??= this.serial(async () => {
+      this.retryQueued = null;
+      await this.deleteEndedNow();
+    }).catch(this.logFailure);
+    return this.retryQueued;
+  }
+
+  /**
+   * The retry after a hosting refresh: none while a backoff is pending, so
+   * the owner's own add and remove refreshes don't skip it.
+   */
+  retryEndedSharesAfterRefresh(): Promise<void> {
+    if (this.retryTimer) return Promise.resolve();
+    return this.retryEndedShares();
+  }
+
+  private readonly logFailure = (error: unknown): void => {
+    this.options.log?.('Live share end failed', {
+      errorName: error instanceof Error ? error.name : typeof error,
+    });
+  };
+
+  private async endNow(params: LiveShareHostShareEndParams): Promise<void> {
+    const ended = new Set(
+      (await this.endOnHost(params)).map((share) => share.shareId),
+    );
+    // Only the shares just ended; others owed are left to their retries.
+    if (ended.size > 0)
+      await this.deleteEndedNow((owed) => ended.has(owed.shareId));
+  }
+
+  /** Ends access here; the shares ended, each now owed a web delete. */
+  private async endOnHost(
+    params: LiveShareHostShareEndParams,
+  ): Promise<readonly LiveShareHostShare[]> {
+    const key = `${params.projectId}\0${params.entryId ?? ''}`;
+    let ended: readonly LiveShareHostShare[];
+    try {
+      ended = await this.host.endShare(params);
+      this.unended.delete(key);
+    } catch (error) {
+      // Viewers are already refused while the entry is gone; the end is
+      // tried again with the next retry.
+      this.unended.set(key, params);
+      this.options.log?.('Live share end failed', {
+        errorName: error instanceof Error ? error.name : typeof error,
+      });
+      this.scheduleRetry();
+      return [];
+    }
+    if (ended.length === 0) return ended;
+    for (const share of ended) {
+      this.lastRead.delete(entryKey(share));
+      for (const grantId of share.viewerIds)
+        this.options.hosting.endGrant(grantId);
+    }
+    this.ending += 1;
+    try {
+      await this.options.hosting.refresh().catch(() => undefined);
+    } finally {
+      this.ending -= 1;
+    }
+    return ended;
+  }
+
+  /**
+   * The web deletes owed as the signed-in account, at most
+   * ENDED_DELETES_PER_PASS of them, so the owner's dialog never waits long
+   * behind them; the rest follow on the backoff. With `only`, just those
+   * (shares just ended, or a new share's entry), leaving the rest to their
+   * retries.
+   */
+  private async deleteEndedNow(
+    only?: (owed: LiveShareHostEndedShare) => boolean,
+  ): Promise<void> {
+    if (only === undefined)
+      for (const params of [...this.unended.values()])
+        await this.endOnHost(params);
+    const owner = this.options.ownerAccountId();
+    if (!owner) return;
+    let owed: readonly LiveShareHostEndedShare[];
+    try {
+      owed = await this.host.endedShares();
+    } catch (error) {
+      this.options.log?.('Live share ended list unavailable', {
+        errorName: error instanceof Error ? error.name : typeof error,
+      });
+      return;
+    }
+    let failed = false;
+    let attempts = 0;
+    let more = false;
+    for (const ended of owed) {
+      if (only !== undefined && !only(ended)) continue;
+      // Only the account that shared it can delete it on the web; another
+      // account's wait until it signs in here again.
+      if (ended.ownerAccountId !== undefined && ended.ownerAccountId !== owner)
+        continue;
+      if (attempts === ENDED_DELETES_PER_PASS) {
+        more = true;
+        break;
+      }
+      attempts += 1;
+      try {
+        await this.options.web.deleteShare(ended.shareId);
+      } catch (error) {
+        if (errorField(error, 'kind') !== 'not_found') {
+          failed = true;
+          this.options.log?.('Live share web delete failed; will retry', {
+            errorName: error instanceof Error ? error.name : typeof error,
+          });
+          continue;
+        }
+      }
+      await this.host.settleEndedShare(ended.shareId).catch(() => {
+        failed = true;
+      });
+    }
+    // More left over isn't a failure: it follows at the first delay.
+    if (!failed) this.retryDelayMs = ENDED_RETRY_FIRST_MS;
+    if (failed || more || this.unended.size > 0) this.scheduleRetry();
+  }
+
+  private scheduleRetry(): void {
+    if (this.retryTimer) return;
+    this.retryTimer = setTimeout(() => {
+      this.retryTimer = null;
+      void this.retryEndedShares();
+    }, this.retryDelayMs);
+    this.retryTimer.unref?.();
+    this.retryDelayMs = Math.min(this.retryDelayMs * 2, ENDED_RETRY_MAX_MS);
   }
 
   /**
@@ -243,6 +432,12 @@ export class LiveShareOwnerService {
         this.options.log?.('Live share waits for server-verified workspaces');
         return { ok: false, reason: 'unavailable' };
       }
+      // A delete this entry's ended share still owes goes first: the web
+      // keeps one share per entry, so create would otherwise return it.
+      await this.deleteEndedNow(
+        (owed) =>
+          owed.projectId === entry.projectId && owed.entryId === entry.entryId,
+      );
       const previous = await this.host.get(entry.projectId, entry.entryId);
       const share = await web.createShare(params);
       shareId = share.shareId;
@@ -258,6 +453,11 @@ export class LiveShareOwnerService {
         ownerAccountId,
       });
       unrecorded = null;
+      // Still owed a delete (the web was unreachable): it is live again,
+      // and each read removes its earlier people from the web.
+      const owed = await this.host.endedShares().catch(() => []);
+      if (owed.some((ended) => ended.shareId === shareId))
+        await this.host.settleEndedShare(shareId).catch(() => undefined);
       if (previous.share !== null && previous.share.shareId !== shareId)
         for (const grantId of previous.share.viewerIds)
           this.options.hosting.endGrant(grantId);

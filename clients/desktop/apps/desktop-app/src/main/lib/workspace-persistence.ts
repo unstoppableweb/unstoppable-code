@@ -1433,6 +1433,8 @@ export async function prepareDaemonPluginDefaultsSave(
     | ChatTabPluginSelections
     | ((config: WorkspaceConfigFile) => ChatTabPluginSelections | null)
     | null,
+  /** The caller's own refusal for a read's cause, before the generic one. */
+  refuseUnreadable?: (cause: unknown) => Error | undefined,
 ): Promise<string> {
   const { detail, manifest } = await runW5ReadView(
     {
@@ -1441,7 +1443,9 @@ export async function prepareDaemonPluginDefaultsSave(
     },
     async (view) => {
       if (view.status !== 'captured')
-        throw new WorkspaceConfigUnreadableError();
+        throw (
+          refuseUnreadable?.(view.error) ?? new WorkspaceConfigUnreadableError()
+        );
       return readWorkspaceConfigState(workspaceId);
     },
   );
@@ -1452,6 +1456,10 @@ export async function prepareDaemonPluginDefaultsSave(
       message: `Project ${workspaceId} not found.`,
       retry: { kind: 'never' },
     });
+  if (manifest.authority === 'unreadable') {
+    const refusal = refuseUnreadable?.(manifest.error);
+    if (refusal) throw refusal;
+  }
   if (manifest.authority !== 'ok' || detail.authority !== 'ok')
     throw new WorkspaceConfigUnreadableError();
   const next = typeof change === 'function' ? change(detail.config) : change;

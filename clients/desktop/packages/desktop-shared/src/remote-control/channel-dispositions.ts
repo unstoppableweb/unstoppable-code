@@ -67,6 +67,9 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     accountProxyConnect: 'tunnel',
     accountProxyDisconnect: 'tunnel',
     accountProxySessionAccounts: 'tunnel',
+    // A chat's pinned account is the controlled computer's, like its route.
+    accountProxyChatPin: 'tunnel',
+    accountProxySetChatPin: 'tunnel',
     accountProxySetAccountDisabled: 'tunnel',
     accountProxyRemoveAccount: 'tunnel',
     accountProxySetRoutingStrategy: 'tunnel',
@@ -1239,6 +1242,11 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     botsArchive: 'tunnel',
     botsArchiveProgress: 'tunnel',
     botsUnarchive: 'tunnel',
+    // CAN-10466: a custom Bot's triggers for web Remote Control's read-only
+    // Bot settings: stored events and label, and only whether the webhook
+    // has a URL. Browsers only (`controller-profile.ts`); main serves only
+    // the bridge.
+    botsTriggersRead: 'tunnel',
     // CAN-9847: the controlled computer's agents' Slack interest terms are
     // that computer's, as is the block list a removal writes.
     slackInterestListTerms: 'tunnel',

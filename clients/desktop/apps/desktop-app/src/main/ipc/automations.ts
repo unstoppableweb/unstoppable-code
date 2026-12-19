@@ -147,10 +147,7 @@ import {
   revokeAutomationPublicShare,
   updateSharedAutomation,
 } from '../automations/canopy-server-client';
-import {
-  assertCanopyCloudCapability,
-  resolveCanopyCloudCredentialContextWithCapability,
-} from '../canopy-cloud/client';
+import { assertCanopyCloudCapability } from '../canopy-cloud/client';
 import { generateCronExpression } from '../automations/cron-generator';
 import { generateAutomationIfCommand } from '../automations/if-command-generator';
 import { readPreferencesFile } from '../lib/preferences-store';
@@ -177,6 +174,7 @@ import {
   previewAutomationPipelines,
 } from '../pipelines/automation-pipeline-install';
 import {
+  curatedCatalogContext,
   getCuratedAutomation,
   listCuratedAutomations,
 } from '../automations/curated-automation-catalog';
@@ -957,10 +955,7 @@ export function registerAutomationsHandlers(
     ListCuratedAutomationsResult
   >(IPC_CHANNELS.automationsCuratedList, async (_event, request = {}) => {
     // CAN-9910: one account for the capability check and the read.
-    const context = await resolveCanopyCloudCredentialContextWithCapability(
-      AUTOMATION_CATALOG_CAPABILITY,
-    );
-    return listCuratedAutomations(request, context);
+    return listCuratedAutomations(request, await curatedCatalogContext());
   });
 
   registerIpcHandler<[string], CuratedAutomationDetail>(
@@ -969,10 +964,7 @@ export function registerAutomationsHandlers(
       if (!isCuratedCatalogKey(key)) {
         throw new Error('Invalid curated workflow key.');
       }
-      const context = await resolveCanopyCloudCredentialContextWithCapability(
-        AUTOMATION_CATALOG_CAPABILITY,
-      );
-      return getCuratedAutomation(key, context);
+      return getCuratedAutomation(key, await curatedCatalogContext());
     },
   );
 

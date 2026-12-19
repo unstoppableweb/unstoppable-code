@@ -169,7 +169,8 @@ function hostPlatform(): PlatformOperatingSystem | null {
   }
 }
 
-async function daemonSession(): Promise<ElectronDaemonClient> {
+/** Electron main's chat scope session; the import tabs route shares it. */
+export async function daemonSession(): Promise<ElectronDaemonClient> {
   // Loaded on first use: the in-process route never opens a daemon session.
   const { getElectronDaemonConnections, getElectronDaemonFilesContext } =
     await import('./electron-daemon-access');

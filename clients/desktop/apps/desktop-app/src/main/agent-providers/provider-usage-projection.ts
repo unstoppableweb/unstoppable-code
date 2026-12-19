@@ -13,7 +13,10 @@ import type {
   ProviderUsageSummary,
   UsageFetchErrorKind,
 } from '@canopy/desktop-shared/types';
-import type { AccountProxyStatus } from '@canopy/desktop-shared/types/account-proxy';
+import type {
+  AccountProxyAccount,
+  AccountProxyStatus,
+} from '@canopy/desktop-shared/types/account-proxy';
 import {
   REMOTE_CONTROL_PROVIDER_USAGE_MAX_ACCOUNT_LABEL_LENGTH,
   REMOTE_CONTROL_PROVIDER_USAGE_MAX_ACCOUNT_WINDOWS,
@@ -172,9 +175,26 @@ function projectAccounts(
     if (accounts.length >= REMOTE_CONTROL_PROVIDER_USAGE_MAX_ACCOUNTS) break;
     if (seen.has(account.authIndex)) continue;
     seen.add(account.authIndex);
-    accounts.push(boundForWire(projectAccountProxyUsageAccount(account)));
+    accounts.push(
+      boundForWire(projectAccountProxyUsageAccount(withoutFileLabel(account))),
+    );
   }
   return accounts;
+}
+
+/**
+ * The proxy labels an account with no email, label or account name by its
+ * credential file name; that name never crosses the wire.
+ */
+function withoutFileLabel(account: AccountProxyAccount): AccountProxyAccount {
+  const label = account.label.trim();
+  return label.length === 0 ||
+    label === account.authIndex ||
+    (account.fileName !== null &&
+      (label === account.fileName ||
+        label === account.fileName.split(/[\\/]/).pop()))
+    ? { ...account, label: '' }
+    : account;
 }
 
 function boundLabel(label: string | undefined): string | undefined {

@@ -25,7 +25,10 @@ import { readPreferencesFile } from '../lib/preferences-store';
 import { resolveWorktreeCwd } from '../lib/resolve-worktree';
 import { readEnvironmentConfig } from '../lib/user-environment-store';
 import { getCachedClaudeAuthStatusObserved } from '../auth/provider-auth-state';
-import { getEffectiveClaudeWorkerModePreferences } from '../lib/claude-tui-workers';
+import {
+  getEffectiveClaudeWorkerModePreferences,
+  isClaudePipelineWorkerTurnedOff,
+} from '../lib/claude-tui-workers';
 import { getResourceMonitorService } from '../resource-monitor';
 import { guardStoredBotPath } from '../bots/bot-entry-guard';
 import { holdSplitStartsForWorkflowControl } from '../services/split-lock-service';
@@ -140,15 +143,21 @@ async function resolveStoredCwd(state: ExecutionState): Promise<string> {
  */
 export async function currentPipelineControlEnv(
   state: ExecutionState,
-): Promise<Record<string, string>> {
+): Promise<{ env: Record<string, string>; claudeWorkerStrictMcp: boolean }> {
+  const runtime = await runtimeEnvironment(state.project_id);
+  const preferences = await readPreferencesFile();
   return {
-    ...(await runtimeEnvironment(state.project_id)).env,
-    ...(await buildPipelinePreferenceEnv(await readPreferencesFile())),
-    ...(await buildPipelineBaseBranchEnv({
-      cwd: state.cwd,
-      projectId: state.project_id,
-      worktreeId: state.worktree_id,
-    })),
+    // Keep host policy separate from the environment sent to the daemon.
+    claudeWorkerStrictMcp: isClaudePipelineWorkerTurnedOff(preferences),
+    env: {
+      ...runtime.env,
+      ...(await buildPipelinePreferenceEnv(preferences)),
+      ...(await buildPipelineBaseBranchEnv({
+        cwd: state.cwd,
+        projectId: state.project_id,
+        worktreeId: state.worktree_id,
+      })),
+    },
   };
 }
 
@@ -292,6 +301,8 @@ export async function resumePipelineExecutionFromMain(
       request.repoPath ||
       request.env,
     ),
+    // Where this Resume's replay resolves the run's actions (CAN-9909).
+    request.repoPath === undefined ? {} : { repoPath: request.repoPath },
   );
   return { status: resumeStatusOf(settled.outcome), state: settled.state };
 }
@@ -558,6 +569,7 @@ async function resumeOnLocalWorker(
       agentTerminalMode: await terminalMode(
         getEffectiveClaudeWorkerModePreferences(preferences).pipelinesMode,
       ),
+      claudeWorkerStrictMcp: isClaudePipelineWorkerTurnedOff(preferences),
       env: {
         ...runtimeEnv.env,
         ...(await buildPipelinePreferenceEnv(preferences)),

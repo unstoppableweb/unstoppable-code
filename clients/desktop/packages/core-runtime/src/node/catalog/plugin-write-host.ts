@@ -2,6 +2,7 @@ import type {
   CatalogPluginCodexCompatPrepareParams,
   CatalogPluginCodexCompatResult,
   CatalogPluginCodexCompatSetDisabledParams,
+  CatalogPluginHarnessRecordsUpdateResult,
   CatalogPluginInstallBuiltInParams,
   CatalogPluginInstallBuiltInResult,
   CatalogPluginInstallExternalResult,
@@ -17,6 +18,7 @@ import type {
   CatalogPluginMarketplaceUpdateResult,
   CatalogPluginRetryHarnessInstallResult,
   CatalogRecommendedPluginsApplyResult,
+  PluginHarnessRecordChange,
   PluginWriteHarnessItemRef,
 } from '@canopy/protocol/canopy-core';
 
@@ -60,12 +62,28 @@ export interface PluginWriteExternalInstallHostRequest {
   readonly origin: PluginWriteOriginatingCaller;
 }
 
+type PluginWriteHarness =
+  | 'claude'
+  | 'codex'
+  | 'cursor'
+  | 'copilot'
+  | 'opencode';
+
 export interface PluginWriteRetryHarnessHostRequest {
   readonly item: PluginWriteHarnessItemRef;
-  readonly harness: 'claude' | 'codex' | 'cursor' | 'copilot' | 'opencode';
+  readonly harness: PluginWriteHarness;
   /** True only for local callers; remote callers never restore/fetch plugin sources. */
   readonly restore: boolean;
+  /** The harnesses a native copy serves instead (CAN-9832 fix 2), from main. */
+  readonly companionServed?: readonly PluginWriteHarness[];
+  /** When the caller's Try again began (CAN-9911). */
+  readonly startedAt?: string;
   readonly origin: PluginWriteOriginatingCaller;
+}
+
+/** One change to the per-harness install records (CAN-9911). */
+export interface PluginWriteHarnessRecordsHostRequest {
+  readonly change: PluginHarnessRecordChange;
 }
 
 export type PluginWriteInstallForHarnessesHostRequest = Omit<
@@ -102,12 +120,12 @@ export interface PluginWriteOperationRef {
  * keyed idempotency before delegating single-writer effects to this port.
  *
  * Contract for an attached host (W5): each method performs the same effects as
- * Electron main's in-process path, including post-effects that live inside it
- * today (`releasePluginCompanionLinks` on built-in/external installs,
- * `resyncHarnessInstallsAfterUpdate` on external install, marketplace update
- * and refresh). Electron main re-applies served harness-install
- * decoration and inventory refreshes after a routed success; the host must not
- * rely on progress events, which the daemon route does not forward.
+ * Electron main's in-process path. The per-harness install records are the
+ * host's alone (CAN-9911): after an install, update or refresh Electron main
+ * sends their release and resync as `updateHarnessRecords` changes, and it
+ * re-applies served harness-install decoration and inventory refreshes after
+ * a routed success; the host must not rely on progress events, which the
+ * daemon route does not forward.
  *
  * The port is operation-scoped (CAN-9911 T06 D2): a host attaches only the
  * methods it implements, and the handlers decline every other operation with
@@ -121,7 +139,7 @@ export interface PluginWriteOperationRef {
  */
 export interface CoreCatalogPluginWriteHost {
   addMarketplace(
-    request: Pick<CatalogPluginMarketplaceAddParams, 'repo'> & {
+    request: Pick<CatalogPluginMarketplaceAddParams, 'repo' | 'fromShare'> & {
       readonly operation?: PluginWriteOperationRef;
     },
   ): Promise<CatalogPluginMarketplaceAddResult>;
@@ -183,6 +201,17 @@ export interface CoreCatalogPluginWriteHost {
   retryHarnessInstall(
     request: PluginWriteRetryHarnessHostRequest,
   ): Promise<CatalogPluginRetryHarnessInstallResult>;
+
+  /**
+   * CAN-9911: every other write to the per-harness install records (resync
+   * after an update, companion links, the end of an uninstall). The host
+   * that attaches `installForHarnesses` attaches this too: it is the records'
+   * one writer. Optional: a host without it declines the operation
+   * `hostUnattached`, as for any operation it does not attach.
+   */
+  updateHarnessRecords?(
+    request: PluginWriteHarnessRecordsHostRequest,
+  ): Promise<CatalogPluginHarnessRecordsUpdateResult>;
 
   setCodexCompatDisabled(
     request: Pick<

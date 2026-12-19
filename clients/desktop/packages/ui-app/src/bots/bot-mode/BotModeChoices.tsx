@@ -1,6 +1,6 @@
 'use client';
 
-import { useId, useState, type JSX } from 'react';
+import { useEffect, useId, useState, type JSX } from 'react';
 import {
   BOT_MODE_DEFAULT,
   isBotModeAbove,
@@ -26,7 +26,10 @@ import {
   BOT_MODE_ORDER,
 } from './bot-mode-copy';
 
-/** A mode's icon; Autopilot's is in the danger tone. */
+/**
+ * A mode's icon. Autopilot's is in the accent (CAN-10414): an offer of it,
+ * the picker's row and the confirmation read as friendly, not as a warning.
+ */
 export function BotModeGlyph({
   mode,
   size = 'md',
@@ -39,33 +42,50 @@ export function BotModeGlyph({
     <Icon
       size={size}
       aria-hidden
-      className={`shrink-0 ${mode === 'autopilot' ? 'fg-destructive' : 'fg-secondary'}`}
+      className={`shrink-0 ${mode === 'autopilot' ? 'fg-accent' : 'fg-secondary'}`}
     />
   );
 }
 
 /**
- * What turning Autopilot on means and, while `onConfirm` is set, the typed
+ * How Autopilot is confirmed. `button`: one primary button beside Cancel,
+ * for one Bot (Sergii's override, CAN-10414). `typed`: the typed word, for a
+ * setting that covers many Bots (a default or an organization's limit).
+ */
+export type AutopilotConfirmKind = 'button' | 'typed';
+
+/**
+ * What turning Autopilot on means and, while `onConfirm` is set, its
  * confirmation. It is the only way the Bot mode UI turns Autopilot on (or
  * raises an organization's limit to it); main and the server accept any
- * mode, so this is a deliberate pause, not the enforcement.
+ * mode, so this is a deliberate pause, not the enforcement. CAN-10414: it
+ * reads as a friendly explanation (accent glyph, primary button), and the
+ * list of what Autopilot does always shows before it is turned on.
  */
 export function AutopilotConfirm({
   onConfirm,
+  confirm,
+  onCancel,
   confirmLabel = 'Turn on Autopilot',
+  heading = 'With Autopilot, this Bot handles these on its own:',
   testIdPrefix,
 }: {
   readonly onConfirm: (() => void) | null;
+  readonly confirm: AutopilotConfirmKind;
+  /** `button` only: Cancel, back to the choice before it. */
+  readonly onCancel?: () => void;
   readonly confirmLabel?: string;
+  /** The list's lead-in; a default or a limit names Bots, not this Bot. */
+  readonly heading?: string;
   readonly testIdPrefix: string;
 }): JSX.Element {
   const [typed, setTyped] = useState('');
   const inputId = useId();
   return (
     <Notice
-      intent="destructive"
-      errorRecordingDisabled
-      title="Autopilot will, without asking"
+      intent="neutral"
+      icon={<BotModeGlyph mode="autopilot" size="sm" />}
+      title={heading}
       titleLayout="stacked"
       data-testid={`${testIdPrefix}-autopilot-details`}
     >
@@ -79,7 +99,28 @@ export function AutopilotConfirm({
           It only stops at what it can’t do for you: logins, your devices,
           GitHub branch protection.
         </span>
-        {onConfirm === null ? null : (
+        {onConfirm === null ? null : confirm === 'button' ? (
+          <div className="flex items-center gap-2">
+            {onCancel === undefined ? null : (
+              <Button
+                variant="secondary"
+                size="compact"
+                onClick={onCancel}
+                data-testid={`${testIdPrefix}-autopilot-cancel`}
+              >
+                Cancel
+              </Button>
+            )}
+            <Button
+              variant="primary"
+              size="compact"
+              onClick={onConfirm}
+              data-testid={`${testIdPrefix}-autopilot-confirm`}
+            >
+              {confirmLabel}
+            </Button>
+          </div>
+        ) : (
           <FormField
             label={`Type ${AUTOPILOT_CONFIRM_WORD} to turn it on`}
             id={inputId}
@@ -95,7 +136,7 @@ export function AutopilotConfirm({
                 data-testid={`${testIdPrefix}-autopilot-confirm-input`}
               />
               <Button
-                variant="destructive"
+                variant="primary"
                 size="compact"
                 disabled={typed !== AUTOPILOT_CONFIRM_WORD}
                 onClick={onConfirm}
@@ -129,12 +170,22 @@ export interface BotModeChoicesProps {
     readonly mode?: BotMode;
   };
   readonly testIdPrefix: string;
+  /** How choosing Autopilot is confirmed: `button` for one Bot. */
+  readonly autopilotConfirm: AutopilotConfirmKind;
+  /** The Autopilot step's lead-in, for a default that covers many Bots. */
+  readonly autopilotHeading?: string;
+  /**
+   * Told while the Autopilot confirmation waits, so a host with its own
+   * primary button steps it down: one primary shows at a time.
+   */
+  readonly onAutopilotPendingChange?: (pending: boolean) => void;
 }
 
 /**
  * The four modes as radio rows, optionally led by "Use … default". Choosing
- * Autopilot (when it isn't already chosen) only opens the typed
- * confirmation; `onChange('autopilot')` runs from its button.
+ * Autopilot (when it isn't already chosen) only opens its confirmation;
+ * `onChange('autopilot')` runs from its button, and Cancel goes back, as
+ * does clicking the row of `value`: `onChange` never reports `value`.
  */
 export function BotModeChoices({
   label,
@@ -145,9 +196,24 @@ export function BotModeChoices({
   onChange,
   useDefault,
   testIdPrefix,
+  autopilotConfirm,
+  autopilotHeading,
+  onAutopilotPendingChange,
 }: BotModeChoicesProps): JSX.Element {
   const [pendingAutopilot, setPendingAutopilot] = useState(false);
-  const chosen = pendingAutopilot ? 'autopilot' : value;
+  // A limit read while the step is open that now forbids Autopilot closes it,
+  // so its button can't save a mode the row no longer offers.
+  const autopilotAllowed = max === null || !isBotModeAbove('autopilot', max);
+  const pending = pendingAutopilot && autopilotAllowed;
+  useEffect(() => {
+    if (!autopilotAllowed) setPendingAutopilot(false);
+  }, [autopilotAllowed]);
+  const chosen = pending ? 'autopilot' : value;
+  useEffect(() => {
+    if (!pending || onAutopilotPendingChange === undefined) return undefined;
+    onAutopilotPendingChange(true);
+    return (): void => onAutopilotPendingChange(false);
+  }, [pending, onAutopilotPendingChange]);
   return (
     <div className="flex flex-col gap-3">
       <ChoiceList aria-label={label} kind="radio">
@@ -164,7 +230,8 @@ export function BotModeChoices({
             disabled={disabled}
             onChange={(): void => {
               setPendingAutopilot(false);
-              onChange(null);
+              // Back to the saved choice: only the Autopilot step closes.
+              if (value !== null) onChange(null);
             }}
             data-testid={`${testIdPrefix}-use-default`}
           />
@@ -189,7 +256,8 @@ export function BotModeChoices({
                   return;
                 }
                 setPendingAutopilot(false);
-                onChange(mode);
+                // Back to the saved choice: only the Autopilot step closes.
+                if (mode !== value) onChange(mode);
               }}
               data-testid={`${testIdPrefix}-${mode}`}
             />
@@ -199,8 +267,13 @@ export function BotModeChoices({
       {chosen === 'autopilot' ? (
         <AutopilotConfirm
           testIdPrefix={testIdPrefix}
+          confirm={autopilotConfirm}
+          onCancel={(): void => setPendingAutopilot(false)}
+          {...(autopilotHeading === undefined
+            ? {}
+            : { heading: autopilotHeading })}
           onConfirm={
-            pendingAutopilot
+            pending
               ? (): void => {
                   setPendingAutopilot(false);
                   onChange('autopilot');
@@ -231,6 +304,7 @@ export function BotModeChoicesSkeleton({
           limitCopy=""
           disabled
           onChange={(): void => undefined}
+          autopilotConfirm="button"
           testIdPrefix={`${testId}-sample`}
         />
       </Skeleton>

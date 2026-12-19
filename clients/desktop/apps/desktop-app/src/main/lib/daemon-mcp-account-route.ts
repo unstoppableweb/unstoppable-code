@@ -42,10 +42,8 @@ import { logMainProcessWarn } from './main-process-logging';
 import { MCP_ACCOUNT_UNCERTAIN_WRITE } from '../ipc/app-error-rejection';
 import { daemonUnavailableError } from './daemon-mcp-curated-route';
 import { getDataDir } from './paths';
-import {
-  registerAccountMcpPollRoute,
-  type AccountMcpConnectionPoll,
-} from '../canopy-cloud/mcp-account-poll-route';
+import type { AccountMcpConnectionPoll } from '../canopy-cloud/mcp-account-poll-route';
+import { awaitAccountMcpConnection } from '../canopy-cloud/mcp-connections';
 
 /**
  * `core.catalog.mcpAccount.*` reads and writes on the daemon (CAN-3166 S12).
@@ -609,12 +607,21 @@ export function isTransientAccountMcpPollFailure(error: unknown): boolean {
   );
 }
 
-// The await loop never imports this module, whose graph reaches Electron:
-// it is handed the poll here, when the module loads (CAN-9913).
-registerAccountMcpPollRoute({
-  poll: pollAccountMcpConnectionOnRoute,
-  isTransient: isTransientAccountMcpPollFailure,
-});
+/**
+ * `mcp-servers:await-account` on the daemon (CAN-9913): every poll of the
+ * wait is `core.catalog.mcpAccount.get`, bound to the account the wait
+ * started under. The await loop never imports this module, whose graph
+ * reaches Electron, so the poll is handed to it here.
+ */
+export function awaitAccountMcpConnectionOnRoute(
+  id: string,
+  options?: { timeoutMs?: number },
+): Promise<AccountMcpConnection> {
+  return awaitAccountMcpConnection(id, options, {
+    poll: pollAccountMcpConnectionOnRoute,
+    isTransient: isTransientAccountMcpPollFailure,
+  });
+}
 
 export function listAccountMcpConnectionsSend(): Send<
   AccountMcpConnectionSummary[]

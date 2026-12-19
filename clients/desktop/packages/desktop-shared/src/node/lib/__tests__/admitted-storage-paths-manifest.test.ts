@@ -122,6 +122,97 @@ it('classifies every manifest pattern of each admitted row, and only those rows'
   }
 });
 
+// CAN-9909 P4a: the seed directory's own shape only, with or without a root.
+it('claims only the Codex seed directory shape for the seed row', () => {
+  const seeds = join(ROOT, 'codex-reconstruction-seeds');
+  const seedFile = join(seeds, 'v1', `${'a'.repeat(64)}.json`);
+  const seedTemp = join(seeds, 'v1', `.${'a'.repeat(64)}.id-1.tmp`);
+  for (const path of [seeds, join(seeds, 'v1'), seedFile, seedTemp]) {
+    expect(admittedStorageRowForPath(path, ROOT)).toBe(
+      'codex_reconstruction_seeds',
+    );
+    expect(admittedStorageRowForSyncWrite(path)).toBe(
+      'codex_reconstruction_seeds',
+    );
+  }
+  // A folder of the same name elsewhere keeps its own files' rows.
+  const elsewhere = join(
+    resolve('/volumes/codex-reconstruction-seeds/canopy'),
+    'pipeline-local-metadata.json',
+  );
+  expect(admittedStorageRowForSyncWrite(elsewhere)).toBe(
+    'pipeline_local_metadata',
+  );
+  for (const path of [
+    join(seeds, 'v1', 'notes.json'),
+    join(seeds, 'v2', `${'a'.repeat(64)}.json`),
+    join(seeds, 'v1', 'nested', `${'a'.repeat(64)}.json`),
+  ])
+    expect(admittedStorageRowForPath(path, ROOT)).toBeUndefined();
+});
+
+it('classifies delegation records by native segments, binding synchronous writes to the data root (CAN-9909 B4-0)', () => {
+  const scope = join(ROOT, 'app-workspaces', 'p', 'worktree-data', 'w');
+  const runs = join(scope, 'delegation', 'runs');
+  expect(admittedStorageRowForPath(join(runs, 'id.json'), ROOT, SECURE)).toBe(
+    'delegation_records',
+  );
+  for (const path of [
+    join(runs, 'nested', 'id.json'),
+    join(runs, '.json'),
+    join(scope, 'delegation', 'notice-acks.json'),
+    join(
+      ROOT,
+      'other',
+      'workspaces',
+      'p',
+      'worktree-data',
+      'w',
+      'delegation',
+      'runs',
+    ),
+  ])
+    expect(admittedStorageRowForPath(path, ROOT, SECURE)).toBeUndefined();
+  // On POSIX a backslash is a file name character, not a separator.
+  if (sep === '/')
+    expect(
+      admittedStorageRowForPath(
+        `${join(scope, 'delegation')}/runs\\summary.json`,
+        ROOT,
+        SECURE,
+      ),
+    ).toBeUndefined();
+  // A root file's name there keeps its shape-only row.
+  expect(
+    admittedStorageRowForSyncWrite(
+      join(
+        tmpdir(),
+        'x',
+        'workspaces',
+        'p',
+        'worktree-data',
+        'w',
+        'delegation',
+        'runs',
+        'preferences.json',
+      ),
+    ),
+  ).toBe('preferences');
+  // A checkout file shaped like a record is not fenced by the shared writer.
+  const checkout = join(
+    tmpdir(),
+    'checkout',
+    'workspaces',
+    'p',
+    'worktree-data',
+  );
+  expect(
+    admittedStorageRowForSyncWrite(
+      join(checkout, 'w', 'delegation', 'runs', 'id.json'),
+    ),
+  ).toBeUndefined();
+});
+
 it('does not admit secure files under the data root or an unrelated secure root', () => {
   for (const tail of [
     'github-pat-fence.json',
@@ -786,9 +877,10 @@ describe('agent host route selector (CAN-9129)', () => {
         : entry,
     );
 
-    // CAN-9909 Proposal S: only the PID rows flip ahead of the others, with
-    // the daemon their only writer; hosting still needs every row.
-    it('keeps compiled agent host rows unflipped except the early-flipped PID rows (chat_search_index is runtime-admitted as legacy)', () => {
+    // CAN-9909 Proposal S: only the PID rows and the Codex seeds (P4a) flip
+    // ahead of the others, with the daemon their only writer; hosting still
+    // needs every row.
+    it('keeps compiled agent host rows unflipped except the early-flipped PID and Codex seed rows (chat_search_index and delegation_records are legacy)', () => {
       const pidRow = (id: string): StorageOwnershipRow => ({
         id,
         transitionOwner: 'daemon',
@@ -813,6 +905,28 @@ describe('agent host route selector (CAN-9129)', () => {
         },
         pidRow('claude_process_pids'),
         pidRow('codex_app_server_pids'),
+        {
+          id: 'codex_reconstruction_seeds',
+          transitionOwner: 'daemon',
+          currentWriters: ['daemon'],
+          schemaVersion: 'none',
+          backupPolicy: 'none',
+          admittedWriters: [
+            'packages/core-runtime/src/node/agent/providers/codex/reconstruction-seed-writer.ts',
+          ],
+        },
+        // CAN-9909 B4-0: credits the daemon's guarded writer; still legacy.
+        {
+          id: 'delegation_records',
+          transitionOwner: 'legacy',
+          currentWriters: ['electron_main'],
+          schemaVersion: 'none',
+          backupPolicy: 'none',
+          admittedWriters: [
+            'packages/core-runtime/src/node/agent/delegation-actor/run-storage.ts',
+            'main/e2e-fixtures/delegation-stream-fixture',
+          ],
+        },
       ]);
       expect(isAgentDaemonHostingRequired()).toBe(false);
     });
@@ -864,7 +978,11 @@ describe('agent host route selector (CAN-9129)', () => {
       'enforces compiled pre-flip write admission on %s',
       (namespace) => {
         const rows: readonly StorageOwnershipRow[] = STORAGE_OWNERSHIP;
-        if (namespace === 'chat_search_index') {
+        // CAN-9909 B4-0: delegation_records is compiled legacy too.
+        if (
+          namespace === 'chat_search_index' ||
+          namespace === 'delegation_records'
+        ) {
           expect(
             evaluateStorageWrite(namespace, 'electron_main', rows),
           ).toEqual({ allowed: true });
@@ -874,10 +992,12 @@ describe('agent host route selector (CAN-9129)', () => {
           });
           return;
         }
-        // CAN-9909 Proposal S: the daemon alone writes the PID rows.
+        // CAN-9909 Proposal S: the daemon alone writes the PID rows and,
+        // since P4a, the Codex reconstruction seeds.
         if (
           namespace === 'claude_process_pids' ||
-          namespace === 'codex_app_server_pids'
+          namespace === 'codex_app_server_pids' ||
+          namespace === 'codex_reconstruction_seeds'
         ) {
           expect(evaluateStorageWrite(namespace, 'daemon', rows)).toEqual({
             allowed: true,

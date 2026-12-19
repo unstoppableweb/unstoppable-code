@@ -18,7 +18,12 @@ import {
 } from '@canopy/core-runtime/node/agent/providers/codex';
 import { getClaudeWorkerSessionService } from '../integration/claude-worker-session-service';
 import { prepareCodexReportOnlyThread } from '../integration/codex-report-only';
-import { getEffectiveClaudeWorkerModePreferences } from '../lib/claude-tui-workers';
+import {
+  getEffectiveClaudeWorkerModePreferences,
+  isClaudeWorkerHostUnavailable,
+} from '../lib/claude-tui-workers';
+import { readPreferencesFile } from '../lib/preferences-store';
+import { admitDisplacedClaudeHelperLaunch } from '../integration/displaced-claude-launch-gate';
 import { markObservedHelperTaskAiCreditsRouted } from '../lib/helper-observed-task';
 import { resolveCodexRuntimeEnvironmentProfile } from '../lib/user-environment-runtime';
 import {
@@ -48,6 +53,38 @@ export function createDesktopSessionHelperExecutionPort(): SessionHostHelperExec
     runClaudeWorker: (request) =>
       getClaudeWorkerSessionService().runWorker(request),
     resolveClaudeModAdmissionLaunch,
+    admitDisplacedClaudeTextLaunch: async (request) => {
+      // Displaced exactly when structured helpers are: a saved terminal mode
+      // the ownership gate turned off. A flag outage keeps the SDK policy.
+      const preferences = await readPreferencesFile().catch(() => null);
+      if (
+        preferences?.canopyBackgroundProcessesMode !== 'terminal' ||
+        !isClaudeWorkerHostUnavailable()
+      )
+        return undefined;
+      // The worker ran text helpers with no tools, settings or MCP servers,
+      // under full access in the workspace's managed terminal.
+      const launch = await admitDisplacedClaudeHelperLaunch({
+        site: 'text_helper',
+        ...(request.workspaceId !== undefined
+          ? { projectId: request.workspaceId }
+          : {}),
+        cwd: request.cwd,
+        fullAccess: true,
+        settingSources: [],
+        ...(request.trustedEnvOverride
+          ? { trustedEnvOverride: request.trustedEnvOverride }
+          : {}),
+        ...(request.sessionId ? { sessionId: request.sessionId } : {}),
+      });
+      return {
+        env: launch.env,
+        ...(launch.claudeModAdmission
+          ? { claudeModAdmission: launch.claudeModAdmission }
+          : {}),
+        dispose: launch.dispose,
+      };
+    },
     getEffectiveClaudeWorkerModePreferences,
     markObservedHelperTaskAiCreditsRouted,
     getContextUsageForClaudeSession: (...args) =>

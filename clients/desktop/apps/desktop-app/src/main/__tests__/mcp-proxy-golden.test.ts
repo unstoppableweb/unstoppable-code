@@ -53,7 +53,6 @@ import type * as T14StagingPort from '../../../../core-daemon/src/mcp-harness-st
 import type * as S14Route from '../lib/daemon-mcp-harness-install-route';
 import type * as S14CuratedRoute from '../lib/daemon-mcp-curated-route';
 import type * as S711apAccountRoute from '../lib/daemon-mcp-account-route';
-import type * as McpAcctConnections from '../canopy-cloud/mcp-connections';
 import type * as McpAcctClient from '../canopy-cloud/client';
 import type * as S711apServerRoute from '../lib/daemon-mcp-server-route';
 import { readErrorClassification } from '@canopy/protocol/app-errors/classification';
@@ -107,6 +106,7 @@ import {
   getOpenCodeMcpBaseEnv as t14GetOpenCodeMcpBaseEnv,
 } from '@canopy/desktop-shared/node/opencode/mcp-servers';
 import { resolveBundledBinary as t14ResolveBundledBinary } from '@canopy/execution-engine/pipelines/config-paths';
+import { registerPluginHarnessInstallDaemonSuite } from '../plugins/__tests__/plugin-harness-install-daemon-suite';
 
 const PROXY_STATE: McpProxyState = { port: 4321, status: 'stopped' };
 
@@ -6481,7 +6481,7 @@ describe('CAN-9913 7.11ap MCP account window ops refuse daemon outages', () => {
     // The whole await loop, with main's credential context faked: each
     // poll goes to the daemon, and a switch ends it as account-changed.
     const credentials = jest.fn<Promise<unknown>, []>();
-    let connections: typeof McpAcctConnections;
+    let isolatedRoute: typeof S711apAccountRoute;
     let CloudError: typeof McpAcctClient.CanopyCloudClientError;
     // The error class of the route mcp-connections loaded, in this isolate.
     let IsolatedClientError: typeof S14CoreClient.CanopyClientError;
@@ -6492,9 +6492,9 @@ describe('CAN-9913 7.11ap MCP account window ops refuse daemon outages', () => {
           resolveCanopyCloudCredentialContext: (): Promise<unknown> =>
             credentials(),
         }));
-        connections = await import('../canopy-cloud/mcp-connections');
-        // The route registers its poll with this isolate's mcp-connections.
-        await import('../lib/daemon-mcp-account-route');
+        // The handler's own entry point: it hands the daemon poll to the
+        // await loop of this isolate's mcp-connections.
+        isolatedRoute = await import('../lib/daemon-mcp-account-route');
         ({ CanopyCloudClientError: CloudError } =
           await import('../canopy-cloud/client'));
         ({ CanopyClientError: IsolatedClientError } =
@@ -6503,11 +6503,11 @@ describe('CAN-9913 7.11ap MCP account window ops refuse daemon outages', () => {
     });
     afterAll(() => jest.dontMock('../canopy-cloud/client'));
     const OWNER = { apiKey: 'ck_1', baseUrl: 'https://cloud.example.com' };
-    // The loop runs on the route mcp-connections imported in this block's
+    // The loop runs through the handler's route helper in this block's
     // isolate, with the 7.11ap mocks.
     const SLOW = 30_000;
     const wait = (timeoutMs = 15_000): Promise<unknown> =>
-      connections.awaitAccountMcpConnection('conn-1', { timeoutMs });
+      isolatedRoute.awaitAccountMcpConnectionOnRoute('conn-1', { timeoutMs });
     const CONNECTED = { ...PENDING, status: 'CONNECTED' };
     beforeEach(() => {
       credentials
@@ -7222,6 +7222,7 @@ describe('CAN-9913 7.11ap MCP server window ops refuse daemon outages', () => {
   const health = {
     setConsumerEnabled: jest.fn(),
     isLatched: (): boolean => state.latched,
+    getHold: (): string => 'none',
     noteFallback: jest.fn(),
   };
   const filesContext = jest.fn<Promise<unknown>, []>();
@@ -9036,3 +9037,6 @@ describe('MCP sign-in token custody matches Electron main (CAN-10239 slice 1)', 
     }
   });
 });
+
+// CAN-9911: One Add for every harness for plugins and skills, on the daemon.
+registerPluginHarnessInstallDaemonSuite();
