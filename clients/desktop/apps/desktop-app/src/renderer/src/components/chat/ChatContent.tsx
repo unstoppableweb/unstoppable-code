@@ -1,4 +1,6 @@
 import { LiveShareCommentActionsContext } from '@/live-share/live-share-comments';
+import { LiveSharePeopleContext } from '@canopy/ui-app/sharing';
+import { publishLiveShareRoom } from '@/live-share/live-share-room-context';
 import { useOwnerLiveShareComments } from '@/live-share/useOwnerLiveShareComments';
 import {
   Surface,
@@ -339,6 +341,15 @@ export function ChatContent({
     transcript?.id,
     transcript?.messages ?? NO_MESSAGES,
     transcript?.transcriptWindow?.before !== undefined,
+  );
+
+  // Room mode (CAN-10563): the composer for this chat reads its room,
+  // wherever its host draws it.
+  const liveShareRoom = liveShareComments.room;
+  useEffect(
+    () =>
+      liveShareRoom === null ? undefined : publishLiveShareRoom(liveShareRoom),
+    [liveShareRoom],
   );
 
   // The dock's pending approvals pause this chat's running turn timer in the
@@ -775,65 +786,69 @@ export function ChatContent({
                   <LiveShareCommentActionsContext.Provider
                     value={liveShareComments.actions}
                   >
-                    <ChatMessageList
-                      // Hosts with `hideComposer` draw the composer themselves; only
-                      // a read-only scope has none below the transcript.
-                      composerBelow={!readOnly}
-                      canonicalSearch={canonicalSearchEnabled}
-                      searchSelection={transcriptSearch.selection}
-                      pagingControls={pageControls}
-                      transcriptTurns={transcript.transcriptWindow?.turns}
-                      transcriptMessageOrdinals={
-                        transcript.transcriptWindow?.messageOrdinals
-                      }
-                      onLoadTurn={loadTurn}
-                      turnPageId={turnPageId}
-                      turnLoading={pageLoading}
-                      turnError={pageError}
-                      messages={liveShareComments.messages}
-                      loadedBytesEstimate={estimateTranscriptWindowBytes(
-                        transcript.transcript ?? {
-                          committedByteLength: 0,
-                          committedMessageCount: 0,
-                        },
-                        transcript.messages.length,
-                      )}
-                      pendingTurnTimerId={transcript.pendingTurnTimerId}
-                      startingTurnUserMessageId={
-                        transcript.startingTurnUserMessageId
-                      }
-                      startingTurnPresentationKey={
-                        transcript.startingTurnPresentationKey
-                      }
-                      waitingForApproval={waitingForApproval}
-                      queuedMessages={transcript.queuedMessages}
-                      chatId={transcript.id}
-                      agentUsage={transcript.agentUsage}
-                      turnDiffs={transcript.turnDiffs}
-                      memoryByMessageId={transcript.memoryByMessageId}
-                      onClearQueuedMessage={onClearQueuedMessage}
-                      onForceQueuedMessage={onForceQueuedMessage}
-                      onEditQueuedMessage={onEditQueuedMessage}
-                      pendingQueuedMessageEditId={
-                        transcript.pendingQueuedMessageEditId
-                      }
-                      editingQueuedMessageIndex={
-                        transcript.editingQueuedMessageIndex
-                      }
-                      onResetToPoint={readOnly ? undefined : onResetToPoint}
-                      targetOverride={targetOverride}
-                      hideBranchActions={hideBranchActions}
-                      containerRef={messageContainerRef}
-                      searchActive={searchOpen}
-                      suppressAutoScroll={searchOpen && search.totalCount > 0}
-                      scheduledMessages={scheduledMessages}
-                      onEditScheduledMessage={onEditScheduledMessage}
-                      onClearScheduledMessage={onClearScheduledMessage}
-                      onSendScheduledMessageNow={onSendScheduledMessageNow}
-                      editingScheduledMessageId={editingScheduledMessageId}
-                      runningScheduledMessageIds={runningScheduledMessageIds}
-                      enableForkedFromLink
-                    />
+                    <LiveSharePeopleContext.Provider
+                      value={liveShareComments.people}
+                    >
+                      <ChatMessageList
+                        // Hosts with `hideComposer` draw the composer themselves; only
+                        // a read-only scope has none below the transcript.
+                        composerBelow={!readOnly}
+                        canonicalSearch={canonicalSearchEnabled}
+                        searchSelection={transcriptSearch.selection}
+                        pagingControls={pageControls}
+                        transcriptTurns={transcript.transcriptWindow?.turns}
+                        transcriptMessageOrdinals={
+                          transcript.transcriptWindow?.messageOrdinals
+                        }
+                        onLoadTurn={loadTurn}
+                        turnPageId={turnPageId}
+                        turnLoading={pageLoading}
+                        turnError={pageError}
+                        messages={liveShareComments.messages}
+                        loadedBytesEstimate={estimateTranscriptWindowBytes(
+                          transcript.transcript ?? {
+                            committedByteLength: 0,
+                            committedMessageCount: 0,
+                          },
+                          transcript.messages.length,
+                        )}
+                        pendingTurnTimerId={transcript.pendingTurnTimerId}
+                        startingTurnUserMessageId={
+                          transcript.startingTurnUserMessageId
+                        }
+                        startingTurnPresentationKey={
+                          transcript.startingTurnPresentationKey
+                        }
+                        waitingForApproval={waitingForApproval}
+                        queuedMessages={transcript.queuedMessages}
+                        chatId={transcript.id}
+                        agentUsage={transcript.agentUsage}
+                        turnDiffs={transcript.turnDiffs}
+                        memoryByMessageId={transcript.memoryByMessageId}
+                        onClearQueuedMessage={onClearQueuedMessage}
+                        onForceQueuedMessage={onForceQueuedMessage}
+                        onEditQueuedMessage={onEditQueuedMessage}
+                        pendingQueuedMessageEditId={
+                          transcript.pendingQueuedMessageEditId
+                        }
+                        editingQueuedMessageIndex={
+                          transcript.editingQueuedMessageIndex
+                        }
+                        onResetToPoint={readOnly ? undefined : onResetToPoint}
+                        targetOverride={targetOverride}
+                        hideBranchActions={hideBranchActions}
+                        containerRef={messageContainerRef}
+                        searchActive={searchOpen}
+                        suppressAutoScroll={searchOpen && search.totalCount > 0}
+                        scheduledMessages={scheduledMessages}
+                        onEditScheduledMessage={onEditScheduledMessage}
+                        onClearScheduledMessage={onClearScheduledMessage}
+                        onSendScheduledMessageNow={onSendScheduledMessageNow}
+                        editingScheduledMessageId={editingScheduledMessageId}
+                        runningScheduledMessageIds={runningScheduledMessageIds}
+                        enableForkedFromLink
+                      />
+                    </LiveSharePeopleContext.Provider>
                   </LiveShareCommentActionsContext.Provider>
                 </LegacyTranscriptSearchContext.Provider>
               </Suspense>

@@ -6,12 +6,15 @@ import {
   McpConfigRemovalEvidence,
   McpRemovalEvidenceError,
   mcpRemovalLeafIdentity,
+  sameMcpRemovalLeaf as sameLeaf,
   type McpRemovalEvidenceHost,
+  type McpRemovalLeafIdentity,
   type McpRemovalReceipt,
 } from './mcp-removal-evidence';
 import * as fs from 'node:fs/promises';
 import { basename, dirname, join, resolve } from 'node:path';
 import { normalizeInstalledAt } from '@canopy/protocol/installed-items';
+import { CanopyOperationError } from '../../runtime/errors';
 import { readMcpDefaultHttpAuthHandler } from './mcp-server-preferences';
 import type {
   McpHttpAuthHandler,
@@ -22,10 +25,14 @@ import type {
   McpServerData,
   McpServerDefinitionData,
   McpServerIndexEntry,
+  McpServerScope,
 } from '@canopy/protocol/mcp-servers';
 import type {
+  CatalogMcpServerDeletePrecondition,
   CatalogMcpServerFileView,
   CatalogMcpServerIndexEntry,
+  CatalogMcpServerIndexRoutingRow,
+  CatalogMcpServerIndexState,
   CatalogMcpServerSaveParams,
 } from '@canopy/protocol/canopy-core';
 import {
@@ -33,6 +40,7 @@ import {
   projectMcpServerFileView,
   resolveMcpServerSecretInputs,
   SAFE_MCP_SERVER_ID_RE,
+  mcpIndexRowHasDefinition,
   validateMcpCommandDefinition,
   validateMcpHttpDefinition,
   validateMcpOAuthDefinition,
@@ -109,7 +117,9 @@ export type McpRemovalRefusalCode =
   | 'index_missing'
   | 'identity_mismatch'
   | 'state_changed'
-  | 'previous_removal_pending';
+  | 'previous_removal_pending'
+  | 'source_changed'
+  | 'scope_changed';
 
 export class McpRemovalRefusedError extends Error {
   constructor(readonly code: McpRemovalRefusalCode) {
@@ -117,6 +127,21 @@ export class McpRemovalRefusedError extends Error {
       "Couldn't delete this MCP server safely. Use repair to check it and remove it.",
     );
     this.name = 'McpRemovalRefusedError';
+  }
+}
+
+/**
+ * A delete failed before its definition was gone (the unlink itself or an
+ * earlier step), so nothing was removed: not even the index row (CAN-10242).
+ */
+export class McpServerUnlinkError extends Error {
+  // `declare`: only some programs' libs give Error a `cause`.
+  declare readonly cause?: unknown;
+
+  constructor(cause: unknown) {
+    super("Couldn't delete this MCP server's definition.");
+    this.name = 'McpServerUnlinkError';
+    this.cause = cause;
   }
 }
 
@@ -491,6 +516,197 @@ function classifyIndexDocument(read: DocumentRead): Classified<IndexDoc> {
   return { kind: 'valid', value: { raw, index: raw } };
 }
 
+function isMcpServerScope(value: unknown): value is McpServerScope {
+  return value === 'device' || value === 'account';
+}
+
+function isMcpHttpAuthHandler(value: unknown): value is McpHttpAuthHandler {
+  return value === 'canopy' || value === 'provider' || value === 'account';
+}
+
+/**
+ * One stored row as a `presentation` index lists it (CAN-10371): a row whose
+ * core fields and configs are valid is kept, without only its invalid
+ * optional fields; any other row is left out.
+ */
+function salvageIndexEntry(value: unknown): McpServerIndexEntry | undefined {
+  if (!isJsonObject(value)) return undefined;
+  const {
+    scope,
+    authHandler,
+    accountConnectionId,
+    urlHost,
+    urlScheme,
+    logoUrl,
+    curatedKey,
+    ...core
+  } = value;
+  if (!isMcpServerIndexEntry(core)) return undefined;
+  if (hasDuplicate(core.configs.map((config) => config.id))) return undefined;
+  const text = (field: unknown): field is string => typeof field === 'string';
+  return {
+    ...core,
+    ...(isMcpServerScope(scope) ? { scope } : {}),
+    ...(isMcpHttpAuthHandler(authHandler) ? { authHandler } : {}),
+    ...(text(accountConnectionId) ? { accountConnectionId } : {}),
+    ...(text(urlHost) ? { urlHost } : {}),
+    ...(text(urlScheme) ? { urlScheme } : {}),
+    ...(text(logoUrl) ? { logoUrl } : {}),
+    ...(text(curatedKey) ? { curatedKey } : {}),
+  };
+}
+
+/**
+ * Every stored row's routing fields, read as main read them before the
+ * daemon served the index: any object row with a string id, in file order,
+ * each field kept only when valid. An id no server file can have is left
+ * out, as {@link toProtocolIndexEntry} leaves it out: nothing routes it.
+ */
+function lenientRoutingRows(
+  rows: readonly unknown[],
+): CatalogMcpServerIndexRoutingRow[] {
+  return rows.flatMap((row): CatalogMcpServerIndexRoutingRow[] => {
+    if (
+      !isJsonObject(row) ||
+      typeof row.id !== 'string' ||
+      row.id.length === 0 ||
+      row.id.length > 256
+    ) {
+      return [];
+    }
+    return [
+      {
+        id: row.id,
+        ...(isMcpServerScope(row.scope) ? { scope: row.scope } : {}),
+        ...(isMcpHttpAuthHandler(row.authHandler)
+          ? { authHandler: row.authHandler }
+          : {}),
+        ...(typeof row.accountConnectionId === 'string'
+          ? { accountConnectionId: row.accountConnectionId }
+          : {}),
+      },
+    ];
+  });
+}
+
+/**
+ * The presentation read behind `index.list` when the index can't be
+ * classified (CAN-10371). Only an unreadable file or invalid JSON is
+ * `unusable`, matching what Remote Control's list refused before it moved
+ * to the daemon; any parsed document is `presentation`, listing each row
+ * {@link salvageIndexEntry} keeps (a version other than 1 lists none). A
+ * document with a `servers` array also carries every row's routing fields,
+ * so a row left out still routes as it did.
+ */
+function presentIndexDocument(read: DocumentRead): {
+  index: McpServersIndexDocument;
+  state: CatalogMcpServerIndexState;
+  routing?: CatalogMcpServerIndexRoutingRow[];
+} {
+  const empty: McpServersIndexDocument = { version: 1, servers: [] };
+  if ('error' in read) {
+    return {
+      index: empty,
+      state: isAbsentError(read.error) ? 'absent' : 'unusable',
+    };
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(read.text);
+  } catch {
+    return { index: empty, state: 'unusable' };
+  }
+  if (!isJsonObject(parsed) || !Array.isArray(parsed.servers)) {
+    return { index: empty, state: 'presentation' };
+  }
+  const routing = lenientRoutingRows(parsed.servers);
+  if (parsed.version !== 1) {
+    return { index: empty, state: 'presentation', routing };
+  }
+  const servers = parsed.servers.flatMap(
+    (entry) => salvageIndexEntry(entry) ?? [],
+  );
+  return { index: { version: 1, servers }, state: 'presentation', routing };
+}
+
+/**
+ * Leaves out rows whose server file is gone (`mcpIndexRowHasDefinition`);
+ * `null` names (a directory that can't be listed) keep every row.
+ */
+function keepPresentDefinitions(
+  index: McpServersIndexDocument,
+  definitionNames: readonly string[] | null,
+): McpServersIndexDocument {
+  if (definitionNames === null) return index;
+  const names = new Set(definitionNames.map((name) => name.toLowerCase()));
+  return {
+    ...index,
+    servers: index.servers.filter(
+      (entry): boolean =>
+        !isClassifiableIndexEntry(entry) ||
+        mcpIndexRowHasDefinition(entry.id, names),
+    ),
+  };
+}
+
+async function readDocumentAt(path: string): Promise<DocumentRead> {
+  try {
+    return { text: await fs.readFile(path, 'utf8') };
+  } catch (error) {
+    return { error };
+  }
+}
+
+// Each retry needs another publication to cross the two reads.
+const INDEX_LISTING_READ_ATTEMPTS = 3;
+
+/**
+ * The device index as `index.list` lists it, read-only: no lock, journal
+ * recovery or URL backfill. The daemon's plugin catalog reads it so its
+ * picker classifies, projects and refuses an `unusable` index exactly as
+ * main's catalog over `index.list` does (CAN-10371).
+ *
+ * The index and the directory are two reads. When a row is left out for a
+ * missing file and `index.json` changed in between, a save and a delete may
+ * have paired one index with another state's files, so it reads both again;
+ * past the retries it lists the last pair.
+ */
+export async function readMcpServerIndexListing(dataRoot: string): Promise<{
+  readonly state: CatalogMcpServerIndexState;
+  readonly servers: CatalogMcpServerIndexEntry[];
+}> {
+  const dir = resolve(dataRoot, 'mcp-servers');
+  for (let attempt = 1; ; attempt += 1) {
+    const read = await readDocumentAt(join(dir, 'index.json'));
+    const current = classifyIndexDocument(read);
+    const presented =
+      current.kind === 'valid'
+        ? { index: current.value.index, state: 'valid' as const }
+        : presentIndexDocument(read);
+    let definitionNames: string[] | null = [];
+    if (presented.index.servers.length > 0) {
+      try {
+        definitionNames = await fs.readdir(dir);
+      } catch (error) {
+        definitionNames = isAbsentError(error) ? [] : null;
+      }
+    }
+    const kept = keepPresentDefinitions(presented.index, definitionNames);
+    if (
+      kept.servers.length !== presented.index.servers.length &&
+      attempt < INDEX_LISTING_READ_ATTEMPTS
+    ) {
+      const again = await readDocumentAt(join(dir, 'index.json'));
+      if (!('text' in read) || !('text' in again) || again.text !== read.text)
+        continue;
+    }
+    return {
+      state: presented.state,
+      servers: toProtocolIndexEntries(withNormalizedCreatedAt(kept).servers),
+    };
+  }
+}
+
 function classifyServerDocument(
   read: DocumentRead,
   id: string,
@@ -764,6 +980,12 @@ function lacksUrlIndexFields(entry: McpServerIndexEntry): boolean {
   );
 }
 
+// An id no server file can have has nothing to backfill from; naming its
+// path would fail the whole list (CAN-10371).
+function mayNeedUrlBackfill(entry: McpServerIndexEntry): boolean {
+  return lacksUrlIndexFields(entry) && /^[a-f0-9-]{1,256}$/.test(entry.id);
+}
+
 function toIndexEntry(
   server: McpServerData,
   effectiveHttpAuthHandler: McpHttpAuthHandler,
@@ -822,17 +1044,28 @@ function sameIds(left: readonly string[], right: readonly string[]): boolean {
   return left.length === right.length && left.every((id) => right.includes(id));
 }
 
+/** Name and description bounds a save applies (`McpServerIndexEntrySchema`). */
+const INDEX_REPLY_NAME_MAX = 512;
+const INDEX_REPLY_DESCRIPTION_MAX = 16_384;
+
+/**
+ * The reply carries every value the stored index holds (CAN-10371), except a
+ * row whose id no server file can have (empty or over 256), which is left
+ * out so it can't fail the whole list. Names and descriptions are truncated
+ * to the save bounds, as `get` does.
+ */
 function toProtocolIndexEntry(
   entry: McpServerIndexEntry,
-): CatalogMcpServerIndexEntry {
+): CatalogMcpServerIndexEntry | null {
+  if (entry.id.length === 0 || entry.id.length > 256) return null;
   return {
     id: entry.id,
-    name: entry.name,
-    description: entry.description.slice(0, 16_384),
+    name: entry.name.slice(0, INDEX_REPLY_NAME_MAX),
+    description: entry.description.slice(0, INDEX_REPLY_DESCRIPTION_MAX),
     type: entry.type,
     configs: entry.configs.map((c) => ({
       id: c.id,
-      name: c.name,
+      name: c.name.slice(0, INDEX_REPLY_NAME_MAX),
       enabled: c.enabled,
     })),
     ...(entry.logoUrl !== undefined ? { logoUrl: entry.logoUrl } : {}),
@@ -849,6 +1082,12 @@ function toProtocolIndexEntry(
     ...(entry.createdAt !== undefined ? { createdAt: entry.createdAt } : {}),
     updatedAt: entry.updatedAt,
   };
+}
+
+function toProtocolIndexEntries(
+  entries: readonly McpServerIndexEntry[],
+): CatalogMcpServerIndexEntry[] {
+  return entries.flatMap((entry) => toProtocolIndexEntry(entry) ?? []);
 }
 
 export type McpProcessFileLock = <T>(
@@ -933,6 +1172,18 @@ function asRemovalRefusal(error: unknown): unknown {
   return error.state === 'orphaned'
     ? new McpRemovalRefusedError('index_missing')
     : new McpRemovalRefusedError(`${error.document}_${error.state}`);
+}
+
+/**
+ * Runs `commit` only while a delete's admitted scope holds (CAN-10242), with
+ * nothing able to change that scope until `commit` settles. When the scope
+ * no longer holds it throws `McpRemovalRefusedError('scope_changed')`
+ * without running `commit`.
+ */
+export type McpDeleteScopeGate = (commit: () => Promise<void>) => Promise<void>;
+
+function throwIfCancelled(signal: AbortSignal | undefined): void {
+  if (signal?.aborted) throw new Error('Operation cancelled');
 }
 
 export interface McpServerDiskRepositoryOptions {
@@ -1028,12 +1279,8 @@ export class McpServerDiskRepository {
     return next;
   }
 
-  private async readDoc(path: string): Promise<DocumentRead> {
-    try {
-      return { text: await fs.readFile(path, 'utf8') };
-    } catch (error) {
-      return { error };
-    }
+  private readDoc(path: string): Promise<DocumentRead> {
+    return readDocumentAt(path);
   }
 
   // Inspection cannot use the presentation fallback or URL backfill. Open
@@ -1604,6 +1851,21 @@ export class McpServerDiskRepository {
   }
 
   /**
+   * Strict current index state, read under the disk lock: `undefined` only
+   * when the file is absent; a malformed file or duplicate server ids throw
+   * `McpConfigStateError`.
+   */
+  readIndexForMutation(): Promise<McpServersIndexDocument | undefined> {
+    return this.withDiskMutation(
+      async () =>
+        requireMutableState(
+          'index',
+          classifyIndexDocument(await this.readDoc(this.indexPath)),
+        )?.index,
+    );
+  }
+
+  /**
    * Strict current server state, read under the disk lock: `undefined` only
    * when the file is absent; a malformed file, another server's identity or
    * duplicate configuration ids throw `McpConfigStateError`.
@@ -1628,32 +1890,86 @@ export class McpServerDiskRepository {
     index: McpServersIndexDocument,
   ): Promise<McpServersIndexDocument> {
     if (index.servers.length === 0) return index;
-    let names: Set<string>;
-    try {
-      names = new Set(
-        (await this.definitionNames()).map((name) => name.toLowerCase()),
-      );
-    } catch {
-      return index;
+    return keepPresentDefinitions(
+      index,
+      await this.definitionNames().catch((): null => null),
+    );
+  }
+
+  private async readIndexForPresentation(): Promise<{
+    index: McpServersIndexDocument;
+    state: CatalogMcpServerIndexState;
+    routing?: CatalogMcpServerIndexRoutingRow[];
+  }> {
+    return presentIndexDocument(await this.readDoc(this.indexPath));
+  }
+
+  /**
+   * `index.list` without the disk lock when there is nothing to recover or
+   * write (CAN-10371): the OS lock costs milliseconds per call, and the list
+   * sits on the chat-send path. Writers publish by atomic rename, so this
+   * reads a whole file, as `get` does. A pending journal, a row to backfill
+   * or an index that doesn't classify returns `undefined` for the locked
+   * path, which recovers, writes or presents it as before.
+   *
+   * The index and the definition listing are two reads. A row left out for
+   * a missing file is trusted only when no publication crossed them (the
+   * journal is still absent and `index.json` is unchanged); otherwise a save
+   * and a delete in between could pair one index with another state's files
+   * and list a catalog that never existed. A listing that leaves nothing out
+   * answers the index as read, which is a published state.
+   */
+  private async readSettledIndex(): Promise<
+    { index: McpServersIndexDocument; state: 'valid' | 'absent' } | undefined
+  > {
+    if (!(await this.journalAbsent())) return undefined;
+    const read = await this.readDoc(this.indexPath);
+    const current = classifyIndexDocument(read);
+    if (current.kind === 'absent') {
+      return { index: { version: 1, servers: [] }, state: 'absent' };
     }
-    return {
-      ...index,
-      servers: index.servers.filter(
-        (entry): boolean =>
-          !isClassifiableIndexEntry(entry) ||
-          !/^[a-f0-9-]{1,256}$/.test(entry.id) ||
-          names.has(basename(this.serverPath(entry.id)).toLowerCase()),
-      ),
-    };
+    if (current.kind !== 'valid' || !('text' in read)) return undefined;
+    if (current.value.index.servers.some(mayNeedUrlBackfill)) return undefined;
+    const index = await this.projectPresentDefinitions(current.value.index);
+    if (index.servers.length !== current.value.index.servers.length) {
+      if (!(await this.journalAbsent())) return undefined;
+      const again = await this.readDoc(this.indexPath);
+      if (!('text' in again) || again.text !== read.text) return undefined;
+    }
+    return { index, state: 'valid' };
+  }
+
+  private async journalAbsent(): Promise<boolean> {
+    try {
+      await fs.lstat(this.journalPath);
+      return false;
+    } catch (error) {
+      return isAbsentError(error);
+    }
   }
 
   async loadIndexWithUrlBackfill(): Promise<{
     version: 1;
     servers: CatalogMcpServerIndexEntry[];
     backfilled: boolean;
+    state: CatalogMcpServerIndexState;
+    routing?: CatalogMcpServerIndexRoutingRow[];
   }> {
+    const unlocked = await this.readSettledIndex();
+    if (unlocked) {
+      return {
+        version: 1,
+        servers: toProtocolIndexEntries(
+          withNormalizedCreatedAt(unlocked.index).servers,
+        ),
+        backfilled: false,
+        state: unlocked.state,
+      };
+    }
     let index: McpServersIndexDocument;
     let changed = false;
+    let state: CatalogMcpServerIndexState;
+    let routing: CatalogMcpServerIndexRoutingRow[] | undefined;
     try {
       const result = await this.withDiskMutation(async () => {
         // The list must keep working; a failed recovery keeps its journal.
@@ -1668,13 +1984,14 @@ export class McpServerDiskRepository {
           return {
             index: { version: 1 as const, servers: [] },
             changed: false,
+            state: 'absent' as const,
           };
         }
         let didChange = false;
         const servers = await Promise.all(
           current.index.servers.map(
             async (entry): Promise<McpServerIndexEntry> => {
-              if (!lacksUrlIndexFields(entry)) return entry;
+              if (!mayNeedUrlBackfill(entry)) return entry;
               const def = classifyServerDocument(
                 await this.readDoc(this.serverPath(entry.id)),
                 entry.id,
@@ -1702,22 +2019,33 @@ export class McpServerDiskRepository {
             servers,
           }),
           changed: didChange,
+          state: 'valid' as const,
         };
       });
       index = withNormalizedCreatedAt(result.index);
       changed = result.changed;
+      state = result.state;
     } catch (error) {
       if (!(error instanceof McpConfigStateError)) throw error;
-      const fallback = await this.withDiskMutation(async () =>
-        this.projectPresentDefinitions(await this.readIndexRaw()),
-      );
-      index = withNormalizedCreatedAt(fallback);
+      const fallback = await this.withDiskMutation(async () => {
+        const presented = await this.readIndexForPresentation();
+        return {
+          index: await this.projectPresentDefinitions(presented.index),
+          state: presented.state,
+          routing: presented.routing,
+        };
+      });
+      index = withNormalizedCreatedAt(fallback.index);
       changed = false;
+      state = fallback.state;
+      routing = fallback.routing;
     }
     return {
       version: 1,
-      servers: index.servers.map(toProtocolIndexEntry),
+      servers: toProtocolIndexEntries(index.servers),
       backfilled: changed,
+      state,
+      ...(routing ? { routing } : {}),
     };
   }
 
@@ -2002,6 +2330,159 @@ export class McpServerDiskRepository {
     });
   }
 
+  /** The live definition's `lstat` identity: null when absent, refused when not a single-link file. */
+  private async leafSource(id: string): Promise<McpRemovalLeafIdentity | null> {
+    const path = this.serverPath(id);
+    try {
+      if (!(await fs.lstat(dirname(path))).isDirectory())
+        throw new McpRemovalRefusedError('server_unreadable');
+    } catch (error) {
+      if (error instanceof McpRemovalRefusedError) throw error;
+      if (isAbsentError(error)) return null;
+      throw new McpRemovalRefusedError('server_unreadable');
+    }
+    try {
+      const stats = await fs.lstat(path, { bigint: true });
+      if (!stats.isFile() || stats.nlink !== BigInt(1))
+        throw new McpRemovalRefusedError('server_unreadable');
+      return {
+        device: String(stats.dev),
+        inode: String(stats.ino),
+        birth: String(stats.birthtimeNs),
+        modified: String(stats.mtimeNs),
+        size: String(stats.size),
+      };
+    } catch (error) {
+      if (error instanceof McpRemovalRefusedError) throw error;
+      if (isAbsentError(error)) return null;
+      throw new McpRemovalRefusedError('server_unreadable');
+    }
+  }
+
+  /**
+   * The live definition's identity, refusing `source_changed` when it fails
+   * `precondition`. Anything at the definition's path answers `absentOnly`
+   * before any other refusal, as main's absent reconcile answered "not absent".
+   */
+  private async preconditionSource(
+    id: string,
+    precondition?: CatalogMcpServerDeletePrecondition,
+  ): Promise<McpRemovalLeafIdentity | null> {
+    const absentOnly =
+      precondition !== undefined && 'absentOnly' in precondition;
+    const source = await this.leafSource(id).catch((error: unknown) => {
+      if (absentOnly && error instanceof McpRemovalRefusedError)
+        throw new McpRemovalRefusedError('source_changed');
+      throw error;
+    });
+    if (
+      precondition !== undefined &&
+      source !== null &&
+      ('absentOnly' in precondition || !sameLeaf(precondition.source, source))
+    )
+      throw new McpRemovalRefusedError('source_changed');
+    return source;
+  }
+
+  /**
+   * What a delete of `id` would remove, read in the caller's disk turn after
+   * the publication recovery: the same refusals as main's removal plan.
+   * Null `index` means no index exists (and no definition may, unless
+   * `absentOnly`: with the definition gone there is no row to drop, as
+   * main's absent reconcile answered). A precondition the live definition
+   * fails answers `source_changed` before any other refusal.
+   */
+  private async readDeletion(
+    id: string,
+    precondition?: CatalogMcpServerDeletePrecondition,
+  ): Promise<{
+    readonly source: McpRemovalLeafIdentity | null;
+    readonly serverDigest: string | null;
+    readonly index: IndexDoc | null;
+  }> {
+    const absentOnly =
+      precondition !== undefined && 'absentOnly' in precondition;
+    // Before the config-ID checks: a replacement with other config IDs is a
+    // changed definition, not a damaged one.
+    const source = await this.preconditionSource(id, precondition);
+    const serverDoc = await this.readDoc(this.serverPath(id));
+    // Read under the scope gate and the disk lock: a FIFO must not block them.
+    const indexRead = await this.readRegularFile(this.indexPath, true);
+    const indexDoc =
+      indexRead === 'irregular'
+        ? { error: new Error('index.json is not a file') }
+        : indexRead;
+    const server = classifyServerDocument(serverDoc, id);
+    const index = classifyIndexDocument(indexDoc);
+    if (server.kind !== 'absent' && server.kind !== 'valid') {
+      throw new McpRemovalRefusedError(`server_${server.kind}`);
+    }
+    if (index.kind !== 'absent' && index.kind !== 'valid') {
+      throw new McpRemovalRefusedError(`index_${index.kind}`);
+    }
+    if ((server.kind === 'absent') !== (source === null))
+      throw new McpRemovalRefusedError('state_changed');
+    const serverDigest =
+      'text' in serverDoc
+        ? createHash('sha256').update(serverDoc.text).digest('hex')
+        : null;
+    if (index.kind === 'absent') {
+      if (
+        server.kind !== 'absent' ||
+        (!absentOnly && (await this.definitionNames()).some(isServerFileName))
+      ) {
+        throw new McpRemovalRefusedError('index_missing');
+      }
+      return { source, serverDigest, index: null };
+    }
+    const entry = index.value.index.servers.find((row) => row.id === id);
+    const configIds = entry?.configs.map((c) => c.id) ?? [];
+    // Main's absent reconcile dropped a stale row whatever its config IDs
+    // (a legacy `Default` included).
+    if (
+      !absentOnly &&
+      configIds.some((cid) => !/^[a-f0-9-]{1,256}$/.test(cid))
+    ) {
+      throw new McpRemovalRefusedError('identity_mismatch');
+    }
+    if (
+      server.kind === 'valid' &&
+      (!entry ||
+        !sameIds(
+          configIds,
+          server.value.file.server.configs.map((c) => c.id),
+        ))
+    ) {
+      throw new McpRemovalRefusedError('identity_mismatch');
+    }
+    // A rename between the reads must not pass as the identity read first.
+    if (!sameLeaf(source, await this.leafSource(id)))
+      throw new McpRemovalRefusedError('state_changed');
+    return { source, serverDigest, index: index.value };
+  }
+
+  /** Read-only: the identity a delete would remove now (CAN-10242). */
+  planDelete(
+    id: string,
+    signal?: AbortSignal,
+  ): Promise<{ source: McpRemovalLeafIdentity | null }> {
+    if (signal?.aborted)
+      return Promise.reject(new Error('Operation cancelled'));
+    if (!id || !SAFE_MCP_SERVER_ID_RE.test(id) || id.length > 256) {
+      return Promise.reject(new Error(`Invalid MCP server id: ${id}`));
+    }
+    return this.withServerMutation(id, () =>
+      this.withDiskMutation(async () => {
+        // Recovery is the plan's only write.
+        throwIfCancelled(signal);
+        // A recovery state error stays one: the plan reports stateUnusable.
+        await this.recoverPublication();
+        const { source } = await this.readDeletion(id);
+        return { source };
+      }),
+    );
+  }
+
   async saveServer(
     params: CatalogMcpServerSaveParams,
     signal?: AbortSignal,
@@ -2084,79 +2565,95 @@ export class McpServerDiskRepository {
     return projectMcpServerFileView(saved);
   }
 
-  async deleteServer(id: string, signal?: AbortSignal): Promise<void> {
-    if (signal?.aborted) throw new Error('Operation cancelled');
+  /**
+   * Deletes the definition and its index row. Without a precondition it
+   * deletes whatever is stored (the window's delete). `source` deletes only
+   * the definition with that identity, or drops a leftover row when it is
+   * already gone; `absentOnly` only drops a leftover row. A mismatch
+   * refuses with `source_changed`. Like every locked turn, the delete first
+   * rolls forward an interrupted save publication; that finishes another
+   * writer's committed save, is not the delete's write, and stays whatever
+   * the delete answers. `scopeGate`, when given, runs the checks and the
+   * delete's writes in one gated step, only while the caller's scope holds;
+   * otherwise it refuses with `scope_changed`. A refused delete, or one
+   * cancelled before the unlink, removes and writes nothing of its own;
+   * once the unlink starts, the index write runs even if the signal aborts.
+   */
+  async deleteServer(
+    id: string,
+    signal?: AbortSignal,
+    precondition?: CatalogMcpServerDeletePrecondition,
+    scopeGate?: McpDeleteScopeGate,
+  ): Promise<void> {
     if (!id || !SAFE_MCP_SERVER_ID_RE.test(id) || id.length > 256) {
       throw new Error(`Invalid MCP server id: ${id}`);
     }
     const targetPath = this.serverPath(id);
-    await this.withServerMutation(id, async () => {
-      if (signal?.aborted) throw new Error('Operation cancelled');
-      await this.withDiskMutation(async () => {
-        if (signal?.aborted) throw new Error('Operation cancelled');
-        await this.recoverPublication().catch((error: unknown): never => {
-          throw asRemovalRefusal(error);
-        });
-        if (signal?.aborted) throw new Error('Operation cancelled');
-        const serverDoc = await this.readDoc(targetPath);
-        const indexDoc = await this.readDoc(this.indexPath);
-        const server = classifyServerDocument(serverDoc, id);
-        const index = classifyIndexDocument(indexDoc);
-        if (server.kind !== 'absent' && server.kind !== 'valid') {
-          throw new McpRemovalRefusedError(`server_${server.kind}`);
-        }
-        if (index.kind !== 'absent' && index.kind !== 'valid') {
-          throw new McpRemovalRefusedError(`index_${index.kind}`);
-        }
-        if (index.kind === 'absent') {
-          if (
-            server.kind !== 'absent' ||
-            (await this.definitionNames()).some(isServerFileName)
-          ) {
-            throw new McpRemovalRefusedError('index_missing');
-          }
-          return;
-        }
-        const entry = index.value.index.servers.find((row) => row.id === id);
-        const configIds = entry?.configs.map((c) => c.id) ?? [];
-        if (configIds.some((cid) => !/^[a-f0-9-]{1,256}$/.test(cid))) {
-          throw new McpRemovalRefusedError('identity_mismatch');
-        }
-        if (
-          server.kind === 'valid' &&
-          (!entry ||
-            !sameIds(
-              configIds,
-              server.value.file.server.configs.map((c) => c.id),
-            ))
-        ) {
-          throw new McpRemovalRefusedError('identity_mismatch');
-        }
-        const beforeDigest =
-          'text' in serverDoc
-            ? createHash('sha256').update(serverDoc.text).digest('hex')
-            : null;
-        const latestServerDoc = await this.readDoc(targetPath);
-        const afterDigest =
-          'text' in latestServerDoc
-            ? createHash('sha256').update(latestServerDoc.text).digest('hex')
-            : null;
-        if (beforeDigest !== afterDigest) {
-          throw new McpRemovalRefusedError('state_changed');
-        }
-        // Not journaled: rolling a delete forward would drop the index row
-        // main reads the OAuth config IDs from when a failed delete is retried.
+    let definitionGone = false;
+    const remove = async (): Promise<void> => {
+      throwIfCancelled(signal);
+      const deletion = await this.readDeletion(id, precondition);
+      if (deletion.index === null) return;
+      const index = deletion.index;
+      const latestServerDoc = await this.readDoc(targetPath);
+      const afterDigest =
+        'text' in latestServerDoc
+          ? createHash('sha256').update(latestServerDoc.text).digest('hex')
+          : null;
+      // Identity too, so a byte-identical replacement is not removed in its
+      // place. This narrows the race only: the unlink is by path.
+      if (
+        deletion.serverDigest !== afterDigest ||
+        !sameLeaf(deletion.source, await this.leafSource(id))
+      ) {
+        throw new McpRemovalRefusedError('state_changed');
+      }
+      // Nothing is awaited between this check and the delete's first write.
+      throwIfCancelled(signal);
+      // Not journaled: rolling a delete forward would drop the index row
+      // main's in-process removal reads the OAuth config IDs from when a
+      // failed delete is retried there.
+      if (deletion.source !== null) {
         try {
           await fs.unlink(targetPath);
         } catch (error) {
           if (!isAbsentError(error)) throw error;
         }
+      }
+      definitionGone = true;
+      if (index.index.servers.some((row) => row.id === id)) {
         const filteredIndexText = serializeIndexOutput({
-          ...index.value.raw,
-          servers: index.value.index.servers.filter((row) => row.id !== id),
+          ...index.raw,
+          servers: index.index.servers.filter((row) => row.id !== id),
         });
         await this.writeTextAtomic(this.indexPath, filteredIndexText);
+      }
+    };
+    try {
+      // Checked before each queue too, so a cancelled delete never holds up
+      // the disk queue every server shares.
+      throwIfCancelled(signal);
+      await this.withServerMutation(id, () => {
+        throwIfCancelled(signal);
+        return this.withDiskMutation(async () => {
+          throwIfCancelled(signal);
+          // The store's preamble, as in every locked turn: it finishes another
+          // writer's committed save, so it stays whatever the delete answers.
+          await this.recoverPublication().catch((error: unknown): never => {
+            throw asRemovalRefusal(error);
+          });
+          return scopeGate ? scopeGate(remove) : remove();
+        });
       });
-    });
+    } catch (error) {
+      // Only a failure once the definition is gone may read as "unlinked".
+      if (
+        definitionGone ||
+        error instanceof McpRemovalRefusedError ||
+        error instanceof CanopyOperationError
+      )
+        throw error;
+      throw new McpServerUnlinkError(error);
+    }
   }
 }

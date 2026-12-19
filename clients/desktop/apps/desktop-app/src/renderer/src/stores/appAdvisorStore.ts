@@ -54,6 +54,10 @@ import {
 import { configuredBotStartSelection } from '@/stores/chat/defaults';
 import { useNavigationStore } from '@/stores/navigationStore';
 import {
+  beginAppAdvisorDockRequest,
+  useAppAdvisorDockIntentStore,
+} from '@/stores/appAdvisorDockIntent';
+import {
   applyBotOpeningWindowState,
   beginBotOpening,
   type BotOpening,
@@ -391,6 +395,20 @@ function startBotOpening(botId: string | undefined): BotOpening | null {
 }
 
 /**
+ * Records a close of the docked page, or of one still opening, for
+ * navigation history; a close of a floating panel or separate window leaves
+ * the dock as it is.
+ */
+function closeRequest(
+  state: Pick<AppAdvisorStore, 'open' | 'layout'>,
+): (answer: AppAdvisorWindowState | null) => void {
+  return isAppAdvisorDocked(state) ||
+    useAppAdvisorDockIntentStore.getState().docked === true
+    ? beginAppAdvisorDockRequest({ docked: false })
+    : (): void => undefined;
+}
+
+/**
  * Hide-only close through main, then applies the state main reports. Do NOT
  * call `dismissAllQuestions()` here: pending questions, transcripts, and
  * sessions must survive a user-visible close because the BrowserWindow
@@ -517,20 +535,30 @@ export const useAppAdvisorStore = create<AppAdvisorStore>((set, get) => ({
   },
   expandDialog: (): void => {
     // Open full window opens the Orchestrator page in the main window.
+    const answered = beginAppAdvisorDockRequest({ docked: true });
     void window.api.appAdvisor
       .openWindow({ layout: 'docked', focus: true })
-      .then((state) => get().syncWindowState(state))
-      .catch(() => undefined);
+      .then((state) => {
+        get().syncWindowState(state);
+        answered(state);
+      })
+      .catch(() => answered(null));
   },
   closeDialog: (): void => {
+    const answered = closeRequest(get());
     void hideAppAdvisorWindow(undefined, (state) =>
       get().syncWindowState(state),
-    );
+    ).then(answered);
   },
-  closeDockedDialog: (): Promise<AppAdvisorDockOnlyCloseOutcome> =>
-    hideAppAdvisorWindow({ onlyIfDocked: true }, (state) =>
+  closeDockedDialog: (): Promise<AppAdvisorDockOnlyCloseOutcome> => {
+    const answered = closeRequest(get());
+    return hideAppAdvisorWindow({ onlyIfDocked: true }, (state) =>
       get().syncWindowState(state),
-    ).then((state) => state?.dockOnlyClose ?? 'refused'),
+    ).then((state) => {
+      answered(state);
+      return state?.dockOnlyClose ?? 'refused';
+    });
+  },
   minimizeDialog: (): void => {
     // Hide-only, like closeDialog; the main window then shows the bubble.
     void window.api.appAdvisor
@@ -664,6 +692,10 @@ export const useAppAdvisorStore = create<AppAdvisorStore>((set, get) => ({
     // repeat click meanwhile does nothing (CAN-8917).
     const opening = startBotOpening(opensBotOnly ? request?.botId : undefined);
     if (opening === null) return;
+    const answered = beginAppAdvisorDockRequest({
+      docked: true,
+      ...(request?.botId === undefined ? {} : { botId: request.botId }),
+    });
     void window.api.appAdvisor
       .openWindow({
         ...request,
@@ -674,9 +706,11 @@ export const useAppAdvisorStore = create<AppAdvisorStore>((set, get) => ({
       .then((state) => {
         get().syncWindowState(state);
         opening.settled(state);
+        answered(state);
       })
       .catch((error: unknown) => {
         opening.failed();
+        answered(null);
         reportClientAppError(error);
       });
   },
@@ -811,12 +845,15 @@ export function isAppAdvisorDocked(
 }
 
 /**
- * CAN-9059: Back closes the docked Orchestrator page. Every Back input uses
- * this one rule: `navigationHistoryStore.goBack` (the titlebar button, the
- * main window's chord and `navigation.go_back`), and the Back chord pressed
- * inside the docked page's own renderer. Decided now from main's last
+ * CAN-9059: Back closes the docked Orchestrator page. The Back chord pressed
+ * inside the docked page's own renderer always uses this rule; the main
+ * window's Back inputs (`navigationHistoryStore.goBack`: the titlebar
+ * button, the main window's chord and `navigation.go_back`) use it only
+ * while history holds no step for the page (`backClosesDockedPage`), and
+ * otherwise step history off it. Decided now from main's last
  * report: null when Back doesn't go to the dock; otherwise main's outcome
- * for the close (see `closeDockedDialog`). History is never touched here.
+ * for the close (see `closeDockedDialog`). History is never touched here:
+ * the main window's history reads the close as a step back.
  * The close is dock-only: if main no longer has the page docked when the
  * request lands, main does nothing and says why: `already_hidden` (a second
  * Back on stale state) or `refused` (a floating panel or window opened

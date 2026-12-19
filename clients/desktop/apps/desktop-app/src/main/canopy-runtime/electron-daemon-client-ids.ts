@@ -127,6 +127,8 @@ export const ELECTRON_MAIN_CLIENT_IDS: Readonly<
   'electron-main:opencode': shared(),
   // CAN-9912: the PR watcher refresh ledger; nothing keyed by the id.
   'electron-main:pr-watch-ledger': shared(),
+  // CAN-9912 L6: the external project imports ledger; nothing keyed by the id.
+  'electron-main:external-project-ledger': shared(),
   'electron-main:operation-cancel': shared(),
   'electron-main:operation-list': shared(READS),
   'electron-main:pipeline-executions': shared(),
@@ -152,6 +154,8 @@ export const ELECTRON_MAIN_CLIENT_IDS: Readonly<
   'electron-main:workspace-scripts': shared(),
   'electron-main:workspace-type-convert': shared(),
   'electron-main:worktree-activity': shared(READS),
+  // CAN-9912: destructive lifecycle journal inspection over the proven peer.
+  'electron-main:destructive-journal-read': shared(READS),
   'electron-main:worktree-branch-rename': shared(),
   'electron-main:worktree-hook-pauses': shared(),
   'electron-main:worktree-settings': shared(),
@@ -163,12 +167,19 @@ export const ELECTRON_MAIN_CLIENT_IDS: Readonly<
   'electron-main:automation-runs': shared(), // #12847, #13618
   'electron-main:pipeline-packages': shared(), // #12847
   'electron-main:automation-store': shared(), // #13618
+  'electron-main:watcher-store': events(
+    'unary watcher store calls plus live admission confirmation stream',
+  ), // CAN-9910 advwatch S2
   'electron-main:chat-live-turns-reads': shared(READS), // #13662
   'electron-main:cursor-connection': shared(), // #13620
   'electron-main:collection-entries': shared(), // #13670
   'electron-main:pipeline-preferences': shared(), // #12893
   'electron-main:skill-catalog-list': shared(), // #12549
   'electron-main:panel-layout': shared(), // #13219
+  // CAN-9910: script actions sole writer & scanner unary calls (shared) and
+  // push events stream (shared-events).
+  'electron-main:script-actions': shared(),
+  'electron-main:script-actions-events': events(),
   'electron-main:provider-auth': events(), // #13287: provider auth events
 
   'electron-main:agent-definitions': events(),
@@ -202,6 +213,10 @@ export const ELECTRON_MAIN_CLIENT_IDS: Readonly<
   'electron-main:external-provider-presence': shared(READS),
   // CAN-9912 L6: github:list-user-repos and the resource.list GitHub port.
   'electron-main:github-repositories': shared(READS),
+  // CAN-9910: the Slack interest terms tab list/remove and relevance snapshot.
+  'electron-main:slack-interest-terms': shared(
+    'unary list, remove and current-terms calls; lease-bound, like the other shared reads',
+  ),
   // CAN-9912 L6: settings:github-cli-status, the daemon's `gh` status read.
   'electron-main:github-cli-status': shared(READS),
   'electron-main:operation-reads': events(),

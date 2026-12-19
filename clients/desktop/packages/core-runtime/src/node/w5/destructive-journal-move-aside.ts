@@ -1,11 +1,12 @@
 import { randomUUID } from 'node:crypto';
-import type { Stats } from 'node:fs';
+import { constants as fsConstants, type Stats } from 'node:fs';
 import {
+  type FileHandle,
   link,
   lstat,
   mkdir,
   open,
-  readdir,
+  opendir,
   readFile,
   rmdir,
   unlink,
@@ -21,6 +22,11 @@ import {
   type LifecycleJournalUnreadableEntry,
 } from '@canopy/protocol/remote-control/shell/lifecycle-journal';
 import type { CoreWorktreeRecoveryJournalWriteResult } from '@canopy/protocol/canopy-core';
+import {
+  ContainedPathRefusedError,
+  resolveContainedRealPath,
+  withContainedFile,
+} from '../path-safety';
 import { directoryStatIdentity as statIdentity } from './recorded-directory-identity';
 
 export interface JournalMoveHost {
@@ -33,6 +39,8 @@ export interface JournalMoveHost {
   ) => Promise<void>;
   flushDirectory: (path: string) => Promise<unknown>;
   warn?: (message: string, context: unknown) => void;
+  /** Test-only override for the bounded entry-read cap. */
+  maxReadBytes?: number;
 }
 
 interface SetAsideRecord {
@@ -72,6 +80,143 @@ export class LifecycleJournalQuarantineRefusedError extends Error {
 }
 
 const MAX_REPORTED_ENTRIES = 100;
+const MAX_SCANNED_JOURNAL_DIR_ENTRIES = 10_000;
+/**
+ * Bounded ceiling for reading an entry during inspection or quarantine review.
+ * Well above the 1 MiB write cap so valid legacy records over 1 MiB still read
+ * as readable (matching live recovery), while preventing unbounded reads; files
+ * beyond this ceiling fail closed as `oversized` (never auto-quarantined).
+ */
+export const MAX_JOURNAL_READ_BYTES = 16 * 1024 * 1024;
+/** Aggregate byte budget across one full directory scan. */
+const MAX_SCAN_TOTAL_BYTES = 32 * 1024 * 1024;
+const READ_CHUNK_BYTES = 64 * 1024;
+
+const NO_FOLLOW_FLAG: number =
+  'O_NOFOLLOW' in fsConstants ? fsConstants.O_NOFOLLOW : 0;
+const NON_BLOCK_FLAG: number =
+  'O_NONBLOCK' in fsConstants ? fsConstants.O_NONBLOCK : 0;
+const DIRECTORY_FLAG: number =
+  'O_DIRECTORY' in fsConstants ? fsConstants.O_DIRECTORY : 0;
+
+interface VerifiedDirectory {
+  readonly path: string;
+  readonly dev: number;
+  readonly ino: number;
+}
+
+/**
+ * Verifies `directory` is a real non-symlink directory (contained inside
+ * `dataRoot` when supplied) and anchors its `(dev, ino)` identity via an
+ * `O_DIRECTORY | O_NOFOLLOW` open where supported, catching parent swaps
+ * before and after directory operations.
+ */
+async function verifyContainedDirectory(
+  dataRoot: string | undefined,
+  directory: string,
+  expected?: { readonly dev: number; readonly ino: number },
+): Promise<VerifiedDirectory | null> {
+  let target: string;
+  if (dataRoot !== undefined) {
+    try {
+      target = await resolveContainedRealPath(dataRoot, directory);
+    } catch (error) {
+      if (hasCode(error, 'ENOENT')) return null;
+      throw error;
+    }
+  } else {
+    target = directory;
+    const parentStat = await entryStats(dirname(target));
+    if (
+      parentStat &&
+      (!parentStat.isDirectory() || parentStat.isSymbolicLink())
+    )
+      throw new ContainedPathRefusedError('symbolic-link');
+  }
+  const before = await entryStats(target);
+  if (!before) return null;
+  if (!before.isDirectory() || before.isSymbolicLink())
+    throw new ContainedPathRefusedError('symbolic-link');
+  if (DIRECTORY_FLAG !== 0) {
+    let handle: FileHandle | undefined;
+    try {
+      handle = await open(
+        target,
+        fsConstants.O_RDONLY | DIRECTORY_FLAG | NO_FOLLOW_FLAG | NON_BLOCK_FLAG,
+      );
+      const opened = await handle.stat();
+      if (!opened.isDirectory())
+        throw new ContainedPathRefusedError('symbolic-link');
+      if (dataRoot !== undefined)
+        await resolveContainedRealPath(dataRoot, target);
+      const reached = await lstat(target);
+      if (opened.dev !== reached.dev || opened.ino !== reached.ino)
+        throw new ContainedPathRefusedError('symbolic-link');
+      if (
+        expected &&
+        (opened.dev !== expected.dev || opened.ino !== expected.ino)
+      )
+        throw new ContainedPathRefusedError('symbolic-link');
+      return { path: target, dev: opened.dev, ino: opened.ino };
+    } catch (error) {
+      if (hasCode(error, 'ENOENT')) return null;
+      if (hasCode(error, 'ELOOP') || hasCode(error, 'ENOTDIR'))
+        throw new ContainedPathRefusedError('symbolic-link');
+      throw error;
+    } finally {
+      await handle?.close().catch(() => undefined);
+    }
+  }
+  if (expected && (before.dev !== expected.dev || before.ino !== expected.ino))
+    throw new ContainedPathRefusedError('symbolic-link');
+  return { path: target, dev: before.dev, ino: before.ino };
+}
+
+function abortError(signal?: AbortSignal): Error {
+  if (signal?.reason instanceof Error) return signal.reason;
+  const error = new Error('The journal inspection was cancelled.');
+  error.name = 'AbortError';
+  return error;
+}
+
+function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) throw abortError(signal);
+}
+
+/**
+ * Reads at most `maxBytes` UTF-8 bytes from an already-open handle without
+ * trusting a prior stat size (a growing file stops at `maxBytes + 1`).
+ */
+export async function readBoundedHandleUtf8(
+  handle: FileHandle,
+  maxBytes: number,
+  signal?: AbortSignal,
+): Promise<
+  { status: 'ok'; raw: string; bytesRead: number } | { status: 'oversized' }
+> {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for (;;) {
+    throwIfAborted(signal);
+    const remaining = maxBytes + 1 - total;
+    const chunk = Buffer.allocUnsafe(Math.min(READ_CHUNK_BYTES, remaining));
+    const { bytesRead } = await handle.read(chunk, 0, chunk.length, null);
+    if (bytesRead === 0) {
+      return {
+        status: 'ok',
+        raw: Buffer.concat(chunks, total).toString('utf8'),
+        bytesRead: total,
+      };
+    }
+    total += bytesRead;
+    if (total > maxBytes) {
+      return { status: 'oversized' };
+    }
+    chunks.push(
+      bytesRead === chunk.length ? chunk : chunk.subarray(0, bytesRead),
+    );
+  }
+}
 
 function hasCode(error: unknown, code: string): boolean {
   return (
@@ -173,41 +318,145 @@ export async function inspectLifecycleJournal(
   };
 }
 
-async function scanUnreadableEntries(
+/**
+ * Scans `directory` (`w5/destructive-lifecycles`) for recognized entries every
+ * journal scanner refuses on. Writes only ephemeral CAN-5024 birth-order
+ * probes, which it removes immediately; never creates or modifies entries.
+ */
+export async function scanUnreadableLifecycleJournalEntries(
   directory: string,
+  options?: {
+    readonly dataRoot?: string;
+    readonly signal?: AbortSignal;
+    readonly maxReadBytes?: number;
+    /** Test-only override for the aggregate scan byte budget. */
+    readonly maxScanBytes?: number;
+  },
 ): Promise<
   | { status: 'listed'; entries: LifecycleJournalUnreadableEntry[] }
   | { status: 'directory-unreadable'; error: unknown }
 > {
-  let names: string[];
+  return scanUnreadableEntries(directory, options);
+}
+
+async function scanUnreadableEntries(
+  directory: string,
+  options?: {
+    readonly dataRoot?: string;
+    readonly signal?: AbortSignal;
+    readonly maxReadBytes?: number;
+    readonly maxScanBytes?: number;
+  },
+): Promise<
+  | { status: 'listed'; entries: LifecycleJournalUnreadableEntry[] }
+  | { status: 'directory-unreadable'; error: unknown }
+> {
+  const signal = options?.signal;
+  const dataRoot = options?.dataRoot;
+  throwIfAborted(signal);
+  let verifiedDir: VerifiedDirectory | null;
   try {
-    names = await readdir(directory);
+    verifiedDir = await verifyContainedDirectory(dataRoot, directory);
   } catch (error) {
+    if (signal?.aborted) throw error;
+    return { status: 'directory-unreadable', error };
+  }
+  if (!verifiedDir) return { status: 'listed', entries: [] };
+
+  const names: string[] = [];
+  try {
+    throwIfAborted(signal);
+    const dir = await opendir(verifiedDir.path);
+    let rawCount = 0;
+    try {
+      // Confirm directory identity didn't swap before reading entries.
+      const stillSame = await verifyContainedDirectory(
+        dataRoot,
+        directory,
+        verifiedDir,
+      );
+      if (!stillSame) return { status: 'listed', entries: [] };
+      for await (const dirent of dir) {
+        throwIfAborted(signal);
+        rawCount += 1;
+        if (rawCount > MAX_SCANNED_JOURNAL_DIR_ENTRIES) {
+          return {
+            status: 'directory-unreadable',
+            error: new Error('Journal directory exceeds scan entry bound.'),
+          };
+        }
+        if (LIFECYCLE_JOURNAL_ENTRY_NAME_PATTERN.test(dirent.name)) {
+          names.push(dirent.name);
+        }
+      }
+    } finally {
+      await dir.close().catch(() => undefined);
+    }
+    // Reconfirm directory containment/identity after enumeration.
+    const afterEnum = await verifyContainedDirectory(
+      dataRoot,
+      directory,
+      verifiedDir,
+    );
+    if (!afterEnum) return { status: 'listed', entries: [] };
+  } catch (error) {
+    if (signal?.aborted) throw error;
     if (hasCode(error, 'ENOENT')) return { status: 'listed', entries: [] };
     return { status: 'directory-unreadable', error };
   }
+
+  const perFileCap = options?.maxReadBytes ?? MAX_JOURNAL_READ_BYTES;
+  let remainingScanBytes =
+    options?.maxScanBytes ?? Math.max(perFileCap, MAX_SCAN_TOTAL_BYTES);
   const entries: LifecycleJournalUnreadableEntry[] = [];
   for (const name of names.sort()) {
+    throwIfAborted(signal);
     if (entries.length >= MAX_REPORTED_ENTRIES) break;
-    if (!LIFECYCLE_JOURNAL_ENTRY_NAME_PATTERN.test(name)) continue;
-    if ((await lifecycleJournalEntryState(name, directory)) !== 'unreadable')
-      continue;
+    const effectiveMaxBytes = Math.min(perFileCap, remainingScanBytes);
+    const { state, bytesRead } = await lifecycleJournalEntryState(
+      name,
+      verifiedDir.path,
+      {
+        dataRoot,
+        maxReadBytes: effectiveMaxBytes,
+        signal,
+      },
+    );
+    // Only the per-file cap classifies an entry as oversized. When the
+    // aggregate budget is what cut the read short, the entry was never
+    // examined: the scan is incomplete, never a verdict on a valid record.
+    if (state === 'oversized' && effectiveMaxBytes < perFileCap)
+      return {
+        status: 'directory-unreadable',
+        error: new Error('Journal scan exceeded its aggregate read budget.'),
+      };
+    remainingScanBytes = Math.max(0, remainingScanBytes - bytesRead);
+    if (state === 'readable' || state === 'missing') continue;
     let identity;
     try {
       identity = await lifecycleJournalEntryIdentity(
-        join(directory, name),
-        directory,
+        join(verifiedDir.path, name),
+        verifiedDir.path,
+        { dataRoot, signal, expectedParent: verifiedDir },
       );
     } catch (error) {
+      if (signal?.aborted) throw error;
       // Listable but not searchable: no entry can be examined, as the scanners report.
       return { status: 'directory-unreadable', error };
     }
     if (!identity) continue;
+    // An oversized file could not be verified unreadable; mark unverifiable so
+    // the card asks for manual handling and moveAside refuses it fail-closed.
+    const verified = state === 'oversized' ? false : identity.verified;
+    const reportedIdentity =
+      verified || identity.identity.startsWith(UNVERIFIABLE_IDENTITY)
+        ? identity.identity
+        : `${UNVERIFIABLE_IDENTITY}${identity.identity}`;
     entries.push({
       name,
       kind: entryKind(identity.stat),
-      identity: identity.identity,
-      identityVerified: identity.verified,
+      identity: reportedIdentity,
+      identityVerified: verified,
     });
   }
   return { status: 'listed', entries };
@@ -232,6 +481,7 @@ async function ensureQuarantineDirectory(
   const stat = await lstat(quarantine);
   if (!stat.isDirectory() || stat.isSymbolicLink())
     throw new Error('The quarantine location is not a folder.');
+  await resolveContainedRealPath(host.dataRoot, quarantine);
   return quarantine;
 }
 
@@ -293,13 +543,34 @@ async function moveEntry(
   progress: { renamed: boolean },
 ): Promise<string> {
   const directory = join(host.dataRoot, 'w5/destructive-lifecycles');
-  const root = await entryStats(directory);
-  if (root && !root.isDirectory())
-    throw new Error('Unverified journal directory.');
-  const source = join(directory, name);
+  let verifiedDir: VerifiedDirectory | null;
+  try {
+    verifiedDir = await verifyContainedDirectory(host.dataRoot, directory);
+  } catch (error) {
+    if (error instanceof ContainedPathRefusedError) {
+      throw new LifecycleJournalQuarantineRefusedError(
+        'unverifiable',
+        "This record's location couldn't be confirmed, so it was not moved. Move it manually.",
+      );
+    }
+    throw error;
+  }
+  if (!verifiedDir)
+    throw new LifecycleJournalQuarantineRefusedError(
+      'missing',
+      'This record is no longer there, so nothing was moved.',
+    );
+  const source = join(verifiedDir.path, name);
   // Only an identity verified at review cannot match a later replacement;
   // the fresh probe also refuses a filesystem that lost birth order since.
-  const current = await lifecycleJournalEntryIdentity(source, directory);
+  const current = await lifecycleJournalEntryIdentity(
+    source,
+    verifiedDir.path,
+    {
+      dataRoot: host.dataRoot,
+      expectedParent: verifiedDir,
+    },
+  );
   if (!current)
     throw new LifecycleJournalQuarantineRefusedError(
       'missing',
@@ -311,10 +582,30 @@ async function moveEntry(
       "This record's identity couldn't be confirmed, so it was not moved. Move it manually.",
     );
   // Readable first: whatever is there now no longer refuses as unreadable.
-  if ((await lifecycleJournalEntryState(name, directory)) === 'readable')
+  // An oversized entry whose readability could not be boundedly verified fails
+  // closed as unverifiable so valid legacy records are never quarantined.
+  const { state: entryState } = await lifecycleJournalEntryState(
+    name,
+    verifiedDir.path,
+    {
+      dataRoot: host.dataRoot,
+      maxReadBytes: host.maxReadBytes,
+    },
+  );
+  if (entryState === 'readable')
     throw new LifecycleJournalQuarantineRefusedError(
       'readable',
       'This record can be read now, so it was not moved. Try your action again.',
+    );
+  if (entryState === 'oversized')
+    throw new LifecycleJournalQuarantineRefusedError(
+      'unverifiable',
+      "This record's identity couldn't be confirmed, so it was not moved. Move it manually.",
+    );
+  if (entryState === 'missing')
+    throw new LifecycleJournalQuarantineRefusedError(
+      'missing',
+      'This record is no longer there, so nothing was moved.',
     );
   if (current.identity !== identity)
     throw new LifecycleJournalQuarantineRefusedError('changed', CHANGED);
@@ -988,26 +1279,73 @@ export async function isBornBeforeLaterDirectories(
   path: string,
   probeParent: string,
   readStats: (path: string) => Promise<Stats | null>,
+  options?: {
+    readonly dataRoot?: string;
+    readonly signal?: AbortSignal;
+    readonly expectedParent?: { readonly dev: number; readonly ino: number };
+  },
 ): Promise<{ stat: Stats | null; verified: boolean }> {
+  const signal = options?.signal;
+  throwIfAborted(signal);
   let stat = await readStats(path);
   if (!stat || !(stat.birthtimeMs > 0)) return { stat, verified: false };
   const deadline = performance.now() + BIRTH_ORDER_TIMEOUT_MS;
   for (;;) {
-    const probe = join(probeParent, `.w5-birth-order-${randomUUID()}`);
+    throwIfAborted(signal);
+    let parentDir = probeParent;
+    let verifiedParent: VerifiedDirectory | null = null;
+    if (options?.dataRoot !== undefined) {
+      try {
+        verifiedParent = await verifyContainedDirectory(
+          options.dataRoot,
+          probeParent,
+          options.expectedParent,
+        );
+      } catch {
+        return { stat, verified: false };
+      }
+      if (!verifiedParent) return { stat, verified: false };
+      parentDir = verifiedParent.path;
+    }
+    const probe = join(parentDir, `.w5-birth-order-${randomUUID()}`);
     let born: Stats;
     let created = false;
     try {
       await mkdir(probe);
       created = true;
       born = await lstat(probe);
+      if (options?.dataRoot !== undefined && verifiedParent) {
+        if (born.dev !== verifiedParent.dev) return { stat, verified: false };
+        await resolveContainedRealPath(options.dataRoot, probe);
+        const stillSame = await verifyContainedDirectory(
+          options.dataRoot,
+          probeParent,
+          verifiedParent,
+        );
+        if (!stillSame) return { stat, verified: false };
+      }
     } catch {
       return { stat, verified: false };
     } finally {
-      if (created)
-        await rmdir(probe).catch((error: unknown) => {
-          if (!hasCode(error, 'ENOENT')) throw error;
-        });
+      if (created) {
+        const safeToRemove =
+          options?.dataRoot === undefined || !verifiedParent
+            ? true
+            : await verifyContainedDirectory(
+                options.dataRoot,
+                probeParent,
+                verifiedParent,
+              )
+                .then((current) => current !== null)
+                .catch(() => false);
+        if (safeToRemove) {
+          await rmdir(probe).catch((error: unknown) => {
+            if (!hasCode(error, 'ENOENT')) throw error;
+          });
+        }
+      }
     }
+    throwIfAborted(signal);
     // Probe first: after a successful proof, directories born after this stat cannot match it.
     stat = await readStats(path);
     if (!stat || !(stat.birthtimeMs > 0) || born.dev !== stat.dev)
@@ -1016,31 +1354,81 @@ export async function isBornBeforeLaterDirectories(
     if (performance.now() >= deadline) return { stat, verified: false };
     // With valid same-device birth times, only a target born within a filesystem
     // tick of protection waits; an older target passes the first probe.
-    await new Promise<void>((resolve) =>
-      setTimeout(resolve, BIRTH_ORDER_RETRY_MS),
-    );
+    await new Promise<void>((resolve, reject) => {
+      if (signal?.aborted) {
+        reject(abortError(signal));
+        return;
+      }
+      const onAbort = (): void => {
+        clearTimeout(timer);
+        reject(abortError(signal));
+      };
+      const timer = setTimeout(() => {
+        signal?.removeEventListener('abort', onAbort);
+        resolve();
+      }, BIRTH_ORDER_RETRY_MS);
+      signal?.addEventListener('abort', onAbort, { once: true });
+    });
   }
 }
 /**
  * Whether the scanners would refuse on this recognized entry. Missing is
- * neither; any other read or parse failure is unreadable.
+ * neither; symlinks, non-regular entries, multi-link files, and any read or
+ * parse failure are unreadable. Files exceeding `maxReadBytes` return
+ * `oversized` so callers fail closed without auto-quarantining valid legacy
+ * records.
  */
 async function lifecycleJournalEntryState(
   name: string,
   directory: string,
-): Promise<'readable' | 'unreadable' | 'missing'> {
+  options?: {
+    readonly dataRoot?: string;
+    readonly maxReadBytes?: number;
+    readonly signal?: AbortSignal;
+  },
+): Promise<{
+  readonly state: 'readable' | 'unreadable' | 'oversized' | 'missing';
+  readonly bytesRead: number;
+}> {
+  const signal = options?.signal;
+  throwIfAborted(signal);
+  const maxBytes = options?.maxReadBytes ?? MAX_JOURNAL_READ_BYTES;
+  const entryPath = join(directory, name);
   try {
-    journalSchema.parse(
-      JSON.parse(await readFile(join(directory, name), 'utf8')),
+    const stat = await lstat(entryPath);
+    if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1)
+      return { state: 'unreadable', bytesRead: 0 };
+    if (stat.size > maxBytes) return { state: 'oversized', bytesRead: 0 };
+    return await withContainedFile(
+      options?.dataRoot ?? directory,
+      entryPath,
+      async (handle) => {
+        const opened = await handle.stat();
+        if (!opened.isFile() || opened.nlink !== 1)
+          return { state: 'unreadable' as const, bytesRead: 0 };
+        if (opened.size > maxBytes)
+          return { state: 'oversized' as const, bytesRead: 0 };
+        const content = await readBoundedHandleUtf8(handle, maxBytes, signal);
+        if (content.status === 'oversized')
+          return { state: 'oversized' as const, bytesRead: maxBytes };
+        try {
+          journalSchema.parse(JSON.parse(content.raw));
+          return { state: 'readable' as const, bytesRead: content.bytesRead };
+        } catch {
+          return { state: 'unreadable' as const, bytesRead: content.bytesRead };
+        }
+      },
     );
-    return 'readable';
   } catch (error) {
+    if (signal?.aborted) throw error;
+    if (error instanceof ContainedPathRefusedError)
+      return { state: 'unreadable', bytesRead: 0 };
     if (hasCode(error, 'ENOENT')) {
       // A dangling link at the name still refuses every scanner.
-      const stat = await lstat(join(directory, name)).catch(() => null);
-      return stat ? 'unreadable' : 'missing';
+      const stat = await lstat(entryPath).catch(() => null);
+      return { state: stat ? 'unreadable' : 'missing', bytesRead: 0 };
     }
-    return 'unreadable';
+    return { state: 'unreadable', bytesRead: 0 };
   }
 }
 
@@ -1051,11 +1439,17 @@ async function lifecycleJournalEntryState(
 async function lifecycleJournalEntryIdentity(
   path: string,
   probeParent: string,
+  options?: {
+    readonly dataRoot?: string;
+    readonly signal?: AbortSignal;
+    readonly expectedParent?: { readonly dev: number; readonly ino: number };
+  },
 ): Promise<{ identity: string; verified: boolean; stat: Stats } | null> {
   const { stat, verified } = await isBornBeforeLaterDirectories(
     path,
     probeParent,
     entryStats,
+    options,
   );
   if (!stat) return null;
   return {

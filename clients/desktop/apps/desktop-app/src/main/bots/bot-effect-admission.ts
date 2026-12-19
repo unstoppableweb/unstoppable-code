@@ -31,6 +31,11 @@ import { getBotRegistryStore } from './store-runtime';
 
 type PrimaryExpectation = { chatId: string | null; revision: number };
 
+export interface BotEffectFence {
+  readonly botId: string;
+  readonly primary?: PrimaryExpectation;
+}
+
 const nonBotTargetBrand: unique symbol = Symbol('NonBotTarget');
 const defaultBotTargetBrand: unique symbol = Symbol('DefaultBotTarget');
 const systemMaintenanceTargetBrand: unique symbol = Symbol(
@@ -121,6 +126,7 @@ export function resolveBotEffectTarget(
 export interface BotEffectAdmission {
   refresh(): Promise<void>;
   readonly assertCurrent: () => true;
+  readonly botFences?: readonly BotEffectFence[];
   withBot(
     botId: string | undefined,
     primary?: PrimaryExpectation,
@@ -179,7 +185,24 @@ function makeAdmission(
   assertAccess: () => void,
   botId?: string,
   primary?: PrimaryExpectation,
+  inheritedFences: readonly BotEffectFence[] = [],
 ): BotEffectAdmission {
+  const botFences: readonly BotEffectFence[] =
+    botId !== undefined &&
+    (botId !== APP_ADVISOR_BOT_ID || primary !== undefined)
+      ? [
+          ...inheritedFences,
+          primary !== undefined
+            ? {
+                botId,
+                primary: {
+                  chatId: primary.chatId,
+                  revision: primary.revision,
+                },
+              }
+            : { botId },
+        ]
+      : inheritedFences;
   const assertCurrent = (): true => {
     assertAccess();
     if (botId !== undefined && botId !== APP_ADVISOR_BOT_ID) {
@@ -222,9 +245,16 @@ function makeAdmission(
   return {
     refresh,
     assertCurrent,
+    botFences,
     withBot: (nextBotId, nextPrimary) => {
       if (botId !== undefined && botId !== nextBotId) throw accessRefusal();
-      return makeAdmission(refresh, assertCurrent, nextBotId, nextPrimary);
+      return makeAdmission(
+        refresh,
+        assertCurrent,
+        nextBotId,
+        nextPrimary,
+        botFences,
+      );
     },
   };
 }
@@ -295,6 +325,9 @@ export function combineBotEffectAdmissions(
   admissions: readonly BotEffectAdmission[],
 ): BotEffectAdmission | undefined {
   if (admissions.length === 0) return undefined;
+  const combinedFences = admissions.flatMap(
+    (admission) => admission.botFences ?? [],
+  );
   return makeAdmission(
     async () => {
       for (const admission of admissions) await admission.refresh();
@@ -302,6 +335,9 @@ export function combineBotEffectAdmissions(
     () => {
       for (const admission of admissions) admission.assertCurrent();
     },
+    undefined,
+    undefined,
+    combinedFences,
   );
 }
 

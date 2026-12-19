@@ -46,6 +46,14 @@ import {
   accountExecutionHost,
   type DaemonExecutionAccounting,
 } from './execution';
+import type { StructuredHelperService } from '@canopy/core-runtime/node/agent/helpers';
+import type { PreferencesData } from '@canopy/protocol/preferences';
+import { WorkerPipelineAdvisorRunParamsSchema } from '@canopy/protocol/canopy-core';
+import {
+  DAEMON_PIPELINE_ADVISOR_DEFINITIONS,
+  createDaemonPipelineAdvisor,
+  type DaemonPipelineAdvisor,
+} from './pipeline-advisor';
 
 /** The pipeline host's limits (D18). */
 export const DAEMON_PIPELINE_HOST_BUDGET: ExecutionHostBudget = {
@@ -105,6 +113,16 @@ export interface DaemonPipelineOptions {
    * from them. Absent, those runs keep pausing at quit.
    */
   readonly managed?: ManagedPipelineOwnerPorts;
+  /**
+   * The helper host Workflow Advisor turns run on, read at each turn
+   * (CAN-9910 run-advisor). Its routes keep proxy, gateway and AI Credits
+   * models unavailable (CAN-9909 QR-4). Absent, the advisor is not served.
+   */
+  readonly helpers?: () =>
+    | { readonly service: StructuredHelperService }
+    | undefined;
+  /** The daemon's typed preferences the advisor reads its model from. */
+  readonly preferences?: () => Promise<PreferencesData | undefined>;
 }
 
 /**
@@ -329,14 +347,54 @@ export function createDaemonPipelineModule(
     ...(options.onHostLost && { onHostLost: options.onHostLost }),
     ...(options.remoteOwner && { remoteOwner: options.remoteOwner }),
   };
-  return createPipelineHostModule({
+  // Workflow Advisor's on-demand turn (CAN-9910 run-advisor S1).
+  const helpers = options.helpers;
+  const advisor: DaemonPipelineAdvisor | undefined = helpers
+    ? createDaemonPipelineAdvisor({
+        dataRoot: options.dataRoot,
+        helpers,
+        preferences:
+          options.preferences ??
+          ((): Promise<undefined> => Promise.resolve(undefined)),
+      })
+    : undefined;
+  const module = createPipelineHostModule({
     supervisor,
     ...(options.owner && { owner: options.owner }),
     secrets: refusingExecutionSecretSource,
     serveControls: true,
     stopHosts: async (): Promise<void> => {
+      await advisor?.close();
       await options.hosts.shutdown();
       await options.shutdown?.();
     },
   }).module;
+  return advisor ? withPipelineAdvisor(module, advisor) : module;
+}
+
+/** Adds `worker.pipeline.advisor.run` to the daemon's pipelines module. */
+function withPipelineAdvisor(
+  module: RuntimeModule,
+  advisor: DaemonPipelineAdvisor,
+): RuntimeModule {
+  return {
+    ...module,
+    definitions: {
+      ...module.definitions,
+      instructions: {
+        ...module.definitions.instructions,
+        ...DAEMON_PIPELINE_ADVISOR_DEFINITIONS,
+      },
+    },
+    handlers: {
+      ...module.handlers,
+      instructions: {
+        ...module.handlers.instructions,
+        'worker.pipeline.advisor.run': (
+          params: unknown,
+        ): ReturnType<DaemonPipelineAdvisor['run']> =>
+          advisor.run(WorkerPipelineAdvisorRunParamsSchema.parse(params)),
+      },
+    },
+  };
 }

@@ -1,6 +1,9 @@
 import { mkdir, readFile } from 'node:fs/promises';
 import { basename } from 'node:path';
-import type { CanopyJsonSourcePort } from '@canopy/core-runtime/node/script/canopy-json-port';
+import type {
+  CanopyJsonScriptsView,
+  CanopyJsonSourcePort,
+} from '@canopy/core-runtime/node/script/canopy-json-port';
 import type { W5CanopyJsonWritePort } from '@canopy/core-runtime/node/w5/workspace-metadata/type-convert';
 import {
   RepairFileRefusedError,
@@ -177,6 +180,14 @@ export const desktopSharedCanopyJsonWriter: W5CanopyJsonWritePort = {
     await writeCanopyJson(repoPath, validateCanopyJson(file, repoPath));
   },
 };
+
+/** Parses already-read, confined `canopy.json` bytes with desktop-shared's validator. */
+export function parseDesktopSharedCanopyJson(
+  raw: string,
+  filePath: string,
+): CanopyJsonScriptsView {
+  return parseCanopyJson(raw, filePath);
+}
 
 /** The brand's project config file name at `root` (CAN-9604), for repair's messages (CAN-10303). */
 export function desktopSharedConfigFileName(root: string): string {

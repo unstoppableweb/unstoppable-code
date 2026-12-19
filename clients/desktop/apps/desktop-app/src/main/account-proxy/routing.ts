@@ -25,9 +25,11 @@ import { chatPins } from './chat-pins-lazy';
 import type { GatewayPreparedRequest } from '@canopy/core-runtime/node/model-broker/gateway-proxy';
 import { ACCOUNT_PROXY_CODEX_PROVIDER_ID } from './codex-provider';
 import { ACCOUNT_PROXY_OPEN_SERVER_TOKEN } from './client-key';
+import { getAccountProxyPreferenceCommitRevision } from './preference-commits';
 import {
   accountProxyClientKeyVersion,
   accountProxyConnectionRouting,
+  getAccountProxyConnectionEpoch,
   getAccountProxyRouteTarget,
   loadAccountProxyClientKey,
   refreshAccountProxyRouteForPreflight,
@@ -38,6 +40,7 @@ import {
   accountProxyServingSignal,
   findAccountProxyAccount,
   isAccountProxyConnectionServing,
+  isAccountProxyKeyEpochCurrent,
 } from './service';
 
 /** The request that runs a turn, per harness. */
@@ -93,6 +96,28 @@ type AccountProxyRouteCheck = Pick<
       'sessionId' | 'parentSessionId'
     >
   >;
+
+function routeDisabledResponse(
+  harness: ResolveAccountProxySessionRouteOptions['harness'],
+): Extract<GatewayPreparedRequest, { kind: 'respond' }> {
+  const message =
+    'Account proxy routing changed before this request was sent. Retry to use the updated routing settings.';
+  return {
+    kind: 'respond',
+    status: 503,
+    body: JSON.stringify(
+      harness === 'claude'
+        ? { type: 'error', error: { type: 'api_error', message } }
+        : {
+            error: {
+              type: 'server_error',
+              code: 'account_proxy_route_disabled',
+              message,
+            },
+          },
+    ),
+  };
+}
 
 function pinCheckFailed(
   harness: ResolveAccountProxySessionRouteOptions['harness'],
@@ -271,6 +296,7 @@ export async function readAccountProxySessionRouteForPreflight(
 export async function resolveAccountProxySessionRoute(
   options: ResolveAccountProxySessionRouteOptions,
 ): Promise<AccountProxySessionRoute | null> {
+  let registeredCommitRevision = getAccountProxyPreferenceCommitRevision();
   let target = await checkAccountProxySessionRoute(options);
   if (
     options.requiredConnectionId &&
@@ -289,14 +315,61 @@ export async function resolveAccountProxySessionRoute(
       {},
       options.signal,
     );
+    registeredCommitRevision = getAccountProxyPreferenceCommitRevision();
     target = await checkAccountProxySessionRoute(options);
     if (!target || target.connection.id !== waitingConnection)
       throw new Error(
         'The account proxy connection for this continuation is unavailable.',
       );
   }
+  // If proxy routing or opt-in changed while checking the route, re-verify
+  // before registering a broker route for a new session (CAN-9909).
+  if (
+    target &&
+    getAccountProxyPreferenceCommitRevision() !== registeredCommitRevision
+  ) {
+    registeredCommitRevision = getAccountProxyPreferenceCommitRevision();
+    target = await checkAccountProxySessionRoute(options);
+    if (
+      options.requiredConnectionId &&
+      (!target || target.connection.id !== options.requiredConnectionId)
+    ) {
+      throw new Error(
+        'The account proxy connection for this continuation is unavailable.',
+      );
+    }
+    if (target?.noUsableAccounts) throw new Error(target.noUsableAccounts);
+  }
   if (!target) return null;
   const connectionId = target.connection.id;
+  let validatedCommitRevision = registeredCommitRevision;
+  let firstRequestDispatched = false;
+  const revalidateFirstRequestRoute = async (): Promise<boolean> => {
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const currentRevision = getAccountProxyPreferenceCommitRevision();
+      if (currentRevision === validatedCommitRevision) return true;
+      const currentTarget = await getAccountProxyRouteTarget(options.harness, {
+        allowRepair: false,
+      }).catch(() => null);
+      // The route's session headers were built from the affinity setting at
+      // registration; a changed setting refuses the route so it is rebuilt,
+      // never sent with the old headers (CAN-9909).
+      if (
+        !currentTarget ||
+        currentTarget.connection.id !== target.connection.id ||
+        currentTarget.connection.url !== target.connection.url ||
+        currentTarget.keepChatOnOneAccount !== target.keepChatOnOneAccount
+      ) {
+        return false;
+      }
+      if (getAccountProxyPreferenceCommitRevision() !== currentRevision) {
+        continue;
+      }
+      validatedCommitRevision = currentRevision;
+      return true;
+    }
+    return false;
+  };
   const sessionHeaders: Record<string, string> = target.keepChatOnOneAccount
     ? {
         'x-session-id': opaqueSessionId(options.sessionId),
@@ -340,16 +413,42 @@ export async function resolveAccountProxySessionRoute(
       // A stopped proxy on this device gets no key, so the broker forwards
       // nothing to the port it released.
       if (!isAccountProxyConnectionServing(target.connection)) return null;
+      // Before the route dispatches its first request, re-check if a proxy
+      // opt-in, routing or connection commit landed after registration.
+      if (!firstRequestDispatched) {
+        if (!(await revalidateFirstRequestRoute())) return null;
+      }
+      const keyConnectionEpoch = getAccountProxyConnectionEpoch();
       const clientKey = await loadAccountProxyClientKey(target.connection);
       if (!isAccountProxyConnectionServing(target.connection)) return null;
+      // Re-check after awaiting the credential store so a disable, opt-out or
+      // same-server reconnect rotating credentials during key load cannot send
+      // the first request with a retired bearer (CAN-9909).
+      if (!firstRequestDispatched) {
+        if (
+          !isAccountProxyKeyEpochCurrent(keyConnectionEpoch) ||
+          !(await revalidateFirstRequestRoute())
+        ) {
+          return null;
+        }
+      }
       if (clientKey === undefined) return null;
-      if (clientKey === null) return ACCOUNT_PROXY_OPEN_SERVER_TOKEN;
+      // The epoch this key loaded under travels with this request's
+      // credential; `beforeDispatch` compares it per request, so another
+      // request that loaded a newer key cannot vouch for this one (CAN-9909).
+      if (clientKey === null) {
+        return {
+          token: ACCOUNT_PROXY_OPEN_SERVER_TOKEN,
+          dispatchTag: keyConnectionEpoch,
+        };
+      }
       // Revealed last: a launch that ended meanwhile sends nothing.
       const token = revealAccountProxyClientKey(clientKey);
       if (token === null) return null;
       return {
         token,
         credentialVersion: accountProxyClientKeyVersion(clientKey),
+        dispatchTag: keyConnectionEpoch,
       };
     },
     ...(options.checkpointQuota
@@ -364,8 +463,9 @@ export async function resolveAccountProxySessionRoute(
             ),
         }),
     prepareRequest: async (request) => {
+      let prepared: GatewayPreparedRequest;
       try {
-        return await chatPins().prepareChatPinRequest(
+        prepared = await chatPins().prepareChatPinRequest(
           options,
           connectionId,
           request,
@@ -376,6 +476,42 @@ export async function resolveAccountProxySessionRoute(
         // is unknown: nothing is sent.
         return pinCheckFailed(options.harness);
       }
+      if (prepared.kind !== 'forward') return prepared;
+      // Re-validate before returning from request preparation (after body
+      // upload and pin preparation). `firstRequestDispatched` is NOT flipped
+      // here; it flips synchronously in `beforeDispatch` in the exact tick
+      // right before `fetch` sends upstream (CAN-9909).
+      if (!firstRequestDispatched) {
+        if (
+          !isAccountProxyConnectionServing(target.connection) ||
+          !(await revalidateFirstRequestRoute()) ||
+          !isAccountProxyConnectionServing(target.connection) ||
+          getAccountProxyPreferenceCommitRevision() !== validatedCommitRevision
+        ) {
+          return routeDisabledResponse(options.harness);
+        }
+      }
+      return prepared;
+    },
+    beforeDispatch: (keyConnectionEpoch) => {
+      // Every request, not only the first: a credential loaded before a
+      // reconnect, opt-out or replacement advanced the epoch is retired, even
+      // when a sibling request with a newer key already dispatched (CAN-9909).
+      if (
+        typeof keyConnectionEpoch !== 'number' ||
+        !isAccountProxyKeyEpochCurrent(keyConnectionEpoch)
+      ) {
+        return routeDisabledResponse(options.harness);
+      }
+      if (firstRequestDispatched) return null;
+      if (
+        !isAccountProxyConnectionServing(target.connection) ||
+        getAccountProxyPreferenceCommitRevision() !== validatedCommitRevision
+      ) {
+        return routeDisabledResponse(options.harness);
+      }
+      firstRequestDispatched = true;
+      return null;
     },
     // A refused client key is checked and replaced before the next session
     // routes, so later sessions do not keep sending a revoked key.

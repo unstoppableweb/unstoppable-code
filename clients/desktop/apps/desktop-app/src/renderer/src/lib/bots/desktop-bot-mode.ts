@@ -390,3 +390,83 @@ export function useDesktopBotModeDefaults(
           },
   };
 }
+
+/**
+ * CAN-10162 R5: the current mode of each of `botIds`, for a workflow's
+ * preflight, read and resolved as {@link useDesktopBotMode} reads one. A
+ * Bot whose mode isn't read yet, or couldn't be, is missing: the preflight
+ * reads that as unknown, never as allowed.
+ */
+export function useDesktopBotModes(
+  botIds: readonly string[],
+  enabled: boolean,
+): ReadonlyMap<string, BotMode> {
+  const hydrated = useWorkspaceContextStore((store) => store.hydrated);
+  const accountEpoch = useWorkspaceContextStore((store) => store.accountEpoch);
+  const context = useWorkspaceContextStore(
+    useShallow((store) => store.state.context),
+  );
+  const organizationId =
+    context.kind === 'organization' ? context.organizationId : null;
+  const version = useSaveVersion();
+  const ids = [...new Set(botIds)].sort().join('\n');
+  const key = `${ids}\n\n${organizationId ?? ''}\n${accountEpoch}`;
+  const [reads, setReads] = useState<{
+    readonly key: string;
+    readonly modes: ReadonlyMap<string, BotMode>;
+  } | null>(null);
+
+  useEffect(() => {
+    if (!enabled || !hydrated || ids.length === 0) return undefined;
+    let cancelled = false;
+    let latest = 0;
+    const load = (): void => {
+      latest += 1;
+      const mine = latest;
+      const wanted = ids.split('\n');
+      void Promise.all([
+        settled(readPersonalDefault),
+        organizationId === null
+          ? Promise.resolve(null)
+          : readOrgPolicy(organizationId),
+        Promise.all(
+          wanted.map(async (botId) => ({
+            botId,
+            override: await settled(() => readOverride(botId)),
+          })),
+        ),
+      ]).then(([personalDefault, org, overrides]) => {
+        if (cancelled || mine !== latest) return;
+        const modes = new Map<string, BotMode>();
+        if (personalDefault.ok)
+          for (const { botId, override } of overrides) {
+            if (!override.ok) continue;
+            modes.set(
+              botId,
+              resolveBotMode({
+                context,
+                botMode: override.value,
+                personalDefault: personalDefault.value,
+                orgPolicy: org?.policy,
+              }).mode,
+            );
+          }
+        setReads({ key, modes });
+      });
+    };
+    load();
+    const stopPreferences = window.api.onPreferencesChanged(load);
+    const stopBots = window.api.bots?.onChanged(load);
+    window.addEventListener('focus', load);
+    return (): void => {
+      cancelled = true;
+      stopPreferences();
+      stopBots?.();
+      window.removeEventListener('focus', load);
+    };
+  }, [enabled, hydrated, key, ids, organizationId, context, version]);
+
+  return reads?.key === key ? reads.modes : NO_MODES;
+}
+
+const NO_MODES: ReadonlyMap<string, BotMode> = new Map();

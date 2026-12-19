@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import type {
   ChatSessionCloudExportDeleteResponse,
   ChatSessionCloudExportListRequest,
@@ -11,7 +12,6 @@ import type {
   SessionCloudExportRepoSummary,
 } from '@canopy/desktop-shared/types';
 import {
-  CoreChatTransferDeleteResultSchema,
   CoreChatTransferExportResultSchema,
   CoreChatTransferImportDiscardResultSchema,
   CoreChatTransferImportResultSchema,
@@ -38,7 +38,19 @@ export interface CoreChatTransferHost {
     request: ChatSessionCloudExportListRequest,
   ): Promise<ChatSessionCloudExportListResponse>;
   export(request: ChatSessionExportRequest): Promise<ChatSessionExportResponse>;
-  delete(exportId: string): Promise<ChatSessionCloudExportDeleteResponse>;
+  /**
+   * `idempotencyKey`: the same key for a retry of the same delete.
+   * `expectedCloudAccountId`: the account the caller derived its key under;
+   * another signed-in account refuses before anything is forwarded.
+   */
+  delete(
+    exportId: string,
+    idempotencyKey: string,
+    options?: {
+      readonly signal?: AbortSignal;
+      readonly expectedCloudAccountId?: string;
+    },
+  ): Promise<ChatSessionCloudExportDeleteResponse>;
   inspect(
     request: ChatSessionImportInspectRequest,
   ): Promise<ChatSessionImportInspectResponse>;
@@ -58,9 +70,14 @@ export function createDesktopChatTransferHost(): CoreChatTransferHost {
       const transfer = await import('../lib/session-transfer');
       return transfer.exportChatSession(request);
     },
-    delete: async (exportId) => {
-      const transfer = await import('../lib/session-transfer');
-      return transfer.deleteSessionExport(exportId);
+    // CAN-9908 / CAN-9199 L2 T1: Cloud only, served by core-daemon's account custody.
+    delete: async (exportId, idempotencyKey, options) => {
+      const route = await import('../lib/daemon-chat-transfer-route');
+      return route.deleteChatTransferInDaemon(
+        exportId,
+        idempotencyKey,
+        options,
+      );
     },
     inspect: async (request) => {
       const transfer = await import('../lib/session-transfer');
@@ -272,15 +289,24 @@ export function createCoreChatTransferAdapter(
       'core.chat.transfer.delete': async (params, context) => {
         guardCaller(context.caller);
         validateIds({ exportId: params.transferId });
-        return runKeyed(
-          'core.chat.transfer.delete',
-          context,
-          params,
-          CoreChatTransferDeleteResultSchema,
-          async () => {
-            await host.delete(params.transferId);
-            return { deleted: true as const };
-          },
+        // The daemon owns the delete's replay, after its account pin; this
+        // caller's key, so a retry with it reaches the same daemon outcome.
+        const key = createHash('sha256')
+          .update(
+            `${context.caller.principalId}\0${params._meta.idempotencyKey}`,
+          )
+          .digest('hex');
+        return attempt(
+          () =>
+            host.delete(params.transferId, `chat-transfer-delete:${key}`, {
+              signal: context.signal,
+              // The account the caller's key was derived under (trusted
+              // dispatcher metadata, e.g. main's session transfer IPC).
+              ...(context.metadata.expectedCloudAccountId !== undefined && {
+                expectedCloudAccountId: context.metadata.expectedCloudAccountId,
+              }),
+            }),
+          true,
         );
       },
       'core.chat.transfer.import.inspect': async (params, context) => {

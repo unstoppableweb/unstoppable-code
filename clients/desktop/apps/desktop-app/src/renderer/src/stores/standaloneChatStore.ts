@@ -2185,10 +2185,11 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
         !movedToAnotherProject();
       const { flushPanelLayoutSavesForProject } =
         await import('@/lib/panels/persistence-bridge');
-      await flushPanelLayoutSavesForProject(workspaceId);
+      const layoutFlush = await flushPanelLayoutSavesForProject(workspaceId);
       const response = await window.api.workEntries.create({
         projectId: workspaceId,
         ...options,
+        ...(layoutFlush.settled ? {} : { skipEmptyEntryReuse: true }),
       });
       useSidebarItemGroupsStore
         .getState()

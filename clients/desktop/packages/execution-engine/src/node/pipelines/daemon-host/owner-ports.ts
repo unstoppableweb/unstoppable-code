@@ -1241,7 +1241,7 @@ export function createDaemonBotModeStepPort(
 ): NonNullable<ExecutionRuntime['pipelineBotModeSteps']> {
   return {
     admit: async (request, signal) => {
-      const { allowed, message } = expectKind(
+      const { allowed, message, block } = expectKind(
         await client.request(
           {
             action: 'owner.pipeline.botModeStep',
@@ -1266,7 +1266,11 @@ export function createDaemonBotModeStepPort(
       );
       return allowed
         ? { allowed: true }
-        : { allowed: false, message: message ?? UNANSWERED };
+        : {
+            allowed: false,
+            message: message ?? UNANSWERED,
+            ...(block === undefined ? {} : { block }),
+          };
     },
   };
 }

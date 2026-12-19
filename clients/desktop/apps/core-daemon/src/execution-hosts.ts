@@ -99,6 +99,52 @@ export interface DaemonExecutionHostPortOptions {
   readonly shell?: ExecutionHostShellCommand;
 }
 
+const AMBIENT_GITHUB_TOKEN_KEYS = new Set(['GITHUB_TOKEN', 'GH_TOKEN']);
+const VALID_AMBIENT_GITHUB_TOKEN = /^[\x21-\x7e]{1,4096}$/;
+
+/** Strips GITHUB_TOKEN and GH_TOKEN (case-insensitively) from a child env. */
+export function stripAmbientGitHubTokens(
+  environment: Readonly<Record<string, string | undefined>>,
+): Readonly<Record<string, string | undefined>> {
+  const sanitized: Record<string, string | undefined> = {};
+  for (const [key, value] of Object.entries(environment)) {
+    if (AMBIENT_GITHUB_TOKEN_KEYS.has(key.toUpperCase())) continue;
+    sanitized[key] = value;
+  }
+  return sanitized;
+}
+
+/**
+ * Extracts validated GITHUB_TOKEN / GH_TOKEN from `env` and deletes every case
+ * variant in place (CAN-9911 M8) so daemon scripts, hooks, Git commands, and
+ * execution hosts never inherit ambient GitHub credentials.
+ */
+export function consumeAmbientGitHubTokens(
+  env: Record<string, string | undefined>,
+): Readonly<{ GITHUB_TOKEN?: string; GH_TOKEN?: string }> {
+  const buckets = new Map<'GITHUB_TOKEN' | 'GH_TOKEN', Set<string>>();
+  for (const key of Object.keys(env)) {
+    const upper = key.toUpperCase();
+    if (upper !== 'GITHUB_TOKEN' && upper !== 'GH_TOKEN') continue;
+    const raw = env[key];
+    delete env[key];
+    if (raw === undefined) continue;
+    const set = buckets.get(upper) ?? new Set<string>();
+    set.add(raw);
+    buckets.set(upper, set);
+  }
+  const captured: { GITHUB_TOKEN?: string; GH_TOKEN?: string } = {};
+  for (const key of ['GITHUB_TOKEN', 'GH_TOKEN'] as const) {
+    const values = buckets.get(key);
+    if (values?.size !== 1) continue;
+    const trimmed = [...values][0]?.trim();
+    if (trimmed && VALID_AMBIENT_GITHUB_TOKEN.test(trimmed)) {
+      captured[key] = trimmed;
+    }
+  }
+  return Object.freeze(captured);
+}
+
 /**
  * The daemon's execution host port: each host is this executable relaunched
  * in its entry mode, in its own owned process tree, under the budget its
@@ -112,7 +158,7 @@ export function createDaemonExecutionHostPort(
     services: options.services,
     shell: options.shell ?? daemonExecutionHostShell(),
     cwd: options.cwd,
-    environment: options.environment,
+    environment: () => stripAmbientGitHubTokens(options.environment()),
     ...(options.diagnostics && { diagnostics: options.diagnostics }),
   });
 }

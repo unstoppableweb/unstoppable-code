@@ -2,10 +2,12 @@
 
 import { ComposerPanel, useMediaQuery } from '@canopy/ui-shared/components';
 import { useSuggestionsClaimApi } from '../suggestions/SuggestionsProvider';
+import { liveShareMentionQuery } from '../sharing/live-share-room';
 
 import {
   Button,
   ComposerSendButton,
+  ComposerSuggestionMenu,
   ComposerTipArbiterProvider,
 } from '@canopy/ui-shared/components';
 import {
@@ -45,7 +47,9 @@ import {
   createChatEditor,
   createEmptyValue,
   focusEditor,
+  replaceTextBeforeCursor,
   serializeEditorValue,
+  textBeforeCursor,
 } from '@canopy/ui-rich';
 import {
   INSERT_CHAT_TEXT_EVENT,
@@ -121,6 +125,28 @@ export interface ChatComposerProps {
    * as desktop's own composer draws it. Defaults to the labelled button.
    */
   readonly sendButton?: 'label' | 'arrow';
+  /**
+   * A host's `@` list (live share room mode, CAN-10563), shown above the
+   * composer while the caret is in an `@` word. `tokens` are the rows that
+   * can be picked for the word typed so far, in order: arrows move the
+   * highlight, Enter or Tab picks it, Escape closes the list. `render` draws
+   * the list; `pick` replaces the word with the chosen token.
+   */
+  readonly mentions?: {
+    readonly tokens: (query: string) => readonly string[];
+    readonly render: (params: {
+      readonly query: string;
+      readonly activeIndex: number;
+      readonly pick: (token: string) => void;
+    }) => ReactNode;
+  };
+}
+
+/** The `@` word the caret is in: after an `@` at the start or a space. */
+function mentionQuery(textBeforeCaret: string | null): string | null {
+  return textBeforeCaret === null
+    ? null
+    : liveShareMentionQuery(textBeforeCaret);
 }
 
 // The editable owns the composer's min/max height, overflow, and padding, so
@@ -185,6 +211,7 @@ function ChatComposerContent({
   restoreDraftOnReject = false,
   insertChatId,
   sendButton = 'label',
+  mentions,
 }: ChatComposerProps): JSX.Element {
   // Remounting the editor (bumping the key + recreating the instance) is the
   // reliable way to clear an uncontrolled Slate editor after a send.
@@ -211,6 +238,33 @@ function ChatComposerContent({
     valueRef.current = next;
     setValue(next);
   }, []);
+
+  // The host's `@` list: open while the caret is in an `@` word the person
+  // hasn't dismissed. Read again on each edit.
+  const mentionAnchorRef = useRef<HTMLSpanElement>(null);
+  const editorBoxRef = useRef<HTMLDivElement>(null);
+  const before = mentions === undefined ? null : textBeforeCursor(editor);
+  const query = mentionQuery(before);
+  const [dismissedMention, setDismissedMention] = useState<string | null>(null);
+  const [mentionIndex, setMentionIndex] = useState(0);
+  const mentionTokens = useMemo(
+    () =>
+      mentions !== undefined && query !== null ? mentions.tokens(query) : [],
+    [mentions, query],
+  );
+  const mentionOpen =
+    mentions !== undefined && query !== null && before !== dismissedMention;
+  const pickMention = useCallback(
+    (token: string): void => {
+      if (query === null) return;
+      replaceTextBeforeCursor(editor, query.length + 1, `${token} `);
+      setMentionIndex(0);
+      const next = structuredClone(editor.children);
+      valueRef.current = next;
+      setValue(next);
+    },
+    [editor, query],
+  );
 
   // Text handed to this chat's composer joins the draft after a blank line,
   // as on every other composer, and the composer takes focus to show it.
@@ -288,12 +342,48 @@ function ChatComposerContent({
       // Enter that confirms an IME candidate belongs to the composition, and
       // a phone keyboard has no Shift+Enter, so Enter adds a line on touch.
       if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+      // The `@` list takes its keys first while open.
+      if (mentionOpen) {
+        const rows = mentionTokens.length;
+        if (event.key === 'Escape') {
+          event.preventDefault();
+          setDismissedMention(before);
+          return;
+        }
+        if (
+          rows > 0 &&
+          (event.key === 'ArrowDown' || event.key === 'ArrowUp')
+        ) {
+          event.preventDefault();
+          const step = event.key === 'ArrowDown' ? 1 : -1;
+          setMentionIndex((index) => (index + step + rows) % rows);
+          return;
+        }
+        const token = mentionTokens[Math.min(mentionIndex, rows - 1)];
+        if (
+          token !== undefined &&
+          (event.key === 'Tab' || (event.key === 'Enter' && !event.shiftKey))
+        ) {
+          event.preventDefault();
+          pickMention(token);
+          return;
+        }
+      }
       if (event.key === 'Enter' && !event.shiftKey && !isCoarsePointer) {
         event.preventDefault();
         send();
       }
     },
-    [disabled, send, isCoarsePointer],
+    [
+      disabled,
+      send,
+      isCoarsePointer,
+      mentionOpen,
+      mentionTokens,
+      mentionIndex,
+      before,
+      pickMention,
+    ],
   );
 
   const draftText = useMemo(
@@ -393,7 +483,28 @@ function ChatComposerContent({
 
       {aboveEditor}
 
-      <div className="relative">
+      <div ref={editorBoxRef} className="relative">
+        <span
+          ref={mentionAnchorRef}
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-0"
+        />
+        {mentions !== undefined && query !== null && (
+          <ComposerSuggestionMenu
+            open={mentionOpen}
+            onDismiss={(): void => setDismissedMention(before)}
+            anchorRef={mentionAnchorRef}
+            boundaryRef={editorBoxRef}
+            aria-label="Mention"
+            data-testid="chat-composer-mentions"
+          >
+            {mentions.render({
+              query,
+              activeIndex: mentionIndex,
+              pick: pickMention,
+            })}
+          </ComposerSuggestionMenu>
+        )}
         <SlateEditor
           key={editorKey}
           editor={editor}

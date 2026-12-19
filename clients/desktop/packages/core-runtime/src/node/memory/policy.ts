@@ -108,39 +108,17 @@ async function readLocalMemoryEnabled(
 }
 
 /**
- * Maps legacy sentinel chat project IDs (`plan-explore-chat`, `code-review-chat`,
- * `standalone-chat`) to their real workspace ID, matching Electron main's
- * `resolveMemoryWorkspaceId`. Returns `null` when no real target is registered.
+ * Maps legacy sentinel chat project IDs (`code-review-chat`, `standalone-chat`)
+ * to their real workspace ID, matching Electron main's
+ * `resolveMemoryWorkspaceId`. Returns `null` when no real target is registered,
+ * and for a legacy plan chat (`plan-explore-chat`), which borrows no worktree.
  */
 async function resolveMemoryWorkspaceId(
   dataRoot: string,
   options: { projectId: string; worktreeId: string },
   read: (path: string) => Promise<string>,
 ): Promise<string | null> {
-  if (options.projectId === PLAN_EXPLORE_CHAT_PROJECT_ID) {
-    const raw = await readText(
-      read,
-      join(dataRoot, 'plan-explore-chats', 'registry.json'),
-    ).catch(() => null);
-    if (raw === null) return null;
-    try {
-      const parsed: unknown = JSON.parse(raw);
-      if (
-        !isRecord(parsed) ||
-        parsed.version !== 1 ||
-        !isRecord(parsed.targets) ||
-        !hasOwn(parsed.targets, options.worktreeId)
-      ) {
-        return null;
-      }
-      const target = parsed.targets[options.worktreeId];
-      return isRecord(target) && typeof target.projectId === 'string'
-        ? target.projectId
-        : null;
-    } catch {
-      return null;
-    }
-  }
+  if (options.projectId === PLAN_EXPLORE_CHAT_PROJECT_ID) return null;
   if (options.projectId === CODE_REVIEW_CHAT_PROJECT_ID) {
     // Match desktop's `getCodeReviewRegistryFilePath()` / `isAppManagedChatWorkspace`:
     // app-managed (`app-workspaces/code-review-chat/chats/registry.json`) unless

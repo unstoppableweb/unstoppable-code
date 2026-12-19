@@ -31,6 +31,8 @@ import {
   type OpenApprovalRequest,
   createDaemonApprovalPendingModule,
 } from '..';
+import { registerApprovalsPersistenceWin32Suite } from './approvals-persistence-win32-suite';
+import { registerClaudeWorkerSchemaConfigSuite } from './claude-worker-schema-config-suite';
 
 const SCOPE: ChatWaitScope = {
   workspaceId: 'workspace-1',
@@ -1629,3 +1631,6 @@ describe('core-daemon pending approval module', () => {
     }
   });
 });
+
+registerApprovalsPersistenceWin32Suite();
+registerClaudeWorkerSchemaConfigSuite();

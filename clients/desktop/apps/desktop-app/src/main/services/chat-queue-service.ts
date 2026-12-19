@@ -85,6 +85,7 @@ import {
 import { isAutomationRunInput } from '../agent-messaging/automation-run-source';
 import { isTurnAuthPreflightRefusal } from '../lib/auth-preflight-error';
 import { isModelGatewayRefusal } from '../lib/model-gateway-refusal';
+import { findModelHarnessAssignmentsRefusal } from '../models/fresh-pin-harness';
 import * as turnSessionReuse from '../lib/turn-session-reuse';
 import { getObservabilityService } from '../observability';
 import { startChatWaitOperation } from '../observability/chat-wait-diagnostics';
@@ -400,6 +401,8 @@ const IMPLICIT_DESKTOP_DEPENDENCIES: Partial<ChatQueueServiceDependencies> = {
   isChatScopeDeletingError,
   isTurnAuthPreflightRefusal,
   isModelGatewayRefusal,
+  modelHarnessAssignmentsRefusalMessage: (error) =>
+    findModelHarnessAssignmentsRefusal(error)?.message,
   isTurnHeldForBackgroundWorkError:
     turnSessionReuse.isTurnHeldForBackgroundWorkError,
   isAgentSenderContextError: (error: unknown) =>

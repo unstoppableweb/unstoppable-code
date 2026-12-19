@@ -53,6 +53,7 @@ import {
 } from '@canopy/core-runtime';
 import {
   acceptCanopyFramedConnections,
+  CANOPY_OWNER_LEASE_GRACE_MS,
   canopyWindowsPipeClaimAuthorized,
   createCanopyOwnerHandover,
   createCanopyOwnerProofVerifier,
@@ -1914,6 +1915,139 @@ posix('lease-bound operations', () => {
       expect(daemon.branchCalls[0]?.params).toEqual(branchParams);
     } finally {
       await daemon.close();
+    }
+  });
+
+  // CAN-9911: lease-bound streams receive the connection's admitted lease on
+  // context.lease (alongside dispatchTagPrincipal), while non-lease-bound
+  // streams receive no lease and clients cannot forge one via params or _meta.
+  it('injects admittedLease only on lease-bound streams and rejects forged claims', async () => {
+    const startStreamPlane = async (
+      leaseBound: boolean,
+    ): Promise<{
+      calls: CanopyHandlerContext[];
+      open(): Promise<RpcPeer>;
+      close(): Promise<void>;
+    }> => {
+      const calls: CanopyHandlerContext[] = [];
+      const runtime = createCanopyRuntime({
+        profile: 'core',
+        identity: { runtimeId: 'runtime', hostId: 'host', authorityId: null },
+        definitions: { queries: {}, instructions: {}, streams: {} },
+        owners: [],
+        services: [],
+        principalFor: () => 'interface',
+        phaseDeadlineMs: 1_000,
+        createDispatcher: (input) =>
+          createCanopyDispatcher({
+            profile: input.profile,
+            definitions: input.definitions,
+            handlers: {
+              ...input.runtimeHandlers,
+              instructions: {},
+              streams: {
+                ...input.runtimeHandlers.streams,
+                'core.runtime.events': (_params, context, sink) => {
+                  calls.push(context);
+                  sink.end('completed');
+                  return Promise.resolve();
+                },
+              },
+            },
+          }),
+      });
+      await runtime.start();
+      const daemon = await controlPlane({
+        dispatcher: runtime.dispatcher,
+        operations: runtime.operations.map((op) =>
+          op.name === 'core.runtime.events'
+            ? { ...op, declaresNotAdmitted: true }
+            : op,
+        ),
+        leaseBoundOperations: leaseBound ? ['core.runtime.events'] : [],
+        dispatchTagPrincipalFor: ({ connectionId }) => `tag:${connectionId}`,
+      });
+      const peers: CanopyFramedConnection[] = [];
+      return {
+        calls,
+        open: async (): Promise<RpcPeer> => {
+          const { client } = await connect(daemon.path);
+          peers.push(client);
+          const peer = rpcPeer(client);
+          await peer.request('core.runtime.initialize', {
+            client: {
+              name: 'test',
+              version: '0',
+              protocolVersions: [1],
+              capabilities: [],
+            },
+          });
+          return peer;
+        },
+        close: async (): Promise<void> => {
+          peers.forEach((client) => client.close());
+          await daemon.close();
+          await requireCompletedPhases(runtime.shutdown('test'));
+        },
+      };
+    };
+
+    const forged = [
+      { lease: { leaseId: 'forged-lease' } },
+      { leaseId: 'forged-lease' },
+    ];
+    const bound = await startStreamPlane(true);
+    try {
+      const unleased = await bound.open();
+      expect(
+        refusal(await unleased.request('core.runtime.events', {})),
+      ).toEqual({ ...REQUIRED, code: 'core.runtime.notAdmitted' });
+      const [first, second] = [await bound.open(), await bound.open()];
+      const firstLeaseId = leaseIdOf(await acquire(first, 'stream-lease-1'));
+      const secondLeaseId = leaseIdOf(
+        await acquire(second, 'stream-lease-2', {
+          clientInstanceId: 'client-2',
+        }),
+      );
+      expect(secondLeaseId).not.toBe(firstLeaseId);
+      for (const payload of forged)
+        expect(
+          refusal(await first.request('core.runtime.events', payload)),
+        ).toMatchObject({ kind: 'invalid_argument' });
+      await expect(
+        first.request('core.runtime.events', {
+          _meta: { lease: { leaseId: 'forged-lease' } },
+        }),
+      ).rejects.toThrow('Invalid JSON-RPC 2.0 envelope.');
+      expect(bound.calls).toHaveLength(0);
+      for (const peer of [first, second])
+        expect(
+          (await peer.request('core.runtime.events', {})).error,
+        ).toBeUndefined();
+      expect(bound.calls).toHaveLength(2);
+      expect(bound.calls[0]?.lease).toEqual({ leaseId: firstLeaseId });
+      expect(bound.calls[0]?.caller.dispatchTagPrincipal).toMatch(/^tag:/);
+      expect(bound.calls[1]?.lease).toEqual({ leaseId: secondLeaseId });
+    } finally {
+      await bound.close();
+    }
+
+    const unbound = await startStreamPlane(false);
+    try {
+      const leased = await unbound.open();
+      await acquire(leased, 'stream-unbound');
+      for (const payload of forged)
+        expect(
+          refusal(await leased.request('core.runtime.events', payload)),
+        ).toMatchObject({ kind: 'invalid_argument' });
+      expect(
+        (await leased.request('core.runtime.events', {})).error,
+      ).toBeUndefined();
+      expect(unbound.calls).toHaveLength(1);
+      expect(unbound.calls[0]).not.toHaveProperty('lease');
+      expect(unbound.calls[0]?.caller.dispatchTagPrincipal).toMatch(/^tag:/);
+    } finally {
+      await unbound.close();
     }
   });
 
@@ -4590,6 +4724,121 @@ posix('daemon owner handover over a socket (CAN-6986)', () => {
     await owner.query('core.runtime.health.get', {});
   });
 
+  // CAN-10553: the owner lease over real connections, on a test clock.
+  describe('owner lease (CAN-10553)', () => {
+    const GRACE = 500;
+    let clock = 0;
+    let opened = 0;
+    let closed = 0;
+    /** The handover, counting the plane's owner connection reports. */
+    function leased(): CanopyOwnerHandover {
+      clock = 0;
+      opened = 0;
+      closed = 0;
+      const subject = createCanopyOwnerHandover({
+        secret: randomBytes(32),
+        dataRootHash: AUTH.dataRootHash,
+        owner: DEAD_OWNER,
+        uid: UID,
+        inspectProcess: (pid) => Promise.resolve(running(pid)),
+        leaseGraceMs: GRACE,
+        now: () => clock,
+      });
+      teardown.push(() => Promise.resolve(subject.dispose()));
+      return {
+        ...subject,
+        ownerConnected: (): (() => void) => {
+          opened += 1;
+          const report = subject.ownerConnected();
+          return (): void => {
+            closed += 1;
+            report();
+          };
+        },
+      };
+    }
+    const claim = (
+      connected: Awaited<ReturnType<typeof client>>,
+      secret: Buffer,
+    ): Promise<unknown> =>
+      connected.instruction('core.runtime.claimOwner', {
+        secret: secret.toString('hex'),
+      });
+    const until = async (done: () => boolean): Promise<void> => {
+      for (let tick = 0; tick < 300 && !done(); tick += 1)
+        await new Promise((settle) => setTimeout(settle, 10));
+      expect(done()).toBe(true);
+    };
+    const OWNER_ALIVE = {
+      payload: { code: CORE_RUNTIME_CLAIM_OWNER_CODES.ownerAlive },
+    };
+
+    it('a decoy holding the claim connection, never proving the secret, loses the owner after the grace', async () => {
+      const daemon = await controlPlane({
+        handover: leased(),
+        // The kernel reports this live process for every connection.
+        socketPeer: () => ({ uid: UID, pid: process.pid }),
+      });
+      const writer = await client(daemon.path);
+      expect(await claim(writer, randomBytes(32))).toEqual({
+        ownerGeneration: 1,
+      });
+      const desktop = await client(daemon.path);
+      await expect(claim(desktop, randomBytes(32))).rejects.toMatchObject(
+        OWNER_ALIVE,
+      );
+
+      clock = GRACE;
+      expect(await claim(desktop, randomBytes(32))).toEqual({
+        ownerGeneration: 2,
+      });
+      expect(writer.signal.aborted).toBe(false);
+      expect(running(process.pid).state).toBe('running');
+      expect([opened, closed]).toEqual([0, 0]);
+    });
+
+    it('counts each owner-proved connection once, from its proof until its close', async () => {
+      const subject = leased();
+      const daemon = await controlPlane({
+        handover: subject,
+        socketPeer: () => ({ uid: UID, pid: process.pid }),
+      });
+      const next = randomBytes(32);
+      expect(await claim(await client(daemon.path), next)).toEqual({
+        ownerGeneration: 1,
+      });
+      // A refused proof and an ordinary connection never count.
+      await expect(
+        client(daemon.path, (id) =>
+          createCanopyOwnerProof(randomBytes(32), id, AUTH.dataRootHash),
+        ),
+      ).rejects.toMatchObject({ payload: { kind: 'unauthenticated' } });
+      const other = await client(daemon.path);
+      expect([opened, closed]).toEqual([0, 0]);
+      const owner = await client(daemon.path, (id) =>
+        createCanopyOwnerProof(next, id, AUTH.dataRootHash),
+      );
+      await owner.query('core.runtime.health.get', {});
+      expect([opened, closed]).toEqual([1, 0]);
+
+      clock = GRACE * 100;
+      await expect(claim(other, randomBytes(32))).rejects.toMatchObject(
+        OWNER_ALIVE,
+      );
+      await owner.close();
+      await until(() => closed === 1);
+      clock += GRACE - 1;
+      await expect(claim(other, randomBytes(32))).rejects.toMatchObject(
+        OWNER_ALIVE,
+      );
+      clock += 1;
+      expect(await claim(other, randomBytes(32))).toEqual({
+        ownerGeneration: 2,
+      });
+      expect([opened, closed]).toEqual([1, 1]);
+    });
+  });
+
   it('is not offered without a handover', async () => {
     const daemon = await controlPlane({});
     const plain = await client(daemon.path);
@@ -4762,6 +5011,307 @@ describe('Windows owner takeover by pipe token (CAN-6986)', () => {
     } finally {
       subject.dispose();
     }
+  });
+});
+
+/**
+ * CAN-10553: the owner is alive only while a connection that proved the
+ * current owner's secret is open, plus the grace; the pid only proves death.
+ * The claim peer's pid is the handle's opener, a decoy in these rows.
+ */
+describe('owner lease (CAN-10553)', () => {
+  const HASH = 'd'.repeat(64);
+  const GRACE = 1_000;
+  const SPAWN = { pid: 100, startIdentity: 'spawn' };
+  const DECOY = 200;
+  const DESKTOP = 300;
+  const OWNER_ALIVE = CORE_RUNTIME_CLAIM_OWNER_CODES.ownerAlive;
+  const OWNER_UNKNOWN = CORE_RUNTIME_CLAIM_OWNER_CODES.ownerUnknown;
+  let clock = 0;
+  let states: Map<number, CanopyOwnerProcessState>;
+  const subjects: CanopyOwnerHandover[] = [];
+
+  beforeEach(() => {
+    clock = 0;
+    states = new Map<number, CanopyOwnerProcessState>([
+      [SPAWN.pid, { state: 'running', startIdentity: SPAWN.startIdentity }],
+      [DECOY, { state: 'running', startIdentity: 'decoy' }],
+      [DESKTOP, { state: 'running', startIdentity: 'desktop' }],
+    ]);
+  });
+  afterEach(() => {
+    for (const subject of subjects.splice(0)) subject.dispose();
+  });
+
+  function lease(
+    flavor: 'uid' | 'pipe' = 'uid',
+    graceMs: number | null = GRACE,
+  ): CanopyOwnerHandover {
+    const subject = createCanopyOwnerHandover({
+      secret: randomBytes(32),
+      dataRootHash: HASH,
+      owner: SPAWN,
+      ...(flavor === 'uid' ? { uid: 7 } : { windowsPipe: true as const }),
+      inspectProcess: (pid) =>
+        Promise.resolve(states.get(pid) ?? { state: 'absent' }),
+      ...(graceMs !== null && { leaseGraceMs: graceMs }),
+      now: () => clock,
+    });
+    subjects.push(subject);
+    return subject;
+  }
+  const claim = (
+    subject: CanopyOwnerHandover,
+    pid: number,
+    flavor: 'uid' | 'pipe' = 'uid',
+  ): Promise<{ readonly ownerGeneration: number }> =>
+    subject.claim({
+      peer:
+        flavor === 'uid' ? { uid: 7, pid } : { pipe: { ...WINDOWS_PEER, pid } },
+      secret: randomBytes(32).toString('hex'),
+    });
+  const refusedWith = (code: string): object => ({ payload: { code } });
+
+  it.each(['uid', 'pipe'] as const)(
+    '(1) %s: a decoy that opened the claim handle cannot hold the owner past the grace',
+    async (flavor) => {
+      const subject = lease(flavor);
+      states.delete(SPAWN.pid);
+      // The writer claims over the decoy's handle and exits; the decoy lives.
+      await expect(claim(subject, DECOY, flavor)).resolves.toEqual({
+        ownerGeneration: 1,
+      });
+      clock = GRACE - 1;
+      await expect(claim(subject, DESKTOP, flavor)).rejects.toMatchObject(
+        refusedWith(OWNER_ALIVE),
+      );
+      clock = GRACE;
+      expect(states.get(DECOY)?.state).toBe('running');
+      await expect(claim(subject, DESKTOP, flavor)).resolves.toEqual({
+        ownerGeneration: 2,
+      });
+    },
+  );
+
+  it('(2) an owner-proved connection holds the owner while open; reconnecting inside the grace keeps it', async () => {
+    const subject = lease();
+    states.delete(SPAWN.pid);
+    await claim(subject, DESKTOP);
+    const first = subject.ownerConnected();
+    const second = subject.ownerConnected();
+    clock = GRACE * 100;
+    await expect(claim(subject, DECOY)).rejects.toMatchObject(
+      refusedWith(OWNER_ALIVE),
+    );
+    // A close counts once: a repeat never drops the other connection.
+    first();
+    first();
+    clock += GRACE * 100;
+    await expect(claim(subject, DECOY)).rejects.toMatchObject(
+      refusedWith(OWNER_ALIVE),
+    );
+    second();
+    clock += GRACE - 1;
+    const reconnected = subject.ownerConnected();
+    clock += GRACE * 100;
+    await expect(claim(subject, DECOY)).rejects.toMatchObject(
+      refusedWith(OWNER_ALIVE),
+    );
+    reconnected();
+    clock += GRACE - 1;
+    await expect(claim(subject, DECOY)).rejects.toMatchObject(
+      refusedWith(OWNER_ALIVE),
+    );
+    clock += 1;
+    await expect(claim(subject, DECOY)).resolves.toEqual({
+      ownerGeneration: 2,
+    });
+  });
+
+  it('(3) a connection that proved an earlier generation never holds a later owner', async () => {
+    const subject = lease();
+    const spawnConnection = subject.ownerConnected();
+    // The spawn owner died with its connection still open.
+    states.delete(SPAWN.pid);
+    await expect(claim(subject, DECOY)).resolves.toEqual({
+      ownerGeneration: 1,
+    });
+    clock = GRACE;
+    await expect(claim(subject, DESKTOP)).resolves.toEqual({
+      ownerGeneration: 2,
+    });
+    const desktop = subject.ownerConnected();
+    // The stale close neither ends nor shortens the current lease.
+    spawnConnection();
+    clock += GRACE * 100;
+    await expect(claim(subject, DECOY)).rejects.toMatchObject(
+      refusedWith(OWNER_ALIVE),
+    );
+    desktop();
+    clock += GRACE;
+    await expect(claim(subject, DECOY)).resolves.toEqual({
+      ownerGeneration: 3,
+    });
+  });
+
+  it('(4) the pid proves death at once, even under a held lease, but never keeps an owner alive', async () => {
+    const subject = lease();
+    states.delete(SPAWN.pid);
+    await claim(subject, DESKTOP);
+    subject.ownerConnected();
+    // An unreadable pid under a held lease proves nothing: still alive.
+    states.set(DESKTOP, { state: 'unknown' });
+    await expect(claim(subject, DECOY)).rejects.toMatchObject(
+      refusedWith(OWNER_ALIVE),
+    );
+    // A reused pid is dead at once.
+    states.set(DESKTOP, { state: 'running', startIdentity: 'reused' });
+    await expect(claim(subject, DECOY)).resolves.toEqual({
+      ownerGeneration: 2,
+    });
+    // A gone pid is dead at once, connection open or not.
+    subject.ownerConnected();
+    states.delete(DECOY);
+    await expect(claim(subject, DESKTOP)).resolves.toEqual({
+      ownerGeneration: 3,
+    });
+    // Past the grace a running pid holds nothing, and an unreadable one is
+    // never asked.
+    states.set(DESKTOP, { state: 'unknown' });
+    clock += GRACE;
+    states.set(DECOY, { state: 'running', startIdentity: 'decoy' });
+    await expect(claim(subject, DECOY)).resolves.toEqual({
+      ownerGeneration: 4,
+    });
+  });
+
+  /**
+   * A takeover whose claimant inspection is held open by the test, so an
+   * owner reconnect can land exactly while the claim awaits it.
+   */
+  async function heldTakeover(reconnect: boolean): Promise<{
+    readonly subject: CanopyOwnerHandover;
+    readonly ownerSecret: Buffer;
+    readonly outcome: Promise<{ readonly ownerGeneration: number }>;
+    readonly renewed: (() => void) | null;
+  }> {
+    const ownerSecret = randomBytes(32);
+    let hold = false;
+    let entered: () => void = () => undefined;
+    const inspecting = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    let release: (state: CanopyOwnerProcessState) => void = () => undefined;
+    const subject = createCanopyOwnerHandover({
+      secret: randomBytes(32),
+      dataRootHash: HASH,
+      owner: SPAWN,
+      uid: 7,
+      inspectProcess: (pid) => {
+        if (hold && pid === DECOY) {
+          entered();
+          return new Promise<CanopyOwnerProcessState>((resolve) => {
+            release = resolve;
+          });
+        }
+        return Promise.resolve(states.get(pid) ?? { state: 'absent' });
+      },
+      leaseGraceMs: GRACE,
+      now: () => clock,
+    });
+    subjects.push(subject);
+    states.delete(SPAWN.pid);
+    await expect(
+      subject.claim({
+        peer: { uid: 7, pid: DESKTOP },
+        secret: ownerSecret.toString('hex'),
+      }),
+    ).resolves.toEqual({ ownerGeneration: 1 });
+    // The owner connected once and left: its lease has expired.
+    subject.ownerConnected()();
+    clock += GRACE;
+    hold = true;
+    const outcome = claim(subject, DECOY);
+    outcome.catch(() => undefined);
+    await inspecting;
+    // Mid-inspection: the owner proves its secret again, or does not.
+    const renewed = reconnect ? subject.ownerConnected() : null;
+    hold = false;
+    release({ state: 'running', startIdentity: 'decoy' });
+    return { subject, ownerSecret, outcome, renewed };
+  }
+
+  it('(5) an owner that proves its secret again while a takeover inspects processes keeps ownership', async () => {
+    const { subject, ownerSecret, outcome, renewed } = await heldTakeover(true);
+    await expect(outcome).rejects.toMatchObject(refusedWith(OWNER_ALIVE));
+    // Nothing rotated: the owner's secret still verifies, and its renewed
+    // connection keeps the lease against a later claim.
+    expect(
+      subject.verifier.verify(
+        'c',
+        createCanopyOwnerProof(ownerSecret, 'c', HASH),
+      ),
+    ).toBe(true);
+    clock += GRACE * 100;
+    await expect(claim(subject, DECOY)).rejects.toMatchObject(
+      refusedWith(OWNER_ALIVE),
+    );
+    renewed?.();
+    clock += GRACE;
+    await expect(claim(subject, DECOY)).resolves.toEqual({
+      ownerGeneration: 2,
+    });
+  });
+
+  it('(5) control: with no reconnect during the inspection, the same takeover goes through', async () => {
+    const { subject, ownerSecret, outcome } = await heldTakeover(false);
+    await expect(outcome).resolves.toEqual({ ownerGeneration: 2 });
+    expect(
+      subject.verifier.verify(
+        'c',
+        createCanopyOwnerProof(ownerSecret, 'c', HASH),
+      ),
+    ).toBe(false);
+  });
+
+  it('the spawn owner is alive by its pid until its first owner connection, then by the lease', async () => {
+    const subject = lease();
+    clock = GRACE * 100;
+    await expect(claim(subject, DESKTOP)).rejects.toMatchObject(
+      refusedWith(OWNER_ALIVE),
+    );
+    states.set(SPAWN.pid, { state: 'unknown' });
+    await expect(claim(subject, DESKTOP)).rejects.toMatchObject(
+      refusedWith(OWNER_UNKNOWN),
+    );
+    states.set(SPAWN.pid, {
+      state: 'running',
+      startIdentity: SPAWN.startIdentity,
+    });
+    subject.ownerConnected()();
+    clock += GRACE - 1;
+    await expect(claim(subject, DESKTOP)).rejects.toMatchObject(
+      refusedWith(OWNER_ALIVE),
+    );
+    clock += 1;
+    await expect(claim(subject, DESKTOP)).resolves.toEqual({
+      ownerGeneration: 1,
+    });
+  });
+
+  it('defaults the grace to 10 s, under the desktop claim budget', async () => {
+    expect(CANOPY_OWNER_LEASE_GRACE_MS).toBe(10_000);
+    const subject = lease('uid', null);
+    states.delete(SPAWN.pid);
+    await claim(subject, DECOY);
+    clock = CANOPY_OWNER_LEASE_GRACE_MS - 1;
+    await expect(claim(subject, DESKTOP)).rejects.toMatchObject(
+      refusedWith(OWNER_ALIVE),
+    );
+    clock += 1;
+    await expect(claim(subject, DESKTOP)).resolves.toEqual({
+      ownerGeneration: 2,
+    });
   });
 });
 

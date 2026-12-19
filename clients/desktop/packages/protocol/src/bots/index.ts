@@ -5,6 +5,7 @@ export * from './avatar-image-api';
 export * from './share-fix';
 export * from './bot-mode';
 export * from './bot-mode-origins';
+export * from './bot-mode-step-block';
 export * from './bot-mode-intro';
 export * from './bot-triggers';
 export * from './bot-templates';

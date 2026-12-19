@@ -236,6 +236,7 @@ describe('MCP server auth facts (CAN-9911)', () => {
         loadServer: jest.fn(),
         saveServer: jest.fn(),
         deleteServer: jest.fn(),
+        planDelete: jest.fn(),
         setConfigEnabled: jest.fn(),
         checkHealth: jest.fn(),
         testConnection: jest.fn(),

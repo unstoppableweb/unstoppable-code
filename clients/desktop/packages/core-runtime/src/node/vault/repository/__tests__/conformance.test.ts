@@ -30,10 +30,14 @@ import { createDurableVaultSubject } from './durable-subject';
 import {
   GITHUB_PAT_OWNED_FAMILY_ROW,
   LINEAR_TOKEN_FAMILY_ROW,
+  MCP_SERVER_SECRETS_FAMILY_ROW,
   REMOTE_CONTROL_DEVICE_KEY_MIRROR_FAMILY_ROW,
   USER_ENVIRONMENT_SECRETS_FAMILY_ROW,
+  WORKFLOW_VAULT_KEYS_FAMILY_ROW,
   type DaemonVaultFamilyRow,
 } from '../../families';
+import { encodeWorkflowRecordKeyDocument } from '../../../workflow/sealed-records';
+import { randomBytes } from 'node:crypto';
 import {
   createVaultFamilyAuthority,
   type VaultFamilyAuthority,
@@ -51,6 +55,7 @@ import {
   UserEnvironmentNotReadyError,
 } from '../../user-environment-copy';
 import { encodeUserEnvironmentDocument } from '../../user-environment-document';
+import { vaultFamilySeedServed } from '../../family-seed-module';
 
 // The shared V0 kit, unchanged, on the durable store (CAN-5448).
 runVaultRepositoryConformance({ describe, it }, createDurableVaultSubject);
@@ -518,6 +523,13 @@ describe('family custody journal (CF-0b)', () => {
     custody: 'mirror',
     seed: 'converge',
   };
+  // CAN-10549: install-once is create-only but for a held copy, whose
+  // differing bytes are a conflict (the seed writes `legacy` over `held`).
+  const INSTALL_ONCE_ROW: DaemonVaultFamilyRow = {
+    ...GITHUB_PAT_OWNED_FAMILY_ROW,
+    state: 'active',
+    seed: 'install-once',
+  };
   type Mutation = Awaited<ReturnType<VaultFamilyAuthority['set']>>;
   /** A string is an available resolve of that secret. */
   type Expected = Mutation | string;
@@ -534,6 +546,7 @@ describe('family custody journal (CF-0b)', () => {
     fenceReadFailure: 'parse_failed',
   } as const;
   const keyless = { kind: 'blocked', reason: 'locked' } as const;
+  const conflict = { kind: 'conflict' } as const;
   interface Commits {
     readonly faults: VaultStoreFaults;
     /** Fails the entry commit (the second store write) of the next write. */
@@ -697,7 +710,7 @@ describe('family custody journal (CF-0b)', () => {
   /** Per state: resolve, set, seed, clear. */
   const FAMILY_TABLE: Readonly<
     Record<
-      'owned' | 'mirror',
+      'owned' | 'mirror' | 'install-once',
       Readonly<
         Record<string, readonly [Expected, Mutation, Mutation, Mutation]>
       >
@@ -750,6 +763,30 @@ describe('family custody journal (CF-0b)', () => {
       'other custody': [unparsed, committed, unparsed, committed],
       locked: [keyless, keyless, keyless, committed],
     },
+    // Owned, with only the held rows' seed changed. A row that may be cleared
+    // stays cleared; only a never-cleared one reinstalls (the recovery test).
+    'install-once': {
+      unwritten: [missing, committed, committed, committed],
+      cleared: [missing, committed, stale, committed],
+      'cleared before any write': [missing, committed, stale, committed],
+      held: ['held', committed, conflict, committed],
+      'held, legacy file moved': ['held', committed, conflict, committed],
+      'placeholder by seed': [unconfirmed, committed, committed, committed],
+      'placeholder by seed, replace failed': [
+        unconfirmed,
+        committed,
+        committed,
+        committed,
+      ],
+      'seeded, set failed': [unconfirmed, committed, unconfirmed, committed],
+      'placeholder by set': [unconfirmed, committed, unconfirmed, committed],
+      'pinned, corrupt': [unavailable, unavailable, unavailable, committed],
+      unpinned: [unconfirmed, committed, unconfirmed, committed],
+      damaged: [unconfirmed, unconfirmed, unconfirmed, committed],
+      unreadable: [unparsed, committed, unparsed, committed],
+      'other custody': [unparsed, committed, unparsed, committed],
+      locked: [keyless, keyless, keyless, committed],
+    },
   };
   /** The next resolve: what a commit wrote, or the state's own resolve. */
   function after(
@@ -772,7 +809,7 @@ describe('family custody journal (CF-0b)', () => {
   }
 
   it.each(
-    (['owned', 'mirror'] as const).flatMap((custody) =>
+    (['owned', 'mirror', 'install-once'] as const).flatMap((custody) =>
       Object.entries(FAMILY_TABLE[custody]).flatMap(([state, expected]) =>
         OPERATIONS.map(
           (operation, index) =>
@@ -784,7 +821,11 @@ describe('family custody journal (CF-0b)', () => {
     'classifies a journaled family: %s custody, %s, %s',
     async (custody, state, operation, expected, before) => {
       const row =
-        custody === 'owned' ? GITHUB_PAT_OWNED_FAMILY_ROW : MIRROR_ROW;
+        custody === 'owned'
+          ? GITHUB_PAT_OWNED_FAMILY_ROW
+          : custody === 'mirror'
+            ? MIRROR_ROW
+            : INSTALL_ONCE_ROW;
       const setup = FAMILY_STATES[state];
       if (!setup) throw new Error(`No setup for ${state}`);
       const fault = commits();
@@ -1599,6 +1640,202 @@ describe('family custody journal (CF-0b)', () => {
     }
   });
 
+  // CAN-10549 (WF-1b): the first active owned row. The key document is
+  // installed once and never replaced; a differing seed is a conflict.
+  it('installs the workflow data keys once: committed then unchanged, a differing document a conflict that writes nothing, never cleared, and kept when the key file moves', async () => {
+    const row = WORKFLOW_VAULT_KEYS_FAMILY_ROW;
+    const denied = { kind: 'blocked', reason: 'denied' } as const;
+    const keyDocument = (): string =>
+      encodeWorkflowRecordKeyDocument({
+        transcript: randomBytes(32),
+        attachment: randomBytes(32),
+        metadata: randomBytes(32),
+      });
+    const first = keyDocument();
+    const second = keyDocument();
+    const target = await subject(row);
+    try {
+      await expect(write(target, first, true)).resolves.toEqual(committed);
+      const [entry] = await target.reader.repository.list();
+      expect(entry).toMatchObject({
+        family: 'workflow-vault-keys',
+        label: 'Workflow data keys',
+        revision: 0,
+      });
+      const record = target.journal.readStored();
+      expect(target.journal.read()).toMatchObject({
+        kind: 'read',
+        record: {
+          family: 'workflow-vault-keys',
+          custody: 'owned',
+          by: 'seed',
+          fence: { pin: { ref: entry?.ref, revision: 0 } },
+        },
+      });
+      await expect(write(target, first, true)).resolves.toEqual(unchanged);
+      // Same length, other keys: refused, and the copy and record stay.
+      expect(second).toHaveLength(first.length);
+      await expect(write(target, second, true)).resolves.toEqual(conflict);
+      await expect(write(target, `${first} `, true)).resolves.toEqual(conflict);
+      expect(await target.reader.repository.list()).toEqual([entry]);
+      expect(target.journal.readStored()).toBe(record);
+      expect(await target.stored()).toBe(first);
+      // Only the workflow-seal purpose resolves it, and no clear removes it.
+      for (const purpose of ['execution-secret', 'git-push', ''])
+        await expect(target.authority.resolve(purpose)).resolves.toEqual(
+          denied,
+        );
+      await expect(target.authority.clear()).resolves.toEqual(denied);
+      expect(await target.reader.repository.list()).toEqual([entry]);
+      // Owned: a moved or removed key file deletes nothing; a seed must still
+      // carry the current generation, and with no file there is none.
+      target.legacy.current = 'ciphertext two';
+      expect(await target.stored()).toBe(first);
+      await expect(
+        target.authority.importIfAbsent({
+          source: identity,
+          legacyGeneration: generation('ciphertext one'),
+          material: Buffer.from(first),
+        }),
+      ).resolves.toEqual(stale);
+      await expect(write(target, second, true)).resolves.toEqual(conflict);
+      target.legacy.current = null;
+      expect(await target.stored()).toBe(first);
+      await expect(write(target, first, true)).resolves.toEqual(stale);
+      expect(await target.reader.repository.list()).toEqual([entry]);
+      expect(target.journal.readStored()).toBe(record);
+    } finally {
+      target.dispose();
+    }
+  });
+
+  // The documented conflict recovery: the entry deleted out of band (the
+  // custody record stays), then a restart. The never-cleared row takes the
+  // next seed; a create-only row stays cleared.
+  it('reinstalls the workflow data keys after their entry is deleted out of band, keeping create-only rows cleared', async () => {
+    const keyDocument = (): string =>
+      encodeWorkflowRecordKeyDocument({
+        transcript: randomBytes(32),
+        attachment: randomBytes(32),
+        metadata: randomBytes(32),
+      });
+    const planted = keyDocument();
+    const real = keyDocument();
+    const deleteEntries =
+      (family: string) =>
+      (db: DatabaseSync): void => {
+        db.prepare('DELETE FROM vault_entries WHERE family = ?').run(family);
+      };
+    let target = await subject(WORKFLOW_VAULT_KEYS_FAMILY_ROW);
+    try {
+      await expect(write(target, planted, true)).resolves.toEqual(committed);
+      await expect(write(target, real, true)).resolves.toEqual(conflict);
+      const [old] = await target.reader.repository.list();
+      const record = target.journal.readStored();
+      target = await target.restart(deleteEntries('workflow-vault-keys'));
+      expect(await target.reader.repository.list()).toEqual([]);
+      expect(target.journal.readStored()).toBe(record);
+      expect(await target.stored()).toBeNull();
+      await expect(write(target, real, true)).resolves.toEqual(committed);
+      const [entry] = await target.reader.repository.list();
+      expect(entry?.ref.entryId).not.toBe(old?.ref.entryId);
+      expect(target.journal.read()).toMatchObject({
+        record: {
+          custody: 'owned',
+          by: 'seed',
+          fence: { pin: { ref: entry?.ref } },
+        },
+      });
+      expect(await target.stored()).toBe(real);
+      // Installed again, so it is install-once again.
+      await expect(write(target, real, true)).resolves.toEqual(unchanged);
+      await expect(write(target, planted, true)).resolves.toEqual(conflict);
+      expect(await target.stored()).toBe(real);
+      // A seed still needs the current generation.
+      target = await target.restart(deleteEntries('workflow-vault-keys'));
+      target.legacy.current = null;
+      await expect(write(target, real, true)).resolves.toEqual(stale);
+      expect(await target.reader.repository.list()).toEqual([]);
+    } finally {
+      target.dispose();
+    }
+    let owned = await subject(GITHUB_PAT_OWNED_FAMILY_ROW);
+    try {
+      await expect(write(owned, 'held', true)).resolves.toEqual(committed);
+      owned = await owned.restart(deleteEntries('github-pat.owned'));
+      await expect(write(owned, 'legacy', true)).resolves.toEqual(stale);
+      expect(await owned.reader.repository.list()).toEqual([]);
+    } finally {
+      owned.dispose();
+    }
+  });
+
+  it.each([
+    ['a locked vault', { kind: 'blocked', reason: 'locked' }, keyless],
+    [
+      'an unconfirmed entry',
+      { kind: 'unconfirmed', state: 'unconfirmed' },
+      unconfirmed,
+    ],
+    ['a missing entry', { kind: 'not_found', reason: 'deleted' }, unconfirmed],
+    ['another revision', 'moved', unconfirmed],
+  ] as const)(
+    'refuses an install-once seed it cannot compare: %s writes nothing',
+    async (_name, read, expected) => {
+      const row = WORKFLOW_VAULT_KEYS_FAMILY_ROW;
+      const target = await subject(row);
+      try {
+        const held = encodeWorkflowRecordKeyDocument({
+          transcript: randomBytes(32),
+          attachment: randomBytes(32),
+          metadata: randomBytes(32),
+        });
+        await expect(write(target, held, true)).resolves.toEqual(committed);
+        const [entry] = await target.reader.repository.list();
+        if (!entry) throw new Error('No entry');
+        const record = target.journal.readStored();
+        const repository = target.reader.repository;
+        const comparing: VaultRepository = {
+          get: async (ref) => {
+            if (read !== 'moved') return read;
+            const outcome = await repository.get(ref);
+            return outcome.kind === 'available'
+              ? {
+                  ...outcome,
+                  pin: { ...outcome.pin, revision: outcome.pin.revision + 1 },
+                }
+              : outcome;
+          },
+          list: () => repository.list(),
+          admit: (pin) => repository.admit(pin),
+          status: () => repository.status(),
+        };
+        const seeding = createVaultFamilyAuthority({
+          row,
+          identity,
+          repository: () => Promise.resolve(comparing),
+          probeKeyIfDue: () => target.reader.probeKeyIfDue(),
+          writer: () => Promise.resolve(target.writer),
+          journal: () => Promise.resolve(target.journal),
+          legacyGeneration: () => Promise.resolve(generation('ciphertext one')),
+        });
+        for (const material of [held, `${held} `])
+          await expect(
+            seeding.importIfAbsent({
+              source: identity,
+              legacyGeneration: generation('ciphertext one'),
+              material: Buffer.from(material),
+            }),
+          ).resolves.toEqual(expected);
+        expect(await repository.list()).toEqual([entry]);
+        expect(target.journal.readStored()).toBe(record);
+        expect(await target.stored()).toBe(held);
+      } finally {
+        target.dispose();
+      }
+    },
+  );
+
   const environmentNames = defaultEnvironmentNames('Canopy');
   const documentWith = (value: string): string => {
     const config = createDefaultEnvironmentConfig(
@@ -1958,6 +2195,44 @@ describe('family custody journal (CF-0b)', () => {
       }
     } finally {
       target.dispose();
+    }
+  });
+});
+
+// CAN-10581 (M-1a): the MCP server secrets row is reserved and inert. Even
+// listed by composition it mints no writer or journal, and no seed serves it.
+describe('reserved MCP server secrets family (CAN-10581)', () => {
+  it('mints no writer or journal and serves no seed', async () => {
+    const row = MCP_SERVER_SECRETS_FAMILY_ROW;
+    expect(row).toMatchObject({
+      family: 'mcp-server',
+      state: 'reserved',
+      wire: { op: 'none' },
+      custody: 'owned',
+      seed: 'none',
+      codec: 'document',
+      journalSlot: 'mcp-server',
+    });
+    expect(vaultFamilySeedServed(row)).toBe(false);
+    const dir = storeFolder();
+    const kit = createFakeSecretProtection({ backend: 'macos_keychain' });
+    const vault = createDaemonVault({
+      secureDataRoot: dir.root,
+      platform: { os: 'darwin', secureFiles: dir.secureFiles },
+      slots: kit.port,
+      selectedFamilies: ['mcp-server'],
+    });
+    try {
+      await expect(vault.writer('mcp-server')).rejects.toMatchObject({
+        payload: { code: 'core.vault.entry.writerRefused' },
+      });
+      await expect(vault.familyJournal('mcp-server')).rejects.toMatchObject({
+        payload: { code: 'core.vault.entry.writerRefused' },
+      });
+      expect(await (await vault.repository()).list()).toEqual([]);
+    } finally {
+      await vault.dispose();
+      dir.remove();
     }
   });
 });

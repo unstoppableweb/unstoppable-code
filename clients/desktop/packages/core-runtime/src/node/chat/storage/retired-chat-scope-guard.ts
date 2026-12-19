@@ -1,4 +1,5 @@
 import type { ChatCommand } from '@canopy/agent-transcript/chat-state/types';
+import type { AppErrorCopy } from '@canopy/protocol/app-errors';
 import { isLegacyWorkflowArchiveScopeId } from '@canopy/protocol/chat-targets';
 import { classifyError } from '@canopy/protocol/app-errors/classification';
 import {
@@ -10,16 +11,33 @@ import {
   PIPELINE_EDITOR_WORKTREE_ID,
 } from '@canopy/protocol/chat-targets';
 
-/** A turn was refused because its chat scope no longer accepts turns. */
+type RetiredChatScopeMessage =
+  | typeof RETIRED_PLAN_CHAT_MESSAGE
+  | typeof LEGACY_PIPELINE_EDITOR_READ_ONLY_MESSAGE
+  | typeof WORKFLOW_ARCHIVE_READ_ONLY_MESSAGE;
+
+/**
+ * A turn or read was refused because its chat scope is retired. A permanent
+ * refusal, not a defect: no reload brings the scope back, so it presents its
+ * own fixed copy.
+ */
 export class RetiredChatScopeError extends Error {
-  constructor(message: string = RETIRED_PLAN_CHAT_MESSAGE) {
+  constructor(message: RetiredChatScopeMessage = RETIRED_PLAN_CHAT_MESSAGE) {
     super(message);
     this.name = 'RetiredChatScopeError';
+    classifyError(this, 'input.not_accepted', {
+      copy: retiredChatScopeCopyFor(message),
+    });
   }
 }
 
+const LEGACY_PIPELINE_EDITOR_READ_ONLY_COPY = {
+  title: 'Earlier workflow assistant chats are read-only.',
+  description: 'Open a workflow or the Library to start a new chat.',
+} as const;
+
 export const LEGACY_PIPELINE_EDITOR_READ_ONLY_MESSAGE =
-  'Earlier workflow assistant chats are read-only. Open a workflow or the Library to start a new chat.';
+  `${LEGACY_PIPELINE_EDITOR_READ_ONLY_COPY.title} ${LEGACY_PIPELINE_EDITOR_READ_ONLY_COPY.description}` as const;
 
 /**
  * The shared legacy Pipeline Editor scope, read-only from phase 01g3 of the
@@ -58,8 +76,30 @@ export class LegacyPipelineEditorScopeReadOnlyError extends RetiredChatScopeErro
   constructor() {
     super(LEGACY_PIPELINE_EDITOR_READ_ONLY_MESSAGE);
     this.name = 'LegacyPipelineEditorScopeReadOnlyError';
-    classifyError(this, 'input.not_accepted');
   }
+}
+
+function retiredChatScopeCopyFor(
+  message: RetiredChatScopeMessage,
+): AppErrorCopy {
+  return message === LEGACY_PIPELINE_EDITOR_READ_ONLY_MESSAGE
+    ? { ...LEGACY_PIPELINE_EDITOR_READ_ONLY_COPY }
+    : { title: message };
+}
+
+/**
+ * The fixed copy a retired scope's refusal presents, matched on its own
+ * sentence so nothing else a message might carry is ever shown.
+ */
+export function retiredChatScopeCopy(
+  error: RetiredChatScopeError,
+): AppErrorCopy | undefined {
+  const { message } = error;
+  return message === RETIRED_PLAN_CHAT_MESSAGE ||
+    message === LEGACY_PIPELINE_EDITOR_READ_ONLY_MESSAGE ||
+    message === WORKFLOW_ARCHIVE_READ_ONLY_MESSAGE
+    ? retiredChatScopeCopyFor(message)
+    : undefined;
 }
 
 /**

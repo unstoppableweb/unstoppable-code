@@ -1,4 +1,9 @@
 import { getSecureStorageFailure } from '../lib/secure-storage-policy';
+import {
+  getAccountProxyOptOutRevision,
+  getAccountProxyPreferenceCommitRevision,
+  registerAccountProxyConnectionCommitFencer,
+} from './preference-commits';
 // The account proxy connection: reads the server's accounts and routing
 // through the management API and applies the account actions the settings
 // offer. See docs/planning/2026-10-12-account-proxy/README.md.
@@ -8,6 +13,10 @@ import { getSecureStorageFailure } from '../lib/secure-storage-policy';
 // refreshes return the stored error until the user connects with a new key.
 
 import { createHash, randomUUID } from 'node:crypto';
+import { CanopyClientError } from '@canopy/core-client';
+import { CanopyOutcomeUnknownError } from '@canopy/core-client/outcome';
+import { isStorageOutcomeUnknownError } from '@canopy/core-runtime/storage';
+import { isUnknownKeyedWriteOutcome } from '@canopy/protocol/canopy-core';
 import {
   accountProxyNoUsableAccountsMessage,
   countReadyAccountProxyAccounts,
@@ -41,6 +50,7 @@ import {
   deleteAccountProxyCredentials,
   loadAccountProxyCredentials,
   markAccountProxyKeyRejected,
+  restoreAccountProxyCredentials,
   saveAccountProxyCredentials,
   type AccountProxyKeyRejection,
 } from '../lib/account-proxy-credential-store';
@@ -67,6 +77,7 @@ import {
   sameAccountProxySignInState,
 } from './sign-in-pages';
 import {
+  AccountProxyClientKeyCheckCancelled,
   accountProxyClientKeyFingerprint,
   ensureAccountProxyClientKey,
   revokeAccountProxyClientKey,
@@ -118,11 +129,20 @@ interface ConnectionKeys {
   readonly keyRejection?: AccountProxyKeyRejection | null;
 }
 
+/**
+ * Connections whose staged credentials could not be rolled back or whose
+ * preference commit outcome remained uncertain (CAN-9909). Key lookups refuse
+ * them until a later connect commits or the connection is removed.
+ */
+const fencedStagedConnections = new Set<string>();
+
 async function loadConnectionKeys(
   connection: AccountProxyConnection,
 ): Promise<ConnectionKeys | null> {
+  if (fencedStagedConnections.has(connection.id)) return null;
   if (connection.kind !== 'local') {
-    return loadAccountProxyCredentials(connection.id);
+    const credentials = await loadAccountProxyCredentials(connection.id);
+    return fencedStagedConnections.has(connection.id) ? null : credentials;
   }
   const launch = getLocalAccountProxyLaunch();
   if (!launch || launch.port !== portOf(connection)) return null;
@@ -247,7 +267,7 @@ export function onAccountProxyInventoryChanged(
   };
 }
 
-function startNewGeneration(): void {
+function startNewGeneration(options?: { readonly notify?: boolean }): void {
   generation += 1;
   refreshAttemptAt = null;
   refreshFailures = 0;
@@ -255,8 +275,62 @@ function startNewGeneration(): void {
   usageInventoryGeneration = -1;
   generationAbort.abort();
   generationAbort = new AbortController();
-  notifyUsageInventoryChanged();
+  if (options?.notify !== false) {
+    notifyUsageInventoryChanged();
+  }
 }
+
+/**
+ * Incremented whenever accounts are removed or the connection is torn down, so
+ * a reconnect that read the server before a concurrent DELETE never installs a
+ * stale pre-deletion inventory under a fresh generation (CAN-9909).
+ */
+let accountMutationEpoch = 0;
+
+/**
+ * Incremented only when the active connection itself changes (disconnect,
+ * replacement, opt-out, or reconnect) — NOT on single-account eviction inside
+ * the same active connection, so concurrent DELETEs on the same connection
+ * each evict their account while a late DELETE from a retired connection is
+ * ignored (CAN-9909).
+ */
+let connectionEpoch = 0;
+
+/** Current monotonic proxy inventory generation (CAN-9909). */
+export function getAccountProxyUsageGeneration(): number {
+  return generation;
+}
+
+/**
+ * The connection epoch a (re)connect holds while it checks, rotates and saves
+ * this device's client key; `null` when no rotation is in progress. A key read
+ * under it may be the one being replaced (CAN-9909).
+ */
+let clientKeyRotationEpoch: number | null = null;
+
+/** Current monotonic connection epoch, incremented on disconnect, replacement, opt-out or reconnect (CAN-9909). */
+export function getAccountProxyConnectionEpoch(): number {
+  return connectionEpoch;
+}
+
+/**
+ * Whether a client key read under `epoch` may still be sent: the epoch is
+ * current and no key rotation or rollback is in progress (CAN-9909).
+ */
+export function isAccountProxyKeyEpochCurrent(epoch: number): boolean {
+  return epoch === connectionEpoch && clientKeyRotationEpoch === null;
+}
+
+// Retire the active proxy generation synchronously as soon as a preference
+// commit disconnects, replaces the connection, or disables the proxy, before
+// asynchronous reconciliation runs (CAN-9909).
+registerAccountProxyConnectionCommitFencer(() => {
+  accountMutationEpoch += 1;
+  connectionEpoch += 1;
+  snapshot = null;
+  lastSettings = null;
+  startNewGeneration();
+});
 
 /**
  * Aborted when the proxy on this device stops serving its port, so session
@@ -747,6 +821,7 @@ export async function fetchAccountProxyUsage(
     return invalidUsageRead();
   }
   if (
+    signal?.aborted ||
     !activeUsageEntry(target, startedGeneration) ||
     !credentials ||
     activeKeyRejection(credentials.keyRejection)
@@ -908,12 +983,70 @@ async function buildStatus(settings: Settings): Promise<AccountProxyStatus> {
   } catch (error) {
     return { ...base, ...empty, state: 'error', error: errorOf(error) };
   }
+  const startedGeneration = generation;
   const current =
     snapshot?.connectionId === settings.connection.id ? snapshot : null;
   if (!current) {
     return { ...base, ...empty, state: 'connected' };
   }
   const { peekObservabilityService } = await import('../observability');
+  // Re-check generation after the awaited import: if a disconnect, opt-out or
+  // replacement retired this generation while awaiting, never return the
+  // retired connection's accounts to desktop consumers (CAN-9909).
+  if (generation !== startedGeneration) {
+    const latestSettings = lastSettings;
+    const latestConnection = latestSettings?.connection ?? null;
+    if (!latestSettings || !latestSettings.optedIn || !latestConnection) {
+      return {
+        ...base,
+        available: latestSettings?.optedIn ?? false,
+        connection: latestConnection,
+        keepChatOnOneAccount: latestSettings?.keepChatOnOneAccount ?? false,
+        routeClaude: latestSettings?.routeClaude ?? false,
+        routeCodex: latestSettings?.routeCodex ?? false,
+        ...empty,
+        state: 'not-configured',
+      };
+    }
+    const latestSnapshot =
+      snapshot?.connectionId === latestConnection.id ? snapshot : null;
+    if (!latestSnapshot) {
+      return {
+        ...base,
+        available: latestSettings.optedIn,
+        connection: latestConnection,
+        keepChatOnOneAccount: latestSettings.keepChatOnOneAccount,
+        routeClaude: latestSettings.routeClaude,
+        routeCodex: latestSettings.routeCodex,
+        ...empty,
+        state: 'connected',
+      };
+    }
+    const observabilityLatest = peekObservabilityService();
+    const latestAccounts = latestSnapshot.accounts.map((account) => {
+      const usage = observabilityLatest?.getAccountProxyUsage(
+        latestSnapshot.connectionId,
+        account.authIndex,
+      );
+      return usage
+        ? { ...account, usage, planType: usage.planType ?? account.planType }
+        : account;
+    });
+    return {
+      ...base,
+      available: latestSettings.optedIn,
+      connection: latestConnection,
+      keepChatOnOneAccount: latestSettings.keepChatOnOneAccount,
+      routeClaude: latestSettings.routeClaude,
+      routeCodex: latestSettings.routeCodex,
+      state: latestSnapshot.error ? 'error' : 'connected',
+      error: latestSnapshot.error,
+      version: latestSnapshot.version,
+      accounts: latestAccounts,
+      routing: latestSnapshot.routing,
+      refreshedAt: latestSnapshot.refreshedAt,
+    };
+  }
   const observability = peekObservabilityService();
   const accounts = current.accounts.map((account) => {
     const usage = observability?.getAccountProxyUsage(
@@ -935,10 +1068,14 @@ async function buildStatus(settings: Settings): Promise<AccountProxyStatus> {
   };
 }
 
+/** A (re)connect's server read stopped before a request: the user opted out or set up again (CAN-9909). */
+class AccountProxyServerReadCancelled extends Error {}
+
 async function readServer(
   connection: AccountProxyConnection,
   managementKey: AccountProxyManagementKey,
   signal?: AbortSignal,
+  stillWanted?: () => boolean,
 ): Promise<Omit<Snapshot, 'connectionId' | 'error'>> {
   const request = {
     baseUrl: connection.url,
@@ -946,12 +1083,21 @@ async function readServer(
     method: 'GET',
     signal,
   } as const;
+  // Checked right before each request that carries the management key, so an
+  // opt-out that lands while `/credentials` is pending sends no `/config`
+  // (CAN-9909).
+  const assertStillWanted = (): void => {
+    if (stillWanted && !stillWanted())
+      throw new AccountProxyServerReadCancelled();
+  };
+  assertStillWanted();
   // Credentials first: it carries the version check and the key check, so a
   // wrong key costs the server one failed attempt, not two.
   const credentials = await requestAccountProxyManagement({
     ...request,
     path: '/credentials',
   });
+  assertStillWanted();
   const now = Date.now();
   let configAccounts: AccountProxyAccount[] = [];
   let routing: AccountProxyRouting | null = null;
@@ -1197,10 +1343,24 @@ export async function connectAccountProxy(
     kind: 'server',
     url: url.url,
   };
+  const startedMutationEpoch = accountMutationEpoch;
+  // A proxy opt-out after the opt-in check above stops every later request
+  // sent with the management key and the inventory install (CAN-9909).
+  const startedOptOutRevision = getAccountProxyOptOutRevision();
+  const connectStillWanted = (): boolean =>
+    attempt === connectAttempt &&
+    getAccountProxyOptOutRevision() === startedOptOutRevision;
   let server: Awaited<ReturnType<typeof readServer>>;
   try {
-    server = await readServer(connection, managementKey);
+    server = await readServer(
+      connection,
+      managementKey,
+      undefined,
+      connectStillWanted,
+    );
   } catch (error) {
+    if (error instanceof AccountProxyServerReadCancelled)
+      return connectError('unexpected');
     return { ok: false, error: errorOf(error) };
   }
   return withPersistenceLock(async () => {
@@ -1217,9 +1377,13 @@ export async function connectAccountProxy(
       await releaseLocalProxy('replaced-by-server');
     }
     let stored: Awaited<ReturnType<typeof loadAccountProxyCredentials>> = null;
+    // Whether `stored` is what this connection's record held before the save
+    // below, so a cancelled reconnect can put it back (CAN-9909).
+    let storedKnown = previousId !== connection.id;
     if (previousId === connection.id) {
       try {
         stored = await loadAccountProxyCredentials(connection.id);
+        storedKnown = true;
       } catch (error) {
         if (getSecureStorageFailure(error))
           return { ok: false, error: errorOf(error) };
@@ -1229,14 +1393,25 @@ export async function connectAccountProxy(
     // revoke this device alone. A failure here does not stop the connection:
     // sessions make sure of the key again before they route.
     let clientKey: string | null;
+    // Retire every key loaded so far before the server check can rotate it,
+    // and again once the replacement is saved below, so no request that read
+    // the old key passes its dispatch gate in between (CAN-9909).
+    connectionEpoch += 1;
+    clientKeyRotationEpoch = connectionEpoch;
     try {
       clientKey = await ensureAccountProxyClientKey(
         connection,
         managementKey,
         stored?.clientKey ?? null,
+        { stillWanted: connectStillWanted },
       );
       openServerCheckedAt.delete(connection.id);
-    } catch {
+    } catch (error) {
+      if (error instanceof AccountProxyClientKeyCheckCancelled) {
+        connectionEpoch += 1;
+        clientKeyRotationEpoch = null;
+        return connectError('unexpected');
+      }
       // A failed check is not proof the server is open: keep the key this
       // device had, and have the next route lookup check it with the server.
       clientKey = stored?.clientKey ?? null;
@@ -1246,27 +1421,153 @@ export async function connectAccountProxy(
       openServerCheckedAt.delete(connection.id);
       clientKeyCheckFailedAt.delete(connection.id);
     }
+    // Opted out (or disconnected) while the key check ran: save nothing.
+    if (!connectStillWanted()) {
+      connectionEpoch += 1;
+      clientKeyRotationEpoch = null;
+      return connectError('unexpected');
+    }
     try {
       await saveAccountProxyCredentials(connection.id, {
         managementKey,
         clientKey,
       });
     } catch (error) {
+      connectionEpoch += 1;
+      clientKeyRotationEpoch = null;
       return { ok: false, error: errorOf(error) };
     }
-    await updatePreferencesFile((preferences) => ({
-      ...preferences,
-      accountProxyConnection: connection,
-    }));
+    // The rotation fence stays up through the commit decision and any
+    // rollback below, so no request dispatches the staged key before the
+    // connection is committed or the key is undone (CAN-9909).
+    // Committed only if the user has not opted out (or set up again) since
+    // this connect started, checked at the commit itself; otherwise the saved
+    // connection and its credentials stay as they were (CAN-9909).
+    const isUnknownOutcomeError = (error: unknown): boolean =>
+      error instanceof CanopyOutcomeUnknownError ||
+      isStorageOutcomeUnknownError(error) ||
+      (error instanceof CanopyClientError &&
+        isUnknownKeyedWriteOutcome(error.payload));
+    const discardStagedCredentials = async (): Promise<boolean> => {
+      // Discard the credentials staged above: restore the record a
+      // same-server reconnect replaced, or remove a new server's record.
+      if (!storedKnown) return false;
+      try {
+        if (stored) {
+          await restoreAccountProxyCredentials(connection.id, stored);
+        } else {
+          await deleteAccountProxyCredentials(connection.id);
+        }
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    const confirmWriteDidNotCommit = async (
+      error: unknown,
+    ): Promise<boolean> => {
+      if (!committed) return true;
+      // An unacknowledged daemon send or storage flush error cannot be proven
+      // uncommitted by reading the primary file (which may still show the old
+      // connection while the write lands or replays). Keep staged credentials
+      // intact and fenced instead of deleting them (CAN-9909).
+      if (isUnknownOutcomeError(error)) return false;
+      if (previousId !== connection.id) {
+        const authorityRead = await readPreferencesFileDetailed().catch(
+          () => null,
+        );
+        if (
+          !authorityRead ||
+          (authorityRead.authority !== 'ok' &&
+            authorityRead.authority !== 'absent')
+        ) {
+          return false;
+        }
+        return (
+          authorityRead.preferences.accountProxyConnection?.id !== connection.id
+        );
+      }
+      return true;
+    };
+    let committed = false;
+    try {
+      await updatePreferencesFile((preferences) => {
+        committed = connectStillWanted();
+        return committed
+          ? { ...preferences, accountProxyConnection: connection }
+          : null;
+      });
+    } catch (error) {
+      try {
+        const confirmedNotCommitted = await confirmWriteDidNotCommit(error);
+        if (!confirmedNotCommitted || !(await discardStagedCredentials())) {
+          fencedStagedConnections.add(connection.id);
+        }
+      } finally {
+        connectionEpoch += 1;
+        clientKeyRotationEpoch = null;
+      }
+      throw error;
+    }
+    if (!committed) {
+      try {
+        if (!(await discardStagedCredentials())) {
+          fencedStagedConnections.add(connection.id);
+        }
+      } finally {
+        connectionEpoch += 1;
+        clientKeyRotationEpoch = null;
+      }
+      return connectError('unexpected');
+    }
+    fencedStagedConnections.delete(connection.id);
+    connectionEpoch += 1;
+    clientKeyRotationEpoch = null;
     await readSettings();
     if (previousId && previousId !== connection.id) {
       await deleteAccountProxyCredentials(previousId).catch(() => undefined);
+      fencedStagedConnections.delete(previousId);
     }
+    // If an account deletion or connection teardown landed after the initial
+    // readServer() (or during a re-read), re-read inside the persistence lock
+    // so a pre-DELETE inventory can never be installed under the new generation
+    // (CAN-9909).
+    let freshServer: Awaited<ReturnType<typeof readServer>> | null = server;
+    let observedEpoch = startedMutationEpoch;
+    for (
+      let readAttempt = 0;
+      readAttempt < 2 && accountMutationEpoch !== observedEpoch;
+      readAttempt += 1
+    ) {
+      // An opt-out also advances the mutation epoch: that is no reason to
+      // send the management key again (CAN-9909).
+      if (!connectStillWanted()) break;
+      observedEpoch = accountMutationEpoch;
+      try {
+        freshServer = await readServer(
+          connection,
+          managementKey,
+          undefined,
+          connectStillWanted,
+        );
+      } catch {
+        freshServer = null;
+        break;
+      }
+    }
+    if (accountMutationEpoch !== observedEpoch || !connectStillWanted()) {
+      freshServer = null;
+    }
+    connectionEpoch += 1;
     startNewGeneration();
-    snapshot = { connectionId: connection.id, ...server, error: null };
-    bindUsageInventoryToGeneration(snapshot.usageInventory, generation);
-    usageInventoryGeneration = generation;
-    notifyUsageInventoryChanged();
+    if (freshServer) {
+      snapshot = { connectionId: connection.id, ...freshServer, error: null };
+      bindUsageInventoryToGeneration(snapshot.usageInventory, generation);
+      usageInventoryGeneration = generation;
+      notifyUsageInventoryChanged();
+    } else {
+      snapshot = null;
+    }
     return { ok: true, status: await publish() };
   });
 }
@@ -1296,7 +1597,11 @@ async function removeCurrentConnection(): Promise<AccountProxyStatus> {
     endSignIn();
     localStartWanted = null;
     await releaseLocalProxy('disconnect');
-  } else if (connection && !keyRejected()) {
+  } else if (
+    connection &&
+    !keyRejected() &&
+    !fencedStagedConnections.has(connection.id)
+  ) {
     // Take this device's client key off the server. Best effort: a server
     // that is down keeps the key until someone removes it there.
     const credentials = await loadAccountProxyCredentials(connection.id).catch(
@@ -1314,11 +1619,17 @@ async function removeCurrentConnection(): Promise<AccountProxyStatus> {
     ...preferences,
     accountProxyConnection: null,
   }));
+  // Withdraw the retired connection's cached accounts immediately after the
+  // preference commit, before credential deletion awaits or listeners run (CAN-9909).
+  accountMutationEpoch += 1;
+  connectionEpoch += 1;
+  snapshot = null;
+  lastSettings = null;
+  startNewGeneration();
   if (connection) {
     await deleteAccountProxyCredentials(connection.id).catch(() => undefined);
+    fencedStagedConnections.delete(connection.id);
   }
-  startNewGeneration();
-  snapshot = null;
   return publish();
 }
 
@@ -1398,111 +1709,128 @@ export async function getAccountProxyRouteTarget(
   options?: { allowRepair?: boolean },
 ): Promise<AccountProxyRouteTarget | null> {
   const allowRepair = options?.allowRepair !== false;
-  const settings = await readSettings({ allowRecovery: allowRepair });
-  const connection = settings.connection;
-  if (!settings.optedIn || !connection) return null;
-  if (!(harness === 'claude' ? settings.routeClaude : settings.routeCodex))
-    return null;
-  // A stopped proxy on this device takes no sessions; they use their usual
-  // billing, and nothing is sent to its released port.
-  if (!isLocalConnectionRunning(connection)) return null;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const startedCommitRevision = getAccountProxyPreferenceCommitRevision();
+    const settings = await readSettings({ allowRecovery: allowRepair });
+    const connection = settings.connection;
+    if (!settings.optedIn || !connection) return null;
+    if (!(harness === 'claude' ? settings.routeClaude : settings.routeCodex))
+      return null;
+    // A stopped proxy on this device takes no sessions; they use their usual
+    // billing, and nothing is sent to its released port.
+    if (!isLocalConnectionRunning(connection)) return null;
 
-  const now = Date.now();
-  const stale =
-    snapshot?.connectionId !== connection.id ||
-    snapshot.refreshedAt === null ||
-    now - snapshot.refreshedAt > ROUTE_SNAPSHOT_MAX_AGE_MS;
-  if (!allowRepair) {
-    // Read-only lookups never contact the proxy: rely strictly on an
-    // existing fresh cached snapshot for this connection without errors or
-    // key rejections. A preflight that chooses a lane refreshes first, through
-    // `refreshAccountProxyRouteForPreflight`.
-    if (stale || snapshot?.error || keyRejected()) return null;
-  } else {
-    // A failed refresh keeps the old time, so without the second check every
-    // session start would wait on a server that is down. The promise is set
-    // before any await, so lookups that start together share one read.
-    if (
-      !routeRefresh &&
-      stale &&
-      now - lastRouteRefreshAt > ROUTE_SNAPSHOT_MAX_AGE_MS
-    ) {
-      lastRouteRefreshAt = now;
-      routeRefresh = getAccountProxyStatus({ refresh: true })
-        // Windows learn the accounts a session start read, so the model picker
-        // agrees with routing without opening Settings.
-        .then(() => publish())
-        .then(
-          () => undefined,
-          () => undefined,
-        )
-        .finally(() => {
-          routeRefresh = null;
-        });
-    }
-    // Another session's read, or a Settings refresh, is the list to use.
-    await (routeRefresh ?? refreshing)?.catch(() => undefined);
-    // A server that cannot be reached, or that rejects the key, gets no new
-    // sessions; they use their usual billing instead.
-    if (snapshot?.connectionId !== connection.id || snapshot.error) return null;
-  }
-
-  const startedGeneration = generation;
-  const credentials = await loadConnectionKeys(connection).catch(() => null);
-  if (!credentials) return null;
-  if (!allowRepair && activeKeyRejection(credentials.keyRejection)) return null;
-  // The proxy on this device can stop while the keys are read.
-  if (!isLocalConnectionRunning(connection)) return null;
-  let clientKey = credentials.clientKey;
-  if (
-    !clientKey ||
-    suspectClientKeys.has(accountProxyClientKeyVersion(clientKey))
-  ) {
+    const now = Date.now();
+    const stale =
+      snapshot?.connectionId !== connection.id ||
+      snapshot.refreshedAt === null ||
+      now - snapshot.refreshedAt > ROUTE_SNAPSHOT_MAX_AGE_MS;
     if (!allowRepair) {
-      // Never contact the proxy or repair keys during read-only preflight.
-      // Admit a keyless (open) server only when its open check is still fresh.
-      if (
-        clientKey !== null ||
-        typeof credentials.managementKey !== 'string' ||
-        Date.now() - (openServerCheckedAt.get(connection.id) ?? 0) >=
-          CLIENT_KEY_RECHECK_MS
-      ) {
-        return null;
-      }
+      // Read-only lookups never contact the proxy: rely strictly on an
+      // existing fresh cached snapshot for this connection without errors or
+      // key rejections. A preflight that chooses a lane refreshes first, through
+      // `refreshAccountProxyRouteForPreflight`.
+      if (stale || snapshot?.error || keyRejected()) return null;
     } else {
-      // The proxy on this device takes the key its launch wrote into its
-      // config, so there is nothing to repair through its management API; a
-      // restart makes new keys.
-      if (clientKey !== null && typeof clientKey !== 'string') return null;
-      // Connections made before this device had its own key get one now, a
-      // key the proxy refused is checked and replaced, and an open server is
-      // checked again in case it started requiring keys.
-      const repaired = await repairClientKey(connection, clientKey);
-      if (repaired === undefined) return null;
-      clientKey = repaired;
+      // A failed refresh keeps the old time, so without the second check every
+      // session start would wait on a server that is down. The promise is set
+      // before any await, so lookups that start together share one read.
+      if (
+        !routeRefresh &&
+        stale &&
+        now - lastRouteRefreshAt > ROUTE_SNAPSHOT_MAX_AGE_MS
+      ) {
+        lastRouteRefreshAt = now;
+        routeRefresh = getAccountProxyStatus({ refresh: true })
+          // Windows learn the accounts a session start read, so the model picker
+          // agrees with routing without opening Settings.
+          .then(() => publish())
+          .then(
+            () => undefined,
+            () => undefined,
+          )
+          .finally(() => {
+            routeRefresh = null;
+          });
+      }
+      // Another session's read, or a Settings refresh, is the list to use.
+      await (routeRefresh ?? refreshing)?.catch(() => undefined);
+      // A server that cannot be reached, or that rejects the key, gets no new
+      // sessions; they use their usual billing instead.
+      if (snapshot?.connectionId !== connection.id || snapshot.error)
+        return null;
     }
+
+    const startedGeneration = generation;
+    const credentials = await loadConnectionKeys(connection).catch(() => null);
+    if (!credentials) return null;
+    if (!allowRepair && activeKeyRejection(credentials.keyRejection))
+      return null;
+    // The proxy on this device can stop while the keys are read.
+    if (!isLocalConnectionRunning(connection)) return null;
+    let clientKey = credentials.clientKey;
+    if (
+      !clientKey ||
+      suspectClientKeys.has(accountProxyClientKeyVersion(clientKey))
+    ) {
+      if (!allowRepair) {
+        // Never contact the proxy or repair keys during read-only preflight.
+        // Admit a keyless (open) server only when its open check is still fresh.
+        if (
+          clientKey !== null ||
+          typeof credentials.managementKey !== 'string' ||
+          Date.now() - (openServerCheckedAt.get(connection.id) ?? 0) >=
+            CLIENT_KEY_RECHECK_MS
+        ) {
+          return null;
+        }
+      } else {
+        // The proxy on this device takes the key its launch wrote into its
+        // config, so there is nothing to repair through its management API; a
+        // restart makes new keys.
+        if (clientKey !== null && typeof clientKey !== 'string') return null;
+        // Connections made before this device had its own key get one now, a
+        // key the proxy refused is checked and replaced, and an open server is
+        // checked again in case it started requiring keys.
+        if (
+          getAccountProxyPreferenceCommitRevision() !== startedCommitRevision
+        ) {
+          continue;
+        }
+        if (generation !== startedGeneration) return null;
+        const repaired = await repairClientKey(connection, clientKey);
+        if (repaired === undefined) return null;
+        clientKey = repaired;
+      }
+    }
+    // A proxy opt-in, routing or connection commit landed while the lookup or
+    // key read awaited: re-evaluate against the committed settings (CAN-9909).
+    if (getAccountProxyPreferenceCommitRevision() !== startedCommitRevision) {
+      continue;
+    }
+    // The user reconnected or disconnected while the key was loaded.
+    const current = snapshot;
+    if (
+      generation !== startedGeneration ||
+      current?.connectionId !== connection.id ||
+      current.error ||
+      (!allowRepair && keyRejected())
+    ) {
+      return null;
+    }
+    const serverAffinity = current.routing?.sessionAffinity !== false;
+    return {
+      connection,
+      clientKey,
+      keepChatOnOneAccount: serverAffinity && settings.keepChatOnOneAccount,
+      readyAccounts: readyAccountCount(current, harness),
+      noUsableAccounts: accountProxyNoUsableAccountsMessage(
+        current.accounts,
+        harness,
+      ),
+    };
   }
-  // The user reconnected or disconnected while the key was loaded.
-  const current = snapshot;
-  if (
-    generation !== startedGeneration ||
-    current?.connectionId !== connection.id ||
-    current.error ||
-    (!allowRepair && keyRejected())
-  ) {
-    return null;
-  }
-  const serverAffinity = current.routing?.sessionAffinity !== false;
-  return {
-    connection,
-    clientKey,
-    keepChatOnOneAccount: serverAffinity && settings.keepChatOnOneAccount,
-    readyAccounts: readyAccountCount(current, harness),
-    noUsableAccounts: accountProxyNoUsableAccountsMessage(
-      current.accounts,
-      harness,
-    ),
-  };
+  return null;
 }
 
 function readyAccountCount(
@@ -1600,12 +1928,26 @@ function repairClientKey(
   )
     return Promise.resolve(null);
   const startedGeneration = generation;
+  const startedCommitRevision = getAccountProxyPreferenceCommitRevision();
   const run = withPersistenceLock(async () => {
-    if (generation !== startedGeneration) return undefined;
+    if (
+      generation !== startedGeneration ||
+      getAccountProxyPreferenceCommitRevision() !== startedCommitRevision ||
+      fencedStagedConnections.has(connection.id)
+    ) {
+      return undefined;
+    }
     const current = await loadAccountProxyCredentials(connection.id).catch(
       () => null,
     );
-    if (!current || activeKeyRejection(current.keyRejection)) return undefined;
+    if (
+      generation !== startedGeneration ||
+      getAccountProxyPreferenceCommitRevision() !== startedCommitRevision ||
+      !current ||
+      activeKeyRejection(current.keyRejection)
+    ) {
+      return undefined;
+    }
     const stored = current.clientKey;
     const storedFingerprint = stored
       ? accountProxyClientKeyFingerprint(stored)
@@ -1617,14 +1959,24 @@ function repairClientKey(
       !suspectClientKeys.has(storedFingerprint)
     )
       return stored;
+    // An opt-out, connection change or proxy preference commit that lands
+    // between the repair's management requests stops the rest of them, and
+    // the repaired key is not saved (CAN-9909).
+    const repairStillWanted = (): boolean =>
+      generation === startedGeneration &&
+      getAccountProxyPreferenceCommitRevision() === startedCommitRevision;
     let key: string | null;
     try {
       key = await ensureAccountProxyClientKey(
         connection,
         current.managementKey,
         stored,
+        { stillWanted: repairStillWanted },
       );
     } catch (error) {
+      if (error instanceof AccountProxyClientKeyCheckCancelled) {
+        return undefined;
+      }
       clientKeyCheckFailedAt.set(connection.id, Date.now());
       if (keyRejectionOf(error) && generation === startedGeneration) {
         await recordKeyRejection(connection.id, current.managementKey, error, {
@@ -1640,7 +1992,13 @@ function repairClientKey(
       }
       return undefined;
     }
+    if (!repairStillWanted()) return undefined;
     if (key !== stored) {
+      // Retire every key loaded so far before the replacement is saved, and
+      // again once it is, as a reconnect does: a request still holding the
+      // replaced key fails its dispatch gate (CAN-9909).
+      connectionEpoch += 1;
+      clientKeyRotationEpoch = connectionEpoch;
       // Sessions read the key from storage for every request, so a key that
       // was not saved cannot be used.
       try {
@@ -1650,6 +2008,9 @@ function repairClientKey(
         });
       } catch {
         return undefined;
+      } finally {
+        connectionEpoch += 1;
+        clientKeyRotationEpoch = null;
       }
     }
     if (storedFingerprint) suspectClientKeys.delete(storedFingerprint);
@@ -1898,6 +2259,16 @@ async function applyManagementAction<Target extends ManagementTarget>(
     }
     throw error;
   }
+  // If the connection was replaced with another server or torn down while this
+  // management action was in flight, leave the replacement connection's
+  // inventory and refresh state untouched. A same-server reconnect keeps the
+  // same `(id, url)` so a late DELETE still refreshes the server (CAN-9909).
+  if (
+    lastSettings?.connection?.id !== target.connection.id ||
+    lastSettings?.connection?.url !== target.connection.url
+  ) {
+    return publish();
+  }
   // A refresh that began before the change would report the old state, so
   // wait it out, then refresh through the same lock as every other caller.
   await refreshing?.catch(() => undefined);
@@ -1938,6 +2309,40 @@ export function removeAccountProxyAccount(
       method: 'DELETE',
       path: `/credentials?name=${encodeURIComponent(target.fileName)}`,
     });
+    accountMutationEpoch += 1;
+    // If the connection was replaced with another server or torn down while
+    // DELETE was in flight, leave the replacement connection's generation and
+    // inventory intact. Both concurrent DELETEs and same-server reconnects
+    // keep `(id, url)`, so the deleted account is always evicted (CAN-9909).
+    if (
+      lastSettings?.connection?.id !== target.connection.id ||
+      lastSettings?.connection?.url !== target.connection.url
+    ) {
+      return;
+    }
+    // Evict the deleted account immediately and advance the generation so an
+    // in-flight refresh started before deletion cannot restore it (CAN-9909).
+    const current =
+      snapshot?.connectionId === target.connection.id ? snapshot : null;
+    const remainingAccounts = current
+      ? current.accounts.filter((account) => account.authIndex !== authIndex)
+      : null;
+    const remainingInventory = current
+      ? current.usageInventory.filter((entry) => entry.authIndex !== authIndex)
+      : null;
+    if (current && remainingAccounts && remainingInventory) {
+      snapshot = {
+        ...current,
+        accounts: remainingAccounts,
+        usageInventory: remainingInventory,
+      };
+      startNewGeneration({ notify: false });
+      bindUsageInventoryToGeneration(snapshot.usageInventory, generation);
+      usageInventoryGeneration = generation;
+      notifyUsageInventoryChanged();
+    } else {
+      startNewGeneration();
+    }
   });
 }
 

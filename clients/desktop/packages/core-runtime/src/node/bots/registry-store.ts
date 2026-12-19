@@ -1230,6 +1230,10 @@ export function createBotRegistryStore(
   function exposeDefaultOnly(): void {
     records = [createDefaultBotRecord()];
     receipts = [];
+    // Custom records are hidden now, so ownership readers must not keep
+    // trusting an earlier successful load. Callers that know better (absent,
+    // unsupported) overwrite this right after.
+    loadState = { status: 'unreadable' };
   }
 
   async function quarantine(cause: Error): Promise<void> {

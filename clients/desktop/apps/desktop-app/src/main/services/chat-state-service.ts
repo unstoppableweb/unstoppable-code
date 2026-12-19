@@ -337,7 +337,10 @@ import {
 } from './chat-state-v2-repository';
 import { applyMutation, applySettingsPatch } from './chat-state-reducer';
 import { markerRevisionOf, raiseMarker } from './chat-markers';
-import { resolveFreshPinHarness } from '../models/fresh-pin-harness';
+import {
+  findModelHarnessAssignmentsRefusal,
+  resolveFreshPinHarness,
+} from '../models/fresh-pin-harness';
 import {
   CANOPY_ACCEPTED_CLAIMS_CHAT_START_FIELD,
   CANOPY_ACCEPTED_STAGED_PROMPT_FIELD,
@@ -10858,6 +10861,9 @@ export class ChatStateService implements ChatStateCommandPort {
     );
   }
 
+  // Generic destinations and copy executors are in-process only. For a routed
+  // Work Entry, workEntryChatArchive binds capture to the daemon storage fence
+  // without opening this service or passing host paths across the boundary.
   public async captureStorageScope(
     scope: ChatScopeKey,
     destination: ChatStorageV2,
@@ -17462,18 +17468,39 @@ export class ChatStateService implements ChatStateCommandPort {
     let matched: ContinuationSummary | undefined;
     const turnIsLive = await this.liveTurnProbe(scope, command.sourceTabId);
     const targetModel = command.destinationTab?.model;
-    const targetProvider = targetModel && getProviderForModel(targetModel);
     const check: RemoteContinuation = (source, atIndex) => {
       const sourceProvider =
         source.providerType ??
         (source.model ? getProviderForModel(source.model) : 'claude');
+      const cannotContinue = {
+        reason: "This chat can't be continued on that model.",
+      };
+      if (!targetModel || !sourceProvider) return cannotContinue;
+      // Read in this transaction: the assignments can land after the command
+      // arrived, and until then a gateway target's provider is only the
+      // catalog default, so it is refused before it is judged or saved
+      // (CAN-4706).
+      const targetProvider = getProviderForModel(targetModel);
+      const nativeTarget =
+        targetProvider === 'claude' || targetProvider === 'codex'
+          ? targetProvider
+          : undefined;
+      let forkHarness: ReturnType<typeof resolveFreshPinHarness>;
+      try {
+        forkHarness = resolveFreshPinHarness(targetModel, {
+          intent: 'continuation-fork',
+          ...(nativeTarget ? { resolved: nativeTarget } : {}),
+        });
+      } catch (error) {
+        const refusal = findModelHarnessAssignmentsRefusal(error);
+        if (refusal === undefined) throw error;
+        return { reason: refusal.message };
+      }
       if (
-        !targetModel ||
-        !sourceProvider ||
-        (targetProvider !== 'claude' && targetProvider !== 'codex') ||
-        !isContinuableHarnessPair(sourceProvider, targetProvider)
+        !nativeTarget ||
+        !isContinuableHarnessPair(sourceProvider, nativeTarget)
       )
-        return { reason: "This chat can't be continued on that model." };
+        return cannotContinue;
       if (turnIsLive())
         return { reason: 'Wait for this chat to finish its turn.' };
       if (source.pendingPlanExit)
@@ -17504,11 +17531,8 @@ export class ChatStateService implements ChatStateCommandPort {
         return { reason: CONTINUATION_SUMMARY_STALE_MESSAGE };
       return {
         apply: (fork) => {
-          fork.providerType = targetProvider;
-          fork.executionHarness = resolveFreshPinHarness(targetModel, {
-            intent: 'continuation-fork',
-            resolved: targetProvider,
-          });
+          fork.providerType = nativeTarget;
+          fork.executionHarness = forkHarness;
           // The handoff carries the context; no transcript seed on top.
           delete fork.providerSwitchSeedPending;
           if (fork.forkedFrom)

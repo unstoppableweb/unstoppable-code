@@ -3890,6 +3890,81 @@ it('routes shared automation lists and public links to core-daemon, failing clos
       expect(send).not.toHaveBeenCalled();
       admitted = account;
       credentials.mockResolvedValue(fixtureCredentials);
+      // CAN-9910: automations:capability-package:readiness routes shared,
+      // curated, and unauthenticated public package readiness through
+      // core.automation.shared.packageReadiness.get on core-daemon.
+      const { sharedAutomationDaemon } =
+        await import('../../automations/daemon-shared-route');
+      const sampleDigest = `pp:v1:${'A'.repeat(43)}`;
+      const sampleReadiness = {
+        status: 'ready' as const,
+        requirements: [],
+        includedResources: [
+          {
+            id: 'skill-1',
+            displayName: 'Deploy helper',
+            kind: 'standalone_skill' as const,
+            executableFiles: ['bin/run.sh'],
+          },
+        ],
+      };
+      send.mockClear();
+      send
+        .mockResolvedValueOnce(sampleReadiness)
+        .mockResolvedValueOnce(sampleReadiness)
+        .mockResolvedValueOnce(sampleReadiness);
+      await expect(
+        sharedAutomationDaemon.packageReadiness({
+          source: 'shared',
+          remoteId: 'a1',
+          expectedPackageDigest: sampleDigest,
+        }),
+      ).resolves.toEqual(sampleReadiness);
+      await expect(
+        sharedAutomationDaemon.packageReadiness({
+          source: 'curated',
+          remoteId: 'daily-digest',
+          expectedPackageDigest: sampleDigest,
+        }),
+      ).resolves.toEqual(sampleReadiness);
+      // Public share readiness works even while signed out and sends no account binding.
+      signedIn = false;
+      await expect(
+        sharedAutomationDaemon.packageReadiness({
+          source: 'public',
+          remoteId: 'pub-1',
+          expectedPackageDigest: sampleDigest,
+        }),
+      ).resolves.toEqual(sampleReadiness);
+      signedIn = true;
+      expect(send.mock.calls.map(([op, params]) => [op, params])).toEqual([
+        [
+          'core.automation.shared.packageReadiness.get',
+          {
+            source: 'shared',
+            remoteId: 'a1',
+            expectedPackageDigest: sampleDigest,
+            ...binding,
+          },
+        ],
+        [
+          'core.automation.shared.packageReadiness.get',
+          {
+            source: 'curated',
+            remoteId: 'daily-digest',
+            expectedPackageDigest: sampleDigest,
+            ...binding,
+          },
+        ],
+        [
+          'core.automation.shared.packageReadiness.get',
+          {
+            source: 'public',
+            remoteId: 'pub-1',
+            expectedPackageDigest: sampleDigest,
+          },
+        ],
+      ]);
       expect(direct).not.toHaveBeenCalled();
     });
   } finally {
@@ -4201,6 +4276,287 @@ describe('shared automation links on core-daemon (CAN-9910)', () => {
         failedRead: true,
       });
     }));
+
+  it('refines automation package readiness without Cloud credentials or MCP cloud lookups on public shares, loads cold account caches, and fences mid-probe switches', async () => {
+    const sampleDigest = `pp:v1:${'B'.repeat(43)}`;
+    const packageReadinessMock = jest.fn();
+    const getSharedAutomationMock = jest.fn(() => Promise.resolve(detail));
+    // Simulate a cold account cache: peek returns null while read loads the account.
+    let currentAccount: typeof account | null = account;
+    let accountReadStatus: 'ok' | 'unavailable' = 'ok';
+    const peekCloudAccountMock = jest.fn(() => null);
+    const readCloudAccountMock = jest.fn(() =>
+      accountReadStatus === 'ok'
+        ? Promise.resolve({ status: 'ok' as const, entry: currentAccount })
+        : Promise.resolve({
+            status: 'unavailable' as const,
+            error: new Error('keychain locked'),
+          }),
+    );
+    const loadCloudAccountMock = jest.fn(() => Promise.resolve(currentAccount));
+    const aiCreditsMock = jest.fn(() =>
+      Promise.resolve({ context: { creditsEligible: true }, degraded: false }),
+    );
+    const workOwnerMock = jest.fn(() =>
+      Promise.resolve({ type: 'personal' as const }),
+    );
+    const claudeAuthMock = jest.fn(() =>
+      Promise.resolve({ authenticated: false, probeFailed: false }),
+    );
+    const mcpByCatalogMock = jest.fn();
+    const mcpByNameMock = jest.fn(() => Promise.resolve(null));
+    let currentSnapshot = JSON.stringify(['epoch-1', 1, caller]);
+    const modules = {
+      '../../automations/daemon-shared-route': {
+        sharedAutomationDaemon: {
+          packageReadiness: packageReadinessMock,
+        },
+      },
+      '../../automations/canopy-server-client': {
+        getSharedAutomation: getSharedAutomationMock,
+      },
+      '../../lib/canopy-cloud-account-store': {
+        peekCanopyCloudAccount: peekCloudAccountMock,
+        readCanopyCloudAccountWithStatus: readCloudAccountMock,
+        loadCanopyCloudAccount: loadCloudAccountMock,
+      },
+      '../../agents/ai-credits-routing': {
+        getAiCreditsRoutingContextWithStatus: aiCreditsMock,
+      },
+      '../../agents/work-owner': {
+        resolveNavigationWorkOwner: workOwnerMock,
+      },
+      '../../auth/provider-auth-state': {
+        getCachedClaudeAuthStatusObserved: claudeAuthMock,
+        getCachedCodexAuthStatusObserved: jest.fn(() =>
+          Promise.resolve({ authenticated: false, probeFailed: false }),
+        ),
+      },
+      '../../mcp/connection-status': {
+        getMcpServerStatusByCatalogId: mcpByCatalogMock,
+        getMcpServerStatusByName: mcpByNameMock,
+      },
+      '@canopy/execution-engine/lib/gateway-model-availability': {
+        resolveGatewayModelEntry: (): {
+          modelId: string;
+          gatewayId: string;
+          harness: 'claude';
+          gatewayOnly: boolean;
+        } => ({
+          modelId: 'claude-sonnet-4-6',
+          gatewayId: 'anthropic/claude-sonnet-4.6',
+          harness: 'claude',
+          gatewayOnly: false,
+        }),
+      },
+      '../../pipelines/config-paths': {
+        getEnhancedEnv: (): { PATH: string } => ({ PATH: '' }),
+        getProjectActionsDirCandidates: (): string[] => [],
+        getProjectPipelinesDirCandidates: (): string[] => [],
+      },
+      '../../pipelines/resource-lanes': {
+        pipelineResourceContextEnabled: (): boolean => true,
+        pipelineContextSnapshot: (): Promise<string> =>
+          Promise.resolve(currentSnapshot),
+        assertPipelineContextSnapshot: (expected: string): Promise<void> =>
+          expected === currentSnapshot
+            ? Promise.resolve()
+            : Promise.reject(
+                new Error('Workflow unavailable (context-mismatch)'),
+              ),
+      },
+    };
+    try {
+      await jest.isolateModulesAsync(async () => {
+        for (const [id, factory] of Object.entries(modules)) {
+          jest.doMock(id, () => factory);
+        }
+        const { initClaudeModels } =
+          await import('@canopy/desktop-shared/types');
+        initClaudeModels([{ id: 'claude-sonnet-4-6', label: 'Sonnet' }]);
+        const { getAutomationCapabilityPackageReadiness } =
+          await import('../../pipelines/pipeline-package-service');
+
+        // 1. Public share readiness: daemon returns an unknown gateway model,
+        // an unknown MCP requirement, and a command that appeared available on
+        // daemon PATH while main's enhanced PATH lacks it. Refinement must
+        // produce setup_required without reading Cloud credentials, calling AI
+        // Credits billing, or reaching MCP connection status lookups.
+        packageReadinessMock.mockResolvedValueOnce({
+          status: 'ready',
+          requirements: [
+            {
+              id: 'req-model',
+              kind: 'model',
+              displayName: 'claude-sonnet-4-6',
+              required: true,
+              affectedSteps: [],
+              status: 'unknown',
+              detail: 'Availability could not be verified automatically.',
+            },
+            {
+              id: 'req-mcp-public',
+              kind: 'mcp',
+              displayName: 'linear',
+              required: true,
+              affectedSteps: [],
+              status: 'unknown',
+              detail: 'Availability could not be verified automatically.',
+            },
+            {
+              id: 'req-cmd',
+              kind: 'command',
+              displayName: 'definitely-missing-enhanced-path-cmd-9910',
+              required: true,
+              affectedSteps: [],
+              status: 'available',
+              detail: 'Executable is installed.',
+            },
+          ],
+          includedResources: [],
+        });
+
+        const publicResult = await getAutomationCapabilityPackageReadiness({
+          source: 'public',
+          remoteId: 'pub-refine',
+          packageRef: { version: 1, digest: sampleDigest },
+        });
+        expect(publicResult.status).toBe('setup_required');
+        expect(publicResult.requirements).toEqual([
+          expect.objectContaining({
+            id: 'req-model',
+            status: 'unknown',
+          }),
+          expect.objectContaining({
+            id: 'req-mcp-public',
+            status: 'unknown',
+          }),
+          expect.objectContaining({
+            id: 'req-cmd',
+            status: 'missing',
+          }),
+        ]);
+        expect(readCloudAccountMock).not.toHaveBeenCalled();
+        expect(peekCloudAccountMock).not.toHaveBeenCalled();
+        expect(loadCloudAccountMock).not.toHaveBeenCalled();
+        expect(aiCreditsMock).not.toHaveBeenCalled();
+        expect(workOwnerMock).not.toHaveBeenCalled();
+        expect(mcpByCatalogMock).not.toHaveBeenCalled();
+        expect(mcpByNameMock).not.toHaveBeenCalled();
+
+        // 2. Authenticated readiness on a cold account cache: must load the
+        // account, pass the captured credential to packageReadiness, and fail
+        // closed when the account changes mid-refinement (even when peek is null).
+        packageReadinessMock.mockResolvedValueOnce({
+          status: 'ready',
+          requirements: [
+            {
+              id: 'req-mcp-curated',
+              kind: 'mcp',
+              displayName: 'pending-mcp',
+              required: true,
+              affectedSteps: [],
+              status: 'unknown',
+              detail: 'Availability could not be verified automatically.',
+            },
+          ],
+          includedResources: [],
+        });
+        mcpByCatalogMock.mockImplementationOnce(async () => {
+          await Promise.resolve();
+          currentAccount = {
+            account: { id: 'account-2' },
+            apiKey: 'other-auto-key',
+          };
+          return { connectionStatus: 'connected' };
+        });
+
+        await expect(
+          getAutomationCapabilityPackageReadiness({
+            source: 'curated',
+            remoteId: 'daily-digest',
+            packageRef: { version: 1, digest: sampleDigest },
+          }),
+        ).rejects.toMatchObject({ code: 'missing-api-key' });
+        const { cloudAccountCredentialDigest } =
+          await import('../../canopy-cloud/daemon-account-route');
+        expect(packageReadinessMock).toHaveBeenLastCalledWith(
+          {
+            source: 'curated',
+            remoteId: 'daily-digest',
+            expectedPackageDigest: sampleDigest,
+          },
+          {
+            credential: {
+              accountId: 'account-1',
+              digest: cloudAccountCredentialDigest(account.apiKey),
+            },
+          },
+        );
+
+        // Signed-out and unreadable account states fail closed before calling daemon.
+        const callsBeforeFailClosed = packageReadinessMock.mock.calls.length;
+        currentAccount = null;
+        await expect(
+          getAutomationCapabilityPackageReadiness({
+            source: 'curated',
+            remoteId: 'daily-digest',
+            packageRef: { version: 1, digest: sampleDigest },
+          }),
+        ).rejects.toMatchObject({ code: 'missing-api-key' });
+        accountReadStatus = 'unavailable';
+        await expect(
+          getAutomationCapabilityPackageReadiness({
+            source: 'curated',
+            remoteId: 'daily-digest',
+            packageRef: { version: 1, digest: sampleDigest },
+          }),
+        ).rejects.toMatchObject({ code: 'network-error' });
+        expect(packageReadinessMock).toHaveBeenCalledTimes(
+          callsBeforeFailClosed,
+        );
+        accountReadStatus = 'ok';
+        currentAccount = account;
+
+        // 3. Shared readiness: switching workspace context while an async
+        // refinement probe is pending must reject before returning.
+        packageReadinessMock.mockResolvedValueOnce({
+          status: 'ready',
+          requirements: [
+            {
+              id: 'req-mcp',
+              kind: 'mcp',
+              displayName: 'pending-mcp',
+              required: true,
+              affectedSteps: [],
+              status: 'unknown',
+              detail: 'Availability could not be verified automatically.',
+            },
+          ],
+          includedResources: [],
+        });
+        mcpByCatalogMock.mockImplementationOnce(async () => {
+          await Promise.resolve();
+          currentSnapshot = JSON.stringify([
+            'epoch-1',
+            2,
+            { kind: 'organization', organizationId: 'o2' },
+          ]);
+          return { connectionStatus: 'connected' };
+        });
+
+        await expect(
+          getAutomationCapabilityPackageReadiness({
+            source: 'shared',
+            remoteId: 'a1',
+            packageRef: { version: 1, digest: sampleDigest },
+          }),
+        ).rejects.toThrow('Workflow unavailable (context-mismatch)');
+      });
+    } finally {
+      releaseMocks(Object.keys(modules));
+    }
+  });
 });
 
 describe('shared workflow background reads on the daemon route (CAN-9910)', () => {
@@ -6958,3 +7314,6 @@ describe('CAN-10106 desktop daemon socket budget', () => {
     });
   });
 });
+
+import { registerWorkerCatalogAdapterSuite } from './worker-catalog-adapter-suite';
+registerWorkerCatalogAdapterSuite();

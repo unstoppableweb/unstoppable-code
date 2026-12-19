@@ -42,10 +42,13 @@ export interface CoreSkillCatalogHost {
     filePath: string,
   ): Promise<{ content: string; truncated: boolean; binary: boolean }>;
   discover(source: string): Promise<CatalogSkillDiscoverResult>;
-  install(request: {
-    source: string;
-    skillNames: readonly string[];
-  }): Promise<{ sourceId: string; skillNames: string[] }>;
+  install(
+    request: {
+      source: string;
+      skillNames: readonly string[];
+    },
+    abort?: CatalogSkillAbort,
+  ): Promise<{ sourceId: string; skillNames: string[] }>;
   update(ref: CatalogSkillRef, abort?: CatalogSkillAbort): Promise<void>;
   remove(ref: CatalogSkillRef): Promise<void>;
   saveCustom(

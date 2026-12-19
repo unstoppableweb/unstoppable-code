@@ -184,6 +184,8 @@ export interface TooltipProps {
    * Tailwind's emitted order rather than on the order the caller writes them.
    */
   allowShrink?: boolean;
+  /** Let a text trigger wrap across lines with the surrounding prose. */
+  inline?: boolean;
   /**
    * When true, the trigger is rendered directly with no tooltip behavior,
    * wrapper, portal, or `aria-describedby` wiring. Useful when a tooltip would
@@ -307,6 +309,7 @@ export function Tooltip({
   contentClassName,
   clamp = false,
   allowShrink = false,
+  inline = false,
   disabled = false,
   openDelay = 0,
   suppressed = false,
@@ -751,7 +754,7 @@ export function Tooltip({
   return (
     <span
       ref={wrapperRef}
-      className={`relative inline-flex ${allowShrink ? 'min-w-0' : 'shrink-0'} ${className ?? ''}`}
+      className={`relative ${inline ? 'inline' : 'inline-flex'} ${allowShrink ? 'min-w-0' : 'shrink-0'} ${className ?? ''}`}
       onMouseEnter={showTooltipOnHover}
       // Enter can be swallowed when the trigger mounts under a resting
       // pointer: the node the pointer was on unmounts (e.g. a banner swapping

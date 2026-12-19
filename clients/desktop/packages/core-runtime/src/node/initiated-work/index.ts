@@ -68,3 +68,15 @@ export {
   type HookQueueRead,
   type HookQueueFiles,
 } from './hook-queue-store';
+export {
+  WATCHER_CANONICAL_FILE_NAME,
+  WATCHER_LEGACY_FILE_NAME,
+  WATCHER_STORE_ADMITTED_MODULE,
+  WatcherStore,
+  createWatcherStoreModule,
+  type ConfirmWatcherAdmission,
+  type WatcherAdmissionConfirmation,
+  type WatcherBotFenceCheckResult,
+  type WatcherStoreOptions,
+  type WithWatcherBotFenceLock,
+} from './watcher-store';

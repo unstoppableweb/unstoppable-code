@@ -8,6 +8,7 @@ import { classifyError } from '@canopy/protocol/app-errors/classification';
 import {
   CORE_INTEGRATION_LINEAR_ISSUES_SEARCH_GRANT,
   type CanopyCallerDescriptor,
+  type CoreIntegrationLinearCredentialCheckResult,
   type CoreIntegrationLinearIssuesSearchParams,
 } from '@canopy/protocol/canopy-core';
 import {
@@ -47,9 +48,16 @@ declare const __CANOPY_LINEAR_API_BASE_URL__: string | undefined;
  * - if the daemon mirror is stale, or absent while the current desktop store
  *   holds a token (for example after explicit recovery restores `linear-token.enc`),
  *   main seeds once, rechecks egress, and retries with the same wire `deadlineAt`.
+ *
+ * CAN-10582: the saved-token check (`core.integration.linear.credential.check`)
+ * takes the same route, shared session, grant and guards. Each check runs
+ * under its own owner, ended when it settles: the pool keys a route handle by
+ * owner, so a check closing its handle (an older daemon lacking the check)
+ * never ends a search's or another check's calls on the shared socket.
  */
 
 const QUERY = 'core.integration.linear.issues.search';
+const CHECK_QUERY = 'core.integration.linear.credential.check';
 const OWNER_ADOPTION_BOUND_MS = 5_000;
 
 /** Where core-daemon answers Linear issue search: every desktop platform. */
@@ -62,6 +70,9 @@ export const DAEMON_LINEAR_ISSUE_SEARCH_PLATFORMS: Readonly<
  * Linear phases (searchIssues + exact-identifier issue_attachments) with headroom.
  */
 export const DAEMON_LINEAR_ISSUE_SEARCH_DEADLINE_MS = 45_000;
+
+/** Covers attach, owner adoption, a seed retry, and one 20 s viewer probe. */
+export const DAEMON_LINEAR_CREDENTIAL_CHECK_DEADLINE_MS = 30_000;
 
 export interface LinearIssueSearchClient {
   readonly query: ElectronDaemonClient['query'];
@@ -79,8 +90,10 @@ export interface LinearIssueSearchSession {
 }
 
 export interface LinearIssueSearchRoute {
+  /** `owner` is the operation's own: the pool keys a route handle by it. */
   readonly session?: (
-    options?: LinearIssueSearchAcquireOptions,
+    options: LinearIssueSearchAcquireOptions | undefined,
+    owner: AbortSignal,
   ) => Promise<LinearIssueSearchSession>;
   readonly client?: (
     options?: LinearIssueSearchAcquireOptions,
@@ -131,7 +144,8 @@ function adoptSurvivingDaemonOwner(): Promise<boolean> {
 }
 
 async function acquireSession(
-  getOptions?: LinearIssueSearchAcquireOptions,
+  getOptions: LinearIssueSearchAcquireOptions | undefined,
+  routeOwner: AbortSignal,
 ): Promise<LinearIssueSearchSession> {
   const { authorityId } = await getElectronDaemonFilesContext();
   const caller: CanopyCallerDescriptor = {
@@ -143,7 +157,7 @@ async function acquireSession(
   };
   return await getElectronDaemonConnections().get(
     caller,
-    owner.signal,
+    routeOwner,
     getOptions,
   );
 }
@@ -269,58 +283,73 @@ async function untilAborted<T>(
   }
 }
 
-export async function searchLinearIssuesInDaemon(
-  rawQuery: unknown,
-  route: LinearIssueSearchRoute = {},
-): Promise<LinearTicketSearchResult[]> {
-  const normalizedQuery = parseLinearIssueSearchQuery(rawQuery);
-  if (normalizedQuery === null) return [];
+const LINEAR_UNREACHABLE_TEXT = 'Couldn’t reach Linear. Try again.';
 
-  const rawIdentifier =
-    parseLinearIdentifier(normalizedQuery) ??
-    parseLinearIdentifier(normalizedQuery.toUpperCase());
-  const identifier =
-    rawIdentifier &&
-    LINEAR_ISSUE_IDENTIFIER_PATTERN.test(rawIdentifier.toUpperCase())
-      ? rawIdentifier.toUpperCase()
-      : null;
+/** The query never reached the daemon's handler. */
+class LinearDaemonUnreachableError extends Error {
+  constructor() {
+    super(LINEAR_UNREACHABLE_TEXT);
+    this.name = 'LinearDaemonUnreachableError';
+  }
+}
 
+/** The endpoint and egress guards every Linear daemon query carries. */
+interface LinearDaemonTarget {
+  readonly expectedEndpoint: string;
+  readonly requireGuardedEgress?: boolean;
+}
+
+interface LinearDaemonQueryOptions {
+  readonly signal: AbortSignal;
+  readonly metadata: { readonly deadlineAt: string };
+}
+
+/**
+ * One Linear daemon query with the guards above: platform, endpoint and egress
+ * checks before attach, owner adoption when the daemon lacks `operation`, and
+ * one seed-and-retry for a stale or unseeded mirror. Throws
+ * `LinearDaemonUnreachableError` when it never reached the daemon's handler,
+ * and the daemon's error otherwise.
+ */
+async function runLinearDaemonQuery<R>(
+  operation: typeof QUERY | typeof CHECK_QUERY,
+  /** Its route handle's owner, so closing it never ends another operation's. */
+  routeOwner: AbortSignal,
+  route: LinearIssueSearchRoute,
+  defaultDeadlineMs: number,
+  send: (
+    client: LinearIssueSearchClient,
+    target: LinearDaemonTarget,
+    options: LinearDaemonQueryOptions,
+  ) => Promise<R>,
+  /** A result that reports no saved key, as `notAuthenticated` does for search. */
+  reportsNothingSaved: (result: R) => boolean = (): boolean => false,
+): Promise<R> {
   const platform = (route.platform ?? hostPlatform)();
   if (platform === null || !DAEMON_LINEAR_ISSUE_SEARCH_PLATFORMS[platform]) {
-    if (identifier) throw new Error('Couldn’t reach Linear. Try again.');
-    return [];
+    throw new LinearDaemonUnreachableError();
   }
 
   const targetEndpoint = (
     route.resolveEndpoint ?? resolveDesktopLinearSearchEndpoint
   )();
-  if (targetEndpoint === null) {
-    if (identifier) throw new Error('Couldn’t reach Linear. Try again.');
-    return [];
-  }
+  if (targetEndpoint === null) throw new LinearDaemonUnreachableError();
 
   const checkEgress = route.isEgressBlocked ?? defaultIsEgressBlocked;
   if (await checkEgress(targetEndpoint)) {
-    if (identifier) throw new Error('Couldn’t reach Linear. Try again.');
-    return [];
+    throw new LinearDaemonUnreachableError();
   }
 
   const latched =
     route.isLatched ?? ((): boolean => getElectronDaemonHealth().isLatched());
-  if (latched()) {
-    if (identifier) throw new Error('Couldn’t reach Linear. Try again.');
-    return [];
-  }
+  if (latched()) throw new LinearDaemonUnreachableError();
 
   const guarded = (route.isGuardedEgress ?? isDesktopEgressGuarded)();
-  const params: CoreIntegrationLinearIssuesSearchParams = {
-    query: normalizedQuery,
-    ...(identifier ? { exactIdentifier: identifier } : {}),
-    expectedEndpoint: targetEndpoint,
-    ...(guarded ? { requireGuardedEgress: true } : {}),
-  };
+  const target: LinearDaemonTarget = guarded
+    ? { expectedEndpoint: targetEndpoint, requireGuardedEgress: true }
+    : { expectedEndpoint: targetEndpoint };
 
-  const deadlineMs = route.deadlineMs ?? DAEMON_LINEAR_ISSUE_SEARCH_DEADLINE_MS;
+  const deadlineMs = route.deadlineMs ?? defaultDeadlineMs;
   const deadlineAt = new Date(Date.now() + deadlineMs).toISOString();
   const timeout = new AbortController();
   const timer = setTimeout(
@@ -329,27 +358,30 @@ export async function searchLinearIssuesInDaemon(
   );
   timer.unref?.();
 
+  const customSession = route.session;
   const customClient = route.client;
   const getSession: (
     options?: LinearIssueSearchAcquireOptions,
-  ) => Promise<LinearIssueSearchSession> = route.session
-    ? route.session
+  ) => Promise<LinearIssueSearchSession> = customSession
+    ? (getOptions?: LinearIssueSearchAcquireOptions) =>
+        customSession(getOptions, routeOwner)
     : customClient
       ? async (
           getOptions?: LinearIssueSearchAcquireOptions,
         ): Promise<LinearIssueSearchSession> => ({
           client: await customClient(getOptions),
         })
-      : acquireSession;
+      : (getOptions?: LinearIssueSearchAcquireOptions) =>
+          acquireSession(getOptions, routeOwner);
   const waitIdle = route.waitIdle ?? defaultWaitIdle;
-  const queryOptions = {
+  const queryOptions: LinearDaemonQueryOptions = {
     signal: timeout.signal,
     metadata: { deadlineAt },
   };
 
   try {
     let connectedSession = await untilAborted(getSession(), timeout.signal);
-    if (!connectedSession.client.manifest.has('operations', QUERY)) {
+    if (!connectedSession.client.manifest.has('operations', operation)) {
       const staleHandle: object =
         route.session || !route.client
           ? connectedSession
@@ -379,48 +411,117 @@ export async function searchLinearIssuesInDaemon(
           }
         }
       }
-      if (!connectedSession.client.manifest.has('operations', QUERY)) {
-        if (identifier) throw new Error('Couldn’t reach Linear. Try again.');
-        return [];
+      if (!connectedSession.client.manifest.has('operations', operation)) {
+        throw new LinearDaemonUnreachableError();
       }
     }
     const connected = connectedSession.client;
 
-    const sendRetryAfterSeed = async (): Promise<
-      LinearTicketSearchResult[]
-    > => {
+    const sendRetryAfterSeed = async (): Promise<R> => {
       const runSeed =
         route.seed ?? ((): Promise<void> => daemonCredentialRoute.seed());
       await untilAborted(runSeed(), timeout.signal);
       if (await untilAborted(checkEgress(targetEndpoint), timeout.signal)) {
-        if (identifier) throw new Error('Couldn’t reach Linear. Try again.');
-        return [];
+        throw new LinearDaemonUnreachableError();
       }
-      const retried = await connected.query(QUERY, params, queryOptions);
-      return retried.issues;
+      return await send(connected, target, queryOptions);
     };
 
+    // An unseeded mirror while main's store holds a key (for example after
+    // explicit recovery restores `linear-token.enc`) seeds once, as stale does.
+    const storeHoldsKey = (): Promise<boolean> =>
+      untilAborted(
+        (route.hasCurrentStoredToken ?? defaultHasCurrentStoredToken)(),
+        timeout.signal,
+      );
+
+    let first: R;
     try {
-      const result = await connected.query(QUERY, params, queryOptions);
-      return result.issues;
+      first = await send(connected, target, queryOptions);
     } catch (firstError) {
       const code = extractOperationCode(firstError);
       if (code === 'core.integration.linear.credentialStale') {
         return await sendRetryAfterSeed();
       }
-      if (code === 'core.integration.notAuthenticated') {
-        const hasToken =
-          route.hasCurrentStoredToken ?? defaultHasCurrentStoredToken;
-        if (await untilAborted(hasToken(), timeout.signal)) {
-          return await sendRetryAfterSeed();
-        }
+      if (
+        code === 'core.integration.notAuthenticated' &&
+        (await storeHoldsKey())
+      ) {
+        return await sendRetryAfterSeed();
       }
       throw firstError;
     }
-  } catch (error) {
-    if (identifier) throw mapExactIdentifierError(error);
-    return [];
+    if (reportsNothingSaved(first) && (await storeHoldsKey())) {
+      return await sendRetryAfterSeed();
+    }
+    return first;
   } finally {
     clearTimeout(timer);
+  }
+}
+
+export async function searchLinearIssuesInDaemon(
+  rawQuery: unknown,
+  route: LinearIssueSearchRoute = {},
+): Promise<LinearTicketSearchResult[]> {
+  const normalizedQuery = parseLinearIssueSearchQuery(rawQuery);
+  if (normalizedQuery === null) return [];
+
+  const rawIdentifier =
+    parseLinearIdentifier(normalizedQuery) ??
+    parseLinearIdentifier(normalizedQuery.toUpperCase());
+  const identifier =
+    rawIdentifier &&
+    LINEAR_ISSUE_IDENTIFIER_PATTERN.test(rawIdentifier.toUpperCase())
+      ? rawIdentifier.toUpperCase()
+      : null;
+
+  try {
+    return await runLinearDaemonQuery(
+      QUERY,
+      owner.signal,
+      route,
+      DAEMON_LINEAR_ISSUE_SEARCH_DEADLINE_MS,
+      async (client, target, options) => {
+        const params: CoreIntegrationLinearIssuesSearchParams = {
+          query: normalizedQuery,
+          ...(identifier ? { exactIdentifier: identifier } : {}),
+          ...target,
+        };
+        return (await client.query(QUERY, params, options)).issues;
+      },
+    );
+  } catch (error) {
+    if (!identifier) return [];
+    throw error instanceof LinearDaemonUnreachableError
+      ? new Error(LINEAR_UNREACHABLE_TEXT)
+      : mapExactIdentifierError(error);
+  }
+}
+
+/**
+ * CAN-10582: the saved Linear token's verdict from core-daemon, so the token
+ * never leaves main. `errorKind: 'absent'` means nothing is saved; any failure
+ * to reach the daemon's handler is an unreachable verdict, with no in-process
+ * probe.
+ */
+export async function checkStoredLinearTokenInDaemon(
+  route: LinearIssueSearchRoute = {},
+): Promise<CoreIntegrationLinearCredentialCheckResult> {
+  const checkOwner = new AbortController();
+  try {
+    return await runLinearDaemonQuery(
+      CHECK_QUERY,
+      checkOwner.signal,
+      route,
+      DAEMON_LINEAR_CREDENTIAL_CHECK_DEADLINE_MS,
+      (client, target, options) => client.query(CHECK_QUERY, target, options),
+      (verdict) => !verdict.valid && verdict.errorKind === 'absent',
+    );
+  } catch {
+    return { valid: false, errorKind: 'unreachable' };
+  } finally {
+    // Drops this check's route handle; the shared session stays.
+    checkOwner.abort();
   }
 }

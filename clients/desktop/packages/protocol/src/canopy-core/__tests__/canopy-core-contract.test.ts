@@ -17,6 +17,9 @@ import { CORE_WORK_ENTRY_INSTRUCTION_DEFINITIONS } from '../core/workEntry/lifec
 import {
   CORE_SIDEBAR_GROUP_ERROR_CODES,
   CORE_SIDEBAR_GROUP_INSTRUCTION_DEFINITIONS,
+  CORE_SIDEBAR_GROUP_QUERY_DEFINITIONS,
+  CORE_SIDEBAR_GROUP_QUERY_ERROR_CODES,
+  CORE_SIDEBAR_GROUP_READ_GRANT,
 } from '../core/sidebar/groups';
 import {
   CoreWorkspaceRepoRulesComposeParamsSchema,
@@ -3599,6 +3602,7 @@ describe('common request and error contracts', () => {
       'worker.git.worktree.prune',
       'worker.git.worktree.remove',
       'worker.operation.receipt.seal',
+      'worker.pipeline.advisor.run',
       'worker.pipeline.execution.cancel',
       // CAN-4141: the recovery controls.
       'worker.pipeline.execution.resume',
@@ -6075,6 +6079,7 @@ describe('Work Entry and sidebar-group writes, spec-first (CAN-4727 L7a)', () =>
     for (const definition of [
       ...Object.values(workEntry),
       ...Object.values(sidebar),
+      ...Object.values(CORE_SIDEBAR_GROUP_QUERY_DEFINITIONS),
     ])
       for (const schema of [
         definition.params,
@@ -6082,6 +6087,54 @@ describe('Work Entry and sidebar-group writes, spec-first (CAN-4727 L7a)', () =>
         definition.error,
       ])
         expect(refinedNodes(schema)).toEqual([]);
+  });
+
+  it('defines core.sidebar.group.list query contract and bounds (CAN-9905)', () => {
+    const list =
+      CORE_SIDEBAR_GROUP_QUERY_DEFINITIONS['core.sidebar.group.list'];
+    expect(list.kind).toBe('query');
+    expect(list.requiredGrants).toEqual([CORE_SIDEBAR_GROUP_READ_GRANT]);
+    expect(CORE_SIDEBAR_GROUP_READ_GRANT).toBe('core.sidebar.read');
+    expect(
+      list.params.safeParse({ scope: { workspaceId: 'proj-1' } }).success,
+    ).toBe(true);
+    expect(list.params.safeParse({ scope: { appAdvisor: true } }).success).toBe(
+      true,
+    );
+    expect(
+      list.params.safeParse({
+        scope: { workspaceId: 'proj-1' },
+        extra: true,
+      }).success,
+    ).toBe(false);
+    const group = {
+      id: 'grp-1',
+      name: 'Alpha',
+      color: 'categorical-1' as const,
+      collapsed: false,
+      memberIds: ['wt-1'],
+    };
+    expect(list.result.safeParse({ groups: [group] }).success).toBe(true);
+    expect(
+      list.result.safeParse({
+        groups: Array.from({ length: 101 }, (_, i) => ({
+          ...group,
+          id: `grp-${i}`,
+        })),
+      }).success,
+    ).toBe(false);
+    for (const code of CORE_SIDEBAR_GROUP_QUERY_ERROR_CODES[
+      'core.sidebar.group.list'
+    ]) {
+      expect(
+        list.error.safeParse({
+          kind: 'unavailable',
+          code,
+          message: 'refused',
+          retry: { kind: 'never' },
+        }).success,
+      ).toBe(true);
+    }
   });
 });
 

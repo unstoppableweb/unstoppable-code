@@ -150,10 +150,12 @@ process.on('disconnect', () => process.exit(0));
  */
 export async function startDevServers(
   args: readonly string[] = [],
+  /** The folder the servers run in, as a worktree's script runs in it. */
+  options: { readonly cwd?: string } = {},
 ): Promise<DevServers> {
   const drawn: string[] = [];
   for (let attempt = 0; attempt < 5; attempt += 1) {
-    const started = await spawnDevServers(args);
+    const started = await spawnDevServers(args, options.cwd);
     if (
       !isReservedLoopbackPort(started.port) &&
       (started.v6Port === null || !isReservedLoopbackPort(started.v6Port))
@@ -167,8 +169,12 @@ export async function startDevServers(
   );
 }
 
-async function spawnDevServers(args: readonly string[]): Promise<DevServers> {
+async function spawnDevServers(
+  args: readonly string[],
+  cwd: string | undefined,
+): Promise<DevServers> {
   const child: ChildProcess = spawn(process.execPath, ['-e', SCRIPT, ...args], {
+    ...(cwd !== undefined && { cwd }),
     env: {
       ...process.env,
       WS_MODULE: require.resolve('ws'),

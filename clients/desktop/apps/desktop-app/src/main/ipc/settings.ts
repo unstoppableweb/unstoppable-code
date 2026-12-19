@@ -58,6 +58,7 @@ import {
   type StarSourceRepositoryResult,
   type GitHubPermissionsRequest,
   type GitHubPermissionsStatus,
+  type LinearCredentialPresence,
   type LinearStatus,
   type LinearTicketSearchResult,
   type ModelGatewayCredentialInput,
@@ -178,7 +179,6 @@ import {
 } from '../lib/preferences-store';
 import {
   invalidateLinearTokenCache,
-  resolveLinearToken,
   readStoredLinearTokenWithStatus,
 } from '../lib/linear-auth';
 import {
@@ -192,7 +192,10 @@ import {
   getGitHubCliStatus,
   starSourceRepository,
 } from '../canopy-runtime/github-integration-dispatch';
-import { validateLinearTokenForIpc } from '../canopy-runtime/linear-integration-dispatch';
+import {
+  validateLinearTokenForIpc,
+  validateStoredLinearTokenForIpc,
+} from '../canopy-runtime/linear-integration-dispatch';
 import { searchLinearIssuesInDaemon } from '../canopy-runtime/daemon-linear-issue-search-route';
 import { daemonCredentialRoute } from '../canopy-runtime/daemon-credential-route';
 import { legacyPatCiphertextGeneration } from '@canopy/core-runtime/node/vault';
@@ -1748,10 +1751,21 @@ async function loadGitHubPat(): Promise<string | CredentialReadFailure> {
   return credentialReadResult(await readStoredPatWithStatus());
 }
 
-async function loadLinearToken(): Promise<string | CredentialReadFailure> {
-  const result = await readStoredLinearTokenWithStatus();
-  if (result.status === 'ok' && !result.value) return resolveLinearToken();
-  return credentialReadResult(result);
+// Bumped after every Linear key write, from any window or a Remote Control
+// client, so each renderer can tell its cached verdict is for an older key.
+let linearCredentialRevision = 0;
+
+/** CAN-10582: presence only; the renderer never receives the Linear key. */
+async function loadLinearCredentialPresence(): Promise<
+  LinearCredentialPresence | CredentialReadFailure
+> {
+  // Sampled before the read: a write that lands during it leaves a newer
+  // revision, so this answer never passes for the key that write saved.
+  const revision = linearCredentialRevision;
+  const result = credentialReadResult(await readStoredLinearTokenWithStatus());
+  return typeof result === 'string'
+    ? { success: true, stored: result.trim().length > 0, revision }
+    : result;
 }
 
 /**
@@ -2268,6 +2282,15 @@ export function broadcastModelGatewayCredentialChanged(
 }
 
 async function saveLinearToken(token: string): Promise<void> {
+  try {
+    await writeLinearToken(token);
+  } finally {
+    // A failed write may still have removed or replaced a file.
+    linearCredentialRevision += 1;
+  }
+}
+
+async function writeLinearToken(token: string): Promise<void> {
   const normalized = token.trim();
   const filePath = getLinearTokenFilePath();
 
@@ -2832,7 +2855,8 @@ export function registerSettingsHandlers(runtime: {
 
   registerIpcHandler(
     IPC_CHANNELS.settingsLoadLinearToken,
-    async (): Promise<string | CredentialReadFailure> => loadLinearToken(),
+    async (): Promise<LinearCredentialPresence | CredentialReadFailure> =>
+      loadLinearCredentialPresence(),
   );
 
   registerIpcHandler(
@@ -2851,12 +2875,14 @@ export function registerSettingsHandlers(runtime: {
 
   registerIpcHandler(
     IPC_CHANNELS.settingsValidateLinearToken,
-    async (event, token: string): Promise<LinearStatus> =>
-      validateLinearTokenForIpc(
-        runtime.dispatcher,
-        runtime.resolveCaller(event),
-        token,
-      ),
+    async (event, token?: unknown): Promise<LinearStatus> =>
+      token === undefined
+        ? validateStoredLinearTokenForIpc(runtime.resolveCaller(event))
+        : validateLinearTokenForIpc(
+            runtime.dispatcher,
+            runtime.resolveCaller(event),
+            typeof token === 'string' ? token : '',
+          ),
   );
 
   registerIpcHandler(

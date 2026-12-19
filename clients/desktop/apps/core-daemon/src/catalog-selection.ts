@@ -359,7 +359,12 @@ function daemonPorts(
           accountConnections: false,
           organization: null,
         }),
-        readDaemonMcpServersIndex(options.dataRoot),
+        // An unusable device index refuses the snapshot, never lists none.
+        readDaemonMcpServersIndex(options.dataRoot).catch(
+          (error: unknown): never => {
+            throw unavailable(error);
+          },
+        ),
         collections.readIndex(),
       ]);
       const snapshot = facts.snapshot;

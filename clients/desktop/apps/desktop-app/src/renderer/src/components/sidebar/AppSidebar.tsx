@@ -177,6 +177,7 @@ import {
 import {
   PROJECTS_HEADER_SELECTOR,
   PROJECTS_PIN_SELECTOR,
+  SIDEBAR_FLOW_SECTION_SELECTOR,
   SIDEBAR_ROOT_SELECTOR,
   SIDEBAR_VIEWPORT_SELECTOR,
   SIDEBAR_VIEWPORT_TEST_ID,
@@ -686,24 +687,69 @@ interface StickyWorkspaceSectionClip {
  *
  * This is the sticky sentinel's offset plus the height of anything rendered
  * between it and the project rows. The sentinel alone was correct only while
- * the rows began immediately after it; the Chats section (CAN-2363) now sits
- * in between and pushes them down by exactly its own height. With no such
- * section the term is zero and this is the previous value unchanged.
+ * the rows began immediately after it. The user's section order (Bots, Chats,
+ * Shared with you, Projects by default) can put any section in between, and
+ * each pushes the rows down by its own flow height: the Chats rows (its
+ * header joins the sticky stack, CAN-2363), and every section that scrolls
+ * away whole, header included. A section ordered after Projects pushes
+ * nothing. Leaving one out put the occlusion line that far below the band, a
+ * blank gap as tall as the Bots section. With no such section the term is
+ * zero and this is the previous value unchanged.
  */
 function computeWorkspacesStickyThreshold(
   viewport: HTMLElement,
   sentinelOffsetTop: number,
 ): number {
+  const projects =
+    viewport.querySelector<HTMLElement>(PROJECTS_HEADER_SELECTOR) ??
+    viewport.querySelector<HTMLElement>(WORKSPACES_ROWS_SELECTOR);
+  const aheadOfProjects = (element: HTMLElement): boolean =>
+    projects === null ||
+    (element.compareDocumentPosition(projects) &
+      Node.DOCUMENT_POSITION_FOLLOWING) !==
+      0;
   const chatsSection = viewport.querySelector<HTMLElement>(
     CHATS_CONTENT_SELECTOR,
   );
+  let aheadHeight =
+    chatsSection !== null && aheadOfProjects(chatsSection)
+      ? chatsSection.offsetHeight
+      : 0;
+  for (const section of Array.from(
+    viewport.querySelectorAll<HTMLElement>(SIDEBAR_FLOW_SECTION_SELECTOR),
+  )) {
+    if (aheadOfProjects(section)) aheadHeight += flowSectionHeight(section);
+  }
   // A selected chat seated under the Chats header lowers the band's seat by
   // its height, so the band reaches that seat — and sticks — that much sooner.
+  // Whatever the order: the seat (`applyStickyWorkspaceHeaderOffset`) counts
+  // the Chats stack whenever a Chats header exists, so the two stay paired.
   return (
     sentinelOffsetTop +
-    (chatsSection?.offsetHeight ?? 0) -
+    aheadHeight -
     (chatsSelectedPinHeight.get(viewport) ?? 0)
   );
+}
+
+/**
+ * A flow section's height in the rail. The sections are `display: contents`
+ * so their sticky headers stick past their own rows; such a box has no
+ * height of its own, so its children's are summed. Heights, not offsets: a
+ * stuck header's offset moves with the scroll, its height does not.
+ *
+ * Exact only while the children carry no vertical margins and their parent
+ * puts no `gap` between them: today the headers have none, spacing comes
+ * from in-flow spacers (`h-3`, `pt-px`), and the sections' parent is a plain
+ * block. A margin or gap there would be left out, and the occlusion line
+ * would sit that far below the band.
+ */
+function flowSectionHeight(section: HTMLElement): number {
+  if (section.offsetHeight > 0) return section.offsetHeight;
+  let height = 0;
+  for (const child of Array.from(section.children)) {
+    if (child instanceof HTMLElement) height += child.offsetHeight;
+  }
+  return height;
 }
 
 /** The clip geometry `applyWorkspaceClipGeometryVars` publishes, measured. */

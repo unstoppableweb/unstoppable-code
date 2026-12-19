@@ -1,11 +1,12 @@
 import { constants as fsConstants } from 'node:fs';
 import { lstat, mkdir, open, readdir, rm, stat } from 'node:fs/promises';
-import { extname, isAbsolute, join, relative, resolve } from 'node:path';
+import { extname, join, relative, resolve } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import {
   CORE_WORKSPACE_ITEM_GRANTS,
   CORE_WORKSPACE_ITEM_INSTRUCTIONS,
   CORE_WORKSPACE_ITEM_QUERIES,
+  CORE_WORKSPACE_ITEM_ROLLBACK_INSTRUCTIONS,
   type CanopyCallerDescriptor,
 } from '@canopy/protocol/canopy-core';
 import {
@@ -18,6 +19,7 @@ import {
   type RuntimeModule,
 } from '../../kernel/runtime-profile-graph';
 import { CanopyOperationError } from '../../runtime/errors';
+import type { PlatformOperatingSystem } from '../../platform/platform-services';
 import type { CanopyHandlerContext } from '../../runtime/types';
 import { IdentifierValidationError, validateId } from '../identifiers';
 import { worktreeStorageKey } from '../w5/worktree-storage-keys';
@@ -28,6 +30,13 @@ import {
   type CoreWorkspaceItemAdmittedScope,
   type CoreWorkspaceItemScopeHost,
 } from './workspace-items';
+import {
+  COWORK_MANAGED_DIR_NAME_PATTERN,
+  coworkSettingsUnavailable,
+  isLexicalPathInside,
+  rollbackPromotedCoworkAttachmentsInDaemon,
+  type CoworkAttachmentCommit,
+} from './cowork-attachments';
 import {
   createWorkspaceTextItemProviders,
   type CoreWorkspaceTextItemsHost,
@@ -60,7 +69,8 @@ const ATTACHMENT_EXTENSION_TOO_LONG_MESSAGE =
  * `core.workspace.write` and this peer marker, so renderer windows and other
  * peers cannot mutate items directly.
  */
-export const DAEMON_WORKSPACE_ITEMS_PEER_GRANT = 'core.workspace.items.write';
+export const DAEMON_WORKSPACE_ITEMS_PEER_GRANT =
+  CORE_WORKSPACE_ITEM_GRANTS.peerWrite;
 
 export const CORE_WORKSPACE_ITEMS_READ_CALLER_GRANTS: Readonly<
   CanopyCallerDescriptor['grants']
@@ -76,6 +86,7 @@ export const CORE_WORKSPACE_ITEMS_DAEMON_OPERATIONS: readonly string[] = [
   'core.workspace.item.import',
   'core.workspace.item.upsert',
   'core.workspace.item.delete',
+  'core.workspace.item.rollbackPromoted',
 ];
 
 class UnknownDaemonAttachmentSourceError extends Error {
@@ -98,9 +109,18 @@ function errnoCode(error: unknown): string | undefined {
   return typeof code === 'string' ? code : undefined;
 }
 
+const DEFAULT_COWORK_MANAGED_DIR_NAME = '.canopy';
+
+function resolveManagedDirName(dirName: string | undefined): string {
+  const candidate = dirName ?? DEFAULT_COWORK_MANAGED_DIR_NAME;
+  if (!COWORK_MANAGED_DIR_NAME_PATTERN.test(candidate)) {
+    throw new Error(`Invalid cowork managed directory name: ${candidate}`);
+  }
+  return candidate;
+}
+
 function isPathInside(parent: string, child: string): boolean {
-  const rel = relative(resolve(parent), resolve(child));
-  return rel !== '' && !rel.startsWith('..') && !isAbsolute(rel);
+  return isLexicalPathInside(parent, child);
 }
 
 function truncateUtf8(value: string, maxBytes: number): string {
@@ -219,6 +239,24 @@ export interface DaemonWorkspaceItemsHostOptions {
 }
 
 export interface DaemonWorkspaceItemsModuleOptions extends DaemonWorkspaceItemsHostOptions {
+  /**
+   * Host operating system (`PlatformServices.os`, passed by the daemon
+   * composition). Required for Cowork manifest path normalization and
+   * cross-process lock keying; fails closed when absent.
+   */
+  readonly platform?: PlatformOperatingSystem;
+  /**
+   * Brand-managed directory name inside Cowork workspaces (for example
+   * `.canopy`). Defaults to `.canopy`.
+   */
+  readonly coworkManagedDirName?: string;
+  /**
+   * Handle-relative no-follow folder entry commit primitive (`rename` into
+   * private staging + verified `unlink`, wired to `loadFolderEntryCommit` in
+   * `core-daemon`). Without it, Cowork rollback refuses before removing any
+   * file (no path-unlink fallback).
+   */
+  readonly coworkCommitVerified?: CoworkAttachmentCommit;
   /**
    * The code-workspace notes and prompts store (daemon-workspace-text-items.ts),
    * composed by the daemon. Without it notes and prompts answer
@@ -475,6 +513,9 @@ function requireDesktopPeerWrite(context: CanopyHandlerContext): void {
 export function createCoreWorkspaceItemsDaemonModule(
   options: DaemonWorkspaceItemsModuleOptions,
 ): RuntimeModule {
+  const coworkManagedDirName = resolveManagedDirName(
+    options.coworkManagedDirName,
+  );
   const host = createDaemonWorkspaceItemsHost(options);
   const handlers = createCoreWorkspaceItemHandlers({
     scopes: host.scopes,
@@ -501,6 +542,10 @@ export function createCoreWorkspaceItemsDaemonModule(
           CORE_WORKSPACE_ITEM_INSTRUCTIONS['core.workspace.item.upsert'],
         'core.workspace.item.delete':
           CORE_WORKSPACE_ITEM_INSTRUCTIONS['core.workspace.item.delete'],
+        'core.workspace.item.rollbackPromoted':
+          CORE_WORKSPACE_ITEM_ROLLBACK_INSTRUCTIONS[
+            'core.workspace.item.rollbackPromoted'
+          ],
       },
       streams: {},
     },
@@ -531,6 +576,24 @@ export function createCoreWorkspaceItemsDaemonModule(
             params,
             context,
           );
+        },
+        'core.workspace.item.rollbackPromoted': (params, context) => {
+          requireDesktopPeerWrite(context);
+          if (!options.platform) {
+            throw coworkSettingsUnavailable();
+          }
+          return rollbackPromotedCoworkAttachmentsInDaemon({
+            dataRoot: options.dataRoot,
+            platform: options.platform,
+            coworkManagedDirName,
+            workspaceId: params.workspaceId,
+            receipts: params.receipts,
+            signal: context.signal,
+            ...(params.reconcileOnly ? { reconcileOnly: true } : {}),
+            ...(options.coworkCommitVerified
+              ? { commitVerified: options.coworkCommitVerified }
+              : {}),
+          });
         },
       },
       streams: {},

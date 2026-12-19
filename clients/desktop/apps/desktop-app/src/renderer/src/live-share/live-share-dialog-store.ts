@@ -1,6 +1,10 @@
 import { create } from 'zustand';
 import type { LiveShareEntryRef } from '@canopy/protocol/live-share';
 import { useProjectsStore } from '@/stores/projectsStore';
+import {
+  currentLiveShareRowTitle,
+  liveShareEntryRef,
+} from './live-share-entry-titles';
 
 /**
  * Which entry's Share dialog is open (CAN-10120). The sidebar row menu and
@@ -18,7 +22,10 @@ export const useLiveShareDialogStore = create<LiveShareDialogState>(() => ({
   presenceRevision: 0,
 }));
 
-/** The entry a workspace and worktree (or Cowork work entry) name. */
+/**
+ * The entry a workspace and worktree (or Cowork work entry) name, titled as
+ * the owner's row shows it (CAN-10561).
+ */
 export function liveShareEntryFor(
   workspaceId: string,
   worktreeId: string,
@@ -27,20 +34,11 @@ export function liveShareEntryFor(
     .getState()
     .projects.find((item) => item.id === workspaceId);
   if (!project) return null;
-  if (project.type === 'cowork')
-    return {
-      kind: 'coworkEntry',
-      projectId: workspaceId,
-      entryId: worktreeId,
-      title: project.name,
-    };
-  const worktree = project.worktrees.find((item) => item.uuid === worktreeId);
-  return {
-    kind: 'worktree',
-    projectId: workspaceId,
-    entryId: worktreeId,
-    title: worktree?.displayName || project.name,
-  };
+  return liveShareEntryRef(
+    project,
+    worktreeId,
+    currentLiveShareRowTitle(workspaceId, worktreeId),
+  );
 }
 
 export function openLiveShareDialog(

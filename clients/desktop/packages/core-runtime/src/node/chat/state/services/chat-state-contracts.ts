@@ -166,6 +166,13 @@ export interface ChatMutationOptions {
   preparePublish?: () => Promise<void>;
   /** Synchronous guard immediately before durable publication starts. */
   beforePublish?: () => void;
+  /**
+   * Synchronous notification once durable publication succeeds (v2 journal
+   * rename succeeded) or reaches the uncertain write boundary (delta journal
+   * append started). Never fires on a definite pre-publication refusal or
+   * v2 journal rename failure.
+   */
+  onPublished?: () => void;
 }
 
 export class ChatStateRevisionConflictError extends Error {

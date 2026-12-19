@@ -51,6 +51,10 @@ import {
   type ConfirmedFolders,
 } from '../../../storage';
 import type { CanopyJsonSourcePort } from '../../script/canopy-json-port';
+import {
+  currentRenameRetryExhaustedSeq,
+  waitForWindowsRenameRetry,
+} from '../../rename-replacing';
 import { isRecord } from '../../w5/commit-log/is-record';
 
 export const EMPTY_APPROVALS_FILE: ApprovalsFile = { version: 1, rules: [] };
@@ -201,9 +205,36 @@ export function unionDenies(
 export function createNodeApprovalsFileIo(options: {
   readonly dataRoot: string;
   readonly syncDirectory: (path: string) => Promise<'flushed' | 'unsupported'>;
+  readonly platform?: string | null;
+  readonly rename?: (from: string, to: string) => Promise<void>;
+  readonly sleep?: (ms: number) => Promise<void>;
 }): ApprovalsFileIo {
   const root = resolve(options.dataRoot);
   const confirmed: ConfirmedFolders = new Map();
+  const renameFn = options.rename ?? rename;
+  const retryOptions = {
+    platform: options.platform ?? null,
+    ...(options.sleep ? { sleep: options.sleep } : {}),
+  };
+
+  async function verifyBeforeRename(
+    targetPath: string,
+    stagingPath: string,
+    stagedIdentity: { readonly dev: bigint; readonly ino: bigint },
+  ): Promise<void> {
+    await assertLinkFreeUnderRoot(targetPath);
+    const stagingStats = await lstat(stagingPath, { bigint: true });
+    if (stagingStats.isSymbolicLink()) {
+      throw new Error('Approval storage path contains a symbolic link');
+    }
+    if (
+      !stagingStats.isFile() ||
+      stagingStats.dev !== stagedIdentity.dev ||
+      stagingStats.ino !== stagedIdentity.ino
+    ) {
+      throw new Error('Approval staging file identity changed before rename');
+    }
+  }
 
   function assertContained(targetPath: string): string {
     const resolved = resolve(targetPath);
@@ -269,18 +300,44 @@ export function createNodeApprovalsFileIo(options: {
       const temporaryPath = join(parent, `.${randomUUID()}.approvals.tmp`);
       let installed = false;
       try {
+        let stagedIdentity: { readonly dev: bigint; readonly ino: bigint };
         const handle = await open(temporaryPath, 'wx', 0o600);
         try {
           await handle.writeFile(content, 'utf8');
           await handle.sync();
+          const stats = await handle.stat({ bigint: true });
+          stagedIdentity = { dev: stats.dev, ino: stats.ino };
         } finally {
           await handle.close();
         }
-        await rename(temporaryPath, target);
-        installed = true;
+        for (let attempt = 1; ; attempt += 1) {
+          await verifyBeforeRename(target, temporaryPath, stagedIdentity);
+          const beforeSeq = currentRenameRetryExhaustedSeq();
+          try {
+            await renameFn(temporaryPath, target);
+            installed = true;
+            break;
+          } catch (error) {
+            if (
+              !(await waitForWindowsRenameRetry(
+                error,
+                attempt,
+                retryOptions,
+                beforeSeq,
+              ))
+            ) {
+              throw error;
+            }
+          }
+        }
       } catch (error) {
         if (!installed) {
-          await rm(temporaryPath, { force: true }).catch(() => undefined);
+          try {
+            await assertLinkFreeUnderRoot(parent);
+            await rm(temporaryPath, { force: true });
+          } catch {
+            // Ignore cleanup failure or a parent replaced by a symlink.
+          }
         }
         throw error;
       }

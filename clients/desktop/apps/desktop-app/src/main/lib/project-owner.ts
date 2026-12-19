@@ -1,12 +1,12 @@
 import {
   CODE_REVIEW_CHAT_PROJECT_ID,
   PIPELINE_EDITOR_PROJECT_ID,
-  PLAN_EXPLORE_CHAT_PROJECT_ID,
   STANDALONE_CHAT_PROJECT_ID,
   type AutomationAction,
   type ProjectOwnerContext,
 } from '@canopy/desktop-shared/types';
 import { isBotProjectId } from '@canopy/protocol/chat-targets';
+import { isRetiredPlanChatScope } from '@canopy/desktop-shared/lib/retired-chat-scopes';
 import {
   agentAutomationTargetProject,
   type AgentAutomationTargetProject,
@@ -20,7 +20,6 @@ import {
 import { getCodeReviewTarget } from './code-review-registry';
 import { resolveCoworkWorkspaceId } from './cowork-migration-map';
 import { logMainProcessWarn } from './main-process-logging';
-import { getPlanExploreTarget } from './plan-explore-registry';
 import {
   isWorkflowChatScope,
   workflowScopePinnedOwner,
@@ -39,8 +38,8 @@ export type ResolvedProjectOwner =
 export interface ProjectOwnerTarget {
   projectId: string;
   /**
-   * Needed for the legacy standalone sentinel and the plan/code-review chat
-   * sentinels, which name their real project through the worktree id.
+   * Needed for the legacy standalone sentinel and the code-review chat
+   * sentinel, which name their real project through the worktree id.
    */
   worktreeId?: string;
 }
@@ -48,9 +47,8 @@ export interface ProjectOwnerTarget {
 async function resolveRealTarget(
   target: ProjectOwnerTarget,
 ): Promise<ProjectOwnerTarget | null> {
-  if (target.projectId === PLAN_EXPLORE_CHAT_PROJECT_ID) {
-    return target.worktreeId ? getPlanExploreTarget(target.worktreeId) : null;
-  }
+  // A legacy plan chat borrows no worktree, so its owner is unknown.
+  if (isRetiredPlanChatScope(target.projectId)) return null;
   if (target.projectId === CODE_REVIEW_CHAT_PROJECT_ID) {
     return target.worktreeId ? getCodeReviewTarget(target.worktreeId) : null;
   }

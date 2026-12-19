@@ -79,6 +79,12 @@ export interface WorkerCatalogHost {
     configId: string,
     binding: 'device' | 'account',
   ): Promise<WorkerCatalogMcpServerInstall | null>;
+  /**
+   * Called once secrets are redeemed, before MCP servers are looked up
+   * again: a host that reuses one snapshot per pass must read a fresh one,
+   * so a change made during redemption is never published.
+   */
+  beginMcpRecheck?(): void;
 }
 
 export interface WorkerMaterializedMcpServer {
@@ -128,6 +134,17 @@ export interface WorkerCatalogHandlers {
     typeof WORKER_CATALOG_INSTRUCTION_DEFINITIONS
   >;
   reader: WorkerCatalogMaterializationReader;
+  /** The stored record and its owner; compare by identity to fence replacement. */
+  peek(
+    materializationId: string,
+  ): StoredWorkerCatalogMaterialization | undefined;
+  /** Removes one stored record (only `expected`, when given) for custody invalidation. */
+  evict(
+    materializationId: string,
+    expected?: StoredWorkerCatalogMaterialization,
+  ): void;
+  /** Purges all stored records and in-flight tracking (for worker shutdown). */
+  purge(): void;
 }
 
 interface MaterializationRecord {
@@ -135,7 +152,26 @@ interface MaterializationRecord {
   bundle: WorkerCatalogMaterializedBundle | null;
   /** A failed record's refusal, repeated to every later attempt. */
   error: CanopyOperationError | null;
+  /** The cloud account owning this record, or null when device-only; kept on failed and released records. */
+  owner: string | null;
 }
+
+/** A stored record as its composition sees it; never carries the bundle. */
+export interface StoredWorkerCatalogMaterialization {
+  readonly materialization: WorkerCatalogMaterialization;
+  readonly owner: string | null;
+}
+
+/**
+ * Authorizes publishing a ready or failed record: resolves its owner (null
+ * when device-only), or throws so nothing is stored. The record is stored in
+ * the same continuation the returned owner resolves in, so record and owner
+ * are published together.
+ */
+export type WorkerCatalogPublishAuthorizer = (
+  materializationId: string,
+  state: 'ready' | 'failed',
+) => Promise<string | null>;
 
 type WorkerCatalogMaterializeParams = CanopyDispatcherInstructionParams<
   typeof WORKER_CATALOG_INSTRUCTION_DEFINITIONS,
@@ -175,8 +211,12 @@ export function createWorkerCatalogHandlers(options: {
   /** Required: every composition names its secret source (CAN-5067 D15). */
   secrets: ExecutionSecretSource;
   maxRecords?: number;
+  /** Composition-owned publication check; absent means device-only records. */
+  authorizePublish?: WorkerCatalogPublishAuthorizer;
 }): WorkerCatalogHandlers {
   const { host } = options;
+  const authorizePublish: WorkerCatalogPublishAuthorizer =
+    options.authorizePublish ?? (() => Promise.resolve(null));
   const maxRecords = options.maxRecords ?? DEFAULT_MAX_RECORDS;
   const records = new Map<string, MaterializationRecord>();
   const running = new Map<string, Promise<WorkerCatalogMaterialization>>();
@@ -212,15 +252,14 @@ export function createWorkerCatalogHandlers(options: {
     const effectiveItems: EffectiveItem[] = [];
     const plugins: BundlePlugin[] = [];
     const skills: BundleSkill[] = [];
-    const failSkillRevision = (): never => {
-      const error = fail(
-        'conflict',
-        'The skill changed since this materialization was resolved.',
-        {
-          code: 'worker.catalog.revisionConflict',
-          retry: { kind: 'after_refresh', resource: 'core.catalog.snapshot' },
-        },
-      );
+    // A revision conflict publishes a failed record (with its owner) only
+    // once the composition authorizes it; otherwise nothing is stored.
+    const failRevision = async (message: string): Promise<never> => {
+      const error = fail('conflict', message, {
+        code: 'worker.catalog.revisionConflict',
+        retry: { kind: 'after_refresh', resource: 'core.catalog.snapshot' },
+      });
+      const owner = await authorizePublish(materializationId, 'failed');
       store(materializationId, {
         materialization: {
           materializationId,
@@ -231,6 +270,7 @@ export function createWorkerCatalogHandlers(options: {
         },
         bundle: null,
         error,
+        owner,
       });
       throw error;
     };
@@ -259,7 +299,9 @@ export function createWorkerCatalogHandlers(options: {
           continue;
         }
         if (install.skillRevision !== descriptor.skillRevision)
-          failSkillRevision();
+          await failRevision(
+            'The skill changed since this materialization was resolved.',
+          );
         effectiveItems.push({ entryId, kind: 'skill' });
         skills.push({
           entryId,
@@ -294,28 +336,10 @@ export function createWorkerCatalogHandlers(options: {
         });
         continue;
       }
-      if (install.pluginRevision !== descriptor.pluginRevision) {
-        const error = fail(
-          'conflict',
+      if (install.pluginRevision !== descriptor.pluginRevision)
+        await failRevision(
           'The plugin catalog changed since this materialization was resolved.',
-          {
-            code: 'worker.catalog.revisionConflict',
-            retry: { kind: 'after_refresh', resource: 'core.catalog.snapshot' },
-          },
         );
-        store(materializationId, {
-          materialization: {
-            materializationId,
-            state: 'failed',
-            fingerprint,
-            effectiveItems: [],
-            diagnostics: [],
-          },
-          bundle: null,
-          error,
-        });
-        throw error;
-      }
       const providers: ('claude' | 'codex')[] = [];
       const roots: BundlePlugin['roots'] = {};
       for (const provider of descriptor.providers) {
@@ -367,26 +391,9 @@ export function createWorkerCatalogHandlers(options: {
       }
       if (install !== null && install.configRevision === item.configRevision)
         return install;
-      const error = fail(
-        'conflict',
+      return failRevision(
         'The MCP configuration changed since this materialization was resolved.',
-        {
-          code: 'worker.catalog.revisionConflict',
-          retry: { kind: 'after_refresh', resource: 'core.catalog.snapshot' },
-        },
       );
-      store(materializationId, {
-        materialization: {
-          materializationId,
-          state: 'failed',
-          fingerprint,
-          effectiveItems: [],
-          diagnostics: [],
-        },
-        bundle: null,
-        error,
-      });
-      throw error;
     };
     const mcpItems = params.itemDescriptors.filter(
       (item): item is CatalogMaterializationMcpServerDescriptor =>
@@ -408,6 +415,7 @@ export function createWorkerCatalogHandlers(options: {
       if (binding.source.kind === 'stored-secret' && value !== undefined)
         valuesByRef.set(binding.source.ref, value);
     }
+    host.beginMcpRecheck?.();
     const mcpServers: WorkerMaterializedMcpServer[] = [];
     for (const item of mcpItems) {
       // The owner read the values after the first check, so a save in
@@ -440,6 +448,7 @@ export function createWorkerCatalogHandlers(options: {
       effectiveItems: effectiveItems.sort(byEntryId),
       diagnostics,
     };
+    const owner = await authorizePublish(materializationId, 'ready');
     store(materializationId, {
       materialization,
       bundle: {
@@ -450,6 +459,7 @@ export function createWorkerCatalogHandlers(options: {
         mcpServers: mcpServers.sort(byEntryId),
       },
       error: null,
+      owner,
     });
     return materialization;
   };
@@ -513,11 +523,18 @@ export function createWorkerCatalogHandlers(options: {
       'worker.catalog.materialization.release': (params) => {
         const record = records.get(params.materializationId);
         if (!record) throw notFound();
+        // The tombstone keeps its owner so custody still gates it.
         if (record.materialization.state !== 'released')
           records.set(params.materializationId, {
-            materialization: { ...record.materialization, state: 'released' },
+            materialization: {
+              ...record.materialization,
+              state: 'released',
+              effectiveItems: [],
+              diagnostics: [],
+            },
             bundle: null,
             error: null,
+            owner: record.owner,
           });
         return { released: true };
       },
@@ -527,6 +544,15 @@ export function createWorkerCatalogHandlers(options: {
         const record = records.get(materializationId);
         return record?.materialization.state === 'ready' ? record.bundle : null;
       },
+    },
+    peek: (materializationId) => records.get(materializationId),
+    evict: (materializationId, expected) => {
+      if (expected === undefined || records.get(materializationId) === expected)
+        records.delete(materializationId);
+    },
+    purge: () => {
+      records.clear();
+      running.clear();
     },
   };
 }

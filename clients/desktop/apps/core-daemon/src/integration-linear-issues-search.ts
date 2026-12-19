@@ -16,9 +16,15 @@ import type { DaemonEgressPolicy } from './egress-policy';
 declare const __CANOPY_E2E__: boolean | undefined;
 declare const __CANOPY_LINEAR_API_BASE_URL__: string | undefined;
 
-/** CAN-9905: serves `core.integration.linear.issues.search` over the daemon's Linear vault mirror. */
+/**
+ * CAN-9905: serves `core.integration.linear.issues.search` over the daemon's
+ * Linear vault mirror; CAN-10582 adds the saved-token check beside it.
+ */
 export const CORE_INTEGRATION_LINEAR_ISSUES_SEARCH_OPERATIONS: readonly string[] =
-  ['core.integration.linear.issues.search'];
+  [
+    'core.integration.linear.issues.search',
+    'core.integration.linear.credential.check',
+  ];
 
 const normalizeHost = (host: string): string =>
   host

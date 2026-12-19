@@ -22,10 +22,29 @@ import { useNavigationStore } from '@/stores/navigationStore';
 import { useStandaloneChatStore } from '@/stores/standaloneChatStore';
 import type { WorktreeSelection } from '@canopy/desktop-shared/types';
 
+/** True while a navigation history restore keeps the docked page. */
+let keepingDock = false;
+
+/**
+ * Runs `restore` without leaving the docked page: navigation history
+ * restoring a location that has the page docked over another page restores
+ * that page under it, and would otherwise close the dock only to reopen it.
+ * `restore` must make its store changes synchronously: the dock is kept only
+ * while it runs.
+ */
+export function restoreUnderDockedPage(restore: () => void): void {
+  keepingDock = true;
+  try {
+    restore();
+  } finally {
+    keepingDock = false;
+  }
+}
+
 /** Leaves the docked Orchestrator page and an open live share. */
 export function leaveCoveringPages(): void {
   const appAdvisor = useAppAdvisorStore.getState();
-  if (appAdvisor.open && appAdvisor.layout === 'docked') {
+  if (!keepingDock && appAdvisor.open && appAdvisor.layout === 'docked') {
     appAdvisor.closeDialog();
   }
   closeLiveShare();

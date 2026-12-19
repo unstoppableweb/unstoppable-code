@@ -1,3 +1,5 @@
+import { parseBotModeStepBlock } from '@canopy/protocol/bots/bot-mode-step-block';
+import { DesktopBotModeBlockNotice } from '@/components/bots/DesktopBotModeBlockNotice';
 import { InlineCode } from '@canopy/ui-shared/components';
 import { useEffect, useMemo, useRef, useState, type JSX } from 'react';
 import {
@@ -201,6 +203,11 @@ export function PipelineStepDetail({
     [stepResult],
   );
   const isStepRunning = stepResult?.status === 'running';
+  // CAN-10162 R5: a step a Bot's mode stopped waits on the person.
+  const stepBlock =
+    stepResult?.status === 'failure'
+      ? parseBotModeStepBlock(stepResult.bot_mode_block)
+      : undefined;
   // Only a settled step is terminal for its log. Pending, paused, and
   // not-yet-started steps are not, so a direct move to a settled state (which
   // coalesced or batched events can deliver without an observed `running`)
@@ -436,19 +443,26 @@ export function PipelineStepDetail({
         />
       )}
 
-      {stepResult?.error && (
-        <Notice
-          errorSource="pipeline-step-detail"
-          intent="destructive"
-          title="Step failed"
-        >
-          {/* Step error text is command output: blocked from session replay. */}
-          <span
-            className={`${POSTHOG_REPLAY_BLOCK_CLASS} whitespace-pre-wrap break-words font-mono`}
+      {stepResult?.error && stepBlock !== undefined ? (
+        <DesktopBotModeBlockNotice
+          block={stepBlock}
+          details={stepResult.error}
+        />
+      ) : (
+        stepResult?.error && (
+          <Notice
+            errorSource="pipeline-step-detail"
+            intent="destructive"
+            title="Step failed"
           >
-            {stepResult.error}
-          </span>
-        </Notice>
+            {/* Step error text is command output: blocked from session replay. */}
+            <span
+              className={`${POSTHOG_REPLAY_BLOCK_CLASS} whitespace-pre-wrap break-words font-mono`}
+            >
+              {stepResult.error}
+            </span>
+          </Notice>
+        )
       )}
 
       {stepResult?.agent_provider && (

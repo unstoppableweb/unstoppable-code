@@ -1,3 +1,5 @@
+import { CanopyClientError } from '@canopy/core-client';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import type {
   CanopyCallerDescriptor,
   CoreScriptDefinitionGetResult,
@@ -148,8 +150,11 @@ export async function readWorkspaceScriptCommands(
     // These reads always answered an absent or unreadable manifest with no
     // scripts.
     if (
-      error instanceof ScriptHookSettingsRefusedError &&
-      error.reason === 'configuration-unavailable'
+      (error instanceof ScriptHookSettingsRefusedError &&
+        error.reason === 'configuration-unavailable') ||
+      ((error instanceof CanopyOperationError ||
+        error instanceof CanopyClientError) &&
+        error.payload.code === 'core.script.configurationUnavailable')
     )
       return {};
     throw error;

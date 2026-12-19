@@ -1,6 +1,24 @@
 import { app as electronApp } from 'electron';
-import { lstat, mkdir, readFile, realpath } from 'node:fs/promises';
+import {
+  lstat,
+  mkdir,
+  readdir,
+  readFile,
+  realpath,
+  rmdir,
+} from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, sep } from 'node:path';
+import {
+  APP_ADVISOR_BOT_ID,
+  botIdForProjectId,
+  isCustomBotProject,
+} from '@canopy/protocol/chat-targets';
+import {
+  CODE_REVIEW_CHAT_PROJECT_ID,
+  PLAN_EXPLORE_CHAT_PROJECT_ID,
+  SHARED_CONTAINER_VIEWER_PROJECT_ID,
+} from '@canopy/desktop-shared/types';
+import { readBotRegistryLoadState } from '@canopy/core-runtime/node/bots/registry-store';
 import {
   loadFolderEntryCommit,
   type FolderEntryCommit,
@@ -20,7 +38,8 @@ import {
   hostOwnedChildAddon,
   selectElectronOwnedChildAddon,
 } from '../w5-commit-log/confinement-addon';
-import { getWorktreeDataPurgesFilePath } from './paths';
+import { getWorktreeDataPurgesFilePath, w5RecordReadPaths } from './paths';
+import { readWorktreeList } from '@canopy/core-runtime/node/workspace/read-formats';
 import { isErrnoException, isRecord } from './type-guards';
 import { confirmWorktreeDataHold } from './workspace-target-exclusion';
 import { deleteDetectedPlansForWorktree } from './detected-plan-persistence';
@@ -45,6 +64,17 @@ export interface PendingWorktreeDataPurge {
    * timed out during cleanup.
    */
   readonly includePanelLayoutMode?: boolean;
+  /**
+   * Preserves deferred daemon-owned `panel-layout.json` cleanup when fence
+   * publication or daemon layout cleanup could not complete during teardown.
+   */
+  readonly includePanelLayout?: boolean;
+  /**
+   * True when deferred cleanup was queued during whole-workspace deletion so
+   * the sweep verifies workspace absence against the complete workspace index
+   * rather than expecting the deleted workspace's per-worktree registry.
+   */
+  readonly workspaceDeleted?: boolean;
 }
 
 type PurgeScope = Pick<PendingWorktreeDataPurge, 'projectId' | 'worktreeId'>;
@@ -68,7 +98,11 @@ function isPendingPurge(value: unknown): value is PendingWorktreeDataPurge {
     typeof value.storageKey === 'string' &&
     typeof value.checkoutName === 'string' &&
     (value.includePanelLayoutMode === undefined ||
-      typeof value.includePanelLayoutMode === 'boolean')
+      typeof value.includePanelLayoutMode === 'boolean') &&
+    (value.includePanelLayout === undefined ||
+      typeof value.includePanelLayout === 'boolean') &&
+    (value.workspaceDeleted === undefined ||
+      typeof value.workspaceDeleted === 'boolean')
   );
 }
 
@@ -117,6 +151,8 @@ async function read(): Promise<PendingWorktreeDataPurge[]> {
           storageKey,
           checkoutName,
           includePanelLayoutMode,
+          includePanelLayout,
+          workspaceDeleted,
         }) => ({
           projectId,
           worktreeId,
@@ -125,6 +161,8 @@ async function read(): Promise<PendingWorktreeDataPurge[]> {
           ...(includePanelLayoutMode === true
             ? { includePanelLayoutMode: true }
             : {}),
+          ...(includePanelLayout === true ? { includePanelLayout: true } : {}),
+          ...(workspaceDeleted === true ? { workspaceDeleted: true } : {}),
         }),
       )
     : [];
@@ -152,29 +190,52 @@ export function pendingWorktreeDataPurges(): Promise<
  * while its row or captured keys still name its storage.
  */
 export function queueWorktreeDataPurge(
-  scope: PurgeScope & { readonly includePanelLayoutMode?: boolean },
+  scope: PurgeScope & {
+    readonly storageKey?: string;
+    readonly checkoutName?: string;
+    readonly includePanelLayoutMode?: boolean;
+    readonly includePanelLayout?: boolean;
+    readonly workspaceDeleted?: boolean;
+  },
 ): Promise<void> {
   const entry: PendingWorktreeDataPurge = {
     projectId: scope.projectId,
     worktreeId: scope.worktreeId,
-    storageKey: worktreeStorageKey(scope.projectId, scope.worktreeId),
-    checkoutName: worktreeCheckoutName(scope.projectId, scope.worktreeId),
+    storageKey:
+      scope.storageKey ?? worktreeStorageKey(scope.projectId, scope.worktreeId),
+    checkoutName:
+      scope.checkoutName ??
+      worktreeCheckoutName(scope.projectId, scope.worktreeId),
     ...(scope.includePanelLayoutMode === true
       ? { includePanelLayoutMode: true }
       : {}),
+    ...(scope.includePanelLayout === true ? { includePanelLayout: true } : {}),
+    ...(scope.workspaceDeleted === true ? { workspaceDeleted: true } : {}),
   };
   return serialized(async () => {
     const pending = await read();
     const existingIndex = pending.findIndex(sameScope(entry));
     if (existingIndex !== -1) {
-      if (
+      const existing = pending[existingIndex];
+      const needsModeUpgrade =
         entry.includePanelLayoutMode === true &&
-        pending[existingIndex]?.includePanelLayoutMode !== true
+        existing?.includePanelLayoutMode !== true;
+      const needsLayoutUpgrade =
+        entry.includePanelLayout === true &&
+        existing?.includePanelLayout !== true;
+      const needsWorkspaceDeletedUpgrade =
+        entry.workspaceDeleted === true && existing?.workspaceDeleted !== true;
+      if (
+        needsModeUpgrade ||
+        needsLayoutUpgrade ||
+        needsWorkspaceDeletedUpgrade
       ) {
         const updated = [...pending];
         updated[existingIndex] = {
-          ...pending[existingIndex],
-          includePanelLayoutMode: true,
+          ...existing,
+          ...(needsModeUpgrade ? { includePanelLayoutMode: true } : {}),
+          ...(needsLayoutUpgrade ? { includePanelLayout: true } : {}),
+          ...(needsWorkspaceDeletedUpgrade ? { workspaceDeleted: true } : {}),
         };
         await write(updated);
       }
@@ -189,11 +250,15 @@ function dropWorktreeDataPurge(swept: PendingWorktreeDataPurge): Promise<void> {
     const pending = await read();
     const kept = pending.filter((current) => {
       if (!sameScope(swept)(current)) return true;
-      // Retain an entry concurrently upgraded to require panel-layout-mode
-      // cleanup after this sweep read an older unflagged copy.
+      // Retain an entry concurrently upgraded to require panel-layout-mode,
+      // daemon panel-layout cleanup, or workspace-deleted verification after
+      // this sweep read an older unflagged copy.
       return (
-        current.includePanelLayoutMode === true &&
-        swept.includePanelLayoutMode !== true
+        (current.includePanelLayoutMode === true &&
+          swept.includePanelLayoutMode !== true) ||
+        (current.includePanelLayout === true &&
+          swept.includePanelLayout !== true) ||
+        (current.workspaceDeleted === true && swept.workspaceDeleted !== true)
       );
     });
     if (kept.length !== pending.length) await write(kept);
@@ -285,6 +350,46 @@ async function listAllWorktrees(
   return ids;
 }
 
+function isPlanExploreTargetEntry(value: unknown): boolean {
+  return (
+    isRecord(value) &&
+    typeof value.projectId === 'string' &&
+    typeof value.worktreeId === 'string'
+  );
+}
+
+/**
+ * Strictly confirms that `targetKey` is absent from an existing, fully
+ * validated v1 plan-explore registry file (CAN-9905). A missing, unreadable,
+ * or malformed registry returns `false`.
+ */
+async function isTargetAbsentFromStrictPlanExploreRegistry(
+  registryPath: string,
+  targetKey: string,
+): Promise<boolean> {
+  let raw: string;
+  try {
+    raw = await readFile(registryPath, 'utf8');
+  } catch {
+    return false;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return false;
+  }
+  if (
+    !isRecord(parsed) ||
+    parsed.version !== 1 ||
+    !isRecord(parsed.targets) ||
+    !Object.values(parsed.targets).every(isPlanExploreTargetEntry)
+  ) {
+    return false;
+  }
+  return !Object.prototype.hasOwnProperty.call(parsed.targets, targetKey);
+}
+
 /**
  * Whether the worktree is gone, from the registry its workspace keeps: the
  * work entries of a Bot or Work Entry workspace, its complete
@@ -294,9 +399,58 @@ async function listAllWorktrees(
  * without it is gone.
  */
 async function worktreeGone(
-  scope: PurgeScope,
+  scope: PendingWorktreeDataPurge,
   listPage: ListWorktreePage,
 ): Promise<boolean> {
+  if (scope.projectId === SHARED_CONTAINER_VIEWER_PROJECT_ID) {
+    return true;
+  }
+  if (scope.workspaceDeleted === true) {
+    if (isCustomBotProject(scope.projectId)) {
+      try {
+        const botId = botIdForProjectId(scope.projectId);
+        if (botId === null || botId === APP_ADVISOR_BOT_ID) return false;
+        const { getBotRegistryStore } = await import('../bots/store-runtime');
+        const store = getBotRegistryStore();
+        const read = await readBotRegistryLoadState(store, botId, {
+          readOnly: true,
+        });
+        return read.status === 'loaded' && read.record === null;
+      } catch {
+        return false;
+      }
+    }
+    try {
+      const { readWorkspaceIndexEntriesWithAuthority } =
+        await import('./sidebar-items');
+      const { entries, authority } =
+        await readWorkspaceIndexEntriesWithAuthority();
+      if (authority !== 'ok' && authority !== 'absent') return false;
+      return !entries.some((candidate) => candidate.id === scope.projectId);
+    } catch {
+      return false;
+    }
+  }
+  if (scope.projectId === CODE_REVIEW_CHAT_PROJECT_ID) {
+    try {
+      const { isCodeReviewTargetConfirmedAbsent } =
+        await import('./code-review-registry');
+      return await isCodeReviewTargetConfirmedAbsent(scope.worktreeId);
+    } catch {
+      return false;
+    }
+  }
+  if (scope.projectId === PLAN_EXPLORE_CHAT_PROJECT_ID) {
+    try {
+      const { getPlanExploreRegistryFilePath } = await import('./paths');
+      return await isTargetAbsentFromStrictPlanExploreRegistry(
+        getPlanExploreRegistryFilePath(),
+        scope.worktreeId,
+      );
+    } catch {
+      return false;
+    }
+  }
   const { getWorkspaceType, isWorkEntryWorkspace } =
     await import('./workspace-registry');
   let isWorkEntry = isWorkEntryWorkspace(scope.projectId);
@@ -341,8 +495,36 @@ async function worktreeGone(
     }
   }
   const listed = await listAllWorktrees(scope.projectId, listPage);
-  // An empty registry reads the same as one that lost its rows.
-  return listed !== null && listed.size > 0 && !listed.has(scope.worktreeId);
+  if (listed === null || listed.has(scope.worktreeId)) return false;
+  if (listed.size > 0) return true;
+  // An empty listing reads the same as a registry that lost its rows (or is
+  // missing), so deleting a project's last worktree is proven only by the
+  // file itself: present, complete, readable and holding no rows (CAN-9905).
+  return isWorktreeListVerifiedEmpty(scope.projectId);
+}
+
+/**
+ * Whether the workspace's `worktrees.json` exists and strictly parses as a
+ * complete, empty v1 list. Missing, unreadable, partial or non-empty lists
+ * prove nothing.
+ */
+async function isWorktreeListVerifiedEmpty(
+  workspaceId: string,
+): Promise<boolean> {
+  let raw: string;
+  try {
+    raw = await readFile(w5RecordReadPaths.worktrees(workspaceId), 'utf8');
+  } catch {
+    return false;
+  }
+  try {
+    const list = readWorktreeList({ state: 'present', raw }, workspaceId);
+    return (
+      list.authority === 'ok' && list.complete && list.worktrees.length === 0
+    );
+  } catch {
+    return false;
+  }
 }
 
 /** Whether the project keeps this kind of data at all (cowork does not). */
@@ -358,7 +540,7 @@ function keeps(
   }
 }
 
-async function keepsData(scope: PurgeScope): Promise<boolean> {
+export async function keepsData(scope: PurgeScope): Promise<boolean> {
   const { resolveDetectedPlansFilePath, resolveTrackedPlansFilePath } =
     await import('./resolve-worktree');
   return (
@@ -454,18 +636,24 @@ async function removeConfinedPanelLayoutModeFile(
   if (parentStats.isSymbolicLink() || !parentStats.isDirectory()) {
     throw new Error(`${MODE_PURGE_REFUSED}: non-directory ancestor.`);
   }
-  const modeFile = join(current, 'panel-layout-mode.json');
+  const targetFile = join(current, 'panel-layout-mode.json');
+  let fileStats;
   try {
-    const fileStats = await lstat(modeFile, { bigint: true });
-    if (fileStats.isSymbolicLink() || !fileStats.isFile()) {
-      throw new Error(`${MODE_PURGE_REFUSED}: non-regular mode file.`);
-    }
-    await resolveContainedRealPath(canonicalRoot, modeFile);
-    const os = hostOperatingSystem();
-    const commit = os === null ? null : resolvePanelLayoutModeFolderCommit(os);
-    if (commit === null) {
-      throw new Error(`${MODE_PURGE_REFUSED}: confined unlink unavailable.`);
-    }
+    fileStats = await lstat(targetFile, { bigint: true });
+  } catch (error) {
+    if (isErrnoException(error) && error.code === 'ENOENT') return;
+    throw error;
+  }
+  if (fileStats.isSymbolicLink() || !fileStats.isFile()) {
+    throw new Error(`${MODE_PURGE_REFUSED}: non-regular mode file.`);
+  }
+  await resolveContainedRealPath(canonicalRoot, targetFile);
+  const os = hostOperatingSystem();
+  const commit = os === null ? null : resolvePanelLayoutModeFolderCommit(os);
+  if (commit === null) {
+    throw new Error(`${MODE_PURGE_REFUSED}: confined unlink unavailable.`);
+  }
+  try {
     commit('unlink', canonicalRoot, {
       components: [...segments, 'panel-layout-mode.json'],
       folder: `${parentStats.dev}:${parentStats.ino}`,
@@ -478,13 +666,104 @@ async function removeConfinedPanelLayoutModeFile(
   }
 }
 
+const WORKSPACE_INCARNATION_MARKER = '.w5-incarnation';
+
+/**
+ * Tidies a deleted workspace directory after deferred daemon cleanup removed the
+ * last `panel-layout.json`. When `.w5-incarnation` is the sole remaining file
+ * inside the confined directory (no symlink ancestors, unchanged dev/ino),
+ * removes that marker exclusively through handle-relative
+ * `folderEntryCommit('unlink', ...)` and retries `rmdir` so a deferred purge
+ * never strands a marker-only workspace folder or falls back to pathname unlink.
+ */
+async function tidyDeletedWorkspaceDirectory(
+  dataRoot: string,
+  workspaceDir: string,
+): Promise<void> {
+  try {
+    await rmdir(workspaceDir);
+    return;
+  } catch (error) {
+    if (
+      !isErrnoException(error) ||
+      (error.code !== 'ENOTEMPTY' && error.code !== 'EEXIST')
+    ) {
+      return;
+    }
+  }
+  const rel = relative(dataRoot, workspaceDir);
+  if (!rel || rel.startsWith('..') || isAbsolute(rel)) return;
+  let canonicalRoot: string;
+  try {
+    canonicalRoot = await realpath(dataRoot);
+  } catch {
+    return;
+  }
+  const segments = rel.split(sep).filter(Boolean);
+  let current = canonicalRoot;
+  for (const segment of segments) {
+    current = join(current, segment);
+    let stats;
+    try {
+      stats = await lstat(current);
+    } catch {
+      return;
+    }
+    if (stats.isSymbolicLink() || !stats.isDirectory()) return;
+  }
+  try {
+    await resolveContainedRealPath(canonicalRoot, current);
+  } catch {
+    return;
+  }
+  let original;
+  try {
+    original = await lstat(current, { bigint: true });
+  } catch {
+    return;
+  }
+  if (original.isSymbolicLink() || !original.isDirectory()) return;
+  let children: string[];
+  try {
+    children = await readdir(current);
+  } catch {
+    return;
+  }
+  if (
+    children.length !== 1 ||
+    children[0].toLowerCase() !== WORKSPACE_INCARNATION_MARKER
+  ) {
+    return;
+  }
+  const markerPath = join(current, children[0]);
+  try {
+    const markerStats = await lstat(markerPath, { bigint: true });
+    if (markerStats.isSymbolicLink() || !markerStats.isFile()) return;
+    await resolveContainedRealPath(canonicalRoot, markerPath);
+    const os = hostOperatingSystem();
+    const commit = os === null ? null : resolvePanelLayoutModeFolderCommit(os);
+    if (commit === null) return;
+    commit('unlink', canonicalRoot, {
+      components: [...segments, children[0]],
+      folder: `${original.dev}:${original.ino}`,
+      entry: `${markerStats.dev}:${markerStats.ino}`,
+    });
+    await rmdir(current);
+  } catch {
+    // Best-effort cleanup of an already-deleted workspace folder; never throw.
+  }
+}
+
 /**
  * Removes the data a daemon writer could bring back: tracked plans,
- * detected plans, and per-worktree layout mode, where the project keeps them.
- * Review state joins this when its writer moves to the daemon. Loaded on use,
- * so the queue stays light.
+ * detected plans, per-worktree panel layout (through daemon-owned cleanup under
+ * the active `dataCleanup` hold), and per-worktree layout mode, where the
+ * project keeps them. Review state joins this when its writer moves to the
+ * daemon. Loaded on use, so the queue stays light.
  */
-async function removeWorktreeData(scope: PurgeScope): Promise<void> {
+async function removeWorktreeData(
+  scope: PendingWorktreeDataPurge,
+): Promise<void> {
   const { resolveDetectedPlansFilePath, resolveTrackedPlansFilePath } =
     await import('./resolve-worktree');
   if (keeps(resolveTrackedPlansFilePath, scope)) {
@@ -495,11 +774,27 @@ async function removeWorktreeData(scope: PurgeScope): Promise<void> {
   if (keeps(resolveDetectedPlansFilePath, scope)) {
     await deleteDetectedPlansForWorktree(scope.projectId, scope.worktreeId);
   }
-  const { getDataDir, getWorktreeDataDir } = await import('./paths');
-  await removeConfinedPanelLayoutModeFile(
-    getDataDir(),
-    getWorktreeDataDir(scope.projectId, scope.worktreeId),
+  const { panelLayoutPersistenceStore } = await import('../panels/persistence');
+  await panelLayoutPersistenceStore.cleanupWorktreeLayout(
+    scope.projectId,
+    scope.worktreeId,
+    scope.storageKey,
   );
+  const { getDataDir, getWorktreeDataDir } = await import('./paths');
+  const worktreeDataDir = getWorktreeDataDir(scope.projectId, scope.worktreeId);
+  await removeConfinedPanelLayoutModeFile(getDataDir(), worktreeDataDir);
+  // Tidy an empty directory left behind when teardown preserved
+  // `panel-layout.json` for daemon cleanup. Strictly `rmdir` so Electron main
+  // never unlinks files here.
+  await rmdir(worktreeDataDir).catch(() => undefined);
+  if (scope.workspaceDeleted === true) {
+    const worktreeDataRoot = dirname(worktreeDataDir);
+    await rmdir(worktreeDataRoot).catch(() => undefined);
+    await tidyDeletedWorkspaceDirectory(
+      getDataDir(),
+      dirname(worktreeDataRoot),
+    );
+  }
 }
 
 /**
@@ -524,15 +819,16 @@ export async function sweepPendingWorktreeDataPurges(
       },
       async () => {
         // A project that keeps none of this data has nothing to purge unless
-        // panel-layout-mode cleanup was explicitly deferred on fence timeout.
+        // panel-layout or panel-layout-mode cleanup was deferred.
         if (
           !(await keepsData(entry)) &&
-          entry.includePanelLayoutMode !== true
+          entry.includePanelLayoutMode !== true &&
+          entry.includePanelLayout !== true
         ) {
           return true;
         }
         if (!(await worktreeGone(entry, listPage))) return false;
-        const release = await confirmWorktreeDataHold(
+        const release = await confirmTrackedWorktreeDataHold(
           entry.projectId,
           entry.worktreeId,
         );
@@ -558,6 +854,98 @@ export async function sweepPendingWorktreeDataPurges(
     );
 }
 
+let sweepRunning: Promise<void> | null = null;
+let sweepQueued: Promise<void> | null = null;
+
+/**
+ * Runs a sweep now, or once more after the one in flight, so an entry queued
+ * after an owner snapshot already swept (boot discovery of a CLI deletion's
+ * preserved layout) does not wait for the next owner lease (CAN-9905).
+ * Concurrent requests share one follow-up sweep. Rejects like the sweep: a
+ * hold that can't be published leaves the entries queued.
+ */
+export function requestWorktreeDataPurgeSweep(
+  listPage: ListWorktreePage = listWorktreePageThroughCore,
+): Promise<void> {
+  if (sweepQueued !== null) return sweepQueued;
+  const start = (): Promise<void> => {
+    const run = sweepPendingWorktreeDataPurges(listPage).finally(() => {
+      if (sweepRunning === run) sweepRunning = null;
+    });
+    sweepRunning = run;
+    return run;
+  };
+  if (sweepRunning === null) return start();
+  const queued = sweepRunning
+    .catch(() => undefined)
+    .then(() => {
+      sweepQueued = null;
+      return start();
+    });
+  sweepQueued = queued;
+  return queued;
+}
+
+const confirmedWorktreeDataHoldCounts = new Map<string, number>();
+
+function confirmedHoldKey(projectId: string, worktreeId: string): string {
+  return `${projectId}\0${worktreeId}`;
+}
+
+function trackConfirmedWorktreeDataHold(
+  projectId: string,
+  worktreeId: string,
+  release: () => void,
+): () => void {
+  const key = confirmedHoldKey(projectId, worktreeId);
+  confirmedWorktreeDataHoldCounts.set(
+    key,
+    (confirmedWorktreeDataHoldCounts.get(key) ?? 0) + 1,
+  );
+  let released = false;
+  return (): void => {
+    if (released) return;
+    released = true;
+    const next = (confirmedWorktreeDataHoldCounts.get(key) ?? 1) - 1;
+    if (next <= 0) {
+      confirmedWorktreeDataHoldCounts.delete(key);
+    } else {
+      confirmedWorktreeDataHoldCounts.set(key, next);
+    }
+    release();
+  };
+}
+
+/**
+ * True when this process currently holds a daemon-confirmed `dataCleanup` fence
+ * for `(projectId, worktreeId)`. Teardown checks this before sending daemon
+ * `panel-layout.json` cleanup RPCs so a failed fence publication suppresses
+ * immediate unlink and keeps the deferred purge entry.
+ */
+export function hasConfirmedWorktreeDataHold(
+  projectId: string,
+  worktreeId: string,
+): boolean {
+  return (
+    (confirmedWorktreeDataHoldCounts.get(
+      confirmedHoldKey(projectId, worktreeId),
+    ) ?? 0) > 0
+  );
+}
+
+/**
+ * Confirms a daemon `dataCleanup` fence hold for `(projectId, worktreeId)` and
+ * records it in this process's ref-counted confirmed-hold table so cleanup
+ * helpers know whether daemon unlink is fenced without re-acquiring.
+ */
+export async function confirmTrackedWorktreeDataHold(
+  projectId: string,
+  worktreeId: string,
+): Promise<() => void> {
+  const release = await confirmWorktreeDataHold(projectId, worktreeId);
+  return trackConfirmedWorktreeDataHold(projectId, worktreeId, release);
+}
+
 /**
  * Holds a worktree's data on the daemon while desktop deletes it, whatever
  * the read routes' latch says. When the hold can't be published, the delete
@@ -570,14 +958,16 @@ export async function holdWorktreeDataForCleanup(
   worktreeId: string,
 ): Promise<() => void> {
   try {
-    return await confirmWorktreeDataHold(projectId, worktreeId);
+    return await confirmTrackedWorktreeDataHold(projectId, worktreeId);
   } catch {
     try {
       const tracksPlans = await keepsData({ projectId, worktreeId });
       await queueWorktreeDataPurge({
         projectId,
         worktreeId,
-        ...(tracksPlans ? {} : { includePanelLayoutMode: true }),
+        ...(tracksPlans
+          ? {}
+          : { includePanelLayoutMode: true, includePanelLayout: true }),
       });
     } catch (error) {
       // eslint-disable-next-line no-console

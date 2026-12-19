@@ -10,6 +10,7 @@ import { worktreeNameOf } from '@canopy/protocol/worktree-reference';
 import {
   createWorkEntry,
   listWorkEntryIds,
+  readWorkEntryRegistryRowState,
   removeWorkEntryRow,
 } from '../lib/cowork-work-entries';
 import { createExternalCoworkWorkspace } from '../lib/cowork-workspace-crud';
@@ -66,6 +67,9 @@ export const externalProjectRegistrationPorts: ExternalProjectRegistrationPorts<
       createExternalCoworkWorkspace(folderPath, name),
   };
 
+/** The user changed the Work Entry while it was being rolled back. */
+class WorkEntryKeptByUserError extends Error {}
+
 /*
  * The Work Entry removal stays whole here rather than calling the item store's
  * `purge` (CAN-4098): `cleanupPersistedWorktreeData` already purges the
@@ -90,11 +94,61 @@ export const externalProjectChatDestinationPort: ExternalProjectChatDestinationP
       // external-project imports do not eagerly load the browser service stack.
       const { withBrowserTaskOwnerRemoval } =
         await import('../browser/browser-profile-lifecycle');
-      await withBrowserTaskOwnerRemoval(workspaceId, worktreeId, async () => {
-        await rollbackWorkEntryWithCleanupHolds(workspaceId, worktreeId, () =>
-          removeWorkEntryRow(workspaceId, worktreeId),
+      let cleanupAttempted = false;
+      try {
+        await withBrowserTaskOwnerRemoval(
+          workspaceId,
+          worktreeId,
+          // The row is gone; its data follows under the cleanup holds.
+          () => {
+            cleanupAttempted = true;
+            return rollbackWorkEntryWithCleanupHolds(
+              workspaceId,
+              worktreeId,
+              () => Promise.resolve(),
+            );
+          },
+          // The decision, once the browser retirement is recorded (it needs
+          // the row to name its owner) and before any view, download or data
+          // of the entry is touched: in the registry's write queue, a user
+          // change (rename, pin, done, layout, browser use) that landed first
+          // keeps the row and everything of it; one that comes after finds no
+          // row.
+          async ({ browserUsed }) => {
+            // A browser opened in the entry may have downloaded or saved
+            // files that cleanup would delete, so the entry stays. The
+            // retirement recorded first refuses new browser work for it, so
+            // nothing can start after this check.
+            if (browserUsed) throw new WorkEntryKeptByUserError();
+            let kept = false;
+            await removeWorkEntryRow(workspaceId, worktreeId, {
+              onlyIfUncustomized: true,
+              onKept: () => {
+                kept = true;
+              },
+            });
+            if (kept) throw new WorkEntryKeptByUserError();
+          },
         );
-      });
+      } catch (error) {
+        if (error instanceof WorkEntryKeptByUserError) return false;
+        // Gone only when a strict registry read proves the row absent; an
+        // unreadable registry keeps the destination.
+        const state = await readWorkEntryRegistryRowState(
+          workspaceId,
+          worktreeId,
+        ).catch(() => 'unknown');
+        if (state !== 'absent') return false;
+        // If removal committed before throwing before `removeOwner` could run,
+        // still run or durably queue sidecar cleanup.
+        if (!cleanupAttempted) {
+          await rollbackWorkEntryWithCleanupHolds(workspaceId, worktreeId, () =>
+            Promise.resolve(),
+          ).catch(() => undefined);
+        }
+        return true;
+      }
+      return true;
     },
     createWorktree: async (workspaceId, existingWorktreeNames) =>
       (

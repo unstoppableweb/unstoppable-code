@@ -1,3 +1,4 @@
+import { requestBotModeReview } from '@/lib/bots/bot-mode-review';
 import {
   useCallback,
   useEffect,
@@ -305,6 +306,14 @@ export function useWorkflowRunRowActions(
             scrollTo: 'settings-max-active-pipelines',
           });
           return;
+        case 'review-bot-mode': {
+          // CAN-10162 R5: the Bot's own mode, over this page. Try again
+          // stays on the row for after the change.
+          const botId = row.attention?.botId;
+          if (botId === undefined || botId === null) return;
+          requestBotModeReview({ botId, workflowName: row.name });
+          return;
+        }
         case 'retry':
           if (executionId === undefined) return;
           void withBusy(row.key, () => executionActions.retry(executionId));

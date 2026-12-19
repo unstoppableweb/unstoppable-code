@@ -42,7 +42,7 @@ function HistoryArrowButton({
  */
 export function NavigationHistoryButtons(): JSX.Element {
   const canGoBack = useNavigationHistoryStore((s) => s.canGoBack);
-  // Back also closes the docked Orchestrator page (CAN-9059).
+  // Back also closes a docked Bot page history holds no step for (CAN-9059).
   const docked = useAppAdvisorStore(isAppAdvisorDocked);
   const canGoForward = useNavigationHistoryStore((s) => s.canGoForward);
   const goBack = useNavigationHistoryStore((s) => s.goBack);

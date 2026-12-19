@@ -16,6 +16,7 @@ import type {
 } from '../ports';
 import { TerminalShells } from '../shells';
 import {
+  isTerminalHostCancelMessage,
   isTerminalHostRequestMessage,
   type TerminalHostError,
   type TerminalHostLaunch,
@@ -43,6 +44,11 @@ export interface TerminalHostServerOptions {
   readonly engine?: TerminalEngineOptions;
   /** How long `stop` waits for killed terminals to exit. */
   readonly stopTimeoutMs?: number;
+  /** Optional pre-spawn check fenced by the create request's cancel signal. */
+  readonly beforeCreate?: (
+    launch: TerminalHostLaunch,
+    signal: AbortSignal,
+  ) => Promise<void> | void;
 }
 
 /**
@@ -62,6 +68,7 @@ const OUTPUT_REPORT_MAX_BYTES = 256 * 1024;
 const OFFSET_REPORT_INTERVAL_MS = 1_000;
 const MAX_HELD_REPORT_BYTES = 4 * 1024 * 1024;
 const MAX_HELD_OUTPUT_REPORTS = 256;
+const MAX_TRACKED_CANCEL_IDS = 256;
 
 class TerminalHostFailure extends Error {
   public constructor(
@@ -495,9 +502,44 @@ export function serveTerminalHost(options: TerminalHostServerOptions): {
     roots.set(scopeKey(launch.projectId, launch.worktreeId), launch.root);
   };
 
-  const handle = async (request: TerminalHostRequest): Promise<unknown> => {
+  const earlyCancelledCreates = new Set<number>();
+  const completedCreates = new Set<number>();
+  const pendingCreateAborts = new Map<number, AbortController>();
+  let activeStops = 0;
+
+  const rememberBounded = (set: Set<number>, id: number): void => {
+    set.delete(id);
+    set.add(id);
+    while (set.size > MAX_TRACKED_CANCEL_IDS) {
+      const oldest = set.values().next().value;
+      if (oldest === undefined) break;
+      set.delete(oldest);
+    }
+  };
+
+  const handle = async (
+    request: TerminalHostRequest,
+    createAbort?: AbortSignal,
+  ): Promise<unknown> => {
     switch (request.op) {
       case 'create': {
+        const isAborted = (): boolean =>
+          createAbort?.aborted === true || activeStops > 0;
+        const abortFailure = (): TerminalHostFailure =>
+          new TerminalHostFailure(
+            'unavailable',
+            'The terminal host request was aborted.',
+          );
+        if (isAborted()) throw abortFailure();
+        if (options.beforeCreate && createAbort) {
+          try {
+            await options.beforeCreate(request.launch, createAbort);
+          } catch (error) {
+            if (isAborted()) throw abortFailure();
+            throw error;
+          }
+        }
+        if (isAborted()) throw abortFailure();
         const { launch } = request;
         remember(launch);
         const session = engine.create({
@@ -657,21 +699,58 @@ export function serveTerminalHost(options: TerminalHostServerOptions): {
         return null;
       }
       case 'stop': {
-        engine.killAll();
-        const deadline =
-          Date.now() + (options.stopTimeoutMs ?? STOP_TIMEOUT_MS);
-        while (engine.getLiveTerminalCount() > 0 && Date.now() < deadline)
-          await new Promise((resolve) => setTimeout(resolve, 25));
-        for (const terminalId of Array.from(pendingOutput.keys()))
-          flushOutput(terminalId);
-        return engine.getLiveTerminalCount();
+        activeStops += 1;
+        try {
+          for (const controller of Array.from(pendingCreateAborts.values()))
+            controller.abort();
+          engine.killAll();
+          const deadline =
+            Date.now() + (options.stopTimeoutMs ?? STOP_TIMEOUT_MS);
+          while (engine.getLiveTerminalCount() > 0 && Date.now() < deadline)
+            await new Promise((resolve) => setTimeout(resolve, 25));
+          for (const terminalId of Array.from(pendingOutput.keys()))
+            flushOutput(terminalId);
+          return engine.getLiveTerminalCount();
+        } finally {
+          activeStops -= 1;
+        }
       }
     }
   };
 
   channel.on('message', ({ data }) => {
+    if (isTerminalHostCancelMessage(data)) {
+      const pending = pendingCreateAborts.get(data.id);
+      if (pending) pending.abort();
+      else if (!completedCreates.has(data.id))
+        rememberBounded(earlyCancelledCreates, data.id);
+      return;
+    }
     if (!isTerminalHostRequestMessage(data)) return;
     const { id, request } = data;
+    let createController: AbortController | undefined;
+    if (request.op === 'create') {
+      if (pendingCreateAborts.has(id)) {
+        pendingCreateAborts.get(id)?.abort();
+        void Promise.resolve().then(() =>
+          post({
+            kind: 'response',
+            id,
+            ok: false,
+            error: {
+              code: 'invalidState',
+              message: `Duplicate in-flight terminal create request: ${id}`,
+            },
+          }),
+        );
+        return;
+      }
+      createController = new AbortController();
+      completedCreates.delete(id);
+      if (earlyCancelledCreates.delete(id) || activeStops > 0)
+        createController.abort();
+      pendingCreateAborts.set(id, createController);
+    }
     const respond = async (): Promise<void> => {
       let response: TerminalHostMessage;
       try {
@@ -679,10 +758,16 @@ export function serveTerminalHost(options: TerminalHostServerOptions): {
           kind: 'response',
           id,
           ok: true,
-          value: await handle(request),
+          value: await handle(request, createController?.signal),
         };
       } catch (error: unknown) {
         response = { kind: 'response', id, ok: false, error: hostError(error) };
+      } finally {
+        if (createController) {
+          if (pendingCreateAborts.get(id) === createController)
+            pendingCreateAborts.delete(id);
+          rememberBounded(completedCreates, id);
+        }
       }
       // No terminal reply may overtake its retained final reports. Live
       // replies and unrelated terminals need no barrier under congestion.

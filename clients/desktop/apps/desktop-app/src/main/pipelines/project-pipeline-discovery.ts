@@ -29,6 +29,7 @@ export {
   readProjectPipelinesWithinBounds,
   readProjectPipelineWithinBounds,
   UNATTENDED_PROJECT_DISCOVERY_LIMITS,
+  validateProjectCheckoutRoot,
 } from '@canopy/execution-engine/node/pipelines/project-discovery';
 export type {
   BoundedProjectPipelineDiscovery,

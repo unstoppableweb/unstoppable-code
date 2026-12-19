@@ -4387,12 +4387,28 @@ describe('main chat queue callers under the daemon route (CAN-9199 CQ-2c-0)', ()
       );
       const runtime = { query: jest.fn(), instruction: jest.fn() };
       // Decided and refused by the daemon (its suite pins the refusal).
-      for (const projectId of [
-        PIPELINE_EDITOR_PROJECT_ID,
-        PLAN_EXPLORE_CHAT_PROJECT_ID,
-        CODE_REVIEW_CHAT_PROJECT_ID,
+      for (const caller of [
+        {
+          projectId: PIPELINE_EDITOR_PROJECT_ID,
+          worktreeId: 'worktree-1',
+          chatId: 'c',
+        },
+        {
+          projectId: PLAN_EXPLORE_CHAT_PROJECT_ID,
+          worktreeId: 'worktree-1',
+          chatId: 'c',
+        },
+        {
+          projectId: CODE_REVIEW_CHAT_PROJECT_ID,
+          worktreeId: 'worktree-1',
+          chatId: 'c',
+        },
+        {
+          projectId: STANDALONE_CHAT_PROJECT_ID,
+          worktreeId: 'unmapped-standalone',
+          chatId: 'c',
+        },
       ]) {
-        const caller = { projectId, worktreeId: 'worktree-1', chatId: 'c' };
         terminalAutomation.mockReturnValue(false);
         await expect(
           policy.isRunningAutomationTurn(caller, () => runtime as never),
@@ -4406,10 +4422,10 @@ describe('main chat queue callers under the daemon route (CAN-9199 CQ-2c-0)', ()
     });
   });
 
-  it('asks core-daemon for a workspace main has not typed yet, and a refusal rejects typed rather than answering "not an automation" (CAN-9910 row 35, OQ5)', async () => {
+  it('asks core-daemon for a workspace or legacy standalone-chat scope main has not typed yet, and a refusal rejects typed rather than answering "not an automation" (CAN-9910 row 35, OQ5)', async () => {
     await jest.isolateModulesAsync(async () => {
       // Main's first complete sidebar read has not happened yet.
-      const { policy } = await automationTurnPolicy({
+      const { policy, terminalAutomation } = await automationTurnPolicy({
         registryComplete: false,
       });
       const refusal = new CanopyOperationError({
@@ -4417,8 +4433,15 @@ describe('main chat queue callers under the daemon route (CAN-9199 CQ-2c-0)', ()
         message: 'unserved',
         retry: { kind: 'never' },
       });
+      let answer: () => Promise<unknown> = () => Promise.reject(refusal);
+      const route = await snapshotRoute(() => answer());
       const runtime = {
-        query: jest.fn(() => Promise.reject(refusal)),
+        query: jest.fn(
+          (name: string, params: unknown, options: { caller: unknown }) => {
+            expect(name).toBe('core.chat.queue.snapshot.get');
+            return route.handler(params, options.caller);
+          },
+        ),
         instruction: jest.fn(),
       };
       await expect(
@@ -4428,6 +4451,67 @@ describe('main chat queue callers under the daemon route (CAN-9199 CQ-2c-0)', ()
         ),
       ).rejects.toBe(refusal);
       expect(runtime.query).toHaveBeenCalledTimes(1);
+
+      // A legacy standalone-chat scope whose cowork workspace has no id-map
+      // row is also undecided until main's registry completes: ask core-daemon
+      // (the route translates it to the cowork home scope) so a running
+      // automation turn still refuses schedule changes and a refusal fails
+      // closed.
+      const standalone = {
+        projectId: STANDALONE_CHAT_PROJECT_ID,
+        worktreeId: 'cowork-not-typed-yet',
+        chatId: 'c',
+      };
+      await expect(
+        policy.isRunningAutomationTurn(standalone, () => runtime as never),
+      ).rejects.toBe(refusal);
+      expect(route.query).toHaveBeenLastCalledWith(
+        'core.chat.queue.snapshot.get',
+        {
+          scope: { workspaceId: 'cowork-not-typed-yet', worktreeId: 'home' },
+          runningTurnsOnly: true,
+        },
+        expect.anything(),
+      );
+      answer = (): Promise<unknown> =>
+        Promise.resolve({
+          snapshots: [],
+          runningTurns: [
+            { chatId: 'c', userMessageId: 'msg-auto', automation: true },
+          ],
+        });
+      await expect(
+        policy.refusesAutomationTurnScheduleMutation(
+          standalone,
+          () => runtime as never,
+        ),
+      ).resolves.toBe(true);
+      expect(runtime.query).toHaveBeenCalledTimes(3);
+
+      // Standalone scopes already decided as unserved (a workflow scope, or a
+      // workspace already typed as non-cowork) still answer without calling
+      // the daemon.
+      for (const decidedUnserved of [
+        {
+          projectId: STANDALONE_CHAT_PROJECT_ID,
+          worktreeId: 'wf-00000000-0000-4000-8000-000000000001',
+          chatId: 'c',
+        },
+        {
+          projectId: STANDALONE_CHAT_PROJECT_ID,
+          worktreeId: 'project-1',
+          chatId: 'c',
+        },
+      ]) {
+        terminalAutomation.mockReturnValue(false);
+        await expect(
+          policy.isRunningAutomationTurn(
+            decidedUnserved,
+            () => runtime as never,
+          ),
+        ).resolves.toBe(false);
+      }
+      expect(runtime.query).toHaveBeenCalledTimes(3);
     });
   });
 

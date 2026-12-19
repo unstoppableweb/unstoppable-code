@@ -485,6 +485,9 @@ async function writeConfig(
       : []),
     '  session-affinity: true',
     '  session-affinity-subagents: true',
+    // Per-chat pins give a sign-in its own model prefix only while prefixes
+    // are optional, so unprefixed requests keep using every account.
+    '  force-model-prefix: false',
     'oauth:',
     `  auth-dir: ${yamlString(auths)}`,
     'observability:',

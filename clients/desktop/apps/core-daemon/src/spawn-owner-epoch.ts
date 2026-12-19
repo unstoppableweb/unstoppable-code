@@ -38,7 +38,11 @@ export interface SpawnOwnerEpochOptions {
   readonly verifier: CanopyOwnerProofVerifier | undefined;
   /** The handover's swap notification; absent when no handover is composed (no swap path). */
   readonly onSwap?: (listener: (ownerGeneration: number) => void) => () => void;
-  /** The families whose seeds may be sealed to the spawn secret: the Windows device-key mirror row (CAN-5865 q-11). */
+  /**
+   * The families whose seeds may be sealed to the spawn secret: the workflow
+   * data keys on every OS (CAN-10549) and the Windows device-key mirror row
+   * (CAN-5865 q-11).
+   */
   readonly families: readonly string[];
 }
 

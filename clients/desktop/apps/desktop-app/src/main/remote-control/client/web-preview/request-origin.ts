@@ -22,16 +22,21 @@ import { pairedLoopbackHost } from './destination';
  * A name that only resolves to loopback isn't loopback here; the proxy
  * refuses it after its lookup.
  */
-export function allowPreviewRequest(request: {
-  url: string;
-  initiatorOrigin?: string | undefined;
-  resourceType?: string;
-}): boolean {
+export function allowPreviewRequest(
+  request: {
+    url: string;
+    initiatorOrigin?: string | undefined;
+    resourceType?: string;
+  },
+  options: { readonly publicPages?: boolean } = {},
+): boolean {
   // A tab's page must be the paired computer's, and still passes the rules
-  // below, so a public frame can't send the tab there either.
+  // below, so a public frame can't send the tab there either. A live-share
+  // followed tab (CAN-10565) may also show a public page, as the owner does.
   if (
     request.resourceType === 'mainFrame' &&
-    !allowPreviewMainFrame(request.url)
+    !allowPreviewMainFrame(request.url) &&
+    !(options.publicPages === true && isPublicPage(request.url))
   )
     return false;
   let url: URL;
@@ -66,6 +71,19 @@ export function allowPreviewRequest(request: {
  */
 export function allowPreviewMainFrame(url: string): boolean {
   return isPairedLoopbackPage(url);
+}
+
+/** An `http:` or `https:` page that isn't the paired computer's loopback. */
+function isPublicPage(url: string): boolean {
+  try {
+    const page = new URL(url);
+    return (
+      (page.protocol === 'http:' || page.protocol === 'https:') &&
+      pairedLoopbackHost(page.hostname) === null
+    );
+  } catch {
+    return false;
+  }
 }
 
 /** Whether `url` is a page or origin served from the paired computer's loopback. */

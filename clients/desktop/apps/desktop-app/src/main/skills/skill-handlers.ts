@@ -61,7 +61,6 @@ import {
   overlayPublisherSkillInstalls,
 } from './publisher-marketplace';
 import { listPublisherSkills } from '../canopy-cloud/publisher-skill-catalog';
-import { createSharedSkill, updateSharedSkill } from './canopy-server-client';
 import { insertCapabilityPackageInstallIfAbsent } from '../pipelines/pipeline-package-install-store';
 import { getPipelinePackageInstallStorePath } from '../lib/paths';
 import { sendToWebContents } from '../lib/web-contents-send';
@@ -282,9 +281,11 @@ export function registerSkillHandlers(): void {
         await import('../lib/daemon-skill-shared-route')
       ).getSharedSkillViaDaemon(event, skillId),
   );
+  // CAN-10540: create and update through core-daemon; main keeps the access
+  // stage, its checks before the send, the fallback and the local link.
   registerIpcHandler(
     SKILLS_CHANNELS.SHARED_CREATE,
-    (_event, request: CreateSharedSkillRequest) =>
+    (event, request: CreateSharedSkillRequest) =>
       toShareOperationResult(async () => {
         // Before the skill is read by name, so its link follows a rename.
         const linkSince = skillLinkGeneration();
@@ -295,9 +296,9 @@ export function registerSkillHandlers(): void {
           await assertSkillsSupported(resolved?.credentialContext);
           return resolved;
         });
-        const detail = credentials
-          ? await createSharedSkill(request, credentials.credentialContext)
-          : await createSharedSkill(request);
+        const detail = await (
+          await import('../lib/daemon-skill-shared-route')
+        ).createSharedSkillViaDaemon(event, request, credentials);
         // A cloud that predates the create's audience precondition can answer
         // a share that named its audience with an identical skill shared more
         // widely; it is never linked, and fails as the cloud would (CAN-7037).
@@ -338,7 +339,7 @@ export function registerSkillHandlers(): void {
   );
   registerIpcHandler(
     SKILLS_CHANNELS.SHARED_UPDATE,
-    (_event, request: UpdateSharedSkillRequest) =>
+    (event, request: UpdateSharedSkillRequest) =>
       toShareOperationResult(async () => {
         const linkSince = skillLinkGeneration();
         const credentials = await withShareStage('access', async () => {
@@ -348,9 +349,9 @@ export function registerSkillHandlers(): void {
           await assertSkillsSupported(resolved?.credentialContext);
           return resolved;
         });
-        const detail = credentials
-          ? await updateSharedSkill(request, credentials.credentialContext)
-          : await updateSharedSkill(request);
+        const detail = await (
+          await import('../lib/daemon-skill-shared-route')
+        ).updateSharedSkillViaDaemon(event, request, credentials);
         const { sourceSkillId } = request;
         if (sourceSkillId && credentials) {
           // The update has landed; only storing its local link can fail here.

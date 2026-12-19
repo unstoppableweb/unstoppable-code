@@ -12,7 +12,9 @@ import {
   McpServerDiskRepository,
   mcpServerStoredSecretSlots as daemonMcpServerSlots,
   normalizePersistedMcpServerFile,
+  projectMcpServerDataView,
   projectMcpServerFileView,
+  resolveMcpServerSecretInputs,
 } from '@canopy/core-runtime/node/catalog/mcp-servers';
 import {
   environmentSecretSlot,
@@ -21,9 +23,15 @@ import {
   type ExecutionSecretReader,
 } from '@canopy/core-runtime/node/execution-secrets';
 import {
+  buildMcpServerSecretsDocument,
   createDaemonExecutionSecretReader,
   createUserEnvironmentVault,
+  decodeMcpServerSecretsDocument,
+  encodeMcpServerSecretsDocument,
   encodeUserEnvironmentDocument,
+  MCP_SERVER_SECRETS_FAMILY_ROW,
+  mcpServerSecretsDocumentValues,
+  VAULT_EXECUTION_READ_TABLE,
   type VaultFamilyAuthority,
 } from '@canopy/core-runtime/node/vault';
 import type {
@@ -494,6 +502,408 @@ describe('mcp.server execution reads in main and the daemon (CAN-10294)', () => 
       ).rejects.toMatchObject({
         payload: { code: 'worker.executionSecret.unavailable' },
       });
+    }
+  });
+});
+
+describe('the reserved mcp-server vault document (CAN-10581 M-1a)', () => {
+  const now = '2026-12-18T00:00:00.000Z';
+  const HTTP = 'abc-123';
+  const COMMAND = 'def-456';
+  const config = (
+    id: string,
+    secrets: Record<string, unknown>,
+  ): Record<string, unknown> => ({
+    id,
+    name: id,
+    description: '',
+    enabled: true,
+    envVars: {},
+    extraArgs: [],
+    extraHeaders: {},
+    createdAt: now,
+    updatedAt: now,
+    ...secrets,
+  });
+  const definition = (
+    id: string,
+    fields: Record<string, unknown>,
+  ): Record<string, unknown> => ({
+    id,
+    name: id,
+    description: '',
+    createdAt: now,
+    updatedAt: now,
+    ...fields,
+  });
+  const httpFile = (url = 'https://mcp.example.test/'): unknown => ({
+    version: 1,
+    server: {
+      definition: definition(HTTP, {
+        type: 'http',
+        url,
+        headers: { Authorization: 'Bearer header', 'X-Empty': '' },
+        oauth: { clientId: 'client', clientSecret: 'client-secret' },
+      }),
+      configs: [
+        config('c1', {
+          extraHeaders: { 'X-Extra': 'extra-value', 'X-Blank': '' },
+          authToken: 'token-value',
+        }),
+        config('c2', { authToken: '' }),
+      ],
+    },
+  });
+  const commandFile = (): unknown => ({
+    version: 1,
+    server: {
+      definition: definition(COMMAND, {
+        type: 'command',
+        command: 'node',
+        args: ['server.js'],
+      }),
+      configs: [
+        config('c1', {
+          envVars: { API_KEY: 'env-value', UNSET: '' },
+          extraArgs: ['--verbose'],
+        }),
+      ],
+    },
+  });
+  let root: string;
+  let previousDataDir: string | undefined;
+  let repository: McpServerDiskRepository;
+  beforeEach(() => {
+    previousDataDir = process.env.CANOPY_DATA_DIR;
+    root = mkdtempSync(join(tmpdir(), 'can-10581-mcp-document-'));
+    process.env.CANOPY_DATA_DIR = root;
+    resetResolvedCanopyDataDirForTests();
+    repository = new McpServerDiskRepository(root);
+    for (const [id, file] of [
+      [HTTP, httpFile()],
+      [COMMAND, commandFile()],
+    ] as const) {
+      const path = repository.serverPath(id);
+      mkdirSync(dirname(path), { recursive: true });
+      writeFileSync(path, JSON.stringify(file));
+    }
+  });
+  afterEach(() => {
+    if (previousDataDir === undefined) delete process.env.CANOPY_DATA_DIR;
+    else process.env.CANOPY_DATA_DIR = previousDataDir;
+    resetResolvedCanopyDataDirForTests();
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  it('holds the in-process reader values by reference, the OAuth client secret too, never an empty value', async () => {
+    const http = normalizePersistedMcpServerFile(httpFile(), HTTP).server;
+    const servers = [
+      http,
+      normalizePersistedMcpServerFile(commandFile(), COMMAND).server,
+    ];
+    const built = buildMcpServerSecretsDocument(servers);
+    const encoded = encodeMcpServerSecretsDocument(built);
+    expect(Buffer.byteLength(encoded)).toBeLessThan(
+      MCP_SERVER_SECRETS_FAMILY_ROW.maxBytes,
+    );
+    const document = decodeMcpServerSecretsDocument(Buffer.from(encoded));
+    expect(document).toEqual(built);
+
+    // Every slot the in-process reader maps, read from the same files.
+    const slots = servers.flatMap((server) =>
+      daemonMcpServerSlots(server).map((entry) => ({
+        record: server.definition.id,
+        ...entry,
+      })),
+    );
+    expect(slots).toHaveLength(9);
+    const reads = await createDaemonExecutionSecretReader({
+      mcpServers: repository,
+    }).read(
+      slots.map(({ record, slot }) => ({
+        name: 'SECRET',
+        source: {
+          kind: 'stored-secret',
+          family: 'mcp.server',
+          record,
+          ref: storedSecretRef('mcp.server', record, slot),
+        },
+      })),
+      new AbortController().signal,
+    );
+    const reader = new Map<string, string>();
+    slots.forEach(({ record, slot }, index) => {
+      const read = reads[index];
+      if (read?.status === 'ok')
+        reader.set(storedSecretRef('mcp.server', record, slot), read.value);
+    });
+    const held = new Map(
+      servers.flatMap((server) => [
+        ...mcpServerSecretsDocumentValues(document, server.definition.id),
+      ]),
+    );
+    const clientSecret = storedSecretRef(
+      'mcp.server',
+      HTTP,
+      'definition/oauth/clientSecret',
+    );
+    // The client secret is held but never an execution secret.
+    expect(
+      document.servers[HTTP]?.['definition/oauth/clientSecret']?.value,
+    ).toBe('client-secret');
+    expect(held.has(clientSecret)).toBe(false);
+    expect(reader.has(clientSecret)).toBe(false);
+    // An unknown or inherited id holds nothing.
+    for (const record of ['0123', 'constructor', '__proto__'])
+      expect(mcpServerSecretsDocumentValues(document, record).size).toBe(0);
+    // The reader serves empty values as empty; the document drops them.
+    expect([...reader].filter(([, value]) => value.length === 0)).toHaveLength(
+      4,
+    );
+    expect(held).toEqual(
+      new Map([...reader].filter(([, value]) => value.length > 0)),
+    );
+    expect(held.size).toBe(4);
+    // Nothing else is held: four values and the client secret.
+    expect(
+      Object.values(document.servers).flatMap((slots) => Object.keys(slots)),
+    ).toHaveLength(5);
+    expect(document.servers[HTTP]).not.toHaveProperty(
+      'definition/headers/X-Empty',
+    );
+    expect(document.servers[HTTP]).not.toHaveProperty('config/c2/authToken');
+    expect(document.servers[COMMAND]).not.toHaveProperty(
+      'config/c1/envVars/UNSET',
+    );
+
+    // Each destination is the save resolver's: a projected view resolves back
+    // to the same server, and a moved URL changes exactly the HTTP server's
+    // destinations, which the resolver refuses.
+    for (const server of servers)
+      expect(
+        resolveMcpServerSecretInputs(
+          server.definition.id,
+          projectMcpServerDataView(server),
+          server,
+        ),
+      ).toEqual(server);
+    for (const { record, slot, value, destination } of slots)
+      if (value.length > 0)
+        expect(document.servers[record]?.[slot]?.destination).toBe(destination);
+    const moved = normalizePersistedMcpServerFile(
+      httpFile('https://elsewhere.example.test/'),
+      HTTP,
+    ).server;
+    const movedDocument = buildMcpServerSecretsDocument([moved]);
+    expect(Object.keys(movedDocument.servers[HTTP] ?? {})).toEqual(
+      Object.keys(document.servers[HTTP] ?? {}),
+    );
+    for (const [slot, entry] of Object.entries(document.servers[HTTP] ?? {}))
+      expect(movedDocument.servers[HTTP]?.[slot]?.destination).not.toBe(
+        entry.destination,
+      );
+    const view = projectMcpServerDataView(http);
+    let refusal: unknown;
+    try {
+      resolveMcpServerSecretInputs(
+        HTTP,
+        {
+          ...view,
+          definition: { ...view.definition, url: moved.definition.url },
+        },
+        http,
+      );
+    } catch (error) {
+      refusal = error;
+    }
+    expect(refusal).toMatchObject({
+      code: 'stored_secret_destination_changed',
+    });
+    // Reserved: the read table still serves mcp.server from the files.
+    expect(MCP_SERVER_SECRETS_FAMILY_ROW.state).toBe('reserved');
+    expect(
+      VAULT_EXECUTION_READ_TABLE.find(
+        (row) => row.source === 'stored-secret:mcp.server',
+      )?.family,
+    ).toBeNull();
+  });
+
+  it('refuses a malformed document with one fixed error that echoes nothing', () => {
+    const entry = { value: 'leaked-value', destination: 'leaked-destination' };
+    // An invalid continuation byte inside a quoted value, which a lenient
+    // decoder would replace with U+FFFD and accept.
+    const malformedUtf8 = Buffer.concat([
+      Buffer.from('{"version":1,"servers":{"abc":{"s":{"value":"leaked-'),
+      Buffer.from([0xc3, 0x28]),
+      Buffer.from('"}}}}'),
+    ]);
+    for (const material of [
+      malformedUtf8,
+      Buffer.concat([
+        Buffer.from([0xef, 0xbb, 0xbf]),
+        Buffer.from(JSON.stringify({ version: 1, servers: {} })),
+      ]),
+      ...[
+        '{"version":1,"servers":{"abc":{"s":{"value":"leaked-value"',
+        'leaked-value',
+        JSON.stringify(null),
+        JSON.stringify([]),
+        JSON.stringify({ version: 2, servers: {} }),
+        JSON.stringify({ version: 1 }),
+        JSON.stringify({ version: 1, servers: [] }),
+        JSON.stringify({ version: 1, servers: { 'Not-Hex': { s: entry } } }),
+        // Over the repository's 256-character server-id limit.
+        JSON.stringify({
+          version: 1,
+          servers: { ['a'.repeat(257)]: { s: entry } },
+        }),
+        JSON.stringify({ version: 1, servers: { abc: [] } }),
+        JSON.stringify({ version: 1, servers: { abc: { s: 'leaked-value' } } }),
+        JSON.stringify({ version: 1, servers: { abc: { '': entry } } }),
+        JSON.stringify({ version: 1, servers: { abc: { s: { value: '' } } } }),
+        JSON.stringify({ version: 1, servers: { abc: { s: { value: 7 } } } }),
+        JSON.stringify({
+          version: 1,
+          servers: { abc: { s: { value: 'leaked-value', destination: 7 } } },
+        }),
+      ].map((text) => Buffer.from(text)),
+    ]) {
+      let caught: unknown;
+      try {
+        decodeMcpServerSecretsDocument(material);
+      } catch (error) {
+        caught = error;
+      }
+      expect(caught).toBeInstanceOf(Error);
+      if (!(caught instanceof Error)) continue;
+      expect(caught.message).toBe('Invalid MCP server secrets document.');
+      expect(caught.cause).toBeUndefined();
+      expect(String(caught.stack)).not.toContain('leaked');
+    }
+    // An empty document, and a slot without a destination, decode.
+    expect(
+      decodeMcpServerSecretsDocument(
+        Buffer.from(JSON.stringify({ version: 1, servers: {} })),
+      ),
+    ).toEqual({ version: 1, servers: {} });
+    expect(
+      decodeMcpServerSecretsDocument(
+        Buffer.from(
+          JSON.stringify({
+            version: 1,
+            servers: { abc: { s: { value: 'v' } } },
+          }),
+        ),
+      ),
+    ).toEqual({ version: 1, servers: { abc: { s: { value: 'v' } } } });
+    // A 256-character id is the longest the repository allows.
+    const longest = 'a'.repeat(256);
+    expect(
+      decodeMcpServerSecretsDocument(
+        Buffer.from(
+          JSON.stringify({
+            version: 1,
+            servers: { [longest]: { s: { value: 'v' } } },
+          }),
+        ),
+      ),
+    ).toEqual({ version: 1, servers: { [longest]: { s: { value: 'v' } } } });
+    // The builder refuses an id no server file can have, and a repeated one.
+    const server = normalizePersistedMcpServerFile(httpFile(), HTTP).server;
+    for (const id of ['Not-Hex', 'a'.repeat(257)]) {
+      let caught: unknown;
+      try {
+        buildMcpServerSecretsDocument([
+          { ...server, definition: { ...server.definition, id } },
+        ]);
+      } catch (error) {
+        caught = error;
+      }
+      expect(caught).toBeInstanceOf(Error);
+      if (!(caught instanceof Error)) continue;
+      expect(caught.message).toBe('Invalid MCP server secrets document.');
+      expect(caught.cause).toBeUndefined();
+      expect(String(caught.stack)).not.toContain(id);
+    }
+    expect(() => buildMcpServerSecretsDocument([server, server])).toThrow(
+      'Invalid MCP server secrets document.',
+    );
+    expect(
+      Object.keys(
+        buildMcpServerSecretsDocument([
+          { ...server, definition: { ...server.definition, id: longest } },
+        ]).servers,
+      ),
+    ).toEqual([longest]);
+  });
+
+  it('holds what the in-process reader serves when two slots derive one name', async () => {
+    // Slot names join unescaped segments, so two inputs can derive one name.
+    const SLOT = 'config/a/envVars/b/envVars/c';
+    const ref = storedSecretRef('mcp.server', COMMAND, SLOT);
+    for (const [first, second, held] of [
+      ['first-value', '', undefined],
+      ['', 'second-value', 'second-value'],
+      ['first-value', 'second-value', 'second-value'],
+    ] as const) {
+      const file = {
+        version: 1,
+        server: {
+          definition: definition(COMMAND, {
+            type: 'command',
+            command: 'node',
+            args: [],
+          }),
+          configs: [
+            config('a', { envVars: { 'b/envVars/c': first } }),
+            config('a/envVars/b', {
+              envVars: { c: second },
+              extraArgs: ['--second'],
+            }),
+          ],
+        },
+      };
+      writeFileSync(repository.serverPath(COMMAND), JSON.stringify(file));
+      const colliding = normalizePersistedMcpServerFile(file, COMMAND).server;
+      const slots = daemonMcpServerSlots(colliding);
+      expect(slots.map(({ slot }) => slot)).toEqual([SLOT, SLOT]);
+      expect(slots[0]?.destination).not.toBe(slots[1]?.destination);
+      const [read] = await createDaemonExecutionSecretReader({
+        mcpServers: repository,
+      }).read(
+        [
+          {
+            name: 'SECRET',
+            source: {
+              kind: 'stored-secret',
+              family: 'mcp.server',
+              record: COMMAND,
+              ref,
+            },
+          },
+        ],
+        new AbortController().signal,
+      );
+      // The reader's last slot wins, empty or not.
+      expect(read).toEqual({ status: 'ok', value: second });
+      const document = buildMcpServerSecretsDocument([colliding]);
+      expect(mcpServerSecretsDocumentValues(document, COMMAND)).toEqual(
+        new Map(held === undefined ? [] : [[ref, held]]),
+      );
+      expect(document.servers[COMMAND]).toEqual(
+        held === undefined
+          ? {}
+          : { [SLOT]: { value: held, destination: slots[1]?.destination } },
+      );
+      // One server's collision never blocks another server's values.
+      const both = buildMcpServerSecretsDocument([
+        normalizePersistedMcpServerFile(httpFile(), HTTP).server,
+        colliding,
+      ]);
+      expect(Object.keys(both.servers)).toEqual([HTTP, COMMAND]);
+      expect(both.servers[HTTP]?.['config/c1/authToken']?.value).toBe(
+        'token-value',
+      );
     }
   });
 });

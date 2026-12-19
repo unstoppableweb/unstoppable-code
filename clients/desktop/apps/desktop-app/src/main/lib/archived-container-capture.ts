@@ -1,3 +1,4 @@
+import type { ArchiveChatCapture } from '../canopy-runtime/daemon-chat-scope-route';
 /**
  * Shared capture orchestration for archived containers, so the two container
  * kinds cannot drift: the work-entry delete path commits in one step here,
@@ -51,12 +52,14 @@ export async function captureWorkEntryArchivedContainer(options: {
   entryCreatedAt: string;
   retentionDays: number;
   lockAfterArchive?: boolean;
+  captureChats?: ArchiveChatCapture;
 }): Promise<void> {
   const capture = await beginArchivedContainerCapture(
     options.workspaceId,
     options.entryId,
     {
       allowDuringScopeDeletion: true,
+      captureChats: options.captureChats,
       expectedCreatedAt: options.entryCreatedAt,
       appendToCommittedCapture: true,
     },

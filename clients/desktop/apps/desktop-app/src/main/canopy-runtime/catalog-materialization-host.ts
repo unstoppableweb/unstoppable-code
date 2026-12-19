@@ -1,6 +1,7 @@
 import { existsSync } from 'node:fs';
-import { readFile, realpath } from 'node:fs/promises';
+import { realpath } from 'node:fs/promises';
 import { join } from 'node:path';
+import { withContainedFile } from '@canopy/core-runtime/node/path-safety';
 import {
   CatalogSelectionUnavailableError,
   WorkerCatalogMcpStateError,
@@ -77,7 +78,8 @@ export interface DesktopMaterializationDeps extends Pick<
   realpath(path: string): Promise<string>;
   /** CAN-4124: version reads that never write or migrate the lock. */
   readLockSnapshot(): Promise<SkillLockSnapshot>;
-  readSkillFile(path: string): Promise<Buffer>;
+  /** Reads `path` held open inside the skill directory `root`; a symbolic link out of it is refused. */
+  readSkillFile(path: string, root: string): Promise<Buffer>;
   skillExists(path: string): boolean;
   /** Lexical containment in the skills or bundled root; null on escape (a warning is pushed). */
   resolveSkillDirectory(
@@ -144,7 +146,8 @@ const defaultDeps: DesktopMaterializationDeps = {
     ),
   realpath: (path) => realpath(path),
   readLockSnapshot: () => readSkillLockSnapshot(),
-  readSkillFile: (path) => readFile(path),
+  readSkillFile: (path, root) =>
+    withContainedFile(root, path, (handle) => handle.readFile()),
   skillExists: (path) => existsSync(path),
   resolveSkillDirectory: async (ref, warnings) =>
     (await import('../plugins/plugin-resolver')).resolveSelectedSkillDirectory(
@@ -267,7 +270,7 @@ export function createDesktopMaterializationResolver(
           ref,
           skillMdPath,
           lock,
-          (path) => deps.readSkillFile(path),
+          (path) => deps.readSkillFile(path, dir),
         );
         if (skillRevision === null) {
           unavailable.push({ entryId, reason: 'missing' });
@@ -437,7 +440,7 @@ export function createDesktopWorkerCatalogHost(
         ref,
         skillMdPath,
         await deps.readLockSnapshot(),
-        (path) => deps.readSkillFile(path),
+        (path) => deps.readSkillFile(path, dir),
       );
       if (skillRevision === null) return null;
       return {

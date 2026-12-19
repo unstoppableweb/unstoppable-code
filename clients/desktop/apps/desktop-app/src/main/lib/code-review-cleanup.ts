@@ -7,7 +7,10 @@ import {
 } from './directory-effect-admission';
 import { rm } from 'node:fs/promises';
 import { CODE_REVIEW_CHAT_PROJECT_ID } from '@canopy/desktop-shared/types';
-import { removePersistedWorktreeDataDirectory } from '@canopy/desktop-shared/node/lib/worktree-data-cleanup';
+import {
+  acquireWorktreePanelLayoutCleanupHold,
+  removeWorktreeDataDirectoryPreservingPanelLayout,
+} from './worktree-item-store';
 import { terminalPersistenceStore } from '../terminal/persistence';
 import { getChatStateService } from '../services/chat-state-service';
 import { getChatSearchService } from '../chat-search/service';
@@ -139,12 +142,27 @@ async function retireCodeReviewTargetWithDirectory(
         worktreeId: scopeKey,
       });
       await drainDirectoryEffects(join(worktreeDataRootDir, scopeKey));
-      await removePersistedWorktreeDataDirectory(scope.projectId, scopeKey, {
-        worktreeDataRootDir,
-        removeTree: removeTreeWithoutAsar,
-      });
-      assertIdentity();
-      await removeCodeReviewTarget(scopeKey, owner, registryPath);
+      const layoutHold = await acquireWorktreePanelLayoutCleanupHold(
+        scope.projectId,
+        scopeKey,
+        scopeKey,
+      );
+      try {
+        await removeWorktreeDataDirectoryPreservingPanelLayout(
+          scope.projectId,
+          scopeKey,
+          {
+            worktreeDataRootDir,
+            worktreeDataTargetPath: join(worktreeDataRootDir, scopeKey),
+            removeTree: removeTreeWithoutAsar,
+          },
+        );
+        assertIdentity();
+        await removeCodeReviewTarget(scopeKey, owner, registryPath);
+        await layoutHold.queueDeferredPurge();
+      } finally {
+        layoutHold.release();
+      }
     });
   });
 }

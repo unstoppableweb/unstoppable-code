@@ -152,7 +152,7 @@ async function anotherBuildAtBound(
  * Windows, whose installer stops the daemon, any build an unpackaged (dev)
  * app finds, and an older one whose PID's
  * start identity cannot be confirmed or that cannot be signalled. Reconsider
- * once the oldest supported release stops its own daemon at install (CAN-8315).
+ * once the oldest supported release stops its own daemon at install (CAN-10573).
  */
 function attachAnotherBuild(
   anotherBuild: AnotherBuild,

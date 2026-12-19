@@ -948,6 +948,12 @@ export interface ChatQueueServiceDependencies {
   isTurnAuthPreflightRefusal?(error: unknown): boolean;
   /** Whether an error is a model gateway refusal. */
   isModelGatewayRefusal?(error: unknown): boolean;
+  /**
+   * The message of a refusal because the host hasn't read its model harness
+   * assignments (CAN-4706). The row is retired with it, its prompt kept as a
+   * failed turn, never parked, so later rows don't wait behind it.
+   */
+  modelHarnessAssignmentsRefusalMessage?(error: unknown): string | undefined;
   /** Whether an error is an AgentSenderContextError. */
   isAgentSenderContextError?(error: unknown): boolean;
   /** Create an agent send acceptance receipt for the request, if applicable. */
@@ -8647,6 +8653,24 @@ export class ChatQueueService {
         });
         this.releaseWatcherAuthority(message.request);
         return 'refused';
+      }
+      const harnessAssignmentsRefusal =
+        entry.discardedForDeletion === true
+          ? undefined
+          : this.#dependencies.modelHarnessAssignmentsRefusalMessage?.(error);
+      // Refused before anything was saved (CAN-4706): retire the row at once,
+      // so later sends to the chat are not held behind it, keeping its
+      // prompt as a failed turn with the refusal for the user to resend
+      // (CAN-10446).
+      if (harnessAssignmentsRefusal !== undefined) {
+        return (await this.retireKeepingPrompt(
+          message,
+          entry,
+          restore,
+          harnessAssignmentsRefusal,
+        ))
+          ? 'refused'
+          : 'restored';
       }
       const refusedByAuthPreflight =
         this.#dependencies.isTurnAuthPreflightRefusal?.(error) ?? false;

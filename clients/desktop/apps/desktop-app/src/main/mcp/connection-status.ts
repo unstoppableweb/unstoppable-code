@@ -13,6 +13,7 @@ import type {
   McpServerAuthStatus,
   McpServerData,
   McpServerConfigSummary,
+  McpServerDataView,
   McpServerHealthCheckResult,
   McpServerIndexEntry,
   McpServerStatusEntry,
@@ -21,6 +22,13 @@ import type {
 import { normalizeMcpServerFile } from '@canopy/execution-engine/types/mcp-servers';
 import { getMcpOAuthAuthStatusForDefinition } from './oauth-token-store';
 import { getMcpServerFilePath, getMcpServersIndexFilePath } from '../lib/paths';
+import {
+  MCP_SERVER_VIEW_READ_CONCURRENCY,
+  readMcpServerIndexFromDaemon,
+  readMcpServerViewFromDaemon,
+} from '../lib/daemon-mcp-server-route';
+import { mapWithConcurrency } from '../lib/concurrency';
+import { logMainProcessWarn } from '../lib/main-process-logging';
 import { readPreferencesFile } from '../lib/preferences-store';
 
 const endpointHealth = new Map<string, McpServerHealthCheckResult>();
@@ -200,34 +208,13 @@ export function getMcpServerHealth(
   return endpointHealth.get(serverId);
 }
 
-async function readIndex(): Promise<McpServersIndexFile> {
-  try {
-    const parsed: unknown = JSON.parse(
-      await readFile(getMcpServersIndexFilePath(), 'utf8'),
-    );
-    if (
-      !isRecord(parsed) ||
-      parsed.version !== 1 ||
-      !Array.isArray(parsed.servers) ||
-      !parsed.servers.every(isIndexEntry)
-    ) {
-      return { version: 1, servers: [] };
-    }
-    return { version: 1, servers: parsed.servers };
-  } catch {
-    return { version: 1, servers: [] };
-  }
-}
-
-async function readServer(id: string): Promise<McpServerData | null> {
-  try {
-    const raw = await readFile(getMcpServerFilePath(id), 'utf8');
-    const value: unknown = JSON.parse(raw);
-    const parsed = normalizeMcpServerFile(value, id);
-    return parsed.version === 1 && parsed.server ? parsed.server : null;
-  } catch {
-    return null;
-  }
+/**
+ * One server's view for status: null for a missing or malformed file, as
+ * the file read did. A refused read throws; the caller owns that policy.
+ */
+async function readServer(id: string): Promise<McpServerDataView | null> {
+  const read = await readMcpServerViewFromDaemon(id);
+  return read.kind === 'found' ? read.file.server : null;
 }
 
 function reachabilityOf(
@@ -286,7 +273,7 @@ export async function accountMcpAuthState(
 }
 
 async function authStatusForConfig(
-  server: McpServerData,
+  server: McpServerDataView,
   configId: string,
   enabled: boolean,
   handler: McpHttpAuthHandler,
@@ -340,7 +327,7 @@ async function authStatusForConfig(
 
 async function buildStatus(
   entry: McpServerIndexEntry,
-  server: McpServerData,
+  server: McpServerDataView,
   globalHandler: McpHttpAuthHandler,
 ): Promise<McpServerStatusEntry> {
   const health = endpointHealth.get(entry.id);
@@ -460,48 +447,88 @@ async function buildStatus(
   };
 }
 
-/** Derive one status entry per indexed server without network probing. */
-export async function listMcpServerStatuses(): Promise<McpServerStatusEntry[]> {
+/** The device index for the status list: empty on any failed read, logged. */
+async function readIndexForStatusList(): Promise<McpServersIndexFile> {
+  try {
+    return (await readMcpServerIndexFromDaemon()).index;
+  } catch (error) {
+    logMainProcessWarn('MCP server status read the index as empty', {
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return { version: 1, servers: [] };
+  }
+}
+
+/** The status list never throws: a failed read shows the server as missing. */
+async function readServerForStatusList(
+  id: string,
+): Promise<McpServerDataView | null> {
+  try {
+    return await readServer(id);
+  } catch (error) {
+    logMainProcessWarn('MCP server status read a server as not found', {
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return null;
+  }
+}
+
+/**
+ * Derive one status entry per indexed server without network probing.
+ * Never throws (CAN-10371): an index it can't read lists no device servers.
+ */
+export async function listMcpServerStatuses(
+  options: {
+    /** The device index when the caller already read it. */
+    readonly index?: McpServersIndexFile;
+    /** Only this server's rows, for a caller showing one server. */
+    readonly serverId?: string;
+  } = {},
+): Promise<McpServerStatusEntry[]> {
   const [index, preferences] = await Promise.all([
-    readIndex(),
+    options.index ?? readIndexForStatusList(),
     readPreferencesFile(),
   ]);
   const defaultHandler =
     preferences.mcpHttpAuthDefaultHandler ?? DEFAULT_MCP_HTTP_AUTH_HANDLER;
-  const statuses: McpServerStatusEntry[] = [];
   const catalog = await withAccountMcpInventory(index);
-  for (const entry of flattenMcpServerRows(catalog.servers)) {
-    if (entry.accountConnection) {
-      const state = await accountMcpAuthState({
-        serverId: entry.id,
-        configId: entry.accountConnection.configId,
-        accountConnectionId: entry.accountConnection.id,
-      });
-      statuses.push({
-        serverId: entry.id,
-        transport: 'http',
-        handler: 'account',
-        handlerSource: 'server',
-        connectionStatus:
-          state.authStatus === 'connected' ? 'connected' : 'auth_required',
-        reachability: 'unknown',
-        configs: [
-          {
-            configId: entry.accountConnection.configId,
-            authStatus: state.authStatus,
-          },
-        ],
-      });
-      continue;
-    }
-    const server = await readServer(entry.id);
-    statuses.push(
-      server
-        ? await buildStatus(entry, server, defaultHandler)
-        : missingServerStatus(entry),
-    );
-  }
-  return statuses;
+  const serverId = options.serverId;
+  const rows = flattenMcpServerRows(catalog.servers).filter(
+    (entry) => serverId === undefined || entry.id === serverId,
+  );
+  // Positional, so the list keeps the index's order.
+  return mapWithConcurrency(
+    rows,
+    MCP_SERVER_VIEW_READ_CONCURRENCY,
+    async (entry): Promise<McpServerStatusEntry> => {
+      if (entry.accountConnection) {
+        const state = await accountMcpAuthState({
+          serverId: entry.id,
+          configId: entry.accountConnection.configId,
+          accountConnectionId: entry.accountConnection.id,
+        });
+        return {
+          serverId: entry.id,
+          transport: 'http',
+          handler: 'account',
+          handlerSource: 'server',
+          connectionStatus:
+            state.authStatus === 'connected' ? 'connected' : 'auth_required',
+          reachability: 'unknown',
+          configs: [
+            {
+              configId: entry.accountConnection.configId,
+              authStatus: state.authStatus,
+            },
+          ],
+        };
+      }
+      const server = await readServerForStatusList(entry.id);
+      return server
+        ? buildStatus(entry, server, defaultHandler)
+        : missingServerStatus(entry);
+    },
+  );
 }
 
 function normalizeServerName(value: string): string {
@@ -509,28 +536,52 @@ function normalizeServerName(value: string): string {
 }
 
 /**
- * Resolve an MCP server a shared skill names in its instructions to local
- * state. A skill writes the server as it appears in tool names
- * (`mcp__Linear_App__...`), not as a curated catalog id, so this matches the
- * server's id, name, or catalog key ignoring case and separators. A heuristic
- * by design: the result only ever informs a readiness warning.
+ * Legacy in-process lookup (CAN-10371 compatibility debt): develop's direct
+ * reads of index.json and server-<id>.json, kept only for
+ * getMcpServerStatusByName and getMcpServerStatusByCatalogId. Their callers
+ * (package readiness, the package import resolvers, collections and
+ * templates) move to the daemon reads in the Part B follow-up, which deletes
+ * this; no other reader may use it. As on develop, an unreadable index reads
+ * as no servers and an unreadable server file as a missing server.
  */
-export async function getMcpServerStatusByName(
-  name: string,
+async function lookupMcpServerStatusInFilesLegacy(
+  matches: (entry: McpServerIndexEntry) => boolean,
 ): Promise<McpServerStatusEntry | null> {
-  const wanted = normalizeServerName(name);
-  if (wanted.length === 0) return null;
+  const readIndex = async (): Promise<McpServersIndexFile> => {
+    try {
+      const parsed: unknown = JSON.parse(
+        await readFile(getMcpServersIndexFilePath(), 'utf8'),
+      );
+      if (
+        !isRecord(parsed) ||
+        parsed.version !== 1 ||
+        !Array.isArray(parsed.servers) ||
+        !parsed.servers.every(isIndexEntry)
+      ) {
+        return { version: 1, servers: [] };
+      }
+      return { version: 1, servers: parsed.servers };
+    } catch {
+      return { version: 1, servers: [] };
+    }
+  };
+  const readServerFile = async (id: string): Promise<McpServerData | null> => {
+    try {
+      const raw = await readFile(getMcpServerFilePath(id), 'utf8');
+      const value: unknown = JSON.parse(raw);
+      const parsed = normalizeMcpServerFile(value, id);
+      return parsed.version === 1 && parsed.server ? parsed.server : null;
+    } catch {
+      return null;
+    }
+  };
   const [index, preferences] = await Promise.all([
     readIndex(),
     readPreferencesFile(),
   ]);
-  const entry = index.servers.find((candidate) =>
-    [candidate.id, candidate.name, candidate.curatedKey].some(
-      (value) => value !== undefined && normalizeServerName(value) === wanted,
-    ),
-  );
+  const entry = index.servers.find(matches);
   if (!entry) return null;
-  const server = await readServer(entry.id);
+  const server = await readServerFile(entry.id);
   if (!server) return missingServerStatus(entry);
   return buildStatus(
     entry,
@@ -539,24 +590,35 @@ export async function getMcpServerStatusByName(
   );
 }
 
-/** Resolve a package's portable curated catalog id to local MCP state. */
+/**
+ * Resolve an MCP server a shared skill names in its instructions to local
+ * state. A skill writes the server as it appears in tool names
+ * (`mcp__Linear_App__...`), not as a curated catalog id, so this matches the
+ * server's id, name, or catalog key ignoring case and separators. A heuristic
+ * by design: the result only ever informs a readiness warning. Reads the
+ * files through {@link lookupMcpServerStatusInFilesLegacy}.
+ */
+export async function getMcpServerStatusByName(
+  name: string,
+): Promise<McpServerStatusEntry | null> {
+  const wanted = normalizeServerName(name);
+  if (wanted.length === 0) return null;
+  return lookupMcpServerStatusInFilesLegacy((candidate) =>
+    [candidate.id, candidate.name, candidate.curatedKey].some(
+      (value) => value !== undefined && normalizeServerName(value) === wanted,
+    ),
+  );
+}
+
+/**
+ * Resolve a package's portable curated catalog id to local MCP state. Reads
+ * the files through {@link lookupMcpServerStatusInFilesLegacy}.
+ */
 export async function getMcpServerStatusByCatalogId(
   catalogId: string,
 ): Promise<McpServerStatusEntry | null> {
-  const [index, preferences] = await Promise.all([
-    readIndex(),
-    readPreferencesFile(),
-  ]);
-  const entry = index.servers.find(
+  return lookupMcpServerStatusInFilesLegacy(
     (candidate) =>
       candidate.curatedKey === catalogId || candidate.id === catalogId,
-  );
-  if (!entry) return null;
-  const server = await readServer(entry.id);
-  if (!server) return missingServerStatus(entry);
-  return buildStatus(
-    entry,
-    server,
-    preferences.mcpHttpAuthDefaultHandler ?? DEFAULT_MCP_HTTP_AUTH_HANDLER,
   );
 }

@@ -147,6 +147,8 @@ import {
   type WorkflowVaultEncryptionPort,
 } from '../pipeline-editor/workflow-sealed-storage';
 import { createWorkflowRecordSealer } from '@canopy/core-runtime/node/workflow/sealed-records';
+import { createDaemonWorkflowRecordSealer } from '@canopy/core-runtime/node/vault';
+import { createWorkflowVaultKeySeedSource } from '../lib/workflow-vault-key-seed';
 import * as workflowRegistry from '../pipeline-editor/workflow-chat-registry';
 import {
   getWorkflowAttachmentStore,
@@ -6372,6 +6374,190 @@ describe('workflow record envelope across the core-runtime move', () => {
     }
     for (const bytes of notEnvelopes) {
       expect(isWorkflowSealedEnvelope(bytes)).toBe(false);
+    }
+  });
+});
+
+// CAN-10549 (WF-1b): the daemon's record sealer over its vault copy of main's
+// key file, as main's own seed reader sends it, opens what main sealed and
+// the reverse; both holders decode the key document with one decoder.
+describe('workflow data keys shared with the daemon (CAN-10549)', () => {
+  const port: WorkflowVaultEncryptionPort = {
+    assertCanRead: () => undefined,
+    assertCanWrite: () => undefined,
+    encrypt: (text) => Buffer.from(text, 'utf8').reverse(),
+    decrypt: (wrapped) => Buffer.from(wrapped).reverse().toString('utf8'),
+  };
+  const aad = { purpose: 'transcript', scopeId: 'wf-1', offset: 3 };
+  const noConflict = {
+    present: (): Promise<boolean> => Promise.resolve(false),
+    latched: (): boolean => false,
+  };
+  let keysDir: string;
+  beforeEach(async () => {
+    keysDir = await mkdtemp(join(tmpdir(), 'workflow-keys-daemon-'));
+  });
+  afterEach(async () => {
+    await rm(keysDir, { recursive: true, force: true });
+  });
+  /** The vault copy as the daemon's authority resolves it. */
+  const resolving = (
+    document: () => Uint8Array | null,
+  ): Parameters<typeof createDaemonWorkflowRecordSealer>[0]['authority'] => ({
+    resolve: (purpose) => {
+      const material = purpose === 'workflow-seal' ? document() : null;
+      return Promise.resolve(
+        material
+          ? {
+              kind: 'available',
+              material: Buffer.from(material),
+              admit: () => Promise.reject(new Error('Not admitted here.')),
+            }
+          : { kind: 'absent', reason: 'absent' },
+      );
+    },
+  });
+
+  it("opens main's envelopes with the daemon sealer over the seeded document, and the reverse", async () => {
+    const keysFilePath = join(keysDir, 'workflow-vault-keys-v1.bin');
+    const installed = jest.fn();
+    const main = createWorkflowSealedStorage({
+      keysFilePath,
+      encryption: port,
+      onKeysInstalled: installed,
+    });
+    const fromMain = await main.seal('transcript', aad, 'sealed by main');
+    expect(installed).toHaveBeenCalledTimes(1);
+    const read = await createWorkflowVaultKeySeedSource({
+      keysFilePath,
+      encryption: port,
+    }).read();
+    if (read.kind !== 'seed') throw new Error('Expected a seed.');
+    let vault: Uint8Array | null = null;
+    const factory = createDaemonWorkflowRecordSealer({
+      authority: resolving(() => vault),
+      conflicts: noConflict,
+    });
+    // Not seeded yet: refused, and the refusal isn't cached.
+    await expect(factory()).rejects.toMatchObject({
+      name: 'WorkflowSealedStorageError',
+      code: 'secure_storage_unavailable',
+    });
+    vault = Buffer.from(read.key);
+    const daemon = await factory();
+    expect(await factory()).toBe(daemon);
+    expect(daemon.open('transcript', aad, fromMain).toString('utf8')).toBe(
+      'sealed by main',
+    );
+    for (const purpose of ['transcript', 'attachment', 'metadata'] as const) {
+      const sealedByDaemon = daemon.seal(purpose, aad, `daemon ${purpose}`);
+      expect(
+        (await main.open(purpose, aad, sealedByDaemon)).toString('utf8'),
+      ).toBe(`daemon ${purpose}`);
+    }
+    const thrownCode = (run: () => unknown): unknown => {
+      try {
+        run();
+      } catch (error) {
+        return error instanceof Error && 'code' in error ? error.code : error;
+      }
+      return undefined;
+    };
+    // A recorded seed conflict fails the factory closed, a cached sealer too,
+    // and a sealer it already handed out refuses every seal and open.
+    let conflicted = false;
+    const guarded = createDaemonWorkflowRecordSealer({
+      authority: resolving(() => vault),
+      conflicts: {
+        present: () => Promise.resolve(conflicted),
+        latched: () => conflicted,
+      },
+    });
+    const handedOut = await guarded();
+    const beforeConflict = handedOut.seal('metadata', aad, 'before');
+    conflicted = true;
+    await expect(guarded()).rejects.toMatchObject({
+      name: 'WorkflowSealedStorageError',
+      code: 'key_conflict',
+    });
+    expect(thrownCode(() => handedOut.seal('metadata', aad, 'after'))).toBe(
+      'key_conflict',
+    );
+    expect(
+      thrownCode(() => handedOut.open('metadata', aad, beforeConflict)),
+    ).toBe('key_conflict');
+    // The resolved copy is zero-filled once the sealer holds its own keys.
+    const resolvedCopies: Buffer[] = [];
+    const watched = createDaemonWorkflowRecordSealer({
+      conflicts: noConflict,
+      authority: {
+        resolve: () => {
+          const material = Buffer.from(read.key);
+          resolvedCopies.push(material);
+          return Promise.resolve({
+            kind: 'available',
+            material,
+            admit: () => Promise.reject(new Error('Not admitted here.')),
+          });
+        },
+      },
+    });
+    await watched();
+    expect(resolvedCopies).toHaveLength(1);
+    expect(resolvedCopies[0]?.every((byte) => byte === 0)).toBe(true);
+  });
+
+  it('refuses a document either holder could not decode, as key_file_invalid', async () => {
+    const valid = {
+      version: 1,
+      transcriptDekBase64: Buffer.alloc(32, 1).toString('base64'),
+      attachmentDekBase64: Buffer.alloc(32, 2).toString('base64'),
+      metadataDekBase64: Buffer.alloc(32, 3).toString('base64'),
+    };
+    const invalid = [
+      'not json',
+      JSON.stringify([valid]),
+      JSON.stringify({ ...valid, version: 2 }),
+      JSON.stringify({ ...valid, metadataDekBase64: undefined }),
+      JSON.stringify({
+        ...valid,
+        attachmentDekBase64: Buffer.alloc(31, 2).toString('base64'),
+      }),
+      // Not canonical base64: the same bytes, unpadded.
+      JSON.stringify({
+        ...valid,
+        transcriptDekBase64: valid.transcriptDekBase64.replace(/=+$/, ''),
+      }),
+    ];
+    for (const [index, document] of invalid.entries()) {
+      const keysFilePath = join(keysDir, `keys-${index}.bin`);
+      await writeFile(keysFilePath, port.encrypt(document));
+      const installed = jest.fn();
+      const main = createWorkflowSealedStorage({
+        keysFilePath,
+        encryption: port,
+        onKeysInstalled: installed,
+      });
+      await expect(main.seal('metadata', aad, 'x')).rejects.toMatchObject({
+        code: 'key_file_invalid',
+      });
+      // An invalid file is never replaced, and is no install.
+      expect(installed).not.toHaveBeenCalled();
+      await expect(
+        createWorkflowVaultKeySeedSource({
+          keysFilePath,
+          encryption: port,
+        }).read(),
+      ).resolves.toEqual({ kind: 'none' });
+      await expect(
+        createDaemonWorkflowRecordSealer({
+          authority: resolving(() => Buffer.from(document)),
+          conflicts: noConflict,
+        })(),
+      ).rejects.toMatchObject({
+        name: 'WorkflowSealedStorageError',
+        code: 'key_file_invalid',
+      });
     }
   });
 });

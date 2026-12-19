@@ -1,3 +1,4 @@
+import { executionBotModeBlock } from '@canopy/execution-engine/pipelines/bot-mode-block';
 import { PIPELINE_REVISION_CHANGED_MESSAGE } from '@canopy/desktop-shared/constants/pipeline-revision';
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import { useSyncExternalStore } from 'react';
@@ -446,6 +447,7 @@ export function summaryFromState(state: ExecutionState): ExecutionSummary {
     trigger_source: state.trigger_source,
     execution_context: state.execution_context,
     initiator: state.initiator,
+    bot_mode_block: executionBotModeBlock(state),
   };
   return summary;
 }

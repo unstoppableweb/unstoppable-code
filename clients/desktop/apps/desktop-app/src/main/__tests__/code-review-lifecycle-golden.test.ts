@@ -2637,15 +2637,21 @@ describe('selected-root namespace custody and admission', () => {
     await expectUnqualified();
     const data = getWorktreeDataDir(owner.projectId, owner.worktreeId);
     put(join(data, 'panel-layout.json'), '{}');
-    put(
-      getCodeReviewStateFilePath(owner.projectId, owner.worktreeId),
-      JSON.stringify({ version: 1, commentThreads: [] }),
+    put(join(data, 'terminal-state.json'), '{}');
+    const reviewStatePath = getCodeReviewStateFilePath(
+      owner.projectId,
+      owner.worktreeId,
     );
+    put(reviewStatePath, JSON.stringify({ version: 1, commentThreads: [] }));
     const warnings = await cleanupPersistedWorktreeData(
       owner.projectId,
       owner.worktreeId,
     );
-    expect(existsSync(data)).toBe(false);
+    // Main removes review state and main-owned worktree metadata, while
+    // daemon-owned panel-layout.json stays preserved when no daemon holds it (CAN-9905).
+    expect(existsSync(reviewStatePath)).toBe(false);
+    expect(existsSync(join(data, 'terminal-state.json'))).toBe(false);
+    expect(existsSync(join(data, 'panel-layout.json'))).toBe(true);
     expect(warnings).toEqual([]);
     expect(await listCodeReviewTargets()).toEqual({});
     expect(readFileSync(legacy, 'utf8')).toBe(raw);

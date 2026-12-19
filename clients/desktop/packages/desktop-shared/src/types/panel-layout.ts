@@ -79,6 +79,12 @@ export interface LoadWorktreePanelLayoutResponse {
    * validating with `migratePanelLayout`.
    */
   layout: unknown;
+  /**
+   * Confirmed daemon file state (`'absent'`, `'present'`, or `'corrupt'`).
+   * Distinguishes confirmed file absence from malformed JSON so callers do not
+   * treat corrupt persisted layouts as absent.
+   */
+  fileState?: 'absent' | 'present' | 'corrupt';
 }
 
 export interface SaveWorktreePanelLayoutRequest {

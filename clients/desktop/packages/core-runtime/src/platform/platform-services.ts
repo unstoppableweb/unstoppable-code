@@ -115,8 +115,11 @@ export type PlatformPipePeerTrust =
 export interface PlatformPipePeer {
   readonly trust: PlatformPipePeerTrust;
   /**
-   * The client-reported process id (GetNamedPipeClientProcessId). A client
-   * can set it on its own end, so it is a liveness hint, never authority.
+   * The client-reported process id (GetNamedPipeClientProcessId): the
+   * process that opened the handle, which need not be the one writing to it
+   * (an inherited or duplicated handle). A client can set it on its own end,
+   * so it is only a fast path to the owner's death, never authority and never
+   * what keeps an owner alive (CAN-10553).
    */
   readonly pid: number | null;
   /** Terminal Services session of the client, or null when unreadable. */

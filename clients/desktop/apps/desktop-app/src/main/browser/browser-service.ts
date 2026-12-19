@@ -4250,6 +4250,7 @@ export class BrowserService {
       sameBrowserUrl(state.view.webContents.getURL(), url)
     ) {
       state.pendingBeforeUnloadAction = { kind: 'reload' };
+      this.supersedeTrackedLoad(state);
       state.view.webContents.reload();
       return state.snapshot;
     }
@@ -4261,6 +4262,7 @@ export class BrowserService {
     const state = this.requireSession(browserId);
     if (canGoBack(state.view.webContents)) {
       state.pendingBeforeUnloadAction = { kind: 'back' };
+      this.supersedeTrackedLoad(state);
       goBack(state.view.webContents);
     }
     return Promise.resolve(this.refreshNavigationState(state));
@@ -4270,6 +4272,7 @@ export class BrowserService {
     const state = this.requireSession(browserId);
     if (canGoForward(state.view.webContents)) {
       state.pendingBeforeUnloadAction = { kind: 'forward' };
+      this.supersedeTrackedLoad(state);
       goForward(state.view.webContents);
     }
     return Promise.resolve(this.refreshNavigationState(state));
@@ -4328,6 +4331,7 @@ export class BrowserService {
   reload(browserId: string): Promise<BrowserSessionSnapshot> {
     const state = this.requireSession(browserId);
     state.pendingBeforeUnloadAction = { kind: 'reload' };
+    this.supersedeTrackedLoad(state);
     state.view.webContents.reload();
     return Promise.resolve(this.refreshNavigationState(state));
   }
@@ -11516,6 +11520,7 @@ export class BrowserService {
       void this.loadUrlWithBoundedWait(state, action.url);
       return;
     }
+    this.supersedeTrackedLoad(state);
     if (action.kind === 'back') {
       goBack(contents);
       return;
@@ -13491,6 +13496,18 @@ export class BrowserService {
     }
 
     return state.snapshot;
+  }
+
+  /**
+   * A reload or history step supersedes the load `loadURL` is tracking, which
+   * then rejects with ERR_ABORTED. That rejection must not mark the tab
+   * failed: the newer navigation reports how the page loaded. If a
+   * beforeunload prompt then cancels the step, the page's own load events
+   * still settle the tab. A same-URL reload the page starts itself is not
+   * covered: it still aborts the tracked load with the URL unchanged.
+   */
+  private supersedeTrackedLoad(state: LiveBrowserSession): void {
+    state.navigationSequence += 1;
   }
 
   private isCurrentNavigation(

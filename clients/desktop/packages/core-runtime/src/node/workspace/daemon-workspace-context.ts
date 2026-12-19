@@ -5,6 +5,7 @@ import {
   CORE_WORKSPACE_CONTEXT_GRANTS,
   CORE_WORKSPACE_CONTEXT_INSTRUCTION_DEFINITIONS,
   CORE_WORKSPACE_CONTEXT_QUERY_DEFINITIONS,
+  CORE_WORKSPACE_CONTEXT_SCHEMA_REVISIONS,
   CORE_WORKSPACE_CONTEXT_STREAM_DEFINITIONS,
   type CanopyCallerDescriptor,
   type CoreWorkspaceContextChangeReason,
@@ -144,6 +145,23 @@ export interface DaemonWorkspaceContextStore {
   organizationProjectsAvailable(): boolean;
   /** The account the last `syncAccount` named, null signed out (CAN-9911 R1). */
   accountId(): string | null;
+  /**
+   * Runs `work` on the context's queue with its current state (CAN-10242):
+   * no sync, switch or set lands until `work` settles, so a scope `work`
+   * checks still holds for the writes it makes. Keep `work` short.
+   */
+  hold<T>(
+    work: (current: DaemonWorkspaceContextHeld) => Promise<T>,
+  ): Promise<T>;
+}
+
+/** The context as one `hold` callback sees it, all read at the same point. */
+export interface DaemonWorkspaceContextHeld {
+  readonly snapshot: CoreWorkspaceContextSnapshot;
+  /** Drawn when this store is created, once per core start (CAN-10242). */
+  readonly instanceId: string;
+  readonly accountId: string | null;
+  readonly organizationProjectsAvailable: boolean;
 }
 
 export interface DaemonWorkspaceContextOptions {
@@ -169,6 +187,7 @@ export function createDaemonWorkspaceContextStore({
     ...(sleep ? { sleep } : {}),
   };
   const filePath = join(dataRoot, 'workspace-context.json');
+  const instanceId = randomUUID();
   let accountId: string | null = null;
   let organizationProjectsAvailable = true;
   let revisionFloor = 0;
@@ -493,6 +512,15 @@ export function createDaemonWorkspaceContextStore({
     },
     organizationProjectsAvailable: () => organizationProjectsAvailable,
     accountId: () => accountId,
+    hold: (work) =>
+      enqueue(() =>
+        work({
+          snapshot: projected(),
+          instanceId,
+          accountId,
+          organizationProjectsAvailable,
+        }),
+      ),
   };
 }
 
@@ -513,6 +541,7 @@ export function createCoreWorkspaceContextModule(
   const module = defineRuntimeModule({
     name: 'core.workspace.context',
     plane: 'core',
+    schemaRevisions: CORE_WORKSPACE_CONTEXT_SCHEMA_REVISIONS,
     services: [
       {
         name: 'core.workspace.context',
@@ -531,7 +560,15 @@ export function createCoreWorkspaceContextModule(
     },
     handlers: {
       queries: {
-        'core.workspace.context.get': () => store.get(),
+        'core.workspace.context.get': (params) =>
+          'revision' in params
+            ? store.hold((current) =>
+                Promise.resolve({
+                  ...current.snapshot,
+                  instanceId: current.instanceId,
+                }),
+              )
+            : store.get(),
       },
       instructions: {
         'core.workspace.context.set': ({ context, expectedRevision }) =>

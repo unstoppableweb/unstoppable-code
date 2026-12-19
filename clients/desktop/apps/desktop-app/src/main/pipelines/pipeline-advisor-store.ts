@@ -1,13 +1,7 @@
 import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import type {
-  PipelineAdvisorReport,
-  PipelineAdvisorSnapshot,
-} from '@canopy/execution-engine/types/pipeline';
-import {
-  normalizePipelineAdvisorSnapshot,
-  PIPELINE_ADVISOR_REPORT_LIMIT,
-} from '@canopy/protocol/canopy-core';
+import type { PipelineAdvisorSnapshot } from '@canopy/execution-engine/types/pipeline';
+import { normalizePipelineAdvisorSnapshot } from '@canopy/protocol/canopy-core';
 
 export const PIPELINE_ADVISOR_FILE_NAME = 'pipeline-advisor.json';
 
@@ -69,10 +63,4 @@ export async function writePipelineAdvisorSnapshot(
       await unlink(tempPath).catch(() => undefined);
     }
   }
-}
-
-export function normalizePipelineAdvisorReports(
-  reports: PipelineAdvisorReport[],
-): PipelineAdvisorReport[] {
-  return reports.slice(-PIPELINE_ADVISOR_REPORT_LIMIT);
 }

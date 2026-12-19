@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import {
-  codexServiceTierForModelConfig,
+  codexServiceTierForSpeed,
   isCodexConfig,
   mapThinkingToReasoningEffort,
   type CodexConfig,
@@ -11,7 +11,7 @@ import {
 } from '../../lib/codex-structured-output';
 import { parseStructuredJsonResult } from '../../lib/claude-structured-output';
 import { StructuredHelperQueryError } from '../../lib/helper-error-usage';
-import type { HelperUsage } from '../../lib/helper-usage';
+import { mergeHelperUsage, type HelperUsage } from '../../lib/helper-usage';
 import type { ThinkingLevel } from '../../types/thinking';
 import { isJsonValue } from '../codex-runtime/rollout-seed';
 import type { CodexRuntimeService } from '../codex-runtime/runtime-service';
@@ -47,7 +47,38 @@ export interface CodexStructuredHelperQueryOptions {
   readonly thinkingLevel?: ThinkingLevel;
   /** The route's Codex provider block (AI Credits, account proxy, Ollama). */
   readonly codexConfig?: Readonly<Record<string, unknown>>;
+  /** The admitted speed (CAN-9910); Regular when absent. */
+  readonly speed?: 'standard' | 'fast';
+  /**
+   * Attempts in all when the answer does not parse or fails the output
+   * schema (CAN-9910, as Workflow Advisor's own Codex turn did): each retry
+   * starts a new thread with the whole prompt and a fixed correction. One
+   * when absent.
+   */
+  readonly structuredOutputAttempts?: number;
   readonly signal: AbortSignal;
+}
+
+/** Workflow Advisor's attempts for a malformed structured answer. */
+export const CODEX_STRUCTURED_OUTPUT_RETRY_ATTEMPTS = 3;
+
+/** The fixed correction a retry adds; no provider or app-server text. */
+export const CODEX_STRUCTURED_OUTPUT_RETRY_NOTE = [
+  'A previous attempt did not return JSON matching the required output schema.',
+  'Respond with ONLY a JSON object matching the required output schema. Do not include markdown fences or explanatory text.',
+].join('\n');
+
+/** A failed turn whose error says the answer missed the output schema. */
+function isStructuredOutputFailure(
+  message: string | null | undefined,
+): boolean {
+  const lower = (message ?? '').toLowerCase();
+  return (
+    lower.includes('structured output') ||
+    lower.includes('json schema') ||
+    lower.includes('output schema') ||
+    lower.includes('schema validation')
+  );
 }
 
 export interface CodexStructuredHelperQueryResult {
@@ -89,6 +120,18 @@ async function withFixedFailure<T>(step: () => Promise<T>): Promise<T> {
   }
 }
 
+/**
+ * A failure that also counts the usage of the attempts before it. Only the
+ * fixed launch and turn failures reach here, and they carry no usage.
+ */
+function withSpentUsage(error: unknown, spent: HelperUsage): unknown {
+  if (Object.keys(spent).length === 0) return error;
+  return new StructuredHelperQueryError(
+    CODEX_STRUCTURED_HELPER_FAILED_MESSAGE,
+    spent,
+  );
+}
+
 export async function runCodexStructuredHelperQuery(
   options: CodexStructuredHelperQueryOptions,
 ): Promise<CodexStructuredHelperQueryResult> {
@@ -107,7 +150,7 @@ export async function runCodexStructuredHelperQuery(
     threadOnlyProviderBaseUrl: true,
   } satisfies CodexSpawnProfileRequest;
   const config: NonNullable<ThreadStartParams['config']> = {
-    service_tier: codexServiceTierForModelConfig(undefined),
+    service_tier: codexServiceTierForSpeed(options.speed ?? 'standard'),
     ...providerBlock(options.codexConfig),
     // Re-emitted after the provider block so it cannot carry MCP servers.
     mcp_servers: {},
@@ -122,64 +165,96 @@ export async function runCodexStructuredHelperQuery(
       profile,
     ),
   );
-  const handle = await withFixedFailure(() =>
-    options.runtime.startThread({
-      params: {
-        cwd: options.cwd,
-        model: options.model,
-        approvalPolicy: 'never',
-        developerInstructions: options.systemPrompt,
-        selectedCapabilityRoots: [],
-        ...reportOnly,
-        experimentalRawEvents: false,
-        ephemeral: true,
-      },
-      capabilitySnapshotId: createHash('sha256')
-        .update(JSON.stringify({ roots: [], mcpServers: {}, dynamicTools: [] }))
-        .digest('hex'),
-      capabilityLeaseKind: 'ephemeral',
-      capabilityLeaseExpiresAt: new Date(
-        Date.now() + 60 * 60_000,
-      ).toISOString(),
-      profile,
-    }),
-  );
-  try {
-    // A crashed or exited app-server rejects the turn; it fails fixed here.
-    const outcome = await withFixedFailure(() =>
-      handle.runTurn({
-        input: [{ type: 'text', text: options.userMessage, text_elements: [] }],
-        ...(options.thinkingLevel && {
-          effort: mapThinkingToReasoningEffort(
-            options.thinkingLevel,
-            options.model,
-          ),
-        }),
-        outputSchema,
-        signal: options.signal,
+  const startThread = (): ReturnType<CodexRuntimeService['startThread']> =>
+    withFixedFailure(() =>
+      options.runtime.startThread({
+        params: {
+          cwd: options.cwd,
+          model: options.model,
+          approvalPolicy: 'never',
+          developerInstructions: options.systemPrompt,
+          selectedCapabilityRoots: [],
+          ...reportOnly,
+          experimentalRawEvents: false,
+          ephemeral: true,
+        },
+        capabilitySnapshotId: createHash('sha256')
+          .update(
+            JSON.stringify({ roots: [], mcpServers: {}, dynamicTools: [] }),
+          )
+          .digest('hex'),
+        capabilityLeaseKind: 'ephemeral',
+        capabilityLeaseExpiresAt: new Date(
+          Date.now() + 60 * 60_000,
+        ).toISOString(),
+        profile,
       }),
     );
-    const usage: HelperUsage = {
-      ...outcome.usage,
-      messageCount: 1,
-      assistantMessageCount: outcome.finalText ? 1 : 0,
-    };
-    if (outcome.status !== 'completed')
-      throw new StructuredHelperQueryError(
-        CODEX_STRUCTURED_HELPER_FAILED_MESSAGE,
-        usage,
-      );
-    let parsed: unknown;
+  const attempts = Math.max(
+    1,
+    Math.floor(options.structuredOutputAttempts ?? 1),
+  );
+  // Usage of the attempts a retry replaced, so the run's cost counts them.
+  let spent: HelperUsage = {};
+  for (let attempt = 1; ; attempt += 1) {
+    const last = attempt >= attempts || options.signal.aborted;
+    // A retry is a new thread with the whole prompt: the failed attempt's
+    // answer is never built on.
+    const userMessage =
+      attempt === 1
+        ? options.userMessage
+        : `${options.userMessage}\n\n${CODEX_STRUCTURED_OUTPUT_RETRY_NOTE}`;
+    // A retry that cannot start or finish its turn still reports what the
+    // attempts before it spent.
+    const handle = await startThread().catch((error: unknown) => {
+      throw withSpentUsage(error, spent);
+    });
     try {
-      parsed = parseStructuredJsonResult(outcome.finalText);
-    } catch {
-      return { value: undefined, usage };
+      // A crashed or exited app-server rejects the turn; it fails fixed here.
+      const outcome = await withFixedFailure(() =>
+        handle.runTurn({
+          input: [{ type: 'text', text: userMessage, text_elements: [] }],
+          ...(options.thinkingLevel && {
+            effort: mapThinkingToReasoningEffort(
+              options.thinkingLevel,
+              options.model,
+            ),
+          }),
+          outputSchema,
+          signal: options.signal,
+        }),
+      ).catch((error: unknown) => {
+        throw withSpentUsage(error, spent);
+      });
+      const turnUsage: HelperUsage = {
+        ...outcome.usage,
+        messageCount: 1,
+        assistantMessageCount: outcome.finalText ? 1 : 0,
+      };
+      const usage =
+        attempt === 1 ? turnUsage : mergeHelperUsage(spent, turnUsage);
+      if (outcome.status !== 'completed') {
+        if (!last && isStructuredOutputFailure(outcome.error)) {
+          spent = usage;
+          continue;
+        }
+        throw new StructuredHelperQueryError(
+          CODEX_STRUCTURED_HELPER_FAILED_MESSAGE,
+          usage,
+        );
+      }
+      // Undefined or null: the answer is not JSON.
+      const parsed: unknown = parseStructuredJsonResult(outcome.finalText);
+      if ((parsed === undefined || parsed === null) && !last) {
+        spent = usage;
+        continue;
+      }
+      return {
+        value: normalizeCodexStructuredOutput(parsed, options.schema),
+        usage,
+      };
+    } finally {
+      await handle.delete().catch(() => undefined);
     }
-    return {
-      value: normalizeCodexStructuredOutput(parsed, options.schema),
-      usage,
-    };
-  } finally {
-    await handle.delete().catch(() => undefined);
   }
 }

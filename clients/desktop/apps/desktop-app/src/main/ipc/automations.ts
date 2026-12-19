@@ -82,6 +82,7 @@ import type {
 } from '@canopy/execution-engine/types/pipeline';
 import type { PipelineShareInstallPin } from '@canopy/protocol/pipelines';
 import type { CuratedAutomationDetail } from '@canopy/protocol/automation-catalog';
+import { CLOUD_ACCOUNT_AUTHORITY_COMPOSITION_SELECTED as daemonCloudAccount } from '@canopy/core-runtime/node/cloud-account/activation';
 import { isCuratedCatalogKey } from '@canopy/protocol/plugin-catalog';
 import type {
   ListCuratedAutomationsRequest,
@@ -1085,7 +1086,7 @@ export function registerAutomationsHandlers(
   >(
     IPC_CHANNELS.automationsCapabilityPackageReadiness,
     async (_event, request) => {
-      if (request.source === 'curated') {
+      if (request.source === 'curated' && !daemonCloudAccount) {
         await assertCanopyCloudCapability(AUTOMATION_CATALOG_CAPABILITY);
       }
       return getAutomationCapabilityPackageReadiness(request);

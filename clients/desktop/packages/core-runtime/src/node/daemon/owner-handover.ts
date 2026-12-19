@@ -1,4 +1,5 @@
 import { Buffer } from 'node:buffer';
+import { performance } from 'node:perf_hooks';
 import { createCanopyOwnerProof } from '@canopy/core-transport';
 import {
   CORE_RUNTIME_CLAIM_OWNER_CODES,
@@ -58,6 +59,14 @@ interface CanopyOwnerHandoverBase {
   /** The launcher that spawned this daemon, from its handoff. */
   readonly owner: CanopyOwnerProcess;
   readonly inspectProcess: (pid: number) => Promise<CanopyOwnerProcessState>;
+  /**
+   * How long the owner stays alive after its last owner-proved connection
+   * closes, or after a claim before its first one (CAN-10553). Defaults to
+   * CANOPY_OWNER_LEASE_GRACE_MS; tests pass a shorter one.
+   */
+  readonly leaseGraceMs?: number;
+  /** A monotonic clock in ms; tests pass their own. */
+  readonly now?: () => number;
 }
 
 export type CanopyOwnerHandoverOptions = CanopyOwnerHandoverBase &
@@ -76,9 +85,23 @@ export type CanopyOwnerHandoverOptions = CanopyOwnerHandoverBase &
   );
 
 /**
+ * CAN-10553: the owner lease's grace. Under the desktop's 30 s claim retry
+ * budget (OWNER_CLAIM_RETRY), so a reopened desktop still takes over from a
+ * decoy within one attempt cycle.
+ */
+export const CANOPY_OWNER_LEASE_GRACE_MS = 10_000;
+
+/**
  * The daemon's owner secret and the process holding it (CAN-6986 B). A
- * reopened desktop takes ownership only from a provably dead owner: the
- * recorded pid is gone, or now names a process with another start identity.
+ * reopened desktop takes ownership only from a dead owner (CAN-10553, the
+ * owner lease): no connection that proved the current owner's secret is open
+ * and the last one closed, or the claim was made, more than the grace ago; or
+ * the recorded pid is gone or now names a process with another start
+ * identity. The pid only ever proves death: on Windows it is the pipe's
+ * opener and on POSIX the socket's connector, neither of which has to be the
+ * claimant, so a decoy holding the claim's handle never keeps the owner
+ * alive. The spawn owner (generation 0, an honest pid from the launcher's
+ * stdin) is alive by its pid until its first owner connection.
  */
 export interface CanopyOwnerHandover {
   /** Verifies proofs against the current owner's secret only. */
@@ -91,6 +114,13 @@ export interface CanopyOwnerHandover {
     readonly peer: CanopyOwnerClaimPeer | null | undefined;
     readonly secret: unknown;
   }): Promise<{ readonly ownerGeneration: number }>;
+  /**
+   * Records an open connection that has just proved the current owner's
+   * secret; call it synchronously after that proof verified, so it counts
+   * for the generation it proved. Returns the close report, which counts
+   * once and nothing once the owner has changed since.
+   */
+  ownerConnected(): () => void;
   /** Fires after each swap; returns its unsubscribe. */
   onSwap(listener: (ownerGeneration: number) => void): () => void;
   dispose(): void;
@@ -143,6 +173,14 @@ export function createCanopyOwnerHandover(
   });
   let owner: CanopyOwnerProcess = options.owner;
   let generation = 0;
+  const graceMs = options.leaseGraceMs ?? CANOPY_OWNER_LEASE_GRACE_MS;
+  const now = options.now ?? ((): number => performance.now());
+  /** The current generation's open owner-proved connections. */
+  let connected = 0;
+  /** When the lease last lost its connections; null: the spawn owner's pid rule. */
+  let releasedAt: number | null = null;
+  /** Counts owner-proved connections ever reported, so a takeover sees a renewal. */
+  let renewals = 0;
   let disposed = false;
   let queue: Promise<unknown> = Promise.resolve();
   const listeners = new Set<(ownerGeneration: number) => void>();
@@ -160,17 +198,27 @@ export function createCanopyOwnerHandover(
     }
   };
 
+  /** Whether the lease alone keeps the owner, with no word on its pid. */
+  const leased = (): boolean =>
+    connected > 0 || (releasedAt !== null && now() - releasedAt < graceMs);
+
   const dead = async (recorded: CanopyOwnerProcess): Promise<boolean> => {
+    const pidRule = releasedAt === null && connected === 0;
+    if (!pidRule && !leased()) return true;
     const observed = await options.inspectProcess(recorded.pid);
     if (observed.state === 'absent') return true;
-    if (observed.state === 'unknown')
-      throw new CanopyOperationError(OWNER_UNKNOWN);
+    if (observed.state === 'unknown') {
+      // An unreadable pid proves nothing either way: a held lease still holds.
+      if (pidRule) throw new CanopyOperationError(OWNER_UNKNOWN);
+      return false;
+    }
     return observed.startIdentity !== recorded.startIdentity;
   };
 
   /**
    * The claimant's pid once its peer is authorized, else null. The pid is
-   * only the new owner's liveness record; on Windows the client sets it.
+   * only a fast path to the new owner's death; on Windows it is the pipe's
+   * opener, which need not be the claimant (CAN-10553).
    */
   const claimant = (
     peer: CanopyOwnerClaimPeer | null | undefined,
@@ -198,11 +246,15 @@ export function createCanopyOwnerHandover(
       throw new CanopyOperationError(CLAIM_INVALID);
     if (pid === owner.pid && holds(secret))
       return { ownerGeneration: generation };
+    const renewalsSeen = renewals;
     if (!(await dead(owner))) throw new CanopyOperationError(OWNER_ALIVE);
     const observed = await options.inspectProcess(pid);
     if (observed.state !== 'running')
       throw new CanopyOperationError(CLAIM_INVALID);
     if (disposed) throw new CanopyOperationError(HANDOVER_CLOSED);
+    // The owner proved its secret again while the processes were inspected:
+    // it renewed its lease, so it is alive and keeps ownership (fail closed).
+    if (renewals !== renewalsSeen) throw new CanopyOperationError(OWNER_ALIVE);
     const bytes = Buffer.from(secret, 'hex');
     try {
       const next = createCanopyOwnerProofVerifier({
@@ -216,6 +268,9 @@ export function createCanopyOwnerHandover(
     }
     owner = { pid, startIdentity: observed.startIdentity };
     generation += 1;
+    // The claimant gets the grace to connect with the new secret, no more.
+    connected = 0;
+    releasedAt = now();
     for (const listener of [...listeners]) listener(generation);
     return { ownerGeneration: generation };
   };
@@ -232,6 +287,19 @@ export function createCanopyOwnerHandover(
       const result = queue.then(() => swap(peer, secret));
       queue = result.catch(() => undefined);
       return result;
+    },
+    ownerConnected(): () => void {
+      const proved = generation;
+      connected += 1;
+      renewals += 1;
+      let open = true;
+      return (): void => {
+        if (!open) return;
+        open = false;
+        if (proved !== generation) return;
+        connected -= 1;
+        if (connected === 0) releasedAt = now();
+      };
     },
     onSwap(listener) {
       listeners.add(listener);

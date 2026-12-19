@@ -20,6 +20,10 @@ import {
   CanopyRequestMetadataSchema,
 } from '../../common';
 import {
+  canopyJsonValueSchemaWithin,
+  type CanopyJsonValue,
+} from '../../errors';
+import {
   defineCanopyInstruction,
   defineCanopyInstructionRegistry,
   defineCanopyQuery,
@@ -94,6 +98,7 @@ export const CORE_PANEL_LAYOUT_MAX_POPPED_OUT = 64;
 export const CORE_PANEL_LAYOUT_MAX_CHILDREN = 128;
 export const CORE_PANEL_LAYOUT_MAX_PANELS = 512;
 export const CORE_PANEL_LAYOUT_MAX_MRU = 512;
+export const CORE_PANEL_LAYOUT_WORKTREE_MAX_BYTES = 4 * 1024 * 1024;
 
 function buildBoundedPanelLayoutNodeSchema(
   maxDepth: number,
@@ -438,6 +443,65 @@ export type CorePanelLayoutModeSaveResult = z.output<
   typeof CorePanelLayoutModeSaveResultSchema
 >;
 
+/**
+ * Bounded raw parsed JSON for per-worktree `panel-layout.json` reads.
+ * Preserves `hasUserChanges`, legacy unbound Browser placeholders, and raw
+ * plan entries so the renderer can run its pre-validation transforms before
+ * calling `migratePanelLayout`.
+ */
+export const CorePanelLayoutWorktreeRawSchema: z.ZodType<CanopyJsonValue> =
+  canopyJsonValueSchemaWithin(CORE_PANEL_LAYOUT_WORKTREE_MAX_BYTES);
+
+const CorePanelLayoutWorktreeGetParamsSchema = z.strictObject({
+  workspaceId: id,
+  worktreeId: id,
+  _meta: CanopyQueryRequestMetadataSchema.optional(),
+});
+export type CorePanelLayoutWorktreeGetParams = z.output<
+  typeof CorePanelLayoutWorktreeGetParamsSchema
+>;
+
+const CorePanelLayoutWorktreeGetResultSchema = z.strictObject({
+  layout: CorePanelLayoutWorktreeRawSchema,
+  fileState: z.enum(['absent', 'present', 'corrupt']).optional(),
+});
+export type CorePanelLayoutWorktreeGetResult = z.output<
+  typeof CorePanelLayoutWorktreeGetResultSchema
+>;
+
+const CorePanelLayoutWorktreeSaveParamsSchema = z.strictObject({
+  workspaceId: id,
+  worktreeId: id,
+  layout: CorePanelLayoutFileSchema,
+  hasUserChanges: z.boolean().optional(),
+  _meta: CanopyRequestMetadataSchema.optional(),
+});
+export type CorePanelLayoutWorktreeSaveParams = z.output<
+  typeof CorePanelLayoutWorktreeSaveParamsSchema
+>;
+
+const CorePanelLayoutWorktreeSaveResultSchema = z.strictObject({
+  saved: z.boolean(),
+});
+export type CorePanelLayoutWorktreeSaveResult = z.output<
+  typeof CorePanelLayoutWorktreeSaveResultSchema
+>;
+
+const CorePanelLayoutWorktreeDeleteParamsSchema = z.strictObject({
+  workspaceId: id,
+  worktreeId: id,
+  cleanupStorageKey: id.optional(),
+  _meta: CanopyRequestMetadataSchema.optional(),
+});
+export type CorePanelLayoutWorktreeDeleteParams = z.output<
+  typeof CorePanelLayoutWorktreeDeleteParamsSchema
+>;
+
+const CorePanelLayoutWorktreeDeleteResultSchema = z.strictObject({});
+export type CorePanelLayoutWorktreeDeleteResult = z.output<
+  typeof CorePanelLayoutWorktreeDeleteResultSchema
+>;
+
 const corePanelLayoutOpBase = {
   plane: 'core',
   domain: 'panelLayout',
@@ -448,9 +512,9 @@ const corePanelLayoutOpBase = {
 } as const;
 
 /**
- * Daemon-served default panel layout and per-worktree layout mode queries
- * (CAN-9905). Kept in their own registry so only core-daemon composes their
- * handlers.
+ * Daemon-served default panel layout, per-worktree layout mode, and
+ * per-worktree grid queries (CAN-9905). Kept in their own registry so only
+ * core-daemon composes their handlers.
  */
 export const CORE_PANEL_LAYOUT_QUERY_DEFINITIONS = defineCanopyQueryRegistry(
   'core',
@@ -467,13 +531,19 @@ export const CORE_PANEL_LAYOUT_QUERY_DEFINITIONS = defineCanopyQueryRegistry(
       params: CorePanelLayoutModeGetParamsSchema,
       result: CorePanelLayoutModeGetResultSchema,
     }),
+    'core.panelLayout.worktree.get': defineCanopyQuery({
+      ...corePanelLayoutOpBase,
+      requiredGrants: [CORE_PANEL_LAYOUT_GRANTS.read],
+      params: CorePanelLayoutWorktreeGetParamsSchema,
+      result: CorePanelLayoutWorktreeGetResultSchema,
+    }),
   },
 );
 
 /**
- * Daemon-served default panel layout and per-worktree layout mode instructions
- * (CAN-9905). Kept in their own registry so only core-daemon composes their
- * handlers.
+ * Daemon-served default panel layout, per-worktree layout mode, and
+ * per-worktree grid instructions (CAN-9905). Kept in their own registry so
+ * only core-daemon composes their handlers.
  */
 export const CORE_PANEL_LAYOUT_INSTRUCTION_DEFINITIONS =
   defineCanopyInstructionRegistry('core', {
@@ -494,5 +564,17 @@ export const CORE_PANEL_LAYOUT_INSTRUCTION_DEFINITIONS =
       requiredGrants: [CORE_PANEL_LAYOUT_GRANTS.write],
       params: modeWriteParamsSchema,
       result: CorePanelLayoutModeSaveResultSchema,
+    }),
+    'core.panelLayout.worktree.save': defineCanopyInstruction({
+      ...corePanelLayoutOpBase,
+      requiredGrants: [CORE_PANEL_LAYOUT_GRANTS.write],
+      params: CorePanelLayoutWorktreeSaveParamsSchema,
+      result: CorePanelLayoutWorktreeSaveResultSchema,
+    }),
+    'core.panelLayout.worktree.delete': defineCanopyInstruction({
+      ...corePanelLayoutOpBase,
+      requiredGrants: [CORE_PANEL_LAYOUT_GRANTS.write],
+      params: CorePanelLayoutWorktreeDeleteParamsSchema,
+      result: CorePanelLayoutWorktreeDeleteResultSchema,
     }),
   });

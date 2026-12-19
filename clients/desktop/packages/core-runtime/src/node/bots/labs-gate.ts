@@ -6,11 +6,19 @@ export const BOTS_EFFECTIVE_GATE_RELATIVE_PATH = [
   'bots-effective.json',
 ] as const;
 
+export type LabsBotsGateState = 'enabled' | 'disabled' | 'unavailable';
+
 export interface LabsChoicesBotsGate {
   /** Last refreshed enabled value (starts false, fails closed). */
   readonly isEnabled: () => boolean;
   /** Stat-cached async refresh against `<dataRoot>/labs-experiments/bots-effective.json`. */
   readonly refresh: () => Promise<boolean>;
+  /**
+   * Stat-cached async refresh distinguishing an explicitly disabled gate
+   * (`{ version: 1, enabled: false }`) from an absent, unreadable, or
+   * malformed gate file (`unavailable`).
+   */
+  readonly refreshState?: () => Promise<LabsBotsGateState>;
 }
 
 function parseEffectiveBotsGate(raw: unknown): boolean | null {
@@ -42,46 +50,57 @@ export function createLabsChoicesBotsGate(
 ): LabsChoicesBotsGate {
   const effectivePath = join(dataRoot, ...BOTS_EFFECTIVE_GATE_RELATIVE_PATH);
   let lastStamp: string | null = null;
-  let lastEnabled = false;
-  let refreshQueue: Promise<boolean> = Promise.resolve(false);
+  let lastState: LabsBotsGateState = 'unavailable';
+  let refreshQueue: Promise<LabsBotsGateState> = Promise.resolve('unavailable');
 
-  const refreshUncoalesced = async (): Promise<boolean> => {
+  const refreshUncoalesced = async (): Promise<LabsBotsGateState> => {
     // Bounded retry defeats an atomic rename landing between the pre-read
-    // stat and post-read stat, ensuring `lastEnabled` matches a stable file.
+    // stat and post-read stat, ensuring `lastState` matches a stable file.
     for (let attempt = 0; attempt < 3; attempt += 1) {
       try {
-        const before = await stat(effectivePath);
-        const stamp = `${before.dev}:${before.ino}:${before.size}:${before.mtimeMs}`;
+        const before = await stat(effectivePath, { bigint: true });
+        const stamp = `${before.dev}:${before.ino}:${before.size}:${before.mtimeNs}:${before.ctimeNs}`;
         if (stamp === lastStamp) {
-          return lastEnabled;
+          return lastState;
         }
         const raw: unknown = JSON.parse(await readFile(effectivePath, 'utf8'));
-        const after = await stat(effectivePath);
-        const afterStamp = `${after.dev}:${after.ino}:${after.size}:${after.mtimeMs}`;
+        const after = await stat(effectivePath, { bigint: true });
+        const afterStamp = `${after.dev}:${after.ino}:${after.size}:${after.mtimeNs}:${after.ctimeNs}`;
         const effective = parseEffectiveBotsGate(raw);
         if (stamp !== afterStamp && attempt < 2) continue;
         lastStamp = stamp === afterStamp ? stamp : null;
-        lastEnabled = effective === true;
-        return lastEnabled;
+        lastState =
+          effective === true
+            ? 'enabled'
+            : effective === false
+              ? 'disabled'
+              : 'unavailable';
+        return lastState;
       } catch {
         lastStamp = null;
-        lastEnabled = false;
-        return false;
+        lastState = 'unavailable';
+        return 'unavailable';
       }
     }
-    return lastEnabled;
+    return lastState;
   };
 
   // Serialize refreshes so overlapping calls across a gate flip cannot finish
   // out of order and overwrite newer state with an older stat/read snapshot.
-  const refresh = (): Promise<boolean> => {
-    const next = refreshQueue.catch(() => false).then(refreshUncoalesced);
+  const refreshState = (): Promise<LabsBotsGateState> => {
+    const next = refreshQueue
+      .catch((): LabsBotsGateState => 'unavailable')
+      .then(refreshUncoalesced);
     refreshQueue = next;
     return next;
   };
 
+  const refresh = (): Promise<boolean> =>
+    refreshState().then((state) => state === 'enabled');
+
   return {
-    isEnabled: () => lastEnabled,
+    isEnabled: () => lastState === 'enabled',
     refresh,
+    refreshState,
   };
 }

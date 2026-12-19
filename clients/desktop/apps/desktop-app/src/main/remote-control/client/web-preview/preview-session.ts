@@ -130,9 +130,16 @@ export class PreviewPartition {
     deviceId: string,
     endpoint: PreviewProxyEndpoint,
     trust: PreviewPartitionTrust,
+    /**
+     * A live-share followed browser's partition (CAN-10565): its own name,
+     * never a paired computer's, and its tabs may show public pages too.
+     */
+    followed?: { readonly name: string },
   ): Promise<PreviewPartition> {
     installHooks();
-    const name = previewPartitionName(deviceId, trust.generation);
+    const name =
+      followed?.name ?? previewPartitionName(deviceId, trust.generation);
+    const publicPages = followed !== undefined;
     const session = electronSession.fromPartition(name);
     const partition = new PreviewPartition(name, session, endpoint);
     open.set(name, partition);
@@ -150,7 +157,10 @@ export class PreviewPartition {
       }
       // A retired generation refuses first, whatever its tabs ask.
       session.webRequest.onBeforeRequest((details, respond) => {
-        respond({ cancel: partition.retired || !allowPreviewRequest(details) });
+        respond({
+          cancel:
+            partition.retired || !allowPreviewRequest(details, { publicPages }),
+        });
       });
       const trusted: ReadonlySet<string> = new Set(trust.trusted);
       session.setCertificateVerifyProc((request, verdict) => {

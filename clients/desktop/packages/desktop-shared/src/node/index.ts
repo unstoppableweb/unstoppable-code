@@ -14,7 +14,6 @@ export * from './lib/canopy-json';
 export * from './git-request-context';
 export * from '@canopy/execution-engine/node/codex-runtime';
 export * from '@canopy/core-runtime/node/model-gateway-catalog/cache';
-export * from './model-harnesses';
 export * from './ollama';
 
 export type {

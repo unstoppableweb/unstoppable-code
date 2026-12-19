@@ -4,6 +4,7 @@ import {
   type PlatformOperatingSystem,
 } from '@canopy/core-runtime';
 import type {
+  ChatSessionCloudExportDeleteResponse,
   ChatSessionCloudExportListRequest,
   ChatSessionCloudExportListResponse,
 } from '@canopy/desktop-shared/types';
@@ -15,6 +16,7 @@ import {
 } from '../canopy-runtime/electron-daemon-runtime-client';
 import {
   daemonUnreachableReason,
+  isElectronDaemonPreForwardRefusal,
   isElectronDaemonRefusal,
   markUnreachable,
 } from '../canopy-runtime/electron-daemon-connection';
@@ -35,8 +37,8 @@ import { daemonHostPlatform } from './daemon-mcp-curated-route';
 import { getDataDir, isSameDataRoot } from './paths';
 
 /**
- * Electron main's daemon route for `core.chat.transfer.list` (CAN-9199 L2
- * T1). Core-daemon calls the Cloud
+ * Electron main's daemon route for `core.chat.transfer.list` and `.delete`
+ * (CAN-9908 / CAN-9199 L2 T1). Core-daemon calls the Cloud
  * with its own account custody (CAN-6997), pinned to the account main has
  * signed in. Main never sends these with its own credential again: an
  * unselected host, a latched or unreachable daemon, another data root or an
@@ -68,7 +70,13 @@ const fail = (
   });
 const outage = (): CanopyOperationError => fail('unavailable');
 
-async function signedInAccountId(): Promise<string> {
+/**
+ * Resolves the signed-in non-guest account id, keeping a cold public-state
+ * storage outage distinct (`unavailable`) from signed-out / guest
+ * (`unauthenticated`). Shared by the route and the session-transfer IPC key
+ * setup so an unreadable store never surfaces as a sign-in prompt.
+ */
+export async function resolveChatTransferSignedInAccountId(): Promise<string> {
   let entry:
     | (NonNullable<Parameters<typeof isGuestAccount>[0]> & {
         account?: { id?: string } | null;
@@ -108,11 +116,13 @@ async function admit(
 }
 
 async function callDaemonChatTransfer<T>(
-  grant: 'core.chat.read',
+  grant: 'core.chat.read' | 'core.chat.write',
   run: (
     session: ElectronDaemonClient,
     metadata: { expectedCloudAccountId: string },
   ) => Promise<T>,
+  /** The account the caller's own snapshot named (a delete's key). */
+  callerAccountId?: string,
 ): Promise<T> {
   const platform = daemonHostPlatform();
   if (
@@ -121,7 +131,14 @@ async function callDaemonChatTransfer<T>(
     getElectronDaemonHealth().isLatched()
   )
     throw outage();
-  const expectedCloudAccountId = await signedInAccountId();
+  const expectedCloudAccountId = await resolveChatTransferSignedInAccountId();
+  // One account snapshot: the caller's key belongs to the account admitted
+  // here, or nothing is forwarded (CAN-9908).
+  if (
+    callerAccountId !== undefined &&
+    callerAccountId !== expectedCloudAccountId
+  )
+    throw fail('failed_precondition');
   try {
     let context: { authorityId: string; canonicalDataRoot: string };
     try {
@@ -149,10 +166,17 @@ async function callDaemonChatTransfer<T>(
     await admit(session, expectedCloudAccountId);
     try {
       const result = await run(session, { expectedCloudAccountId });
-      if (replaced()) throw fail('failed_precondition');
+      // A write's success was the pinned credential's own: it stands.
+      if (grant === 'core.chat.read' && replaced())
+        throw fail('failed_precondition');
       return result;
     } catch (error) {
-      if (replaced()) throw fail('failed_precondition');
+      // A write that may have landed stays in doubt, for a retry with its key.
+      const doubt =
+        (error instanceof CanopyOperationError ||
+          error instanceof CanopyClientError) &&
+        error.payload.retry.kind === 'same_idempotency_key';
+      if (replaced() && !doubt) throw fail('failed_precondition');
       throw session.signal.aborted && !owner.signal.aborted
         ? markUnreachable(error, 'connection_lost')
         : error;
@@ -201,4 +225,66 @@ export function listChatTransfersInDaemon(
       nextCursor: result.nextCursor,
     };
   });
+}
+
+/** A lost reply: the delete may have landed; retry it with the same key. */
+const inDoubt = (): CanopyOperationError =>
+  new CanopyOperationError({
+    kind: 'unavailable',
+    message:
+      "The app's background service did not answer. Try again in a moment.",
+    retry: { kind: 'same_idempotency_key' },
+  });
+
+export function deleteChatTransferInDaemon(
+  exportId: string,
+  idempotencyKey: string,
+  options: {
+    readonly signal?: AbortSignal;
+    readonly expectedCloudAccountId?: string;
+  } = {},
+): Promise<ChatSessionCloudExportDeleteResponse> {
+  const { signal, expectedCloudAccountId } = options;
+  return callDaemonChatTransfer(
+    'core.chat.write',
+    async (session, metadata) => {
+      // A caller that left before the delete was forwarded never starts it.
+      if (signal?.aborted)
+        throw new CanopyOperationError({
+          kind: 'cancelled',
+          message: 'The chat session delete was cancelled.',
+          retry: { kind: 'never' },
+        });
+      const moved = (): boolean => {
+        const now = peekCanopyCloudAccountId();
+        return now !== undefined && now !== metadata.expectedCloudAccountId;
+      };
+      await session
+        .instruction(
+          'core.chat.transfer.delete',
+          { transferId: exportId, _meta: { idempotencyKey } },
+          { signal: session.signal, metadata: { ...metadata, idempotencyKey } },
+        )
+        .catch((error: unknown) => {
+          // Stopped by the session before it was forwarded: the daemon never
+          // saw it, so nothing is in doubt.
+          if (isElectronDaemonPreForwardRefusal(error)) throw outage();
+          // A lost call is in doubt, and so is the daemon's same-key answer,
+          // an account switch included: only the same key and account settle
+          // it. Any other answer for a moved account is not this one's.
+          if (
+            !(error instanceof CanopyClientError) ||
+            daemonUnreachableReason(error) !== null ||
+            isElectronDaemonRefusal(error) ||
+            session.signal.aborted
+          )
+            throw inDoubt();
+          if (error.payload.retry.kind === 'same_idempotency_key') throw error;
+          if (moved()) throw fail('failed_precondition');
+          throw error;
+        });
+      return { deleted: true };
+    },
+    expectedCloudAccountId,
+  );
 }

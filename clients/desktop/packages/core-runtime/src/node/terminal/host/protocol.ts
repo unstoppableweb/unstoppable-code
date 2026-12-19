@@ -151,6 +151,16 @@ export interface TerminalHostRequestMessage {
   request: TerminalHostRequest;
 }
 
+/** Worker to host: cancel an in-flight create request before spawn. */
+export interface TerminalHostCancelMessage {
+  kind: 'cancel';
+  id: number;
+}
+
+export type TerminalHostInputMessage =
+  | TerminalHostRequestMessage
+  | TerminalHostCancelMessage;
+
 /** Host to worker. */
 export type TerminalHostMessage =
   | { kind: 'ready' }
@@ -179,6 +189,19 @@ export function isTerminalHostRequestMessage(
     typeof value.id === 'number' &&
     isRecord(value.request) &&
     typeof value.request.op === 'string'
+  );
+}
+
+export function isTerminalHostCancelMessage(
+  value: unknown,
+): value is TerminalHostCancelMessage {
+  return (
+    isRecord(value) &&
+    !Array.isArray(value) &&
+    value.kind === 'cancel' &&
+    typeof value.id === 'number' &&
+    Number.isSafeInteger(value.id) &&
+    value.id >= 0
   );
 }
 

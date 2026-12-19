@@ -9,9 +9,8 @@ import {
 
 /**
  * The composer box: the raised tertiary surface, 20px radius, and soft shadow
- * the desktop composer has always drawn. Web used to draw its own bordered
- * 12px box with a focus ring; both hosts now wrap their composer in this one
- * shell so the box reads identically (desktop is the visual source of truth).
+ * the desktop composer has always drawn. Focusing the editor swaps the
+ * shadow for the field focus edge without changing the box's dimensions.
  *
  * A surface that already sits on tertiary (the floating App Advisor window)
  * raises it further through `--bg-composer`.
@@ -58,9 +57,13 @@ export function ChatComposerShell({
   children,
   ...rest
 }: ChatComposerShellProps): JSX.Element {
+  // Only the editor gets this cue. Buttons, prompt cards and file drops
+  // have their own focus or target treatment.
   const shell = dragActive
     ? CHAT_COMPOSER_SHELL_DRAG_CLASS
-    : CHAT_COMPOSER_SHELL_CLASS;
+    : layout === 'one-line' || layout === 'full'
+      ? `${CHAT_COMPOSER_SHELL_CLASS} has-[[data-chat-textarea]:focus]:shadow-field-focus`
+      : CHAT_COMPOSER_SHELL_CLASS;
   const layoutClass =
     layout === 'one-line'
       ? ONE_LINE_COMPOSER_CLASS_NAMES.box

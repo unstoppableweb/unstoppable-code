@@ -1669,6 +1669,8 @@ import type { ElectronDaemonPreferenceSessions } from '../../canopy-runtime/elec
 import type * as PipelineIpcHandlers from '../pipeline-handlers';
 import type * as PipelineIpcChannels from '@canopy/desktop-shared/constants/ipc-channels';
 import type * as PipelineAdvisorStore from '../pipeline-advisor-store';
+import type * as PipelineAdvisorModule from '../pipeline-advisor';
+import type * as PipelineAdvisorRoute from '../daemon-pipeline-advisor-route';
 import type * as PipelineProtocolCore from '@canopy/protocol/canopy-core';
 import type * as PipelineRelayDefinitions from '../../canopy-runtime/renderer-relay/definitions';
 import type * as PipelineRelayIpc from '../../ipc/canopy-core-relay';
@@ -2700,7 +2702,17 @@ describe('Pipeline advisor snapshot reads IPC daemon routing (CAN-9910 P-Adv)', 
     [unknown, unknown]
   >();
   const mockDaemonIsLatched = jest.fn().mockReturnValue(false);
-  const mockDaemonQuery = jest.fn();
+  const mockDaemonQuery = jest.fn<
+    Promise<unknown>,
+    [string, unknown, { signal?: AbortSignal }?]
+  >();
+  const mockDaemonInstruction = jest.fn();
+  const mockResolveHelperWorkOwner = jest.fn();
+  const mockGetOwnerClient = jest.fn();
+  const mockEnsureOwnerSettlement = jest.fn();
+  const mockReadPreferencesFile = jest.fn();
+  const mockIsModelBlockedByStoredPolicy = jest.fn();
+  const sentToWindow: unknown[][] = [];
   const mockManifestHas = jest.fn().mockReturnValue(true);
 
   let hostPlatform: typeof PipelineIpcPlatform;
@@ -2713,6 +2725,11 @@ describe('Pipeline advisor snapshot reads IPC daemon routing (CAN-9910 P-Adv)', 
   let getPipelineAdvisorSnapshotPath: typeof PipelineAdvisorStore.getPipelineAdvisorSnapshotPath;
   let RENDERER_RELAY_GRANTS: typeof PipelineRelayIpc.RENDERER_RELAY_GRANTS;
   let RELAY_DEFINITIONS: typeof PipelineRelayDefinitions.RELAY_DEFINITIONS;
+  let advisorService: ReturnType<
+    typeof PipelineAdvisorModule.getPipelineAdvisorService
+  >;
+  let stopAdvisorFollows: typeof PipelineAdvisorRoute.stopDaemonPipelineAdvisorFollows;
+  let followLimitMs: number;
 
   function makePortableDto(
     executionId: string,
@@ -2777,6 +2794,36 @@ describe('Pipeline advisor snapshot reads IPC daemon routing (CAN-9910 P-Adv)', 
         createElectronExecutionRuntime: (): { executionsDir: string } => ({
           executionsDir,
         }),
+      }));
+      // CAN-9910 run-advisor S1: the run's owner, as main's watcher binds it.
+      jest.doMock('../../ollama/helper-invocation', () => ({
+        ...jest.requireActual<object>('../../ollama/helper-invocation'),
+        resolveHelperWorkOwner: (...args: unknown[]): unknown =>
+          mockResolveHelperWorkOwner(...args),
+      }));
+      jest.doMock('../../canopy-runtime/electron-daemon-owner', () => ({
+        ...jest.requireActual<object>(
+          '../../canopy-runtime/electron-daemon-owner',
+        ),
+        getDaemonPipelineOwnerClient: (): unknown => mockGetOwnerClient(),
+        ensureDaemonAgentOwnerSettlement: (...args: unknown[]): unknown =>
+          mockEnsureOwnerSettlement(...args),
+      }));
+      jest.doMock('../../lib/window-send', () => ({
+        ...jest.requireActual<object>('../../lib/window-send'),
+        sendToWindow: (...args: unknown[]): void => {
+          sentToWindow.push(args);
+        },
+      }));
+      jest.doMock('../../lib/preferences-store', () => ({
+        ...jest.requireActual<object>('../../lib/preferences-store'),
+        readPreferencesFile: (...args: unknown[]): unknown =>
+          mockReadPreferencesFile(...args),
+      }));
+      jest.doMock('../../lib/model-policy-state', () => ({
+        ...jest.requireActual<object>('../../lib/model-policy-state'),
+        isModelBlockedByStoredPolicy: (...args: unknown[]): unknown =>
+          mockIsModelBlockedByStoredPolicy(...args),
       }));
       jest.doMock('../pipeline-execution-registry', () => ({
         getActiveExecutionHandle: (...args: unknown[]): unknown =>
@@ -2845,6 +2892,15 @@ describe('Pipeline advisor snapshot reads IPC daemon routing (CAN-9910 P-Adv)', 
       ({ RENDERER_RELAY_GRANTS } = jest.requireActual<typeof PipelineRelayIpc>(
         '../../ipc/canopy-core-relay',
       ));
+      advisorService = jest
+        .requireActual<typeof PipelineAdvisorModule>('../pipeline-advisor')
+        .getPipelineAdvisorService();
+      ({
+        stopDaemonPipelineAdvisorFollows: stopAdvisorFollows,
+        DAEMON_ADVISOR_FOLLOW_LIMIT_MS: followLimitMs,
+      } = jest.requireActual<typeof PipelineAdvisorRoute>(
+        '../daemon-pipeline-advisor-route',
+      ));
     });
 
     registerExecutionHandlers(() => null);
@@ -2858,16 +2914,36 @@ describe('Pipeline advisor snapshot reads IPC daemon routing (CAN-9910 P-Adv)', 
     mockDaemonIsLatched.mockReset().mockReturnValue(false);
     mockManifestHas.mockReset().mockReturnValue(true);
     mockDaemonQuery.mockReset();
+    mockDaemonInstruction.mockReset();
+    mockResolveHelperWorkOwner
+      .mockReset()
+      .mockResolvedValue({ kind: 'organization', organizationId: 'org-run' });
+    sentToWindow.length = 0;
+    mockEnsureOwnerSettlement.mockReset().mockResolvedValue(undefined);
+    mockReadPreferencesFile.mockReset().mockResolvedValue({
+      pipelineAdvisorEnabled: true,
+      pipelineAdvisorAutomaticRuns: 'all',
+      pipelineAdvisorModel: 'claude-sonnet-4-6',
+      pipelineAdvisorThinkingLevel: 'medium',
+    });
+    mockIsModelBlockedByStoredPolicy.mockReset().mockResolvedValue(false);
+    mockGetOwnerClient.mockReset().mockResolvedValue({
+      manifest: { has: mockManifestHas },
+      instruction: mockDaemonInstruction,
+    });
     mockGetDaemonConnection.mockReset().mockResolvedValue({
       client: {
         signal: new AbortController().signal,
         manifest: { has: mockManifestHas },
         query: mockDaemonQuery,
+        instruction: mockDaemonInstruction,
       },
     });
   });
 
   afterEach(() => {
+    advisorService?.shutdown();
+    stopAdvisorFollows?.();
     jest.restoreAllMocks();
   });
 
@@ -2886,6 +2962,9 @@ describe('Pipeline advisor snapshot reads IPC daemon routing (CAN-9910 P-Adv)', 
     getPipelineAdvisorSnapshotPath = undefined as never;
     RENDERER_RELAY_GRANTS = undefined as never;
     RELAY_DEFINITIONS = undefined as never;
+    advisorService = undefined as never;
+    stopAdvisorFollows = undefined as never;
+    followLimitMs = 0;
     jest.dontMock('../../ipc/register');
     jest.dontMock('../pipeline-advisor-store');
     jest.dontMock('@canopy/execution-engine/node/pipelines/executor');
@@ -2894,6 +2973,11 @@ describe('Pipeline advisor snapshot reads IPC daemon routing (CAN-9910 P-Adv)', 
     );
     jest.dontMock('../execution-runtime');
     jest.dontMock('../pipeline-execution-registry');
+    jest.dontMock('../../ollama/helper-invocation');
+    jest.dontMock('../../lib/window-send');
+    jest.dontMock('../../lib/preferences-store');
+    jest.dontMock('../../lib/model-policy-state');
+    jest.dontMock('../../canopy-runtime/electron-daemon-owner');
     jest.dontMock('../../canopy-runtime/electron-daemon-access');
     jest.dontMock('../../canopy-runtime/electron-daemon-health');
     if (executionsDir) {
@@ -3174,6 +3258,864 @@ describe('Pipeline advisor snapshot reads IPC daemon routing (CAN-9910 P-Adv)', 
     expect(RELAY_DEFINITIONS.queries).not.toHaveProperty(
       'core.pipeline.execution.advisor.list',
     );
+  });
+
+  // CAN-9910 run-advisor S1: core-daemon runs and writes the on-demand turn.
+  function storedRun(executionId: string): Record<string, unknown> {
+    return {
+      id: executionId,
+      status: 'failure',
+      project_id: 'proj-run',
+      execution_context: 'organization:org-run',
+      started_at: '2026-12-18T10:00:00.000Z',
+    };
+  }
+
+  it('routes pipelines:run-advisor to worker.pipeline.advisor.run on darwin, linux and win32 and writes nothing in main', async () => {
+    const handler = advisorHandlers.get(PIPELINE_CHANNELS.RUN_ADVISOR);
+    expect(handler).toBeDefined();
+    mockLoadExecutionState.mockImplementation((id: string) =>
+      Promise.resolve(storedRun(id)),
+    );
+    for (const os of ['darwin', 'linux', 'win32'] as const) {
+      jest
+        .spyOn(hostPlatform, 'hostPlatformOperatingSystem')
+        .mockReturnValue(os);
+      mockDaemonInstruction.mockResolvedValueOnce({
+        snapshot: makePortableDto('exec-run'),
+        started: false,
+      });
+      const result = await handler?.(null, 'exec-run');
+      // The owner the run was started for, never live navigation.
+      expect(mockDaemonInstruction).toHaveBeenLastCalledWith(
+        'worker.pipeline.advisor.run',
+        {
+          executionId: 'exec-run',
+          workOwner: { kind: 'organization', organizationId: 'org-run' },
+        },
+      );
+      expect(result).toMatchObject({
+        success: true,
+        data: {
+          executionId: 'exec-run',
+          status: 'completed',
+          executionDataDir: join(executionsDir, 'exec-run'),
+          stateFilePath: join(executionsDir, 'exec-run.json'),
+        },
+      });
+    }
+    expect(mockResolveHelperWorkOwner).toHaveBeenCalledWith({
+      workspaceId: 'proj-run',
+      executionContext: 'organization:org-run',
+    });
+    // Only the run id and its owner cross: the daemon picks the model and
+    // builds the prompt.
+    const [, params] = mockDaemonInstruction.mock.calls[0] as [string, object];
+    expect(Object.keys(params).sort()).toEqual(['executionId', 'workOwner']);
+    // Sent over main's owner session, the only one holding the host grant.
+    expect(mockGetOwnerClient).toHaveBeenCalled();
+    // The helper owner subscription is open before the first request, so
+    // the turn's model policy and route lookups reach this owner.
+    expect(mockEnsureOwnerSettlement).toHaveBeenCalledTimes(3);
+    const [daemonHostsAgents] = mockEnsureOwnerSettlement.mock.calls[0] as [
+      () => boolean,
+    ];
+    expect(daemonHostsAgents()).toBe(true);
+    for (const [
+      index,
+      order,
+    ] of mockEnsureOwnerSettlement.mock.invocationCallOrder.entries())
+      expect(order).toBeLessThan(
+        mockDaemonInstruction.mock.invocationCallOrder[index] ?? 0,
+      );
+    expect(mockDaemonQuery).not.toHaveBeenCalled();
+    await expect(
+      readFile(getPipelineAdvisorSnapshotPath(executionsDir, 'exec-run')),
+    ).rejects.toMatchObject({ code: 'ENOENT' });
+    // The turn is no renderer operation.
+    expect(RELAY_DEFINITIONS.instructions).not.toHaveProperty(
+      'worker.pipeline.advisor.run',
+    );
+  });
+
+  it('follows a started daemon turn with advisor reads until it settles', async () => {
+    jest
+      .spyOn(hostPlatform, 'hostPlatformOperatingSystem')
+      .mockReturnValue('linux');
+    const handler = advisorHandlers.get(PIPELINE_CHANNELS.RUN_ADVISOR);
+    mockLoadExecutionState.mockImplementation((id: string) =>
+      Promise.resolve(storedRun(id)),
+    );
+    mockDaemonInstruction.mockResolvedValueOnce({
+      snapshot: makePortableDto('exec-follow', { status: 'starting' }),
+      started: true,
+    });
+    mockDaemonQuery
+      .mockResolvedValueOnce({
+        snapshot: makePortableDto('exec-follow', {
+          status: 'running',
+          lastUpdatedAt: '2026-12-18T10:00:01.000Z',
+        }),
+      })
+      .mockResolvedValue({
+        snapshot: makePortableDto('exec-follow', {
+          status: 'completed',
+          lastUpdatedAt: '2026-12-18T10:00:02.000Z',
+        }),
+      });
+    await expect(handler?.(null, 'exec-follow')).resolves.toMatchObject({
+      success: true,
+      data: { executionId: 'exec-follow', status: 'starting' },
+    });
+    const deadline = Date.now() + 15_000;
+    while (mockDaemonQuery.mock.calls.length < 2 && Date.now() < deadline)
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    const followQueryCall = mockDaemonQuery.mock.calls[0];
+    expect(followQueryCall?.[0]).toBe('core.pipeline.execution.advisor.get');
+    expect(followQueryCall?.[1]).toEqual({ executionId: 'exec-follow' });
+    expect(followQueryCall?.[2]?.signal).toBeInstanceOf(AbortSignal);
+    // Settled: no further reads.
+    const settledReads = mockDaemonQuery.mock.calls.length;
+    await new Promise((resolve) => setTimeout(resolve, 2_500));
+    expect(mockDaemonQuery.mock.calls.length).toBe(settledReads);
+    // Each state reaches the window once, in order.
+    const statuses = sentToWindow
+      .filter(([, channel]) => channel === PIPELINE_CHANNELS.ADVISOR_EVENT)
+      .map(
+        ([, , event]) =>
+          (event as { snapshot: { status: string } }).snapshot.status,
+      );
+    expect(statuses).toEqual(['starting', 'running', 'completed']);
+    await expect(
+      readFile(getPipelineAdvisorSnapshotPath(executionsDir, 'exec-follow')),
+    ).rejects.toMatchObject({ code: 'ENOENT' });
+  }, 30_000);
+
+  it('keeps following a monitored daemon turn through its scheduled review to the final one', async () => {
+    jest
+      .spyOn(hostPlatform, 'hostPlatformOperatingSystem')
+      .mockReturnValue('darwin');
+    const handler = advisorHandlers.get(PIPELINE_CHANNELS.RUN_ADVISOR);
+    mockLoadExecutionState.mockImplementation((id: string) =>
+      Promise.resolve(storedRun(id)),
+    );
+    mockDaemonInstruction.mockResolvedValueOnce({
+      snapshot: makePortableDto('exec-mon', { status: 'starting' }),
+      started: true,
+    });
+    // An interim review, then a scheduled one (waiting with its next review
+    // time is not settled), then the final review.
+    mockDaemonQuery
+      .mockResolvedValueOnce({
+        snapshot: makePortableDto('exec-mon', {
+          status: 'waiting',
+          lastUpdatedAt: '2026-12-18T10:00:01.000Z',
+          nextUpdateAt: new Date(Date.now()).toISOString(),
+        }),
+      })
+      .mockResolvedValueOnce({
+        snapshot: makePortableDto('exec-mon', {
+          status: 'running',
+          lastUpdatedAt: '2026-12-18T10:00:02.000Z',
+        }),
+      })
+      .mockResolvedValue({
+        snapshot: makePortableDto('exec-mon', {
+          status: 'completed',
+          lastUpdatedAt: '2026-12-18T10:00:03.000Z',
+        }),
+      });
+    await handler?.(null, 'exec-mon');
+    const statuses = (): string[] =>
+      sentToWindow
+        .filter(([, channel]) => channel === PIPELINE_CHANNELS.ADVISOR_EVENT)
+        .map(
+          ([, , event]) =>
+            (event as { snapshot: { status: string } }).snapshot.status,
+        );
+    const deadline = Date.now() + 20_000;
+    while (!statuses().includes('completed') && Date.now() < deadline)
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(statuses()).toEqual(['starting', 'waiting', 'running', 'completed']);
+  }, 30_000);
+
+  function makeWatchOptions(
+    executionId: string,
+    status: 'running' | 'failure' = 'running',
+  ): Parameters<typeof advisorService.watchExecution>[0] {
+    const state = {
+      ...storedRun(executionId),
+      status,
+    };
+    return {
+      handle: {
+        id: executionId,
+        getState: () => state,
+        waitForCompletion: () => new Promise(() => undefined),
+      } as unknown as Parameters<
+        typeof advisorService.watchExecution
+      >[0]['handle'],
+      runtime: {
+        executionsDir,
+      } as unknown as Parameters<
+        typeof advisorService.watchExecution
+      >[0]['runtime'],
+      getWindow: () => null,
+    };
+  }
+
+  it("stops following once main's watcher writes during a read, even if the read resolves or rejects at the deadline after the watch ends", async () => {
+    jest
+      .spyOn(hostPlatform, 'hostPlatformOperatingSystem')
+      .mockReturnValue('linux');
+    const handler = advisorHandlers.get(PIPELINE_CHANNELS.RUN_ADVISOR);
+    mockLoadExecutionState.mockImplementation((id: string) =>
+      Promise.resolve(storedRun(id)),
+    );
+    mockDaemonInstruction.mockResolvedValueOnce({
+      snapshot: makePortableDto('exec-take', { status: 'starting' }),
+      started: true,
+    });
+    let resolvePoll: ((value: unknown) => void) | undefined;
+    mockDaemonQuery.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolvePoll = resolve;
+        }),
+    );
+    await handler?.(null, 'exec-take');
+    sentToWindow.length = 0;
+    const deadline = Date.now() + 10_000;
+    while (!resolvePoll && Date.now() < deadline)
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(resolvePoll).toBeDefined();
+    // Main's real watcher writes the snapshot while the daemon poll is in
+    // flight, then shuts down before the daemon replies: the delayed daemon
+    // snapshot never overwrites main's event.
+    advisorService.watchExecution(makeWatchOptions('exec-take'));
+    const writeDeadline = Date.now() + 10_000;
+    while (sentToWindow.length === 0 && Date.now() < writeDeadline)
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(sentToWindow).toHaveLength(1);
+    advisorService.shutdown();
+    expect(advisorService.isWatching('exec-take')).toBe(false);
+    sentToWindow.length = 0;
+    resolvePoll?.({
+      snapshot: makePortableDto('exec-take', {
+        status: 'running',
+        lastUpdatedAt: '2026-12-18T10:00:01.000Z',
+      }),
+    });
+    await new Promise((resolve) => setTimeout(resolve, 2_500));
+    expect(sentToWindow).toEqual([]);
+    expect(mockDaemonQuery).toHaveBeenCalledTimes(1);
+
+    // Same handover when the in-flight poll rejects right at the deadline:
+    // no synthetic failure is published over main's newer snapshot.
+    mockDaemonQuery.mockReset();
+    mockDaemonInstruction.mockResolvedValueOnce({
+      snapshot: makePortableDto('exec-take-reject', { status: 'starting' }),
+      started: true,
+    });
+    let rejectPoll: ((reason?: unknown) => void) | undefined;
+    mockDaemonQuery.mockImplementationOnce(
+      () =>
+        new Promise((_resolve, reject) => {
+          rejectPoll = reject;
+        }),
+    );
+    const baseNow = Date.now();
+    let now = baseNow;
+    const nowSpy = jest.spyOn(Date, 'now').mockImplementation(() => now);
+    try {
+      await handler?.(null, 'exec-take-reject');
+      sentToWindow.length = 0;
+      const pollWait = baseNow + 10_000;
+      while (!rejectPoll && now < pollWait) {
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        now += 100;
+      }
+      expect(rejectPoll).toBeDefined();
+      advisorService.watchExecution(makeWatchOptions('exec-take-reject'));
+      for (let i = 0; i < 200 && sentToWindow.length === 0; i += 1)
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(sentToWindow).toHaveLength(1);
+      advisorService.shutdown();
+      sentToWindow.length = 0;
+      now = baseNow + followLimitMs + 1_000;
+      rejectPoll?.(new Error('daemon connection lost'));
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      expect(sentToWindow).toEqual([]);
+      expect(mockDaemonQuery).toHaveBeenCalledTimes(1);
+    } finally {
+      nowSpy.mockRestore();
+    }
+  }, 30_000);
+
+  it('keeps relaying the daemon snapshot to its settled state while a failed-runs-only watch writes nothing', async () => {
+    jest
+      .spyOn(hostPlatform, 'hostPlatformOperatingSystem')
+      .mockReturnValue('linux');
+    mockReadPreferencesFile.mockResolvedValue({
+      pipelineAdvisorEnabled: true,
+      pipelineAdvisorAutomaticRuns: 'failed',
+      pipelineAdvisorModel: 'claude-sonnet-4-6',
+      pipelineAdvisorThinkingLevel: 'medium',
+    });
+    const handler = advisorHandlers.get(PIPELINE_CHANNELS.RUN_ADVISOR);
+    mockLoadExecutionState.mockImplementation((id: string) =>
+      Promise.resolve(storedRun(id)),
+    );
+    mockDaemonInstruction.mockResolvedValueOnce({
+      snapshot: makePortableDto('exec-failedonly', { status: 'starting' }),
+      started: true,
+    });
+    await handler?.(null, 'exec-failedonly');
+    // The run is resumed: main's real failed-runs-only watcher takes over
+    // without writing; the daemon releases its fenced turn as waiting.
+    advisorService.watchExecution(makeWatchOptions('exec-failedonly'));
+    mockDaemonQuery
+      .mockResolvedValueOnce({
+        snapshot: makePortableDto('exec-failedonly', {
+          status: 'running',
+          lastUpdatedAt: '2026-12-18T10:00:01.000Z',
+        }),
+      })
+      .mockResolvedValue({
+        snapshot: makePortableDto('exec-failedonly', {
+          status: 'waiting',
+          lastUpdatedAt: '2026-12-18T10:00:02.000Z',
+        }),
+      });
+    const statuses = (): string[] =>
+      sentToWindow
+        .filter(([, channel]) => channel === PIPELINE_CHANNELS.ADVISOR_EVENT)
+        .map(
+          ([, , event]) =>
+            (event as { snapshot: { status: string } }).snapshot.status,
+        );
+    const deadline = Date.now() + 15_000;
+    while (!statuses().includes('waiting') && Date.now() < deadline)
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    // The spinner ends on the daemon's settled state, never stays running.
+    expect(statuses()).toEqual(['starting', 'running', 'waiting']);
+    expect(advisorService.isWatching('exec-failedonly')).toBe(true);
+    await expect(
+      readFile(
+        getPipelineAdvisorSnapshotPath(executionsDir, 'exec-failedonly'),
+      ),
+    ).rejects.toMatchObject({ code: 'ENOENT' });
+  }, 30_000);
+
+  it('follows a reopened daemon review through real watcher handover even when the first read fails or returns null, and honours teardown', async () => {
+    const statuses = (): string[] =>
+      sentToWindow
+        .filter(([, channel]) => channel === PIPELINE_CHANNELS.ADVISOR_EVENT)
+        .map(
+          ([, , event]) =>
+            (event as { snapshot: { status: string } }).snapshot.status,
+        );
+
+    // 1. Disabled watch after reopen: first daemon read rejects transiently,
+    // follow retries and settles the spinner via the registered handover hook.
+    mockReadPreferencesFile.mockResolvedValue({
+      pipelineAdvisorEnabled: false,
+      pipelineAdvisorAutomaticRuns: 'all',
+      pipelineAdvisorModel: 'claude-sonnet-4-6',
+      pipelineAdvisorThinkingLevel: 'medium',
+    });
+    mockDaemonQuery
+      .mockRejectedValueOnce(new Error('transient daemon disconnect'))
+      .mockResolvedValueOnce({
+        snapshot: makePortableDto('exec-reopen-disabled', {
+          status: 'running',
+          lastUpdatedAt: '2026-12-18T10:00:01.000Z',
+        }),
+      })
+      .mockResolvedValue({
+        snapshot: makePortableDto('exec-reopen-disabled', {
+          status: 'waiting',
+          lastUpdatedAt: '2026-12-18T10:00:02.000Z',
+        }),
+      });
+    advisorService.watchExecution(makeWatchOptions('exec-reopen-disabled'));
+    let deadline = Date.now() + 15_000;
+    while (!statuses().includes('waiting') && Date.now() < deadline)
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(statuses()).toEqual(['running', 'waiting']);
+    const disabledQueryCall = mockDaemonQuery.mock.calls[0];
+    expect(disabledQueryCall?.[0]).toBe('core.pipeline.execution.advisor.get');
+    expect(disabledQueryCall?.[1]).toEqual({
+      executionId: 'exec-reopen-disabled',
+    });
+    expect(disabledQueryCall?.[2]?.signal).toBeInstanceOf(AbortSignal);
+
+    // 2. Failed-runs-only watch after reopen: first daemon read returns null
+    // during atomic snapshot replacement; retry picks up the settled snapshot.
+    sentToWindow.length = 0;
+    mockDaemonQuery.mockReset();
+    mockReadPreferencesFile.mockResolvedValue({
+      pipelineAdvisorEnabled: true,
+      pipelineAdvisorAutomaticRuns: 'failed',
+      pipelineAdvisorModel: 'claude-sonnet-4-6',
+      pipelineAdvisorThinkingLevel: 'medium',
+    });
+    mockDaemonQuery
+      .mockResolvedValueOnce({ snapshot: null })
+      .mockResolvedValue({
+        snapshot: makePortableDto('exec-reopen-failedonly', {
+          status: 'waiting',
+          lastUpdatedAt: '2026-12-18T10:00:02.000Z',
+        }),
+      });
+    advisorService.watchExecution(makeWatchOptions('exec-reopen-failedonly'));
+    deadline = Date.now() + 15_000;
+    while (!statuses().includes('waiting') && Date.now() < deadline)
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(statuses()).toEqual(['waiting']);
+    await expect(
+      readFile(
+        getPipelineAdvisorSnapshotPath(executionsDir, 'exec-reopen-failedonly'),
+      ),
+    ).rejects.toMatchObject({ code: 'ENOENT' });
+
+    // 3. Teardown cancels an in-flight first handover read so it neither emits
+    // nor schedules a retry timer, and aborts the underlying daemon query.
+    sentToWindow.length = 0;
+    mockDaemonQuery.mockReset();
+    let resolveFirst: ((value: unknown) => void) | undefined;
+    let firstReadSignal: AbortSignal | undefined;
+    mockDaemonQuery.mockImplementationOnce(
+      (_op: unknown, _params: unknown, options?: { signal?: AbortSignal }) => {
+        firstReadSignal = options?.signal;
+        return new Promise((resolve) => {
+          resolveFirst = resolve;
+        });
+      },
+    );
+    advisorService.watchExecution(makeWatchOptions('exec-reopen-stop'));
+    deadline = Date.now() + 5_000;
+    while (!resolveFirst && Date.now() < deadline)
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(resolveFirst).toBeDefined();
+    expect(firstReadSignal).toBeInstanceOf(AbortSignal);
+    expect(firstReadSignal?.aborted).toBe(false);
+    stopAdvisorFollows();
+    expect(firstReadSignal?.aborted).toBe(true);
+    resolveFirst?.({
+      snapshot: makePortableDto('exec-reopen-stop', {
+        status: 'running',
+        lastUpdatedAt: '2026-12-18T10:00:01.000Z',
+      }),
+    });
+    await new Promise((resolve) => setTimeout(resolve, 2_500));
+    expect(statuses()).toEqual([]);
+    expect(mockDaemonQuery).toHaveBeenCalledTimes(1);
+  }, 30_000);
+
+  it("returns main's newer snapshot instead of a stale daemon reply when main writes while run-advisor is in flight", async () => {
+    jest
+      .spyOn(hostPlatform, 'hostPlatformOperatingSystem')
+      .mockReturnValue('linux');
+    const handler = advisorHandlers.get(PIPELINE_CHANNELS.RUN_ADVISOR);
+    mockLoadExecutionState.mockImplementation((id: string) =>
+      Promise.resolve(storedRun(id)),
+    );
+
+    // 1. Main writes while worker.pipeline.advisor.run is in flight and shuts
+    // down before the daemon replies: the IPC reply carries main's newer
+    // snapshot (not the stale busy daemon snapshot), emits no daemon event,
+    // and starts no follow.
+    let resolveInstruction: ((value: unknown) => void) | undefined;
+    mockDaemonInstruction.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveInstruction = resolve;
+        }),
+    );
+    const runPromise = handler?.(null, 'exec-run-race');
+    const instrDeadline = Date.now() + 5_000;
+    while (!resolveInstruction && Date.now() < instrDeadline)
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(resolveInstruction).toBeDefined();
+
+    advisorService.watchExecution(makeWatchOptions('exec-run-race'));
+    const writeDeadline = Date.now() + 5_000;
+    while (sentToWindow.length === 0 && Date.now() < writeDeadline)
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(sentToWindow).toHaveLength(1);
+    const mainEmitted = (
+      sentToWindow[0]?.[2] as { snapshot: PipelineAdvisorSnapshot } | undefined
+    )?.snapshot;
+    expect(mainEmitted).toBeDefined();
+    expect(mainEmitted?.status).toBe('waiting');
+
+    advisorService.shutdown();
+    sentToWindow.length = 0;
+
+    resolveInstruction?.({
+      snapshot: makePortableDto('exec-run-race', {
+        status: 'starting',
+        lastUpdatedAt: '2026-12-18T09:00:00.000Z',
+      }),
+      started: true,
+    });
+    const reply = await runPromise;
+    expect(reply).toEqual({
+      success: true,
+      data: mainEmitted,
+    });
+    expect(sentToWindow).toEqual([]);
+    await new Promise((resolve) => setTimeout(resolve, 2_500));
+    expect(mockDaemonQuery).not.toHaveBeenCalled();
+
+    // 2. Main writes while owner resolution is still pending: returns main's
+    // newer snapshot without dispatching a competing daemon instruction.
+    mockDaemonInstruction.mockReset();
+    let resolveOwner: ((value: unknown) => void) | undefined;
+    mockResolveHelperWorkOwner.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveOwner = resolve;
+        }),
+    );
+    const earlyRunPromise = handler?.(null, 'exec-run-early-race');
+    const ownerDeadline = Date.now() + 5_000;
+    while (!resolveOwner && Date.now() < ownerDeadline)
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(resolveOwner).toBeDefined();
+
+    advisorService.watchExecution(makeWatchOptions('exec-run-early-race'));
+    const earlyWriteDeadline = Date.now() + 5_000;
+    while (sentToWindow.length === 0 && Date.now() < earlyWriteDeadline)
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    const earlyMainEmitted = (
+      sentToWindow[0]?.[2] as { snapshot: PipelineAdvisorSnapshot } | undefined
+    )?.snapshot;
+    expect(earlyMainEmitted).toBeDefined();
+    advisorService.shutdown();
+    sentToWindow.length = 0;
+
+    resolveOwner?.({ kind: 'organization', organizationId: 'org-run' });
+    await expect(earlyRunPromise).resolves.toEqual({
+      success: true,
+      data: earlyMainEmitted,
+    });
+    expect(mockDaemonInstruction).not.toHaveBeenCalled();
+    expect(sentToWindow).toEqual([]);
+  }, 30_000);
+
+  it('does not let a concurrent main write skip state or owner validation in run-advisor', async () => {
+    jest
+      .spyOn(hostPlatform, 'hostPlatformOperatingSystem')
+      .mockReturnValue('linux');
+    const handler = advisorHandlers.get(PIPELINE_CHANNELS.RUN_ADVISOR);
+    expect(handler).toBeDefined();
+
+    // 1. Main writes while owner resolution is pending and resolver returns
+    // undefined: fails closed with owner-unavailable instead of returning
+    // main's snapshot.
+    mockLoadExecutionState.mockImplementation((id: string) =>
+      Promise.resolve(storedRun(id)),
+    );
+    let resolveOwner: ((value: unknown) => void) | undefined;
+    mockResolveHelperWorkOwner.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveOwner = resolve;
+        }),
+    );
+    const ownerFailPromise = handler?.(null, 'exec-owner-race-undef');
+    let deadline = Date.now() + 5_000;
+    while (!resolveOwner && Date.now() < deadline)
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(resolveOwner).toBeDefined();
+
+    advisorService.watchExecution(makeWatchOptions('exec-owner-race-undef'));
+    deadline = Date.now() + 5_000;
+    while (sentToWindow.length === 0 && Date.now() < deadline)
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(sentToWindow).toHaveLength(1);
+    advisorService.shutdown();
+    sentToWindow.length = 0;
+
+    resolveOwner?.(undefined);
+    const ownerFailReply = (await ownerFailPromise) as {
+      success: boolean;
+      error?: string;
+    };
+    expect(ownerFailReply.success).toBe(false);
+    expect(ownerFailReply.error).toContain('could not confirm which account');
+    expect(mockDaemonInstruction).not.toHaveBeenCalled();
+
+    // 2. Main writes while loadExecutionState is pending and owner resolution
+    // subsequently returns undefined: owner check still runs and fails closed.
+    let resolveStateForOwnerFail: ((value: unknown) => void) | undefined;
+    mockLoadExecutionState.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveStateForOwnerFail = resolve;
+        }),
+    );
+    mockResolveHelperWorkOwner.mockClear();
+    mockResolveHelperWorkOwner.mockResolvedValueOnce(undefined);
+    const loadRaceOwnerFailPromise = handler?.(
+      null,
+      'exec-load-race-owner-undef',
+    );
+    deadline = Date.now() + 5_000;
+    while (!resolveStateForOwnerFail && Date.now() < deadline)
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(resolveStateForOwnerFail).toBeDefined();
+
+    advisorService.watchExecution(
+      makeWatchOptions('exec-load-race-owner-undef'),
+    );
+    deadline = Date.now() + 5_000;
+    while (sentToWindow.length === 0 && Date.now() < deadline)
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(sentToWindow).toHaveLength(1);
+    advisorService.shutdown();
+    sentToWindow.length = 0;
+
+    resolveStateForOwnerFail?.(storedRun('exec-load-race-owner-undef'));
+    const loadRaceOwnerFailReply = (await loadRaceOwnerFailPromise) as {
+      success: boolean;
+      error?: string;
+    };
+    expect(mockResolveHelperWorkOwner).toHaveBeenCalledTimes(1);
+    expect(loadRaceOwnerFailReply.success).toBe(false);
+    expect(loadRaceOwnerFailReply.error).toContain(
+      'could not confirm which account',
+    );
+    expect(mockDaemonInstruction).not.toHaveBeenCalled();
+
+    // 3. Main writes while loadExecutionState is pending and state is missing:
+    // fails closed with not-found without calling owner resolution or daemon.
+    let resolveMissingState: ((value: unknown) => void) | undefined;
+    mockLoadExecutionState.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveMissingState = resolve;
+        }),
+    );
+    mockResolveHelperWorkOwner.mockClear();
+    const loadRaceMissingPromise = handler?.(null, 'exec-load-race-missing');
+    deadline = Date.now() + 5_000;
+    while (!resolveMissingState && Date.now() < deadline)
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(resolveMissingState).toBeDefined();
+
+    advisorService.watchExecution(makeWatchOptions('exec-load-race-missing'));
+    deadline = Date.now() + 5_000;
+    while (sentToWindow.length === 0 && Date.now() < deadline)
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(sentToWindow).toHaveLength(1);
+    advisorService.shutdown();
+    sentToWindow.length = 0;
+
+    resolveMissingState?.(null);
+    const loadRaceMissingReply = (await loadRaceMissingPromise) as {
+      success: boolean;
+      error?: string;
+    };
+    expect(loadRaceMissingReply.success).toBe(false);
+    expect(loadRaceMissingReply.error).toContain('not found');
+    expect(mockResolveHelperWorkOwner).not.toHaveBeenCalled();
+    expect(mockDaemonInstruction).not.toHaveBeenCalled();
+
+    // 4. Main writes while loadExecutionState is pending and both state and
+    // owner validate: returns main's newer snapshot without daemon dispatch.
+    let resolveValidState: ((value: unknown) => void) | undefined;
+    mockLoadExecutionState.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveValidState = resolve;
+        }),
+    );
+    mockResolveHelperWorkOwner.mockClear();
+    mockResolveHelperWorkOwner.mockResolvedValueOnce({
+      kind: 'organization',
+      organizationId: 'org-run',
+    });
+    const loadRaceValidPromise = handler?.(null, 'exec-load-race-valid');
+    deadline = Date.now() + 5_000;
+    while (!resolveValidState && Date.now() < deadline)
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(resolveValidState).toBeDefined();
+
+    advisorService.watchExecution(makeWatchOptions('exec-load-race-valid'));
+    deadline = Date.now() + 5_000;
+    while (sentToWindow.length === 0 && Date.now() < deadline)
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    const validMainEmitted = (
+      sentToWindow[0]?.[2] as { snapshot: PipelineAdvisorSnapshot } | undefined
+    )?.snapshot;
+    expect(validMainEmitted).toBeDefined();
+    advisorService.shutdown();
+    sentToWindow.length = 0;
+
+    resolveValidState?.(storedRun('exec-load-race-valid'));
+    await expect(loadRaceValidPromise).resolves.toEqual({
+      success: true,
+      data: validMainEmitted,
+    });
+    expect(mockResolveHelperWorkOwner).toHaveBeenCalledTimes(1);
+    expect(mockDaemonInstruction).not.toHaveBeenCalled();
+  }, 30_000);
+
+  it('resets empty-read streak on rejected handover polls and unpins a hung first probe at the deadline', async () => {
+    jest.useFakeTimers();
+    try {
+      const statuses = (): string[] =>
+        sentToWindow
+          .filter(([, channel]) => channel === PIPELINE_CHANNELS.ADVISOR_EVENT)
+          .map(
+            ([, , event]) =>
+              (event as { snapshot: { status: string } }).snapshot.status,
+          );
+      mockReadPreferencesFile.mockResolvedValue({
+        pipelineAdvisorEnabled: false,
+        pipelineAdvisorAutomaticRuns: 'all',
+        pipelineAdvisorModel: 'claude-sonnet-4-6',
+        pipelineAdvisorThinkingLevel: 'medium',
+      });
+
+      // 1. Interleaved rejection breaks the consecutive empty-read streak:
+      // null, reject, null, null, settled still reaches the settled snapshot.
+      mockDaemonQuery
+        .mockResolvedValueOnce({ snapshot: null })
+        .mockRejectedValueOnce(new Error('transient read error'))
+        .mockResolvedValueOnce({ snapshot: null })
+        .mockResolvedValueOnce({ snapshot: null })
+        .mockResolvedValue({
+          snapshot: makePortableDto('exec-null-reset', {
+            status: 'waiting',
+            lastUpdatedAt: '2026-12-18T10:00:05.000Z',
+          }),
+        });
+      advisorService.watchExecution(makeWatchOptions('exec-null-reset'));
+      await jest.advanceTimersByTimeAsync(15_000);
+      expect(statuses()).toEqual(['waiting']);
+      expect(mockDaemonQuery).toHaveBeenCalledTimes(5);
+
+      // 2. An unanswered first probe does not pin the handover entry forever:
+      // each timed-out poll aborts its underlying daemon query, once the
+      // deadline lapses the probe stops, and a later handover succeeds.
+      sentToWindow.length = 0;
+      mockDaemonQuery.mockReset();
+      const hungSignals: Array<AbortSignal | undefined> = [];
+      mockDaemonQuery.mockImplementation(
+        (
+          _op: unknown,
+          _params: unknown,
+          options?: { signal?: AbortSignal },
+        ) => {
+          hungSignals.push(options?.signal);
+          return new Promise(() => undefined);
+        },
+      );
+      advisorService.watchExecution(makeWatchOptions('exec-hung-probe'));
+      await jest.advanceTimersByTimeAsync(followLimitMs + 5_000);
+      expect(statuses()).toEqual([]);
+      expect(hungSignals.length).toBeGreaterThan(0);
+      expect(
+        hungSignals.every(
+          (signal) => signal instanceof AbortSignal && signal.aborted,
+        ),
+      ).toBe(true);
+
+      // Later handover for the same execution is not deduplicated against the
+      // expired hung probe and settles cleanly.
+      mockDaemonQuery.mockReset();
+      mockDaemonQuery.mockResolvedValue({
+        snapshot: makePortableDto('exec-hung-probe', {
+          status: 'waiting',
+          lastUpdatedAt: '2026-12-18T10:15:00.000Z',
+        }),
+      });
+      advisorService.watchExecution(makeWatchOptions('exec-hung-probe'));
+      await jest.advanceTimersByTimeAsync(5_000);
+      expect(statuses()).toEqual(['waiting']);
+      expect(mockDaemonQuery).toHaveBeenCalledTimes(1);
+    } finally {
+      stopAdvisorFollows();
+      jest.useRealTimers();
+    }
+  }, 30_000);
+
+  it('fails closed without a daemon turn and never writes in main', async () => {
+    jest
+      .spyOn(hostPlatform, 'hostPlatformOperatingSystem')
+      .mockReturnValue('win32');
+    const handler = advisorHandlers.get(PIPELINE_CHANNELS.RUN_ADVISOR);
+    mockLoadExecutionState.mockImplementation((id: string) =>
+      Promise.resolve(storedRun(id)),
+    );
+    // An owner that cannot be read is never replaced by live navigation.
+    mockResolveHelperWorkOwner.mockResolvedValueOnce(undefined);
+    const ownerless = (await handler?.(null, 'exec-off')) as {
+      success: boolean;
+      error?: string;
+    };
+    expect(ownerless.success).toBe(false);
+    expect(ownerless.error).toContain('could not confirm which account');
+    mockManifestHas.mockReturnValue(false);
+    const unserved = (await handler?.(null, 'exec-off')) as {
+      success: boolean;
+      error?: string;
+    };
+    expect(unserved.success).toBe(false);
+    expect(unserved.error).toContain('needs the background service');
+    mockManifestHas.mockReturnValue(true);
+    mockDaemonIsLatched.mockReturnValue(true);
+    await expect(handler?.(null, 'exec-off')).resolves.toMatchObject({
+      success: false,
+    });
+    expect(mockDaemonInstruction).not.toHaveBeenCalled();
+    await expect(
+      readFile(getPipelineAdvisorSnapshotPath(executionsDir, 'exec-off')),
+    ).rejects.toMatchObject({ code: 'ENOENT' });
+
+    // A reached daemon's refusal is the answer.
+    mockDaemonIsLatched.mockReturnValue(false);
+    mockDaemonInstruction.mockRejectedValueOnce(
+      new CanopyOperationError({
+        kind: 'unavailable',
+        code: 'worker.pipeline.advisorUnavailable',
+        message: 'Workflow Advisor settings are unavailable.',
+        retry: { kind: 'never' },
+      }),
+    );
+    const refused = (await handler?.(null, 'exec-off')) as {
+      success: boolean;
+      error?: string;
+    };
+    expect(refused.success).toBe(false);
+    expect(refused.error).toContain('settings are unavailable');
+  });
+
+  it('keeps a turn for a run main watches in main until the watcher handover', async () => {
+    jest
+      .spyOn(hostPlatform, 'hostPlatformOperatingSystem')
+      .mockReturnValue('darwin');
+    const handler = advisorHandlers.get(PIPELINE_CHANNELS.RUN_ADVISOR);
+    jest.spyOn(advisorService, 'isWatching').mockReturnValue(true);
+    const local = makePortableDto('exec-watched', {
+      executionDataDir: join(executionsDir, 'exec-watched'),
+      stateFilePath: join(executionsDir, 'exec-watched.json'),
+    }) as unknown as PipelineAdvisorSnapshot;
+    const run = jest
+      .spyOn(advisorService, 'runForExistingExecution')
+      .mockResolvedValue(local);
+    await expect(handler?.(null, 'exec-watched')).resolves.toEqual({
+      success: true,
+      data: local,
+    });
+    expect(run).toHaveBeenCalledWith(
+      expect.objectContaining({ executionId: 'exec-watched' }),
+    );
+    expect(mockDaemonInstruction).not.toHaveBeenCalled();
   });
 });
 

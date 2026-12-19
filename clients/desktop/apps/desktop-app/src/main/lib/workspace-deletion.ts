@@ -74,6 +74,7 @@ import {
   type W5CommitOptions,
 } from './w5-commit-log-file-store';
 import { afterW5Apply } from './w5-commit-scope';
+import { acquireWorkspacePanelLayoutCleanupHolds } from './w5-workspace-directory-removal';
 import {
   admitLifecycleJournals,
   type W5KeyedAttempt,
@@ -1089,6 +1090,7 @@ async function deleteWorkspaceWithLease(
       (state) => {
         removal.state = state;
       },
+      (release) => directory.retainUntilUncertainSettled(release),
       attempt,
     );
   } finally {
@@ -1116,6 +1118,7 @@ async function deleteWorkspaceWithTerminalRetirement(
   options: W5CommitOptions,
   terminalRetirement: WorkerTerminalRecordRetireParams,
   onRemoval: (state: CanonicalRemovalState) => void,
+  retainUntilUncertainSettled: (callback: () => void) => void,
   attempt?: W5KeyedAttempt,
 ): Promise<WorkspaceDeletionOutcome> {
   const { workspaceId, source: telemetrySource } = request;
@@ -1124,6 +1127,8 @@ async function deleteWorkspaceWithTerminalRetirement(
     removalState = state;
     onRemoval(state);
   };
+  const removalStagedUncertain = (): boolean => removalState === 'staged';
+  const removalApplied = (): boolean => removalState === 'applied';
   const { kind, managedRepoPath } = await readDeletionTarget(request);
   if (managedRepoPath) await protectDestructivePath(managedRepoPath);
   // One record commit for both branches; the Cowork branch commits it through
@@ -1282,6 +1287,10 @@ async function deleteWorkspaceWithTerminalRetirement(
     // the staged removal back. Otherwise W5 recovery decides the fences.
     const indexRemovalRolledBack = (): boolean =>
       removalState === 'none' || removalState === 'refused';
+    const layoutHolds = await acquireWorkspacePanelLayoutCleanupHolds(
+      workspaceId,
+      { includeCoworkHome: true },
+    );
     try {
       // Live agent sessions key (workspaceId, workEntryId, chatId) — tear
       // down every entry's sessions plus the legacy pre-entry 'home' slot.
@@ -1303,10 +1312,23 @@ async function deleteWorkspaceWithTerminalRetirement(
           indexRemovalRolledBack,
         }),
       );
+      await layoutHolds.queueFailedForPostCommit();
     } catch (error) {
-      if (indexRemovalRolledBack())
+      if (indexRemovalRolledBack()) {
         await activateWorkEntryWorkspace(workspaceId);
+      } else if (removalStagedUncertain()) {
+        await layoutHolds.queueAllForUncertainCommit();
+      } else {
+        await layoutHolds.queueFailedForPostCommit();
+      }
       throw error;
+    } finally {
+      if (removalStagedUncertain()) {
+        layoutHolds.detachScope();
+        retainUntilUncertainSettled(layoutHolds.releaseAll);
+      } else {
+        layoutHolds.releaseAll();
+      }
     }
   } else {
     worktreeRegistrations = await readProjectWorktreeRegistrations(workspaceId);
@@ -1339,6 +1361,18 @@ async function deleteWorkspaceWithTerminalRetirement(
     // project has already left the sidebar.
     const releaseCodeGraphReadFence =
       fenceCodeGraphReadsForWorkspace(workspaceId);
+    // Hold daemon `dataCleanup` fences for every canonical worktree target
+    // across both non-W5 child cleanup and the W5 canonical record commit so
+    // no renderer save can recreate `panel-layout.json` in the gap (CAN-9905).
+    const layoutHolds = await acquireWorkspacePanelLayoutCleanupHolds(
+      workspaceId,
+      {
+        extraTargets: retiringRows.map((row) => ({
+          worktreeId: row.uuid,
+          storageKey: captureWorktreeKeys(workspaceId, row).storageKey,
+        })),
+      },
+    );
     let ownerCommitted = false;
     try {
       await cancelCodeGraphReadsForWorkspace(workspaceId);
@@ -1364,6 +1398,16 @@ async function deleteWorkspaceWithTerminalRetirement(
           await abortTaskBrowserRetirement(entry.operationId);
       throw error;
     } finally {
+      if (removalStagedUncertain()) {
+        await layoutHolds.queueAllForUncertainCommit();
+        layoutHolds.detachScope();
+        retainUntilUncertainSettled(layoutHolds.releaseAll);
+      } else {
+        if (ownerCommitted || removalApplied()) {
+          await layoutHolds.queueFailedForPostCommit();
+        }
+        layoutHolds.releaseAll();
+      }
       if (ownerCommitted)
         projectPluginDefaultsWritten({
           configPath: w5RecordReadPaths.manifest(workspaceId),

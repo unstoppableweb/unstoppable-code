@@ -31,16 +31,18 @@ import {
   getWorkspaceWorktreeDir,
   getWorkspaceWorktreeRepoDir,
   getCoworkWorkspaceRootDir,
-  getDetectedPlansFilePath,
-  getWorkspaceDetectedPlansFilePath,
   getWorktreeSummaryFilePath,
   getWorkspaceWorktreeSummaryFilePath,
   getBotHomeDirForProjectId,
   getDataDir,
   isAppManagedChatWorkspace,
 } from './paths';
-import { trackedPlansFileUnder } from '@canopy/core-runtime/node/plans';
-import { getPlanExploreTargetSync } from './plan-explore-registry';
+import {
+  detectedPlansFileUnder,
+  trackedPlansFileUnder,
+} from '@canopy/core-runtime/node/plans';
+import { RetiredChatScopeError } from './retired-chat-scope-guard';
+import { isRetiredPlanChatScope } from '@canopy/desktop-shared/lib/retired-chat-scopes';
 import { validateOptionalRepoId } from './validation';
 import { settleAll } from '@canopy/desktop-shared/node/lib/detached-work';
 
@@ -58,30 +60,23 @@ const chatScopePaths = createChatScopePaths({
     coworkWorkspaceId: (worktreeId) => resolveCoworkWorkspaceId(worktreeId),
     isWorkflowAssistantChatScope: (projectId, worktreeId) =>
       isWorkflowAssistantChatScope(projectId, worktreeId),
-    planExploreTarget: (planId) => getPlanExploreTargetSync(planId),
+    // Legacy plan chats borrow no worktree; main ignores their registry row.
+    planExploreTarget: () => null,
     codeReviewTarget: (scopeKey) => getCodeReviewTargetSync(scopeKey),
   },
 });
 
 /**
- * One registry hop for the chat scopes that borrow a real worktree: the
- * plan-explore scope (`worktreeId` is the planId) and the code-review scope
- * (`worktreeId` is the `projectId--worktreeId` composite). `undefined` for any
- * other scope; an unregistered borrowing scope throws.
+ * One registry hop for the code-review scope, which borrows a real worktree
+ * (`worktreeId` is the `projectId--worktreeId` composite). A legacy plan chat
+ * borrows none and throws `RetiredChatScopeError`. `undefined` for any other
+ * scope; an unregistered code-review scope throws.
  */
 function registeredChatWorktree(
   projectId: string,
   worktreeId: string,
 ): { projectId: string; worktreeId: string } | undefined {
-  if (projectId === PLAN_EXPLORE_CHAT_PROJECT_ID) {
-    const ref = getPlanExploreTargetSync(worktreeId);
-    if (!ref) {
-      throw new Error(
-        `No plan-explore target registered for plan ${worktreeId}`,
-      );
-    }
-    return ref;
-  }
+  if (isRetiredPlanChatScope(projectId)) throw new RetiredChatScopeError();
   if (projectId === CODE_REVIEW_CHAT_PROJECT_ID) {
     const ref = getCodeReviewTargetSync(worktreeId);
     if (!ref) {
@@ -96,12 +91,14 @@ function registeredChatWorktree(
 
 /**
  * Follows registry-backed chat scopes to the real worktree they borrow, with
- * the errors `resolveWorktreeCwd` raises; other scopes return unchanged.
+ * the errors `resolveWorktreeCwd` raises (`RetiredChatScopeError` for a legacy
+ * plan chat); other scopes return unchanged.
  */
 export function resolveRegisteredChatWorktree(
   projectId: string,
   worktreeId: string,
 ): WorktreeTargetIds {
+  if (isRetiredPlanChatScope(projectId)) throw new RetiredChatScopeError();
   return chatScopePaths.resolveRegisteredChatWorktree(projectId, worktreeId);
 }
 
@@ -176,14 +173,15 @@ export interface WorktreeTargetIds {
   worktreeId: string;
 }
 
-/** Resolves app-managed chat sentinels to the real worktree they borrow. */
+/**
+ * Resolves app-managed chat sentinels to the real worktree they borrow; `null`
+ * for a legacy plan chat, which borrows none.
+ */
 export function resolveWorktreeTargetIds(
   projectId: string,
   worktreeId: string,
 ): WorktreeTargetIds | null {
-  if (projectId === PLAN_EXPLORE_CHAT_PROJECT_ID) {
-    return getPlanExploreTargetSync(worktreeId);
-  }
+  if (isRetiredPlanChatScope(projectId)) return null;
   if (projectId === CODE_REVIEW_CHAT_PROJECT_ID) {
     return getCodeReviewTargetSync(worktreeId);
   }
@@ -327,10 +325,7 @@ export function resolveDetectedPlansFilePath(
       `Detected plans are not available for cowork project ${projectId}`,
     );
   }
-  if (getWorkspaceType(projectId) !== null) {
-    return getWorkspaceDetectedPlansFilePath(projectId, worktreeId);
-  }
-  return getDetectedPlansFilePath(projectId, worktreeId);
+  return detectedPlansFileUnder(getDataDir(), projectId, worktreeId);
 }
 
 export interface PersistedWorktreeBranch {

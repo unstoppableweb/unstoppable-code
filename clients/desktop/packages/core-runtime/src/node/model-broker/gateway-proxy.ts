@@ -187,7 +187,11 @@ type UpstreamAttemptOutcome =
     }
   | { kind: 'client-gone'; attempts: number; elapsedMs: number }
   | { kind: 'route-revoked' }
-  | { kind: 'model-refused'; attempts: number };
+  | { kind: 'model-refused'; attempts: number }
+  | {
+      kind: 'dispatch-refused';
+      response: Extract<GatewayPreparedRequest, { kind: 'respond' }>;
+    };
 
 export interface CodexGatewayProxyDiagnosticRecord {
   version: 1;
@@ -388,6 +392,15 @@ interface CodexGatewayRouteFields {
   submittedBodies?: Set<string>;
   inferenceFailure?: OpenCodeGatewayInferenceFailure;
   prepareRequest?: GatewayRequestPreparer;
+  /**
+   * Synchronous gate checked in the same tick right before `fetch` dispatches
+   * upstream. Receives the `dispatchTag` of the credential this request holds.
+   * Return a `{ kind: 'respond' }` refusal to abort dispatch without sending
+   * upstream, or `null` to allow dispatch.
+   */
+  beforeDispatch?: (
+    dispatchTag: unknown,
+  ) => Extract<GatewayPreparedRequest, { kind: 'respond' }> | null;
   unlimitedRequestBody: boolean;
   onCredentialRejected?: (
     status: 401 | 403,
@@ -413,6 +426,8 @@ type CodexGatewayRoute = CodexGatewayRouteFields &
 interface CodexGatewayResolvedToken {
   token: string;
   credentialVersion?: string;
+  /** Handed back to the route's `beforeDispatch` for this request. */
+  dispatchTag?: unknown;
 }
 
 /**
@@ -543,6 +558,15 @@ interface CodexGatewayBaseRouteOptions extends CodexGatewayRouteOptionsBase {
    * sending it upstream. A user-run upstream only, such as an account proxy.
    */
   prepareRequest?: GatewayRequestPreparer;
+  /**
+   * Synchronous gate checked in the same tick right before `fetch` dispatches
+   * upstream. Receives the `dispatchTag` of the credential this request holds.
+   * Return a `{ kind: 'respond' }` refusal to abort dispatch without sending
+   * upstream, or `null` to allow dispatch.
+   */
+  beforeDispatch?: (
+    dispatchTag: unknown,
+  ) => Extract<GatewayPreparedRequest, { kind: 'respond' }> | null;
   inferencePolicy?: OpenCodeGatewayInferencePolicy;
   onCredentialRejected?: (
     status: 401 | 403,
@@ -562,6 +586,7 @@ interface CodexGatewayDaemonRouteOptions extends CodexGatewayRouteOptionsBase {
   inferenceAdapter?: never;
   onCredentialRejected?: never;
   prepareRequest?: never;
+  beforeDispatch?: never;
 }
 
 /** One daemon attempt's last check; `ready` means its lease is applied. */
@@ -1310,6 +1335,17 @@ export class CodexGatewayProxyService {
     inferenceRouteActive?: () => boolean;
     /** Daemon routes: a custody lease per attempt, applied as it is sent. */
     daemon?: DaemonAttemptHook;
+    /** Synchronous gate checked in the same tick right before `fetch`. */
+    beforeDispatch?: () => Extract<
+      GatewayPreparedRequest,
+      { kind: 'respond' }
+    > | null;
+    /**
+     * Checked in the same tick right before `fetch`, ahead of
+     * `beforeDispatch`: false once the route was released, so no attempt
+     * sends its bearer for a session that let it go (CAN-9909).
+     */
+    routeActive?: () => boolean;
   }): Promise<UpstreamAttemptOutcome> {
     const startedAt = this.now();
     const maxAttempts = this.retryDelaysMs.length + 1;
@@ -1414,6 +1450,17 @@ export class CodexGatewayProxyService {
               elapsedMs,
             };
           }
+        }
+        if (options.signal.aborted) {
+          throw options.signal.reason instanceof Error
+            ? options.signal.reason
+            : new DOMException('The operation was aborted.', 'AbortError');
+        }
+        if (options.routeActive && !options.routeActive())
+          return { kind: 'route-revoked' };
+        const refusal = options.beforeDispatch?.();
+        if (refusal) {
+          return { kind: 'dispatch-refused', response: refusal };
         }
         options.onDispatch?.();
         const upstream = await fetch(options.upstreamUrl, init);
@@ -1894,6 +1941,10 @@ export class CodexGatewayProxyService {
     // flags mean the client disconnected.
     if (daemon && (request.destroyed || response.destroyed)) return;
     let credentialVersion = legacyAuthorization?.credentialVersion;
+    // The tag of the credential this request holds now, checked per request
+    // right before dispatch (not route-wide), so a concurrent request loading
+    // a newer key cannot vouch for this one's older key (CAN-9909).
+    let dispatchTag = legacyAuthorization?.dispatchTag;
     let body: Buffer<ArrayBuffer>;
     try {
       body = await readBody(
@@ -2256,6 +2307,15 @@ export class CodexGatewayProxyService {
           onDispatch: tracking?.dispatched,
           inferenceRouteActive,
           ...(daemonAttempt ? { daemon: daemonAttempt } : {}),
+          ...(route.beforeDispatch
+            ? {
+                routeActive: (): boolean => this.routes.get(routeId) === route,
+                beforeDispatch: (): Extract<
+                  GatewayPreparedRequest,
+                  { kind: 'respond' }
+                > | null => route.beforeDispatch?.(dispatchTag) ?? null,
+              }
+            : {}),
           // Every attempt is reported, so an account that answered a request
           // that was then retried is still counted for the chat.
           onResponse: (attempt) =>
@@ -2314,6 +2374,7 @@ export class CodexGatewayProxyService {
         refreshed.authorization.apply(headers);
         applyAdapterHeaders();
         credentialVersion = refreshed.authorization.credentialVersion;
+        dispatchTag = refreshed.authorization.dispatchTag;
         budgetExpired = false;
         retryBudgetTimer = startRetryBudgetTimer();
       }
@@ -2325,6 +2386,11 @@ export class CodexGatewayProxyService {
       // Downstream-disconnect cancellation stays wired through `abortUpstream`.
       clearTimeout(retryBudgetTimer);
       if (outcome.kind === 'client-gone') return;
+      if (outcome.kind === 'dispatch-refused') {
+        completed = true;
+        respondPrepared(outcome.response);
+        return;
+      }
       if (outcome.kind === 'model-refused') {
         completed = true;
         refuseModel(outcome.attempts);

@@ -49,10 +49,17 @@ function requirePipelineRead<T>(
 
 export async function getPipelineAdvisorInDaemon(
   executionId: string,
+  options?: { readonly signal?: AbortSignal },
 ): Promise<CorePipelineAdvisorGetResult> {
   return requirePipelineRead(
     await runQueryOnDaemon('core.pipeline.execution.advisor.get', (session) =>
-      session.query('core.pipeline.execution.advisor.get', { executionId }),
+      options?.signal
+        ? session.query(
+            'core.pipeline.execution.advisor.get',
+            { executionId },
+            { signal: options.signal },
+          )
+        : session.query('core.pipeline.execution.advisor.get', { executionId }),
     ),
   );
 }

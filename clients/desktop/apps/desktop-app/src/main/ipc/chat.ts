@@ -336,7 +336,12 @@ import type {
 
 import { approvePlanExit, denyPlanExit } from '../mcp/plan-pending-requests';
 import { readPreferencesFile } from './preferences';
-import { resolveFreshPinHarness } from '../models/fresh-pin-harness';
+import {
+  findModelHarnessAssignmentsRefusal,
+  type ModelHarnessAssignmentsRefusedBeforeSaveError,
+  resolveFreshPinHarness,
+  withoutUnpinnedHarnessEcho,
+} from '../models/fresh-pin-harness';
 import { setApprovalModeSetter } from './approvals';
 import {
   beginApprovalModeTransition,
@@ -1867,6 +1872,33 @@ async function backgroundServiceRefusalResult(
 }
 
 /**
+ * The answer to a send refused before anything was saved because main
+ * hasn't read the model harness assignments (CAN-4706): `refusedSend`, so
+ * the composer takes the draft back, or a failed call for another device
+ * that can't read it and would take it for an accepted send.
+ */
+function modelHarnessAssignmentsRefusalResult(
+  event: IpcMainInvokeEvent | undefined,
+  refusal: ModelHarnessAssignmentsRefusedBeforeSaveError,
+): ChatSendMessageResult {
+  if (
+    event &&
+    resolveRemoteBridgeSender(event.sender) !== null &&
+    !remoteBridgeReadsSendRefusal(event.sender)
+  )
+    throw classifyError(
+      new Error(refusal.message),
+      'external.service_unavailable',
+    );
+  return {
+    refusedSend: {
+      code: 'model_harness_assignments_unavailable',
+      message: refusal.message,
+    },
+  };
+}
+
+/**
  * A turn that could not start after its prompt was saved, as when the
  * background service stopped between the send's check and its turn
  * (CAN-6986): the ordinary send failure, with the prompt kept, never a defect.
@@ -2131,7 +2163,7 @@ async function pinSendModelLocked(
   const model = await resolveComposerModel(req, tab);
   const verifyPrompt = persistentPromptProof(req);
   if (verifyPrompt) verifyPrompt(composerSelection(req, tab, model));
-  if (model === undefined) return req;
+  if (model === undefined) return withoutUnpinnedHarnessEcho(req, tab);
   // A chat with no tab yet (a browser-minted Portal chat) is created on
   // this route when its turn dispatches.
   if (!tab) {
@@ -2139,7 +2171,9 @@ async function pinSendModelLocked(
       ...req,
       model,
       providerType: getProviderForModel(model) ?? req.providerType,
-      executionHarness: resolveFreshPinHarness(model, { intent: 'send' }),
+      executionHarness: resolveFreshPinHarness(model, {
+        intent: 'send-preparation',
+      }),
     };
   }
   if (tab.model !== model) {
@@ -2184,7 +2218,7 @@ async function pinSendModelLocked(
       pinned?.providerType ?? getProviderForModel(model) ?? req.providerType,
     executionHarness:
       pinned?.executionHarness ??
-      resolveFreshPinHarness(model, { intent: 'send' }),
+      resolveFreshPinHarness(model, { intent: 'send-preparation' }),
   };
 }
 
@@ -2453,6 +2487,11 @@ async function changeChatModelLocked(
   ) {
     return false;
   }
+  // A queued hook chat pins the new model's harness after this change is
+  // saved (updateQueuedHookChatModel): a pin that would be refused while the
+  // assignments are unread (CAN-4706) refuses the change before it is saved.
+  if (hasQueuedHookChat(req))
+    resolveFreshPinHarness(model, { intent: 'hook-queue-model-change' });
   const selectedProviderType =
     selectedProvider ?? requireProviderForModel(model);
   const settings = previousTab
@@ -3052,6 +3091,7 @@ export function registerChatHandlers(
             defaults: preferences?.providerModelConfigDefaults,
           }),
         );
+        let routed = false;
         if (tab && preferences) {
           const routing = beginChatAutoRouting(req);
           const controller = routing.controller;
@@ -3093,6 +3133,18 @@ export function registerChatHandlers(
             controller.signal.throwIfAborted();
             if (resolution) {
               const preserveModelSelectionMode = !resolution.durableLoss;
+              // Unset while the assignments are unread: the chat stays
+              // unpinned and takes the saved assignment after the read.
+              const routedHarness =
+                !tab.executionHarness &&
+                getChatHarnessOptions(resolution.modelId).includes(
+                  resolution.harness,
+                )
+                  ? resolveFreshPinHarness(resolution.modelId, {
+                      intent: 'auto-route',
+                      resolved: resolution.harness,
+                    })
+                  : undefined;
               try {
                 const changed = await changeChatModel(
                   {
@@ -3100,19 +3152,8 @@ export function registerChatHandlers(
                     worktreeId: req.worktreeId,
                     chatId: req.chatId,
                     model: resolution.modelId,
-                    ...(!tab.executionHarness &&
-                    getChatHarnessOptions(resolution.modelId).includes(
-                      resolution.harness,
-                    )
-                      ? {
-                          executionHarness: resolveFreshPinHarness(
-                            resolution.modelId,
-                            {
-                              intent: 'auto-route',
-                              resolved: resolution.harness,
-                            },
-                          ),
-                        }
+                    ...(routedHarness
+                      ? { executionHarness: routedHarness }
                       : {}),
                   },
                   getWindow,
@@ -3163,11 +3204,15 @@ export function registerChatHandlers(
                   : { modelSelectionMode: undefined }),
                 modelRouting: resolution.attribution,
               };
+              routed = true;
             }
           } finally {
             routing.dispose();
           }
         }
+        // Routing read the echo (an OpenCode one changes its lane); a turn it
+        // didn't route drops it, as a pinned send does (CAN-10446).
+        if (!routed) req = withoutUnpinnedHarnessEcho(req, tab);
       }
       return req;
     },
@@ -4945,6 +4990,11 @@ export function registerChatHandlers(
         return {
           refusedSend: { code: 'ollama_unavailable', message: error.message },
         };
+      const harnessRefusal = findModelHarnessAssignmentsRefusal(error);
+      if (harnessRefusal) {
+        if (!event) throw error;
+        return modelHarnessAssignmentsRefusalResult(event, harnessRefusal);
+      }
       if (isModelGatewayRefusal(error))
         return {
           refusedSend: { code: error.code, message: error.message },
@@ -5451,6 +5501,9 @@ export function registerChatHandlers(
           return {
             refusedSend: { code: error.code, message: error.message },
           };
+        const harnessRefusal = findModelHarnessAssignmentsRefusal(error);
+        if (harnessRefusal)
+          return modelHarnessAssignmentsRefusalResult(event, harnessRefusal);
         if (isRefusedBeforeSave(error))
           return await backgroundServiceRefusalResult(event);
         if (turnCouldNotStart(error))

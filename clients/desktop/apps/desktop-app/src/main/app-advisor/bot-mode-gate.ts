@@ -58,6 +58,7 @@ import {
   type BotActionPlan,
 } from '@canopy/desktop-shared/lib/bot-mode-action-classes';
 import {
+  BOT_MODES,
   isBotModeAbove,
   type BotMode,
   type EffectiveBotMode,
@@ -444,6 +445,11 @@ export interface BotModeRefusal {
     readonly actionKey: string | null;
     /** Store-generated (CAN-10157), never call input. */
     readonly approvalId?: string;
+    /**
+     * A workflow step's refusal (CAN-10162 R5): the Bot whose current mode
+     * decided, the lowest of the run's set; null when none did alone.
+     */
+    readonly botId?: BotId | null;
     readonly retryable: false;
     readonly message: string;
   };
@@ -691,7 +697,7 @@ export interface BotModeGrant {
 function classDecision(
   actionClass: BotActionClassification,
   mode: BotMode,
-  deps: BotModeGateDeps,
+  deps: Pick<BotModeGateDeps, 'isShellEnabled'>,
 ): BotModeDecision {
   return actionClass === 'shell' && deps.isShellEnabled()
     ? BOT_MODE_SHELL_ROW[mode]
@@ -999,6 +1005,8 @@ export async function botModeStepRefusal(
         ? `pipeline-step:host:${step.action}`
         : null;
   let mode: BotMode = 'autopilot';
+  // The Bot whose mode is the lowest; the first one read keeps a tie.
+  let decidingBot: BotId | null = null;
   if (parsed.kind === 'garbled' || ownerContext === 'unreadable')
     mode = 'read-only';
   else {
@@ -1008,33 +1016,73 @@ export async function botModeStepRefusal(
       for (const context of contexts)
         for (const origin of parsed.origins) {
           const read = await readOriginMode(origin, context, deps);
-          if (isBotModeAbove(mode, read.mode)) mode = read.mode;
+          if (decidingBot === null || isBotModeAbove(mode, read.mode)) {
+            mode = read.mode;
+            decidingBot = origin;
+          }
         }
     } catch {
-      return refusal(
-        'mode_unavailable',
+      return withDecidingBot(
+        refusal(
+          'mode_unavailable',
+          null,
+          actionClass,
+          actionKey,
+          undefined,
+          true,
+        ),
         null,
-        actionClass,
-        actionKey,
-        undefined,
-        true,
       );
     }
   }
   const decision = classDecision(actionClass, mode, deps);
   if (decision === ALLOW) return null;
-  return refusal(
-    decision === ASK
-      ? 'needs_approval'
-      : actionClass === 'unclassified'
-        ? 'unclassified'
-        : 'blocked',
-    mode,
-    actionClass,
-    actionKey,
-    undefined,
-    true,
+  return withDecidingBot(
+    refusal(
+      decision === ASK
+        ? 'needs_approval'
+        : actionClass === 'unclassified'
+          ? 'unclassified'
+          : 'blocked',
+      mode,
+      actionClass,
+      actionKey,
+      undefined,
+      true,
+    ),
+    decidingBot,
   );
+}
+
+function withDecidingBot(
+  refused: BotModeRefusal,
+  botId: BotId | null,
+): BotModeRefusal {
+  return { ok: false, error: { ...refused.error, botId } };
+}
+
+/**
+ * CAN-10162 R5, the preflight's half: the lowest mode at which the gate
+ * lets a step of `step`'s kind run with no one to ask, by the same class
+ * table and rows {@link botModeStepRefusal} decides with. A kind the table
+ * reads as `read` needs no Bot mode, so it returns `read-only`.
+ */
+export function botModeStepRequiredMode(
+  step: WorkerPipelineBotModeStep,
+  deps: Pick<BotModeGateDeps, 'isShellEnabled'> = DEFAULT_DEPS,
+): { readonly actionClass: BotActionClassification; readonly mode: BotMode } {
+  const actionClass = classifyBotPipelineStep(step);
+  if (actionClass === 'read') return { actionClass, mode: 'read-only' };
+  // The rows only ever allow more as the mode rises, so the first mode
+  // from which every higher one allows is the lowest that runs it. The
+  // bot-proposals golden ("classes every step kind…") checks this mode
+  // against the gate at every mode, so a row that broke the order fails it.
+  let required: BotMode = 'autopilot';
+  for (const mode of [...BOT_MODES].reverse()) {
+    if (classDecision(actionClass, mode, deps) !== ALLOW) break;
+    required = mode;
+  }
+  return { actionClass, mode: required };
 }
 
 /**

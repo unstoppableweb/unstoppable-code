@@ -653,42 +653,9 @@ exports[`worktree:list-branches resolves registry-backed chat scopes to the real
 {
   "freshnessFileChanged": false,
   "outcome": {
-    "result": {
-      "branches": [
-        {
-          "hasLocalRef": true,
-          "hasRemoteRef": false,
-          "isCurrent": true,
-          "isRemote": false,
-          "isUsedByWorktree": false,
-          "name": "feature-01",
-        },
-        {
-          "hasLocalRef": true,
-          "hasRemoteRef": true,
-          "isCurrent": false,
-          "isRemote": false,
-          "isUsedByWorktree": true,
-          "name": "main",
-        },
-        {
-          "hasLocalRef": false,
-          "hasRemoteRef": true,
-          "isCurrent": false,
-          "isRemote": true,
-          "isUsedByWorktree": false,
-          "name": "develop",
-        },
-        {
-          "hasLocalRef": false,
-          "hasRemoteRef": true,
-          "isCurrent": false,
-          "isRemote": true,
-          "isUsedByWorktree": false,
-          "name": "release",
-        },
-      ],
-      "defaultBranch": "main",
+    "error": {
+      "message": "This plan chat is no longer available.",
+      "name": "RetiredChatScopeError",
     },
   },
 }
@@ -711,8 +678,8 @@ exports[`worktree:list-branches resolves registry-backed chat scopes to the real
   "freshnessFileChanged": false,
   "outcome": {
     "error": {
-      "message": "No plan-explore target registered for plan unregistered-plan",
-      "name": "Error",
+      "message": "This plan chat is no longer available.",
+      "name": "RetiredChatScopeError",
     },
   },
 }

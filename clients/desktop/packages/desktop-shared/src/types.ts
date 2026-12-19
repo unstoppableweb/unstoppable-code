@@ -13,11 +13,17 @@ import type {
 } from '@canopy/protocol/messaging-channels';
 import type { WorkflowProvenanceLog } from '@canopy/protocol/pipelines';
 import type { RoutedBotModeOrigins } from '@canopy/protocol/bots/bot-mode-origins';
+import type { BotModeRunFacts } from '@canopy/protocol/bots/bot-mode-step-block';
 import type {
   LiveShareOwnerCommentRequest,
   LiveShareOwnerCommentResult,
+  LiveShareOwnerLayoutRequest,
+  LiveShareOwnerLayoutResult,
+  LiveShareOwnerLayoutWantedResult,
   LiveShareOwnerRequest,
   LiveShareOwnerResult,
+  LiveShareOwnerTitlesRequest,
+  LiveShareOwnerTitlesResult,
   LiveShareViewerEvent,
   LiveShareViewerRequest,
   LiveShareViewerResult,
@@ -2888,6 +2894,14 @@ export interface LinearStatus {
   error: string | null;
 }
 
+/** Whether a Linear API key is saved, without the key (CAN-10582). */
+export interface LinearCredentialPresence {
+  readonly success: true;
+  readonly stored: boolean;
+  /** Grows with every key write in main; a newer one outdates a verdict. */
+  readonly revision: number;
+}
+
 /** The device AI gateway and the id its models and key are keyed by. */
 export interface LocalModelGatewayState {
   organizationId: string;
@@ -3100,8 +3114,8 @@ export interface SecureStorageRecheckResult {
  * `clearCanopyCloudApiKey`, the OAuth login/disconnect methods. It
  * intentionally omits the raw API key so most renderers receive only metadata
  * derived from it. The Accounts settings UI can explicitly call
- * `loadCanopyCloudApiKey` to populate its editable secret field, matching the
- * Linear token settings behavior.
+ * `loadCanopyCloudApiKey` to populate its editable secret field. (Linear
+ * settings no longer load their key; they read presence only.)
  *
  * - `hasApiKey` mirrors whether a credential is currently in secure storage.
  *   It stays `true` for OAuth-created credentials too, for backward
@@ -8333,13 +8347,17 @@ export interface ChatSendRefusal {
    * `workflow_chat_send_refused`: workflow admission refused the prompt.
    * `background_service_unavailable`: no background service admitted the
    * send's turn, so nothing was sent (CAN-6986).
+   * `model_harness_assignments_unavailable`: the host hasn't read the saved
+   * model harness assignments, so a fresh AI Gateway or Ollama chat was not
+   * started (CAN-4706).
    */
   code:
     | 'model_gateway_refused'
     | 'remote_provider_move_refused'
     | 'workflow_chat_send_refused'
     | 'background_service_unavailable'
-    | 'ollama_unavailable';
+    | 'ollama_unavailable'
+    | 'model_harness_assignments_unavailable';
   /** Host-authored sentence for the composer notice. */
   message: string;
 }
@@ -11434,6 +11452,11 @@ export interface CoworkWorkEntryCreateRequest extends SidebarItemGroupCreationOp
   projectId: string;
   /** Optional explicit title; suppresses empty-entry reuse when provided. */
   title?: string;
+  /**
+   * When true, skips empty-entry reuse and creates a fresh Work Entry (for
+   * example when pending panel-layout saves could not be flushed before create).
+   */
+  skipEmptyEntryReuse?: boolean;
 }
 
 export interface CoworkWorkEntryCreateResponse {
@@ -13923,6 +13946,13 @@ export interface ScheduledActivity {
    */
   addedBy?: ScheduledActivityAddedBy;
   /**
+   * Renderer projection only, never stored (CAN-10162 R5): what the Bot mode
+   * gate will meet when this schedule runs, for the preflight on its
+   * Trigger tab row and its Bot's Schedules tab. Main reads it on the
+   * windows' list; absent when no Bot limits the schedule's runs.
+   */
+  botModeRun?: BotModeRunFacts;
+  /**
    * Local pipelines this automation's prompt uses, chosen by the author and
    * carried into the capability package when the automation is shared.
    * Additive: older binaries ignore it.
@@ -15403,6 +15433,18 @@ export type SharedArtifactIpcResult<T> =
  */
 export interface LiveShareApi {
   owner(request: LiveShareOwnerRequest): Promise<LiveShareOwnerResult>;
+  /** Entries' current row titles, on the owner channel (CAN-10561). */
+  owner(
+    request: LiveShareOwnerTitlesRequest,
+  ): Promise<LiveShareOwnerTitlesResult>;
+  /** A shared entry's layout, for its viewers to follow (CAN-10565). */
+  owner(
+    request: LiveShareOwnerLayoutRequest,
+  ): Promise<LiveShareOwnerLayoutResult>;
+  /** The shared entries someone views now (CAN-10565). */
+  owner(request: {
+    readonly type: 'layoutWanted';
+  }): Promise<LiveShareOwnerLayoutWantedResult>;
   /** Viewers' messages in the owner's own chats, on the owner channel. */
   ownerComments(
     request: LiveShareOwnerCommentRequest,
@@ -16359,9 +16401,13 @@ export interface CanopyApi {
   loadGitHubPat: () => Promise<string | CredentialReadFailure>;
   saveGitHubPat: (token: string) => Promise<CredentialSaveResult>;
   refreshGitHubCredentials: () => Promise<void>;
-  loadLinearToken: () => Promise<string | CredentialReadFailure>;
+  /** Whether a key is saved; the key itself never leaves main (CAN-10582). */
+  loadLinearToken: () => Promise<
+    LinearCredentialPresence | CredentialReadFailure
+  >;
   saveLinearToken: (token: string) => Promise<CredentialSaveResult>;
-  validateLinearToken: (token: string) => Promise<LinearStatus>;
+  /** Checks a candidate key, or the saved key when `token` is omitted. */
+  validateLinearToken: (token?: string) => Promise<LinearStatus>;
   loadModelGatewayCredential: (
     organizationId: string,
     expectedBaseUrl?: string,

@@ -17,13 +17,17 @@ import type {
 import { CanopyOperationError } from '../../runtime/errors';
 import { STORAGE_OWNERSHIP } from '../../storage/storage-ownership.generated';
 import type { StorageOwnershipRow } from '../../storage/writer-authority';
-import { createSidebarGroupRegistryReconcilers } from '../sidebar-groups/registry-reconcile';
+import {
+  createSidebarGroupRegistryReconcilers,
+  type SidebarGroupWorkEntryRow,
+} from '../sidebar-groups/registry-reconcile';
 import {
   readSidebarItemGroupsEnvelope,
   writeSidebarItemGroups,
 } from '../sidebar-groups/sidecar-store';
 import { isErrnoException } from '../type-guards';
 import { parseWorkEntriesFile, type WorkEntryRegistryCodecRow } from './codec';
+import { streamWorkEntriesForSidebarGroups } from './streaming-sidebar-projection';
 import { workEntryProjectDeletedError } from './registry';
 import {
   createWorkEntryLifecycleHandlers,
@@ -151,6 +155,11 @@ export interface W5WorkEntryHost {
     touchedAt: string,
     options?: { readonly assertCanCommit?: () => void },
   ): Promise<void>;
+  /** Read-only Work Entry grouping projection, for `core.sidebar.group.list` (CAN-9905). */
+  readEntries(
+    workspaceId: string,
+    signal?: AbortSignal,
+  ): Promise<readonly SidebarGroupWorkEntryRow[]>;
 }
 
 export function createW5WorkEntryHost(
@@ -397,5 +406,7 @@ export function createW5WorkEntryHost(
         );
       });
     },
+    readEntries: (workspaceId, signal) =>
+      streamWorkEntriesForSidebarGroups(registryPath(workspaceId), signal),
   };
 }

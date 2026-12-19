@@ -3,8 +3,12 @@ import type {
   CanopyDispatcherStreamHandlerMap,
   CanopyHandlerContext,
 } from '@canopy/core-runtime';
-import { CanopyOperationError } from '@canopy/core-runtime';
 import {
+  CanopyOperationError,
+  DESKTOP_DISPATCH_TAG_PRINCIPAL,
+} from '@canopy/core-runtime';
+import {
+  CANOPY_DAEMON_LEASED_PRINCIPAL_ID,
   CANOPY_DAEMON_OWNER_PRINCIPAL_ID,
   SkillHostReplySchema,
   SkillHostRequestSchema,
@@ -123,15 +127,24 @@ function refused(kind: CanopyErrorKind): CanopyOperationError {
   });
 }
 
+/** True for the launching desktop's proven owner or proven leased desktop peer. */
+export function isProvenSkillHostPeer(context: CanopyHandlerContext): boolean {
+  const { caller } = context;
+  const provenPrincipal =
+    caller.principalId === CANOPY_DAEMON_OWNER_PRINCIPAL_ID ||
+    (caller.principalId === CANOPY_DAEMON_LEASED_PRINCIPAL_ID &&
+      caller.dispatchTagPrincipal === DESKTOP_DISPATCH_TAG_PRINCIPAL);
+  return (
+    provenPrincipal &&
+    caller.interfaceKind === 'desktop' &&
+    caller.grants.includes(SKILL_HOST_PEER_GRANT)
+  );
+}
+
 /** The launching desktop's proven main connection, under an admitted lease. */
 function provenLeaseOf(context: CanopyHandlerContext): string {
-  const { caller, lease } = context;
-  if (
-    !lease ||
-    caller.principalId !== CANOPY_DAEMON_OWNER_PRINCIPAL_ID ||
-    caller.interfaceKind !== 'desktop' ||
-    !caller.grants.includes(SKILL_HOST_PEER_GRANT)
-  )
+  const { lease } = context;
+  if (!lease || !isProvenSkillHostPeer(context))
     throw refused('permission_denied');
   return lease.leaseId;
 }

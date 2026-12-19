@@ -1,4 +1,5 @@
 import { isArtifactDispatchTool } from './transcript-projection';
+import type { ChatChildDeleteFence } from './chat-child-delete-fence';
 import {
   extractCanonicalAgentArtifacts,
   MAX_AGENT_ARTIFACT_OUTPUT_CHARS,
@@ -633,9 +634,34 @@ function stagedVisualMatches(
  */
 export class CreatedArtifacts {
   private readonly paths = new Set<string>();
+  private readonly deferredFenceRestores = new Map<
+    ChatChildDeleteFence,
+    Set<string>
+  >();
 
   public add(path: string): void {
     this.paths.add(path);
+  }
+
+  /** Defer reopening a destination delete fence until the parent publishes. */
+  public deferFenceRestore(fence: ChatChildDeleteFence, chatId: string): void {
+    let chatIds = this.deferredFenceRestores.get(fence);
+    if (!chatIds) {
+      chatIds = new Set<string>();
+      this.deferredFenceRestores.set(fence, chatIds);
+    }
+    chatIds.add(chatId);
+  }
+
+  /** Reopen retired destination fences once the parent publishes. Idempotent. */
+  public applyPublishedFenceRestores(
+    excludedChatIds?: ReadonlySet<string>,
+  ): void {
+    if (this.deferredFenceRestores.size === 0) return;
+    for (const [fence, chatIds] of Array.from(this.deferredFenceRestores))
+      for (const chatId of Array.from(chatIds))
+        if (!excludedChatIds?.has(chatId)) fence.restoreIfDeleted(chatId);
+    this.deferredFenceRestores.clear();
   }
 
   public get size(): number {
@@ -644,6 +670,7 @@ export class CreatedArtifacts {
 
   /** Remove every tracked file and sync each affected directory. */
   public async discard(): Promise<void> {
+    this.deferredFenceRestores.clear();
     const directories = new Set<string>();
     for (const path of Array.from(this.paths)) {
       await rm(path, { force: true });

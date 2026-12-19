@@ -6,6 +6,7 @@ import {
   isValidElement,
   memo,
   useEffect,
+  useId,
   useMemo,
   useRef,
   useState,
@@ -14,6 +15,7 @@ import {
 } from 'react';
 import MarkdownToJsx, { compiler, RuleType } from 'markdown-to-jsx';
 import { prepareMarkdownRender, type MarkdownProps } from './markdown-render';
+import { withMarkdownFootnotes } from './markdown-footnotes';
 import { useSingleDollarMathEnabled } from './use-single-dollar-math';
 import {
   loadedSmoothMarkdown,
@@ -38,6 +40,13 @@ export const Markdown = memo(function Markdown(
   // never re-mounts the reply; one already on screen when the switch flips
   // stays as it is.
   const smoothStreaming = useSmoothStreaming();
+  const id = useId();
+  const hasNotes = props.children.includes('[^');
+  const options = useMemo(
+    () =>
+      hasNotes ? withMarkdownFootnotes(props.options, id + '-') : props.options,
+    [hasNotes, props.options, id],
+  );
   const alreadyOnScreen = useMountedInOpeningTranscript();
   const [SmoothRenderer] = useState(() =>
     props.streaming && smoothStreaming ? loadedSmoothMarkdown() : null,
@@ -45,11 +54,12 @@ export const Markdown = memo(function Markdown(
   return SmoothRenderer ? (
     <SmoothRenderer
       {...props}
+      options={options}
       tools={SMOOTH_MARKDOWN_TOOLS}
       alreadyOnScreen={alreadyOnScreen}
     />
   ) : (
-    <StandardMarkdown {...props} />
+    <StandardMarkdown {...props} options={options} />
   );
 });
 

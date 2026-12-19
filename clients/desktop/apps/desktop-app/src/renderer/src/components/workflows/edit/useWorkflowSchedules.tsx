@@ -68,6 +68,7 @@ import {
 import { useProjectsStore } from '@/stores/projectsStore';
 import { ActivityFormBody } from '../../automations/form/ActivityFormBody';
 import { ScheduleDestinationFields } from './ScheduleDestinationFields';
+import { useScheduleBotModePreflight } from './useScheduleBotModePreflight';
 import {
   ScheduleInputFields,
   type ScheduleBotInput,
@@ -1447,15 +1448,36 @@ export function useWorkflowSchedules({
       }),
     [drafts.drafts, newRows],
   );
+  // CAN-10162 R5: whether each schedule a Bot wrote can run on its own.
+  const visibleActivities = useMemo(
+    () => visibleDrafts.map((draft) => draft.activity),
+    [visibleDrafts],
+  );
+  const botModePreflight = useScheduleBotModePreflight(
+    visibleActivities,
+    drafts.toggle,
+  );
+  const workflowName = name.trim() || (info?.name ?? '');
   const rows = useMemo(
     (): PipelineTriggerScheduleRow[] =>
       visibleDrafts.map((draft) => {
         const { activity } = draft;
-        const agentOrigin = workflowScheduleAgentNotice(
-          activity?.workflowSchedule,
-        );
         const installed =
           activity?.installedFrom?.capabilityPackage !== undefined;
+        const botModeNotice = botModePreflight.notice({
+          key: draft.key,
+          activity,
+          enabled: draft.state.enabled,
+          workflowName,
+          ...(!installed && onDuplicateWorkflow && !unsaved
+            ? { onDuplicate: onDuplicateWorkflow }
+            : {}),
+        });
+        // The Bot mode notice names the agent's limit and offers Duplicate.
+        const agentOrigin =
+          botModePreflight.readinessOf(activity).kind === 'needs-mode'
+            ? undefined
+            : workflowScheduleAgentNotice(activity?.workflowSchedule);
         // CAN-8150: main projects why its fires are skipped; the stored
         // switch stays as the person set it.
         const stop =
@@ -1527,12 +1549,16 @@ export function useWorkflowSchedules({
           ...(activity?.workflowSchedule?.triggerStop !== undefined
             ? { skipsTriggers: true }
             : {}),
-          ...(stopNotice !== null || waitNotice !== null || agentNotice !== null
+          ...(stopNotice !== null ||
+          waitNotice !== null ||
+          agentNotice !== null ||
+          botModeNotice !== null
             ? {
                 notice: (
                   <>
                     {stopNotice}
                     {waitNotice}
+                    {botModeNotice}
                     {agentNotice}
                   </>
                 ),
@@ -1540,7 +1566,16 @@ export function useWorkflowSchedules({
             : {}),
         };
       }),
-    [isAwaiting, visibleDrafts, moves, onDuplicateWorkflow, rowError, unsaved],
+    [
+      botModePreflight,
+      isAwaiting,
+      visibleDrafts,
+      moves,
+      onDuplicateWorkflow,
+      rowError,
+      unsaved,
+      workflowName,
+    ],
   );
 
   const { toggle } = drafts;
@@ -1550,7 +1585,15 @@ export function useWorkflowSchedules({
         expandedKey,
         onExpand: setExpandedKey,
         onToggle: (row, next): void => {
-          if (!isAwaiting(row.key)) toggle(row.key, next);
+          if (isAwaiting(row.key)) return;
+          const activity =
+            visibleDrafts.find((draft) => draft.key === row.key)?.activity ??
+            null;
+          // CAN-10162 R5: a schedule whose runs would stop stays paused
+          // until the person chooses, in its notice.
+          if (next && botModePreflight.holdsTurnOn(row.key, activity)) return;
+          botModePreflight.release(row.key);
+          toggle(row.key, next);
         },
         renderBody,
         onAdd: addRecurring,

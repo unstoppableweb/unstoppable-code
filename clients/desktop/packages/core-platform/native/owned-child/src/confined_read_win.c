@@ -58,6 +58,7 @@
 
 #include <windows.h>
 #include <winternl.h>
+#include <sddl.h>
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -1489,9 +1490,12 @@ static bool cr_rename_ex_unsupported_status(NTSTATUS status) {
          code == CR_STATUS_INVALID_INFO_CLASS;
 }
 
+// `replace` false (CAN-9912): a target the caller checked "absent" is never
+// replaced; a name created there after the check fails the rename
+// (STATUS_OBJECT_NAME_COLLISION, EEXIST) instead of being overwritten.
 static bool cr_rename_handle_to_parent(HANDLE file_handle,
                                        HANDLE to_parent_handle,
-                                       const cr_string *leaf) {
+                                       const cr_string *leaf, bool replace) {
   if (leaf->length == 0 || leaf->length > CR_MAX_NAME_CHARS) {
     SetLastError(ERROR_INVALID_PARAMETER);
     return false;
@@ -1504,8 +1508,8 @@ static bool cr_rename_handle_to_parent(HANDLE file_handle,
   size_t leaf_bytes = leaf->length * sizeof(wchar_t);
   cr_rename_ex_info ex;
   memset(&ex, 0, sizeof ex);
-  ex.flags = CR_RENAME_REPLACE_IF_EXISTS | CR_RENAME_POSIX_SEMANTICS |
-             CR_RENAME_IGNORE_READONLY_ATTRIBUTE;
+  ex.flags = (replace ? CR_RENAME_REPLACE_IF_EXISTS : 0) |
+             CR_RENAME_POSIX_SEMANTICS | CR_RENAME_IGNORE_READONLY_ATTRIBUTE;
   ex.root = to_parent_handle;
   ex.length = (ULONG)leaf_bytes;
   wmemcpy(ex.name, leaf->text, leaf->length);
@@ -1522,7 +1526,7 @@ static bool cr_rename_handle_to_parent(HANDLE file_handle,
   }
   cr_rename_info basic;
   memset(&basic, 0, sizeof basic);
-  basic.replace = TRUE;
+  basic.replace = replace ? TRUE : FALSE;
   basic.root = to_parent_handle;
   basic.length = (ULONG)leaf_bytes;
   wmemcpy(basic.name, leaf->text, leaf->length);
@@ -1536,6 +1540,105 @@ static bool cr_rename_handle_to_parent(HANDLE file_handle,
     return false;
   }
   return true;
+}
+
+// The token user alone, full control, protected from inheritance and
+// inherited by children (CAN-9912 private rollback staging). LocalFree it.
+static PSECURITY_DESCRIPTOR cr_private_directory_descriptor(void) {
+  HANDLE token = NULL;
+  union {
+    TOKEN_USER user;
+    BYTE bytes[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE];
+  } info;
+  DWORD size = 0;
+  LPWSTR sid = NULL;
+  bool ok = OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token) &&
+            GetTokenInformation(token, TokenUser, &info, (DWORD)sizeof info,
+                                &size) &&
+            ConvertSidToStringSidW(info.user.User.Sid, &sid);
+  if (token) CloseHandle(token);
+  wchar_t sddl[512];
+  ok = ok && swprintf(sddl, sizeof sddl / sizeof *sddl,
+                      L"O:%lsD:P(A;OICI;FA;;;%ls)", sid, sid) > 0;
+  if (sid) LocalFree(sid);
+  PSECURITY_DESCRIPTOR descriptor = NULL;
+  if (!ok || !ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                 sddl, SDDL_REVISION_1, &descriptor, NULL))
+    return NULL;
+  return descriptor;
+}
+
+// "mkdir": creates `name` as a directory relative to the checked parent
+// handle with the private descriptor above; never opens an existing name
+// (FILE_CREATE: STATUS_OBJECT_NAME_COLLISION is EEXIST).
+static const char *cr_make_private_directory(nt_create_file_fn create,
+                                             HANDLE parent,
+                                             const cr_string *name) {
+  PSECURITY_DESCRIPTOR descriptor = cr_private_directory_descriptor();
+  if (!descriptor) return "EIO";
+  UNICODE_STRING object_name;
+  object_name.Buffer = name->text;
+  object_name.Length = (USHORT)(name->length * sizeof(wchar_t));
+  object_name.MaximumLength = object_name.Length;
+  OBJECT_ATTRIBUTES attributes;
+  memset(&attributes, 0, sizeof attributes);
+  attributes.Length = sizeof attributes;
+  attributes.RootDirectory = parent;
+  attributes.ObjectName = &object_name;
+  attributes.Attributes = OBJ_CASE_INSENSITIVE;
+  attributes.SecurityDescriptor = descriptor;
+  IO_STATUS_BLOCK io;
+  memset(&io, 0, sizeof io);
+  HANDLE handle = NULL;
+  NTSTATUS status = create(
+      &handle, FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+      &attributes, &io, NULL, FILE_ATTRIBUTE_NORMAL, CR_SHARE_ALL, FILE_CREATE,
+      FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT |
+          FILE_SYNCHRONOUS_IO_NONALERT,
+      NULL, 0);
+  LocalFree(descriptor);
+  if (status >= 0 && handle) {
+    CloseHandle(handle);
+    return NULL;
+  }
+  if ((ULONG)status == CR_STATUS_OBJECT_NAME_COLLISION) return "EEXIST";
+  return status >= 0 ? "EIO" : cr_nt_unlink_code(status);
+}
+
+// "rmdir": removes `name` relative to the checked parent handle only while
+// it is still a plain directory (never a junction or link: opened with
+// FILE_OPEN_REPARSE_POINT and refused unless CR_DIRECTORY) whose identity is
+// `entry_id`; a non-empty directory is refused, never emptied.
+static const char *cr_remove_private_directory(
+    nt_create_file_fn create, const cr_identity *root_identity, HANDLE parent, const cr_string *name,
+    const wchar_t *expected, size_t expected_chars, size_t root_chars,
+    const char *entry_id) {
+  HANDLE handle = INVALID_HANDLE_VALUE;
+  NTSTATUS status = cr_open_child_as(create, parent, name, DELETE,
+                                     CR_SHARE_READ_FILE, FILE_DIRECTORY_FILE,
+                                     &handle);
+  if (handle == INVALID_HANDLE_VALUE)
+    return status >= 0 ? "EIO" : cr_nt_unlink_code(status);
+  const char *code = CR_FOLDER_CHANGED;
+  cr_identity identity;
+  if (cr_inspect(handle) == CR_DIRECTORY &&
+      cr_handle_named(handle, expected, expected_chars, root_chars) ==
+          CR_NAMED &&
+      cr_identify(handle, &identity) &&
+      cr_same_volume(&identity, root_identity) &&
+      cr_identity_matches(&identity, entry_id)) {
+    FILE_DISPOSITION_INFO disposition = {TRUE};
+    if (SetFileInformationByHandle(handle, FileDispositionInfo, &disposition,
+                                   sizeof disposition)) {
+      code = NULL;
+    } else {
+      DWORD error = GetLastError();
+      code = error == ERROR_DIR_NOT_EMPTY ? CR_FOLDER_CHANGED
+                                          : cr_win32_unlink_code(error);
+    }
+  }
+  CloseHandle(handle);
+  return code;
 }
 
 // folderEntryCommit("unlink", anchor, fromComponents, fromFolder, fromEntry)
@@ -1580,13 +1683,16 @@ napi_value confined_folder_entry_commit(napi_env env, napi_callback_info info) {
   if (!cr_copy_utf8(env, argv[0], operation, sizeof operation)) goto done;
   bool removal = strcmp(operation, "unlink") == 0;
   bool renaming = strcmp(operation, "rename") == 0;
-  if (removal ? argc != 5 : !renaming || argc != 8) goto done;
+  bool making = strcmp(operation, "mkdir") == 0;
+  bool unmaking = strcmp(operation, "rmdir") == 0;
+  if (removal || making || unmaking ? argc != 5 : !renaming || argc != 8)
+    goto done;
 
   if (!cr_copy_string(env, argv[1], CR_MAX_ROOT_CHARS, &root) ||
       !cr_valid_root(&root) ||
       !cr_copy_utf8(env, argv[3], from_folder, sizeof from_folder) ||
       !cr_copy_utf8(env, argv[4], from_entry, sizeof from_entry) ||
-      strcmp(from_entry, "absent") == 0 ||
+      (strcmp(from_entry, "absent") == 0) != making ||
       !cr_copy_components(env, argv[2], &root, &names, &count))
     goto done;
 
@@ -1693,6 +1799,16 @@ napi_value confined_folder_entry_commit(napi_env env, napi_callback_info info) {
     }
   }
 
+  if (making || unmaking) {
+    code = making ? cr_make_private_directory(create, parent_handle,
+                                              &names[count - 1])
+                  : cr_remove_private_directory(
+                        create, &root_identity, parent_handle,
+                        &names[count - 1], file_expected, file_expected_chars,
+                        root_chars, from_entry);
+    goto done;
+  }
+
   NTSTATUS status = cr_open_child_as(
       create, parent_handle, &names[count - 1], DELETE | FILE_WRITE_ATTRIBUTES,
       CR_SHARE_READ_FILE, 0, &file_handle);
@@ -1774,8 +1890,12 @@ napi_value confined_folder_entry_commit(napi_env env, napi_callback_info info) {
   }
 
   if (!cr_rename_handle_to_parent(file_handle, to_parent_handle,
-                                  &to_names[to_count - 1])) {
-    code = cr_win32_unlink_code(GetLastError());
+                                  &to_names[to_count - 1], !expect_absent)) {
+    DWORD rename_error = GetLastError();
+    code = rename_error == ERROR_ALREADY_EXISTS ||
+                   rename_error == ERROR_FILE_EXISTS
+               ? "EEXIST"
+               : cr_win32_unlink_code(rename_error);
     goto done;
   }
   code = NULL;
@@ -1930,7 +2050,8 @@ done:
 }
 
 #define CR_WRITE_MAX_SEGMENTS 64
-#define CR_WRITE_MAX_BYTES (8u * 1024u * 1024u)
+// 32 MiB: the largest store a caller persists (script-actions, CAN-9910).
+#define CR_WRITE_MAX_BYTES (32u * 1024u * 1024u)
 
 static NTSTATUS cr_create_child_as(nt_create_file_fn create, HANDLE parent,
                                    const cr_string *name, ACCESS_MASK access,

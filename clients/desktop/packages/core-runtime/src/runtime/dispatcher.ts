@@ -601,9 +601,10 @@ export function createCanopyDispatcher(
       if (!result.success) throw canopyInvalidHandlerResultError();
       return result.data;
     } catch (error) {
-      // CAN-9912: an opted-in query answers its abort only once the handler
-      // has settled, so nothing it started outlives the caller's answer.
-      if (running && definition?.kind === 'query' && drainOnAbort.has(name))
+      // CAN-9912: an opted-in query or instruction answers its abort only
+      // once the handler has settled, so nothing it started outlives the
+      // caller's answer.
+      if (running && drainOnAbort.has(name))
         await running.then(
           () => undefined,
           () => undefined,

@@ -7,14 +7,18 @@ import {
   isScriptActionsReceiptRequest,
   isScriptActionsSnapshot,
   isScriptActionsAddReceipt,
+  type ScriptActionsContext,
+  type ScriptActionsListRequest,
+  type ScriptActionsReviewRequest,
+  type ScriptActionsShortcutRequest,
+  type ScriptActionsPinRequest,
+  type ScriptActionsReceiptRequest,
   type ScriptActionsSnapshot,
   type ScriptActionsAddReceipt,
   type ScriptActionsResult,
 } from '@canopy/protocol/script-actions';
-import {
-  ScriptActionsError,
-  type ScriptActionsService,
-} from './script-actions-service';
+import { ScriptActionsError } from '@canopy/core-runtime/node/script-actions';
+
 export type ScriptActionsOperation =
   | 'list'
   | 'rescan'
@@ -23,6 +27,23 @@ export type ScriptActionsOperation =
   | 'setPinned'
   | 'enableShellAliasScan'
   | 'receipt';
+
+export interface ScriptActionsOperationsTarget {
+  list(request: ScriptActionsListRequest): Promise<ScriptActionsSnapshot>;
+  rescan(request: ScriptActionsContext): Promise<ScriptActionsSnapshot>;
+  review(request: ScriptActionsReviewRequest): Promise<ScriptActionsSnapshot>;
+  setShortcut(
+    request: ScriptActionsShortcutRequest,
+  ): Promise<ScriptActionsSnapshot>;
+  setPinned(request: ScriptActionsPinRequest): Promise<ScriptActionsSnapshot>;
+  enableShellAliasScan(
+    request: ScriptActionsContext,
+  ): Promise<ScriptActionsSnapshot>;
+  receipt(
+    request: ScriptActionsReceiptRequest,
+  ): Promise<ScriptActionsAddReceipt | null>;
+}
+
 export function validScriptActionsRequest(
   operation: ScriptActionsOperation,
   input: unknown,
@@ -43,53 +64,30 @@ export function validScriptActionsRequest(
       return isScriptActionsReceiptRequest(input);
   }
 }
-export async function dispatchScriptActionsOperation(
-  service: ScriptActionsService,
+
+export async function runScriptActionsResult<
+  T extends ScriptActionsSnapshot | ScriptActionsAddReceipt | null,
+>(
   operation: ScriptActionsOperation,
-  input: unknown,
-): Promise<
-  ScriptActionsResult<ScriptActionsSnapshot | ScriptActionsAddReceipt | null>
-> {
+  execute: () => Promise<T>,
+): Promise<ScriptActionsResult<T>> {
   try {
-    let result: ScriptActionsSnapshot | ScriptActionsAddReceipt | null;
-    if (operation === 'list' && isScriptActionsListRequest(input))
-      result = await service.list(input);
-    else if (operation === 'rescan' && isScriptActionsContext(input))
-      result = await service.rescan(input);
-    else if (operation === 'review' && isScriptActionsReviewRequest(input))
-      result = await service.review(input);
-    else if (
-      operation === 'setShortcut' &&
-      isScriptActionsShortcutRequest(input)
-    )
-      result = await service.setShortcut(input);
-    else if (operation === 'setPinned' && isScriptActionsPinRequest(input))
-      result = await service.setPinned(input);
-    else if (
-      operation === 'enableShellAliasScan' &&
-      isScriptActionsContext(input)
-    )
-      result = await service.enableShellAliasScan(input);
-    else if (operation === 'receipt' && isScriptActionsReceiptRequest(input))
-      result = await service.receipt(input);
-    else
-      throw new ScriptActionsError(
-        'invalid_payload',
-        'Invalid script action request.',
-      );
+    const result = await execute();
     if (
       operation === 'receipt'
         ? result !== null && !isScriptActionsAddReceipt(result)
         : !isScriptActionsSnapshot(result)
-    )
+    ) {
       throw new ScriptActionsError(
         'invalid_payload',
         'Invalid script action response.',
       );
+    }
     return { ok: true, value: result };
   } catch (error) {
-    if (error instanceof ScriptActionsError)
+    if (error instanceof ScriptActionsError) {
       return { ok: false, error: { code: error.code, message: error.message } };
+    }
     return {
       ok: false,
       error: {
@@ -98,4 +96,35 @@ export async function dispatchScriptActionsOperation(
       },
     };
   }
+}
+
+export async function dispatchScriptActionsOperation(
+  target: ScriptActionsOperationsTarget,
+  operation: ScriptActionsOperation,
+  input: unknown,
+): Promise<
+  ScriptActionsResult<ScriptActionsSnapshot | ScriptActionsAddReceipt | null>
+> {
+  return runScriptActionsResult<
+    ScriptActionsSnapshot | ScriptActionsAddReceipt | null
+  >(operation, () => {
+    if (operation === 'list' && isScriptActionsListRequest(input))
+      return target.list(input);
+    if (operation === 'rescan' && isScriptActionsContext(input))
+      return target.rescan(input);
+    if (operation === 'review' && isScriptActionsReviewRequest(input))
+      return target.review(input);
+    if (operation === 'setShortcut' && isScriptActionsShortcutRequest(input))
+      return target.setShortcut(input);
+    if (operation === 'setPinned' && isScriptActionsPinRequest(input))
+      return target.setPinned(input);
+    if (operation === 'enableShellAliasScan' && isScriptActionsContext(input))
+      return target.enableShellAliasScan(input);
+    if (operation === 'receipt' && isScriptActionsReceiptRequest(input))
+      return target.receipt(input);
+    throw new ScriptActionsError(
+      'invalid_payload',
+      'Invalid script action request.',
+    );
+  });
 }

@@ -1,276 +1,441 @@
-import { SCRIPT_ACTION_RESERVED_SHORTCUTS } from '@canopy/protocol/script-actions/reserved-shortcuts';
-import type { ScriptTerminalShell } from '@canopy/desktop-shared/node/script-detection';
+import { ScriptActionsError } from '@canopy/core-runtime/node/script-actions';
+import { trackDetachedWork } from '@canopy/desktop-shared/node/lib/detached-work';
+import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
+import type {
+  ScriptActionsAddReceipt,
+  ScriptActionsContext,
+} from '@canopy/protocol/script-actions';
+import {
+  getDaemonScriptActionsRoute,
+  startProductionDaemonScriptActionsEventsBridge,
+  type DaemonScriptActionsRoute,
+} from '../canopy-runtime/daemon-script-actions-route';
+import { onElectronDaemonLeaseActive } from '../canopy-runtime/electron-daemon-access';
+import { sendToAllWindows } from '../lib/window-send';
 import {
   onScriptActionsRepositoryAdd,
   onScriptActionsTargetClosed,
 } from './script-actions-lifecycle';
-import { trackDetachedWork } from '@canopy/desktop-shared/node/lib/detached-work';
-import { createHash } from 'node:crypto';
-import { homedir } from 'node:os';
-import { basename } from 'node:path';
-import type {
-  ScriptAction,
-  ScriptActionsContext,
-} from '@canopy/protocol/script-actions';
-import { hostPlatformOperatingSystem } from '@canopy/core-platform';
-import {
-  IPC_CHANNELS,
-  SINGLE_REPO_USAGE_REPO_ID,
-  WORKSPACE_ROOT_REPO_ID,
-} from '@canopy/desktop-shared/types';
-import {
-  getWorkspaceScriptActionsPath,
-  getScriptAliasesPath,
-} from '../lib/paths';
-import {
-  readWorkspaceConfigDetailed,
-  readWorkspaceWorktrees,
-} from '../lib/workspace-persistence';
-import { resolveWorktreeCwd } from '../lib/resolve-worktree';
-import { validateId } from '../lib/validation';
-import { sendToAllWindows } from '../lib/window-send';
-import { readPreferencesFile } from '../lib/preferences-store';
-import {
-  listWorktreeScriptEntries,
-  getScriptSourceInfo,
-} from './scripts-service';
-import { workerTerminal } from '../terminal/worker-terminal';
-import {
-  ScriptActionsError,
-  ScriptActionsService,
-  type ScriptActionCheckout,
-} from './script-actions-service';
 
-async function resolveCheckouts(
+const MAX_ACTIVE_CONTEXTS = 32;
+const MAX_PENDING_ADD_NOTIFICATIONS = 64;
+const MAX_EMITTED_FOUND_RECEIPTS = 128;
+const MAX_ADD_DELIVERY_ATTEMPTS = 20;
+const BASE_RETRY_DELAY_MS = 500;
+const MAX_RETRY_DELAY_MS = 10_000;
+
+const activeContexts = new Map<string, ScriptActionsContext>();
+
+function contextKey(context: ScriptActionsContext): string {
+  return `${context.projectId}\u0000${context.worktreeId}`;
+}
+
+/** Records a recently viewed target so reconnect can invalidate stale snapshots. */
+export function recordActiveScriptActionsContext(
   context: ScriptActionsContext,
-): Promise<ScriptActionCheckout[]> {
-  validateId(context.projectId, 'projectId');
-  validateId(context.worktreeId, 'worktreeId');
-  const { config, authority } = await readWorkspaceConfigDetailed(
-    context.projectId,
-  );
-  if (authority !== 'ok' || config.type === 'cowork')
-    throw new ScriptActionsError(
-      'invalid_target',
-      'Select an available code workspace.',
-    );
-  const trees = await readWorkspaceWorktrees(context.projectId);
-  if (!trees.some((tree) => tree.uuid === context.worktreeId))
-    throw new ScriptActionsError(
-      'invalid_target',
-      'Worktree does not belong to this workspace.',
-    );
-  if (config.repos.length > 31)
-    throw new ScriptActionsError(
-      'invalid_target',
-      'Workspace exceeds the repository scan limit.',
-    );
-  for (const repo of config.repos) validateId(repo.id, 'repoId');
-  if (new Set(config.repos.map((repo) => repo.id)).size !== config.repos.length)
-    throw new ScriptActionsError(
-      'invalid_target',
-      'Workspace repository identities are conflicting.',
-    );
-  await workerTerminal.prewarmShell();
-  if (config.type === 'single-repo')
-    return [
-      {
-        repoId: SINGLE_REPO_USAGE_REPO_ID,
-        repoName: context.projectId,
-        checkoutId: SINGLE_REPO_USAGE_REPO_ID,
-        root: resolveWorktreeCwd(context.projectId, context.worktreeId),
-      },
-    ];
-  // Members sharing a repository share one checkout: scan it once. Action ids
-  // embed its `repos/<x>` folder (the member id unless it ever shared), so
-  // reviews survive a reorder and removal of the folder's namesake member.
-  // A member resolving to that folder runs them, its namesake when present.
-  const members = new Map<string, typeof config.repos>();
-  for (const repo of config.repos) {
-    const root = resolveWorktreeCwd(
-      context.projectId,
-      context.worktreeId,
-      repo.id,
-    );
-    members.set(root, [...(members.get(root) ?? []), repo]);
+): void {
+  const key = contextKey(context);
+  activeContexts.delete(key);
+  activeContexts.set(key, {
+    projectId: context.projectId,
+    worktreeId: context.worktreeId,
+  });
+  while (activeContexts.size > MAX_ACTIVE_CONTEXTS) {
+    const oldest = activeContexts.keys().next().value;
+    if (oldest === undefined) break;
+    activeContexts.delete(oldest);
   }
-  const checkouts: ScriptActionCheckout[] = [];
-  for (const [root, group] of members) {
-    const checkoutId = basename(root);
-    const holder = group.find((member) => member.id === checkoutId) ?? group[0];
-    if (!holder) continue;
-    checkouts.push({
-      repoId: holder.id,
-      repoName: holder.name,
-      checkoutId,
-      root,
-    });
-  }
-  if (config.sourceRepoPath)
-    checkouts.unshift({
-      repoId: WORKSPACE_ROOT_REPO_ID,
-      repoName: context.projectId,
-      checkoutId: WORKSPACE_ROOT_REPO_ID,
-      root: resolveWorktreeCwd(context.projectId, context.worktreeId),
-    });
-  return checkouts;
 }
-async function resolveRepositorySources(
-  projectId: string,
-): Promise<ScriptActionCheckout[]> {
-  validateId(projectId, 'projectId');
-  const { config, authority } = await readWorkspaceConfigDetailed(projectId);
-  if (
-    authority !== 'ok' ||
-    config.type === 'cowork' ||
-    config.repos.length > 31
-  )
-    throw new ScriptActionsError(
-      'invalid_target',
-      'Select an available code workspace.',
-    );
-  for (const repo of config.repos) validateId(repo.id, 'repoId');
-  if (new Set(config.repos.map((repo) => repo.id)).size !== config.repos.length)
-    throw new ScriptActionsError(
-      'invalid_target',
-      'Workspace repository identities are conflicting.',
-    );
-  await workerTerminal.prewarmShell();
-  if (config.type === 'single-repo' && config.repoPath)
-    return [
-      {
-        repoId: SINGLE_REPO_USAGE_REPO_ID,
-        repoName: projectId,
-        checkoutId: SINGLE_REPO_USAGE_REPO_ID,
-        root: config.repoPath,
-      },
-    ];
-  const repos = config.repos.map((repo) => ({
-    repoId: repo.id,
-    repoName: repo.name,
-    checkoutId: repo.id,
-    root: repo.repoPath,
-  }));
-  if (config.sourceRepoPath)
-    repos.unshift({
-      repoId: WORKSPACE_ROOT_REPO_ID,
-      repoName: projectId,
-      checkoutId: WORKSPACE_ROOT_REPO_ID,
-      root: config.sourceRepoPath,
-    });
-  return repos;
-}
-async function tracked(context: ScriptActionsContext): Promise<ScriptAction[]> {
-  const entries = await listWorktreeScriptEntries(context);
-  const result: ScriptAction[] = [];
-  for (const { descriptor, request } of entries) {
-    if (!descriptor.command) continue;
-    const source = await getScriptSourceInfo(request);
-    const active = source.layers.find((layer) => layer.status === 'active');
-    const local = active?.sourceKey.includes('local') === true;
-    const repoId =
-      request.target === 'workspace-repo'
-        ? request.repoId
-        : request.target === 'project'
-          ? SINGLE_REPO_USAGE_REPO_ID
-          : null;
-    result.push({
-      id: descriptor.scriptKey,
-      kind: 'tracked',
-      name: descriptor.label,
-      command: descriptor.command,
-      multiline: /[\r\n]/.test(descriptor.command),
-      repoId,
-      repoName: descriptor.repoName ?? null,
-      packagePath: null,
-      target: repoId
-        ? { kind: 'repository', repoId }
-        : { kind: 'workspace-root' },
-      source: {
-        kind: local ? 'local' : 'canopy',
-        file: active?.sourceKey.split(':').pop() ?? 'configuration',
-        entry: descriptor.scriptName,
-        line: null,
-      },
-      revision: createHash('sha256')
-        .update(JSON.stringify([descriptor, active]))
-        .digest('hex'),
-      status: 'approved',
-      shortcut: null,
-      pinned: false,
-    });
-  }
-  return result;
-}
-export const scriptActionsService = new ScriptActionsService({
-  workspacePath: getWorkspaceScriptActionsPath,
-  aliasPath: getScriptAliasesPath,
-  home: (): string =>
-    (__CANOPY_E2E__ && process.env.CANOPY_E2E_SCRIPT_ALIAS_HOME) || homedir(),
-  platform: hostPlatformOperatingSystem(),
-  shell: (): ScriptTerminalShell => {
-    const shell = workerTerminal
-      .defaultShellBasename()
-      .replace(/\.exe$/i, '')
-      .toLowerCase();
-    if (
-      shell === 'sh' ||
-      shell === 'bash' ||
-      shell === 'zsh' ||
-      shell === 'fish' ||
-      shell === 'cmd'
-    )
-      return shell;
-    if (shell === 'powershell' || shell === 'pwsh') return 'powershell';
-    throw new ScriptActionsError(
-      'unsupported',
-      'Terminal shell is not supported for detected scripts.',
-    );
-  },
-  resolve: resolveCheckouts,
-  resolveRepositorySources,
-  tracked,
-  reservedShortcuts: async (): Promise<ReadonlyMap<string, string>> => {
-    const preferences = await readPreferencesFile();
-    const platform = hostPlatformOperatingSystem();
-    const shortcuts = new Map<string, string>(
-      SCRIPT_ACTION_RESERVED_SHORTCUTS.map((binding) => [
-        platform === 'darwin' ? binding.darwin : binding.other,
-        binding.title,
-      ]),
-    );
-    if (preferences.globalFocusShortcutEnabled !== false)
-      shortcuts.set(
-        preferences.globalFocusShortcut ?? 'CommandOrControl+Shift+O',
-        'Focus app',
-      );
-    return shortcuts;
-  },
-  changed: (context): void =>
-    sendToAllWindows(IPC_CHANNELS.scriptActionsChanged, context),
-  found: (receipt): void =>
-    sendToAllWindows(IPC_CHANNELS.scriptActionsFound, receipt),
-  watch: true,
-});
 
-/** Subscription work runs after the durable add and never blocks add completion. */
-export function startScriptActionsLifecycle(): () => void {
-  const removeAdd = onScriptActionsRepositoryAdd((event) => {
-    trackDetachedWork(async () => {
-      // Add notices describe the added source repositories even before a worktree exists.
-      // Execution snapshots are independently scanned from each selected worktree.
-      await scriptActionsService.scanWorkspaceAfterAdd(
-        event.projectId,
-        event.repoIds,
-        event.operationId,
-      );
+function isNonRetryableAddError(error: unknown): boolean {
+  return (
+    error instanceof ScriptActionsError &&
+    (error.code === 'invalid_payload' ||
+      error.code === 'invalid_target' ||
+      error.code === 'not_found' ||
+      error.code === 'unsupported')
+  );
+}
+
+export interface PendingRepositoryAddNotification {
+  readonly projectId: string;
+  readonly repoIds: readonly string[];
+  readonly operationId: string;
+}
+
+export interface ScriptActionsRepositoryAddForwarderOptions {
+  readonly route: () => Pick<
+    DaemonScriptActionsRoute,
+    'repositoryAdded' | 'receipt'
+  >;
+  readonly onFound?: (receipt: ScriptActionsAddReceipt) => void;
+  readonly onLeaseActive?: (listener: () => void) => () => void;
+  readonly retryDelayMs?: number;
+  readonly maxAttempts?: number;
+  readonly trackWork?: (work: () => Promise<void>) => void;
+}
+
+export interface ScriptActionsRepositoryAddForwarder {
+  enqueue(notification: PendingRepositoryAddNotification): void;
+  /** Records a live `found` receipt delivered over `core.scriptActions.events`. */
+  noteFound(receipt: ScriptActionsAddReceipt): void;
+  flush(): Promise<void>;
+  /** Reconciles accepted-but-nonterminal operations after daemon reconnect/restart. */
+  reconcileInFlight(): Promise<void>;
+  pendingOperationIds(): string[];
+  inFlightOperationIds(): string[];
+  dispose(): void;
+}
+
+interface TrackedAddEntry {
+  readonly projectId: string;
+  readonly repoIds: string[];
+  readonly operationId: string;
+  attempts: number;
+}
+
+/**
+ * Bounded, `operationId`-keyed retry and receipt-reconciliation queue for
+ * main-originated repository-add notifications (CAN-9910). Keeps forwarding
+ * off the workspace-add completion path, retains accepted IDs until a terminal
+ * receipt (`complete` or `failed`) is observed, re-enqueues jobs lost across a
+ * daemon restart using the original `operationId`, and emits `onFound` at most
+ * once only for completed receipts with discoveries (`pendingCount > 0`).
+ */
+export function createScriptActionsRepositoryAddForwarder(
+  options: ScriptActionsRepositoryAddForwarderOptions,
+): ScriptActionsRepositoryAddForwarder {
+  const pending = new Map<string, TrackedAddEntry>();
+  const inFlight = new Map<string, TrackedAddEntry>();
+  const emittedFound = new Set<string>();
+  const baseDelayMs = options.retryDelayMs ?? BASE_RETRY_DELAY_MS;
+  const maxAttempts = options.maxAttempts ?? MAX_ADD_DELIVERY_ATTEMPTS;
+  const trackWork = options.trackWork ?? trackDetachedWork;
+  let disposed = false;
+  let activeFlush: Promise<void> | null = null;
+  let rerunFlush = false;
+  let retryTimer: ReturnType<typeof setTimeout> | undefined;
+  let reconcileTimer: ReturnType<typeof setTimeout> | undefined;
+
+  const clearRetryTimer = (): void => {
+    if (retryTimer !== undefined) {
+      clearTimeout(retryTimer);
+      retryTimer = undefined;
+    }
+  };
+
+  const clearReconcileTimer = (): void => {
+    if (reconcileTimer !== undefined) {
+      clearTimeout(reconcileTimer);
+      reconcileTimer = undefined;
+    }
+  };
+
+  const scheduleReconcilePoll = (): void => {
+    if (disposed || inFlight.size === 0 || reconcileTimer !== undefined) return;
+    reconcileTimer = setTimeout(() => {
+      reconcileTimer = undefined;
+      trackWork(runReconcileInFlight);
+    }, baseDelayMs);
+    reconcileTimer.unref();
+  };
+
+  const recordInFlight = (entry: TrackedAddEntry): void => {
+    inFlight.delete(entry.operationId);
+    while (inFlight.size >= MAX_PENDING_ADD_NOTIFICATIONS) {
+      const oldest = inFlight.keys().next().value;
+      if (oldest === undefined) break;
+      inFlight.delete(oldest);
+    }
+    inFlight.set(entry.operationId, { ...entry, attempts: 0 });
+  };
+
+  const recordPending = (entry: TrackedAddEntry): void => {
+    if (pending.has(entry.operationId)) return;
+    while (pending.size >= MAX_PENDING_ADD_NOTIFICATIONS) {
+      const oldest = pending.keys().next().value;
+      if (oldest === undefined) break;
+      pending.delete(oldest);
+    }
+    pending.set(entry.operationId, entry);
+  };
+
+  const emitFoundOnce = (receipt: ScriptActionsAddReceipt): void => {
+    if (receipt.status !== 'complete' || receipt.pendingCount <= 0) return;
+    if (emittedFound.has(receipt.operationId)) return;
+    emittedFound.add(receipt.operationId);
+    while (emittedFound.size > MAX_EMITTED_FOUND_RECEIPTS) {
+      const oldest = emittedFound.values().next().value;
+      if (oldest === undefined) break;
+      emittedFound.delete(oldest);
+    }
+    options.onFound?.(receipt);
+  };
+
+  const applyReceipt = (
+    entry: TrackedAddEntry,
+    receipt: ScriptActionsAddReceipt,
+  ): void => {
+    if (receipt.status === 'complete') {
+      pending.delete(entry.operationId);
+      inFlight.delete(entry.operationId);
+      emitFoundOnce(receipt);
+      return;
+    }
+    if (receipt.status === 'failed') {
+      pending.delete(entry.operationId);
+      inFlight.delete(entry.operationId);
+      return;
+    }
+    // Still scanning: move out of pending delivery into in-flight reconciliation.
+    pending.delete(entry.operationId);
+    recordInFlight(entry);
+  };
+
+  const scheduleRetry = (): void => {
+    if (disposed || pending.size === 0 || retryTimer !== undefined) return;
+    let minAttempts = maxAttempts;
+    for (const entry of pending.values()) {
+      if (entry.attempts < minAttempts) minAttempts = entry.attempts;
+    }
+    const delay = Math.min(
+      MAX_RETRY_DELAY_MS,
+      baseDelayMs * Math.pow(2, Math.min(minAttempts, 5)),
+    );
+    retryTimer = setTimeout(() => {
+      retryTimer = undefined;
+      triggerFlush();
+    }, delay);
+    retryTimer.unref();
+  };
+
+  const runFlush = (): Promise<void> => {
+    if (disposed) return Promise.resolve();
+    if (activeFlush !== null) {
+      rerunFlush = true;
+      return activeFlush;
+    }
+    // An empty queue starts no pass, so no settled promise can be left behind
+    // in `activeFlush` to swallow later notifications.
+    if (pending.size === 0) return Promise.resolve();
+    clearRetryTimer();
+    const drain = async (): Promise<void> => {
+      do {
+        rerunFlush = false;
+        const route = options.route();
+        for (const entry of Array.from(pending.values())) {
+          if (disposed) return;
+          try {
+            await route.repositoryAdded({
+              projectId: entry.projectId,
+              repoIds: entry.repoIds,
+              operationId: entry.operationId,
+            });
+            pending.delete(entry.operationId);
+            if (!emittedFound.has(entry.operationId)) {
+              recordInFlight(entry);
+            }
+          } catch (error) {
+            if (isNonRetryableAddError(error)) {
+              pending.delete(entry.operationId);
+              inFlight.delete(entry.operationId);
+              continue;
+            }
+            let existing: ScriptActionsAddReceipt | null;
+            try {
+              existing = await route.receipt({
+                projectId: entry.projectId,
+                operationId: entry.operationId,
+              });
+            } catch (receiptError) {
+              if (isNonRetryableAddError(receiptError)) {
+                pending.delete(entry.operationId);
+                inFlight.delete(entry.operationId);
+                continue;
+              }
+              existing = null;
+            }
+            if (existing !== null) {
+              applyReceipt(entry, existing);
+              continue;
+            }
+            entry.attempts += 1;
+            if (entry.attempts >= maxAttempts) {
+              pending.delete(entry.operationId);
+            }
+          }
+        }
+      } while (rerunFlush && !disposed);
+    };
+    // Published before any settlement callback can run (`finally` callbacks are
+    // always asynchronous), and cleared only by its own settlement.
+    const pass: Promise<void> = drain().finally(() => {
+      if (activeFlush === pass) activeFlush = null;
+      if (disposed) return;
+      if (pending.size > 0) {
+        if (rerunFlush) {
+          rerunFlush = false;
+          triggerFlush();
+        } else {
+          scheduleRetry();
+        }
+      }
+      // Accepted operations poll until a terminal receipt, even when no
+      // lifecycle event or live `found` notification follows.
+      scheduleReconcilePoll();
+    });
+    activeFlush = pass;
+    return pass;
+  };
+
+  const runReconcileInFlight = async (): Promise<void> => {
+    if (disposed) return;
+    if (activeFlush !== null) {
+      await activeFlush;
+    }
+    if (disposed || inFlight.size === 0) return;
+    clearReconcileTimer();
+    const route = options.route();
+    let reEnqueued = false;
+    for (const entry of Array.from(inFlight.values())) {
+      if (disposed) return;
+      let existing: ScriptActionsAddReceipt | null;
+      try {
+        existing = await route.receipt({
+          projectId: entry.projectId,
+          operationId: entry.operationId,
+        });
+      } catch (error) {
+        if (isNonRetryableAddError(error)) {
+          pending.delete(entry.operationId);
+          inFlight.delete(entry.operationId);
+        }
+        continue;
+      }
+      if (existing === null) {
+        // Daemon restarted or dropped the job before finishing; replay with the same operationId.
+        inFlight.delete(entry.operationId);
+        recordPending({ ...entry, attempts: 0 });
+        reEnqueued = true;
+        continue;
+      }
+      applyReceipt(entry, existing);
+    }
+    if (reEnqueued) {
+      await runFlush();
+    }
+    if (!disposed && inFlight.size > 0) {
+      scheduleReconcilePoll();
+    }
+  };
+
+  const triggerFlush = (): void => {
+    if (disposed || pending.size === 0) return;
+    trackWork(runFlush);
+  };
+
+  const stopLeaseListener = options.onLeaseActive?.(() => {
+    clearRetryTimer();
+    trackWork(async () => {
+      await runFlush();
+      await runReconcileInFlight();
     });
   });
-  const removeClose = onScriptActionsTargetClosed((context) =>
-    scriptActionsService.closeTarget(context),
-  );
+
+  return {
+    enqueue(notification): void {
+      if (disposed) return;
+      if (
+        !pending.has(notification.operationId) &&
+        !inFlight.has(notification.operationId) &&
+        !emittedFound.has(notification.operationId)
+      ) {
+        recordPending({
+          projectId: notification.projectId,
+          repoIds: [...notification.repoIds],
+          operationId: notification.operationId,
+          attempts: 0,
+        });
+      }
+      triggerFlush();
+    },
+    noteFound(receipt): void {
+      pending.delete(receipt.operationId);
+      inFlight.delete(receipt.operationId);
+      emitFoundOnce(receipt);
+    },
+    flush: runFlush,
+    reconcileInFlight: runReconcileInFlight,
+    pendingOperationIds(): string[] {
+      return Array.from(pending.keys());
+    },
+    inFlightOperationIds(): string[] {
+      return Array.from(inFlight.keys());
+    },
+    dispose(): void {
+      disposed = true;
+      clearRetryTimer();
+      clearReconcileTimer();
+      stopLeaseListener?.();
+      pending.clear();
+      inFlight.clear();
+    },
+  };
+}
+
+/**
+ * Bridges Electron main lifecycle hooks and daemon `core.scriptActions.events`
+ * notifications onto `core-daemon`, the sole writer and scanner of script
+ * actions (CAN-9910). Main retains no local `ScriptActionsService` instance.
+ */
+export function startScriptActionsLifecycle(): () => void {
+  const emitFound = (receipt: ScriptActionsAddReceipt): void =>
+    sendToAllWindows(IPC_CHANNELS.scriptActionsFound, receipt);
+  const addForwarder = createScriptActionsRepositoryAddForwarder({
+    route: getDaemonScriptActionsRoute,
+    onFound: emitFound,
+    onLeaseActive: onElectronDaemonLeaseActive,
+  });
+
+  const stopEvents = startProductionDaemonScriptActionsEventsBridge({
+    onChanged: (context): void => {
+      recordActiveScriptActionsContext(context);
+      sendToAllWindows(IPC_CHANNELS.scriptActionsChanged, context);
+    },
+    onFound: (receipt): void => {
+      addForwarder.noteFound(receipt);
+    },
+    onReconnected: (): void => {
+      trackDetachedWork(async () => {
+        await addForwarder.flush();
+        await addForwarder.reconcileInFlight();
+      });
+      for (const context of activeContexts.values()) {
+        sendToAllWindows(IPC_CHANNELS.scriptActionsChanged, context);
+      }
+    },
+  });
+  const removeAdd = onScriptActionsRepositoryAdd((event) => {
+    // Forward main-originated add notifications off the add completion path with bounded retry.
+    addForwarder.enqueue({
+      projectId: event.projectId,
+      repoIds: event.repoIds,
+      operationId: event.operationId,
+    });
+  });
+  const removeClose = onScriptActionsTargetClosed((context) => {
+    activeContexts.delete(contextKey(context));
+    trackDetachedWork(async () => {
+      await getDaemonScriptActionsRoute()
+        .targetClosed(context)
+        .catch(() => undefined);
+    });
+  });
   return () => {
+    stopEvents();
+    addForwarder.dispose();
     removeAdd();
     removeClose();
+    activeContexts.clear();
   };
 }

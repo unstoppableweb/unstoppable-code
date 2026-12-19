@@ -49,9 +49,15 @@ import {
 } from '../canopy-cloud/mcp-connections';
 import { accountMcpConnectionUnusableReason } from '../canopy-cloud/mcp-connection-usable';
 import {
+  lookupMcpAccountIndexEntry,
+  mcpAccountRoutingFields,
   readMcpAccountIndexEntry,
   pluginMcpCuratedKey,
 } from '../mcp/account-routing';
+import {
+  deviceIndexOnce,
+  type McpDeviceIndex,
+} from '../lib/daemon-mcp-server-route';
 import {
   CURATED_PLUGIN_MCP_AMBIGUOUS,
   CURATED_PLUGIN_MCP_LIST_UNAVAILABLE,
@@ -850,6 +856,8 @@ interface HttpMcpResolutionContext {
   boundServers: Map<string, BoundMcpServer>;
   /** The account connection list, read at most once per resolution. */
   accountConnections?: Promise<AccountMcpConnection[] | null>;
+  /** The device MCP index, read at most once per resolution (CAN-10371). */
+  deviceIndex: McpDeviceIndex;
   /** The cached catalog's desktop-only keys, read at most once per resolution. */
   desktopOnlyCuratedKeys?: Promise<ReadonlySet<string>>;
   /** The cached catalog's servers, read at most once per resolution. */
@@ -1351,6 +1359,7 @@ export async function resolvePlugins(
     proxyAvailable,
     proxyFallbackWarningEmitted: false,
     boundServers: new Map(),
+    deviceIndex: deviceIndexOnce(),
     standaloneDeviceRefs: new Map(),
     ...(options?.mcpHttpAuthPins?.length
       ? {
@@ -2567,7 +2576,10 @@ async function resolveDeviceHttpMcpServer(args: {
     headers.Authorization = `Bearer ${config.authToken}`;
   }
 
-  const indexEntry = await readMcpAccountIndexEntry(definition.id);
+  const indexEntry = mcpAccountRoutingFields(
+    lookupMcpAccountIndexEntry(await context.deviceIndex(), definition.id),
+    definition.id,
+  );
   const { handler } = resolveHttpMcpHandler({
     warnings,
     context,
@@ -3482,7 +3494,10 @@ async function bindCuratedPluginMcpMember(args: {
     }
   }
 
-  const device = await findCuratedDeviceMcpServer(curatedKey);
+  const device = await findCuratedDeviceMcpServer(
+    curatedKey,
+    context.deviceIndex,
+  );
   if (device) {
     const definition = device.serverFile.server.definition;
     const existing = context.boundServers.get(

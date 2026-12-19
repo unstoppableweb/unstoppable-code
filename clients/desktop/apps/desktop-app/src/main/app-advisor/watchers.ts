@@ -1,7 +1,4 @@
-import {
-  assertAdmittedWriter,
-  STORAGE_OWNERSHIP,
-} from '@canopy/core-runtime/storage';
+import { CanopyOperationError } from '@canopy/core-runtime';
 import {
   buildDedupeKey,
   type ChatWatcherRecord,
@@ -11,7 +8,6 @@ import {
   decodeLegacyDelegateWatcher,
   githubPullRequestKey,
   githubTargetKey,
-  isMissingFileError,
   isPersistedWatcher,
   isRecord,
   isVisibleWatcher,
@@ -31,7 +27,6 @@ import {
   retainChatAuthorityReceipts,
   retainRecentCompletedWatchers,
   toSummary,
-  watchersFileSignature,
   type WatchersFileSnapshot,
 } from '@canopy/core-runtime/node/initiated-work/watcher-store-codec';
 import { botModeWatchRefusal } from './bot-mode-gate';
@@ -107,9 +102,14 @@ import {
   type SystemMaintenanceTarget,
 } from '../bots/bot-effect-admission';
 import {
-  readCanonicalWatcherStore,
-  writeCanonicalWatcherStore,
-} from './chat-watcher-storage';
+  commitCanonicalWatcherStore,
+  commitWatcherStore,
+  readWatcherStore,
+  registerWatcherAdmissionVerifier,
+  serveWatcherSchedulerTicks,
+} from '../lib/daemon-watcher-store-route';
+import { getElectronDaemonHealth } from '../canopy-runtime/electron-daemon-health';
+import { readBotPrimary } from '../bots/primary-chat';
 import { TranscriptReader } from '../project-discovery/reads/transcript';
 import type { AuthorizedWatcherChatIdentity } from '../project-discovery/chat-target';
 import {
@@ -216,7 +216,6 @@ import {
   type LocalWatcherEvent,
 } from '@canopy/desktop-shared/types/local-watchers';
 import { getWorktreeAttachmentsDir } from '../lib/paths';
-import { fsyncDirectory } from '../lib/fsync-directory';
 import { isErrnoException } from '../lib/type-guards';
 import {
   getEnhancedEnv,
@@ -226,16 +225,9 @@ import {
   DELEGATION_WINDOWS_PROFILE_KEYS,
   buildDelegationCommandEnvironment,
 } from '@canopy/desktop-shared/node/delegation/environment';
-import {
-  mkdir,
-  open,
-  readFile,
-  readdir,
-  rename,
-  unlink,
-} from 'node:fs/promises';
+import { mkdir, readFile, readdir, unlink } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
 import type { BrowserWindow } from 'electron';
 import type { ChatTurnStateChange } from '../services/chat-turn-state-handoff';
 import { BRAND } from '@canopy/brand/current';
@@ -354,14 +346,18 @@ import {
 } from '@canopy/core-runtime/node/agent/session';
 import { readChatTabsFile } from '../lib/chat-tabs-reader';
 import {
-  getAppAdvisorWatchersFilePath,
   getChatProjectsFilePath,
   getDataDir,
   getWorktreeDataDir,
 } from '../lib/paths';
 import { getDesktopCanopyRuntime } from '../canopy-runtime/desktop-runtime-access';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from '../canopy-runtime/desktop-runtime-identity';
-import type { CanopyCallerDescriptor } from '@canopy/protocol/canopy-core';
+import {
+  WATCHER_STORE_ERROR_CODES,
+  type CanopyCallerDescriptor,
+  type CanopyJsonValue,
+  type WatcherStoreBotFence,
+} from '@canopy/protocol/canopy-core';
 import { reserveWorkspaceTargetRuntimeStarts } from '../lib/workspace-target-exclusion';
 import {
   listWorkEntries,
@@ -1650,6 +1646,9 @@ function customBotDestinationRefusal(trigger: unknown): string | undefined {
 const PRIOR_PROCESS_AUTOMATION_NOTE =
   'The app restarted. The dispatched work has completed or its saved target is no longer available. Check the saved outcome before taking further action.';
 
+const DAEMON_RECOVERY_AUTOMATION_NOTE =
+  'The dispatched work completed while watcher storage was recovering. Check the saved outcome before taking further action.';
+
 /** Why a custom Bot's watcher ended without delivering (CAN-9532). */
 const CUSTOM_BOT_UNAVAILABLE_FAILURE =
   'Bot unavailable: Bots is off, the Bot was archived or deleted, or the account changed.';
@@ -1771,6 +1770,7 @@ function watcherStoreRowId(row: unknown): string | undefined {
 
 class WatcherRowWrites {
   private readonly checks = new Map<string, readonly (() => true)[]>();
+  private readonly fences = new Map<string, readonly WatcherStoreBotFence[]>();
   private readonly published = new Set<string>();
   readonly refused = new Set<string>();
   /** CAN-9532: refused custom Bot rows this write ends instead. */
@@ -1799,6 +1799,7 @@ class WatcherRowWrites {
 
   private refuse(id: string): false {
     this.checks.delete(id);
+    this.fences.delete(id);
     this.refused.add(id);
     return false;
   }
@@ -1865,6 +1866,31 @@ class WatcherRowWrites {
   }
 
   /**
+   * CAN-9910: guard an admitted row against a recorded refusal arriving
+   * before publication commits. Checked synchronously at `assertBeforePublish`
+   * and `checkAdmissionForStage`; if refused, the row ends with that reason
+   * instead of publishing or delivering.
+   */
+  addRecordedRefusalGuard(
+    id: string,
+    readRefusal: () => string | undefined,
+    onRefused: () => void,
+  ): void {
+    const existing = this.checks.get(id);
+    if (!existing) return;
+    const guard = (): true => {
+      const reason = readRefusal();
+      if (reason !== undefined) {
+        this.reasons.set(id, reason);
+        onRefused();
+        throw new DiscoveryError('not_found', reason);
+      }
+      return true;
+    };
+    this.checks.set(id, [...existing, guard]);
+  }
+
+  /**
    * CAN-9532, the one place a refused custom Bot row write goes: the store
    * write calls this before every publication attempt, so a refusal at
    * `admit` and one at publication after staging end the same way, in any
@@ -1898,6 +1924,7 @@ class WatcherRowWrites {
       this.refused.delete(id);
       this.ended.add(id);
       this.checks.set(id, []);
+      this.fences.set(id, []);
     }
   }
 
@@ -1918,6 +1945,7 @@ class WatcherRowWrites {
     if (this.refused.has(id) || this.ended.has(id)) return false;
     if (this.has(id)) return true;
     const checks: Array<() => true> = [];
+    const fences: WatcherStoreBotFence[] = [];
     let resolved = false;
     try {
       for (const value of values) {
@@ -1947,13 +1975,60 @@ class WatcherRowWrites {
             await admitBotEffect(admission, (assertCurrent) => {
               checks.push(assertCurrent);
             });
+            const admissionFences = admission.botFences ?? [];
+            for (const fence of admissionFences) {
+              fences.push({
+                rowId: id,
+                botId: fence.botId,
+                ...(fence.primary ? { primary: fence.primary } : {}),
+              });
+            }
+            if (
+              !admissionFences.some((fence) => fence.botId === target.botId)
+            ) {
+              fences.push({ rowId: id, botId: target.botId });
+            }
             break;
           }
-          case 'default_bot':
+          case 'default_bot': {
             await runDefaultBotEffect(target.target, () => {
               resolved = true;
             });
+            const addressChatId =
+              isRecord(value) && typeof value.chatId === 'string'
+                ? value.chatId
+                : typeof address.chatId === 'string'
+                  ? address.chatId
+                  : undefined;
+            if (addressChatId !== undefined && isBotsExperimentEnabled()) {
+              await ensureBotRegistryLoaded();
+              const primary = readBotPrimary(APP_ADVISOR_BOT_ID);
+              if (primary !== null && primary.chatId === addressChatId) {
+                const expectedChatId = primary.chatId;
+                const expectedRevision = primary.revision;
+                checks.push(() => {
+                  const current = readBotPrimary(APP_ADVISOR_BOT_ID);
+                  if (
+                    current === null ||
+                    current.chatId !== expectedChatId ||
+                    current.revision !== expectedRevision
+                  ) {
+                    throw new DiscoveryError('not_found', 'Bot was not found.');
+                  }
+                  return true;
+                });
+                fences.push({
+                  rowId: id,
+                  botId: APP_ADVISOR_BOT_ID,
+                  primary: {
+                    chatId: expectedChatId,
+                    revision: expectedRevision,
+                  },
+                });
+              }
+            }
             break;
+          }
           case 'non_bot':
             await runNonBotEffect(target.target, () => {
               resolved = true;
@@ -1967,6 +2042,7 @@ class WatcherRowWrites {
     }
     if (!resolved && !checks.length) return this.refuse(id);
     this.checks.set(id, checks);
+    this.fences.set(id, fences);
     return true;
   }
 
@@ -1992,11 +2068,71 @@ class WatcherRowWrites {
     return true;
   };
 
-  noteCanonicalPublication(
+  hasChecks(): boolean {
+    return this.checks.size > 0;
+  }
+
+  checkAdmissionForStage(
+    excludedIds?: ReadonlySet<string>,
+  ): { outcome: 'admitted' } | { outcome: 'refused'; rowIds: string[] } {
+    const refusedIds: string[] = [];
+    for (const [id, checks] of this.checks) {
+      if (this.published.has(id) || excludedIds?.has(id)) continue;
+      try {
+        for (const check of checks) check();
+      } catch {
+        refusedIds.push(id);
+      }
+    }
+    return refusedIds.length > 0
+      ? { outcome: 'refused', rowIds: refusedIds }
+      : { outcome: 'admitted' };
+  }
+
+  botFences(excludedIds?: ReadonlySet<string>): WatcherStoreBotFence[] {
+    const out: WatcherStoreBotFence[] = [];
+    for (const [id, rowFences] of this.fences) {
+      if (this.published.has(id) || excludedIds?.has(id)) continue;
+      out.push(...rowFences);
+    }
+    return out;
+  }
+
+  refuseFenceMismatch(
+    rowIds: readonly string[],
+    botIds: readonly string[],
+  ): void {
+    let matched = false;
+    for (const id of rowIds) {
+      if (this.checks.has(id) && !this.published.has(id)) {
+        this.refuse(id);
+        matched = true;
+      }
+    }
+    if (!matched && botIds.length > 0) {
+      const bots = new Set(botIds);
+      for (const [id, rowFences] of Array.from(this.fences.entries())) {
+        if (this.published.has(id)) continue;
+        if (rowFences.some((fence) => bots.has(fence.botId))) {
+          this.refuse(id);
+          matched = true;
+        }
+      }
+    }
+    if (!matched) {
+      for (const [id, rowFences] of Array.from(this.fences.entries())) {
+        if (!this.published.has(id) && rowFences.length > 0) {
+          this.refuse(id);
+        }
+      }
+    }
+  }
+
+  changedCanonicalRowIds(
     previous: unknown[],
     next: unknown[],
     staged: ReadonlySet<string>,
-  ): void {
+  ): Set<string> {
     const group = (rows: unknown[]): Map<string, unknown[]> => {
       const byId = new Map<string, unknown[]>();
       for (const row of rows) {
@@ -2010,9 +2146,21 @@ class WatcherRowWrites {
     };
     const before = group(previous);
     const after = group(next);
+    const changed = new Set<string>();
     for (const id of this.checks.keys()) {
       if (JSON.stringify(before.get(id)) !== JSON.stringify(after.get(id)))
-        this.published.add(id);
+        changed.add(id);
+    }
+    return changed;
+  }
+
+  noteCanonicalPublication(
+    previous: unknown[],
+    next: unknown[],
+    staged: ReadonlySet<string>,
+  ): void {
+    for (const id of this.changedCanonicalRowIds(previous, next, staged)) {
+      this.published.add(id);
     }
   }
 
@@ -4209,6 +4357,32 @@ async function automationCorrelationAlreadyComplete(
   }
   const chat = correlation.chat;
   if (!chat) return false;
+  if (chat.turnUserMessageId) {
+    const scope = await chatWatcherScope(
+      chat.scope === 'worktree'
+        ? {
+            kind: 'worktree_chat',
+            projectId: chat.projectId,
+            worktreeId: chat.worktreeId ?? '',
+            chatId: chat.chatId,
+          }
+        : {
+            kind: 'standalone_chat',
+            projectId: chat.projectId,
+            chatId: chat.chatId,
+          },
+    );
+    if (scope) {
+      const { getChatStateService } =
+        await import('../services/chat-state-service');
+      const outcome = await getChatStateService().turnOutcome({
+        ...scope,
+        chatId: chat.chatId,
+        userMessageId: chat.turnUserMessageId,
+      });
+      return outcome !== 'pending';
+    }
+  }
   const session =
     chat.scope === 'worktree'
       ? getActiveSessionInfos(chat.projectId, chat.worktreeId ?? '').find(
@@ -4226,6 +4400,13 @@ async function automationCorrelationAlreadyComplete(
   }
   if (await isTerminalInterfaceChat(chat)) return false;
   return !(await automationCorrelationCanResume(correlation));
+}
+
+function automationRefusalKey(
+  watcherId: string,
+  correlation: Pick<AutomationRunCorrelation, 'runId' | 'recordedAt'>,
+): string {
+  return `${watcherId}\0${correlation.runId}\0${correlation.recordedAt}`;
 }
 
 /**
@@ -5581,11 +5762,85 @@ function canonicalFacts(
   }
 }
 
-function canonicalStorePath(): string {
-  return join(
-    dirname(getAppAdvisorWatchersFilePath()),
-    'app-advisor-watchers-canonical.json',
-  );
+function toStoreJsonValue(value: unknown): CanopyJsonValue | undefined {
+  if (value === null) return null;
+  if (typeof value === 'boolean' || typeof value === 'string') return value;
+  if (typeof value === 'number') return Number.isFinite(value) ? value : null;
+  if (Array.isArray(value)) {
+    return value.map((item) => toStoreJsonValue(item) ?? null);
+  }
+  if (typeof value === 'object') {
+    const out: { [key: string]: CanopyJsonValue } = {};
+    for (const [key, entry] of Object.entries(value)) {
+      const converted = toStoreJsonValue(entry);
+      if (converted !== undefined) {
+        Object.defineProperty(out, key, {
+          value: converted,
+          enumerable: true,
+          configurable: true,
+          writable: true,
+        });
+      }
+    }
+    return out;
+  }
+  return undefined;
+}
+
+function toStoreJsonRows(rows: readonly unknown[]): CanopyJsonValue[] {
+  return rows.map((row) => toStoreJsonValue(row) ?? null);
+}
+
+function batchBotFences(
+  effect: WatcherWriteEffect | undefined,
+): WatcherStoreBotFence[] | undefined {
+  if (!effect || 'rows' in effect) return undefined;
+  const fences: WatcherStoreBotFence[] = [
+    ...(effect.admission?.botFences ?? []),
+  ];
+  const { target } = effect;
+  if (
+    target.kind === 'bot' &&
+    !fences.some((fence) => fence.botId === target.botId)
+  ) {
+    fences.push({ botId: target.botId });
+  }
+  return fences.length > 0 ? fences : undefined;
+}
+
+function parseFenceMismatchDetails(error: unknown):
+  | {
+      canonicalPublished: boolean;
+      legacyPublished: boolean;
+      botIds: string[];
+      rowIds: string[];
+    }
+  | undefined {
+  if (
+    !(error instanceof CanopyOperationError) ||
+    error.payload.code !== WATCHER_STORE_ERROR_CODES.botFenceMismatch
+  )
+    return undefined;
+  const details = isRecord(error.payload.details)
+    ? error.payload.details
+    : undefined;
+  const toStrings = (value: unknown): string[] =>
+    Array.isArray(value)
+      ? value.filter((item): item is string => typeof item === 'string')
+      : [];
+  return {
+    canonicalPublished: details?.canonicalPublished === true,
+    legacyPublished: details?.legacyPublished === true,
+    botIds: toStrings(details?.botIds),
+    rowIds: toStrings(details?.rowIds),
+  };
+}
+
+function decodeCanonicalStoreRows(diskRows: readonly unknown[]): unknown[] {
+  return diskRows.map((raw) => {
+    const decoded = decodeCanonicalRow(raw);
+    return isPersistedWatcher(decoded) ? loadCachedWatcher(decoded) : decoded;
+  });
 }
 
 function unavailableSummary(
@@ -5613,14 +5868,12 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
 
   /** The stored rows as last loaded; an unloaded store contributes none. */
   private cachedWatcherRows(): StoredWatcherRows {
+    const root = getDataDir();
     const snapshot = this.snapshot;
     const canonical = this.canonicalSnapshot;
     return {
-      legacy:
-        snapshot?.path === getAppAdvisorWatchersFilePath()
-          ? snapshot.watchers
-          : [],
-      canonical: canonical?.path === canonicalStorePath() ? canonical.rows : [],
+      legacy: snapshot?.path === root ? snapshot.watchers : [],
+      canonical: canonical?.path === root ? canonical.rows : [],
     };
   }
 
@@ -5724,10 +5977,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     signature: string;
     rows: unknown[];
   } | null = null;
-  private snapshotLoad: {
-    key: string;
-    promise: Promise<WatchersFileSnapshot | null>;
-  } | null = null;
   private pendingDeliveries = new Map<string, PendingWatcherDelivery>();
   private chatDeliveryTasks = new Set<Promise<void>>();
   /** Each live reservation's owner scope, for its confirmation or cancel. */
@@ -5735,6 +5984,13 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     string,
     { scope: ChatWaitScope; admission: BotEffectAdmission | undefined }
   >();
+  /** Accepted inline confirmations whose commit/reply failed and must retry on recovery. */
+  private pendingInlineConfirmations = new Map<
+    string,
+    AgentSendAcceptanceFacts
+  >();
+  /** Refused automation completions whose durable end write has not landed yet. */
+  private pendingRefusedAutomationRuns = new Map<string, string>();
   private ownRegistrationWrites = new WeakSet<OwnWatcherRegistrationWrite>();
   private ownInlineRegistrationWrites = new Map<
     string,
@@ -5745,6 +6001,19 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
   private githubDeliveriesInFlight = new Set<string>();
   private githubAdmissionRetryAt = new Map<string, number>();
   private githubDeliveryTimer: ReturnType<typeof setTimeout> | null = null;
+  private unsubscribeDaemonHealth: (() => void) | null = null;
+  private startupRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  private startupRetryDelayMs = 1_000;
+  private startupRecoveryPending = false;
+  private startupReconciliationCompleted = false;
+  private postStartupRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  private postStartupRetryDelayMs = 1_000;
+  private postStartupRecoveryPending = false;
+  private postStartupRecoveryDemandEpoch = 0;
+  private postStartupRecoveryRerun = false;
+  private postStartupReconciliation: Promise<void> | null = null;
+  private daemonOutageObserved = false;
+  private lastDaemonRecoverySequence = 0;
   private configured = false;
   private blockedLocalScopes = new Set<string>();
   private blockedLocalWorkspaces = new Set<string>();
@@ -6434,110 +6703,148 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     reservationId: string,
     acceptance: AgentSendAcceptanceFacts,
   ): Promise<WatcherReceipt[]> {
-    const confirmed = await this.enqueueMutation(
-      async (wait) => {
-        const file = await this.readFile();
-        const reservation = file.inlineReservations?.find(
-          (row) => row.reservationId === reservationId,
-        );
-        if (!reservation)
-          throw new Error('Inline watcher reservation was not found.');
-        wait.attributeOwner(watcherOwnerScope(reservation.destination));
-        if (acceptance.acceptedInputId !== reservation.acceptedInputId)
-          throw new Error(
-            'Inline watcher acceptance does not match the reserved input.',
+    let confirmed: {
+      receipts: WatcherReceipt[];
+      events: {
+        event: CanonicalChatTerminalEvent;
+        stoppedWatcherId?: string;
+      }[];
+      admission: BotEffectAdmission | undefined;
+      effectTarget: Exclude<BotEffectTarget, { kind: 'unresolved' }>;
+    } | null;
+    try {
+      confirmed = await this.enqueueMutation(
+        async (wait) => {
+          const file = await this.readFile();
+          const reservation = file.inlineReservations?.find(
+            (row) => row.reservationId === reservationId,
           );
-        const botTargets = [reservation.target, reservation.destination];
-        const checkBot = botTargets.some(isBotWatcherTarget);
-        const ownWrite = this.ownInlineRegistrationWrites.get(reservationId);
-        const result = await this.guardOwnWatcherRegistrationWrite(
-          ownWrite,
-          async () => {
-            const effectTarget = watcherBatchEffectTarget(
-              reservation.destination,
-              [reservation.target],
+          if (!reservation)
+            throw new Error('Inline watcher reservation was not found.');
+          wait.attributeOwner(watcherOwnerScope(reservation.destination));
+          if (acceptance.acceptedInputId !== reservation.acceptedInputId)
+            throw new Error(
+              'Inline watcher acceptance does not match the reserved input.',
             );
-            if (effectTarget.kind === 'unresolved')
-              throw new BotWatcherTargetUnavailableError();
-            const admission =
-              this.liveInlineReservations.get(reservationId)?.admission ??
-              (await requireLiveBotWatcherTargets(
-                trustedRecipient(reservation.destination),
-                botTargets,
-              ));
-            const events: {
-              event: CanonicalChatTerminalEvent;
-              stoppedWatcherId?: string;
-            }[] = [];
-            const confirmedIds: string[] = [];
-            const writesConfirmation = reservation.state !== 'confirmed';
-            if (writesConfirmation) {
+          const botTargets = [reservation.target, reservation.destination];
+          const checkBot = botTargets.some(isBotWatcherTarget);
+          const ownWrite = this.ownInlineRegistrationWrites.get(reservationId);
+          const result = await this.guardOwnWatcherRegistrationWrite(
+            ownWrite,
+            async () => {
+              const effectTarget = watcherBatchEffectTarget(
+                reservation.destination,
+                [reservation.target],
+              );
+              if (effectTarget.kind === 'unresolved')
+                throw new BotWatcherTargetUnavailableError();
+              const admission =
+                this.liveInlineReservations.get(reservationId)?.admission ??
+                (await requireLiveBotWatcherTargets(
+                  trustedRecipient(reservation.destination),
+                  botTargets,
+                ));
+              const events: {
+                event: CanonicalChatTerminalEvent;
+                stoppedWatcherId?: string;
+              }[] = [];
+              const confirmedIds: string[] = [];
+              let writesConfirmation = reservation.state !== 'confirmed';
               // Keep the deferred event until the normal matcher durably creates its outbox.
+              // Collect deferred events even when `reservation.state === 'confirmed'` so a
+              // retry after a partial canonical commit or lost RPC reply still replays them.
               for (const receipt of reservation.receipts) {
                 const row = file.watchers.find(
                   (candidate) => candidate.id === receipt.watcherId,
                 );
                 if (!row) continue;
-                if (
+                const needsUnwrap = row.inlineReservationId === reservationId;
+                if (needsUnwrap) {
+                  if (
+                    checkBot &&
+                    (receipt.disposition !== 'created' ||
+                      (ownWrite && !ownWrite.createdIds.includes(row.id)))
+                  )
+                    continue;
+                  delete row.inlineReservationId;
+                  writesConfirmation = true;
+                  if (ownWrite?.createdIds.includes(row.id))
+                    confirmedIds.push(row.id);
+                } else if (
+                  reservation.state !== 'confirmed' &&
                   checkBot &&
                   (receipt.disposition !== 'created' ||
-                    row.inlineReservationId !== reservationId ||
                     (ownWrite && !ownWrite.createdIds.includes(row.id)))
-                )
+                ) {
                   continue;
-                delete row.inlineReservationId;
-                if (ownWrite?.createdIds.includes(row.id))
-                  confirmedIds.push(row.id);
-                if (row.inlineDeferredTerminal)
+                }
+                if (
+                  row.inlineDeferredTerminal &&
+                  !row.inlineReservationId &&
+                  !row.chatDeliveryId &&
+                  !COMPLETED_STATUSES.has(row.status)
+                ) {
                   events.push({
                     event: row.inlineDeferredTerminal,
                     stoppedWatcherId: row.inlineDeferredStop
                       ? row.id
                       : undefined,
                   });
+                }
               }
-              reservation.state = 'confirmed';
-            }
-            // Confirmed rows stay inert until the recheck below admits them.
-            const admissionPending =
-              admission && confirmedIds.length
-                ? new Set(confirmedIds)
-                : undefined;
-            if (writesConfirmation)
-              await runResolvedBotEffect(effectTarget, admission, () =>
-                this.writeFile(file, undefined, undefined, {
-                  target: effectTarget,
-                  admission,
-                  admissionPending,
-                }),
-              );
-            return runResolvedBotEffect(effectTarget, admission, async () => {
-              if (admissionPending)
-                await this.publishAdmittedRegistrations(
-                  file,
-                  admissionPending,
-                  effectTarget,
-                  admission,
+              if (reservation.state !== 'confirmed') {
+                reservation.state = 'confirmed';
+              }
+              const guardLegacyPublication =
+                admission !== undefined &&
+                confirmedIds.length > 0 &&
+                file.watchers.some(
+                  (row) =>
+                    confirmedIds.includes(row.id) &&
+                    !isCanonicalChatWatcherTrigger(row.trigger),
                 );
-              return {
-                receipts: reservation.receipts,
-                events,
-                admission,
-                effectTarget,
-              };
-            });
-          },
-        );
-        if ('refusal' in result) return null;
-        this.liveInlineReservations.delete(reservationId);
-        return result.value;
-      },
-      undefined,
-      {
-        name: 'watcher.confirm_inline_chat_watchers',
-        scope: this.inlineReservationOwner(reservationId),
-      },
-    );
+              // Commit confirmation state and live unwrapped rows atomically in
+              // one daemon CAS write so a transport disconnect never leaves a
+              // confirmed reservation paired with inert pending rows on disk.
+              return runResolvedBotEffect(effectTarget, admission, async () => {
+                if (writesConfirmation) {
+                  await this.writeFile(file, undefined, undefined, {
+                    target: effectTarget,
+                    admission,
+                    guardLegacyPublication,
+                  });
+                }
+                return {
+                  receipts: reservation.receipts,
+                  events,
+                  admission,
+                  effectTarget,
+                };
+              });
+            },
+          );
+          if ('refusal' in result) return null;
+          this.liveInlineReservations.delete(reservationId);
+          return result.value;
+        },
+        undefined,
+        {
+          name: 'watcher.confirm_inline_chat_watchers',
+          scope: this.inlineReservationOwner(reservationId),
+        },
+      );
+    } catch (error: unknown) {
+      if (this.shouldRetryInlineConfirmationError(error)) {
+        if (this.configured) {
+          this.pendingInlineConfirmations.set(reservationId, acceptance);
+          this.schedulePostStartupRecoveryRetry(this.configurationGeneration);
+        }
+      } else {
+        this.pendingInlineConfirmations.delete(reservationId);
+      }
+      throw error;
+    }
+    this.pendingInlineConfirmations.delete(reservationId);
     if (!confirmed) return [];
     const replay = async (): Promise<void> => {
       for (const { event, stoppedWatcherId } of confirmed.events)
@@ -6563,11 +6870,15 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
       if (confirmed.effectTarget.kind === 'bot') {
         const task = replay()
           .catch((error: unknown) => {
-            if (!watcherAdmissionRefusal(error))
+            if (!watcherAdmissionRefusal(error)) {
               logMainProcessWarn(
                 'Deferred watcher terminal replay failed.',
                 error,
               );
+              this.schedulePostStartupRecoveryRetry(
+                this.configurationGeneration,
+              );
+            }
           })
           .finally(() => {
             this.chatDeliveryTasks.delete(task);
@@ -6577,7 +6888,10 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         try {
           await replay();
         } catch (error) {
-          if (!watcherAdmissionRefusal(error)) throw error;
+          if (!watcherAdmissionRefusal(error)) {
+            this.schedulePostStartupRecoveryRetry(this.configurationGeneration);
+            throw error;
+          }
           return [];
         }
       }
@@ -6585,7 +6899,38 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     return confirmed.receipts;
   }
 
+  private shouldRetryInlineConfirmationError(error: unknown): boolean {
+    if (
+      error instanceof WatcherRegistrationRollbackError ||
+      error instanceof BotWatcherTargetUnavailableError ||
+      watcherAdmissionRefusal(error)
+    ) {
+      return false;
+    }
+    if (
+      error instanceof CanopyOperationError &&
+      (error.payload.kind === 'permission_denied' ||
+        error.payload.kind === 'unauthenticated' ||
+        error.payload.kind === 'invalid_argument' ||
+        error.payload.kind === 'not_found' ||
+        error.payload.kind === 'already_exists' ||
+        error.payload.kind === 'capability_unavailable')
+    ) {
+      return false;
+    }
+    if (
+      error instanceof Error &&
+      (error.message === 'Inline watcher reservation was not found.' ||
+        error.message ===
+          'Inline watcher acceptance does not match the reserved input.')
+    ) {
+      return false;
+    }
+    return true;
+  }
+
   async cancelInlineChatWatchers(reservationId: string): Promise<void> {
+    this.pendingInlineConfirmations.delete(reservationId);
     await this.enqueueMutation(
       async (wait) => {
         const file = await this.readFile();
@@ -7488,7 +7833,9 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     await this.enqueueMutation(
       async (wait) => {
         wait.phase('storage_read');
-        const previous = await this.loadCanonicalRows();
+        const read = await readWatcherStore('canonical');
+        const expectedCanonicalRevision = read.canonical?.revision ?? null;
+        const previous = decodeCanonicalStoreRows(read.canonical?.rows ?? []);
         wait.attributeOwner(
           owner.storedOwner({
             legacy: this.cachedWatcherRows().legacy,
@@ -7502,10 +7849,10 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         if (rows.every((row, index) => row === previous[index])) return;
         this.canonicalSnapshot = null;
         wait.phase('persistence');
-        await writeCanonicalWatcherStore(
-          canonicalStorePath(),
-          retainChatAuthorityReceipts(rows),
-        );
+        await commitCanonicalWatcherStore({
+          expectedCanonicalRevision,
+          canonicalRows: toStoreJsonRows(retainChatAuthorityReceipts(rows)),
+        });
       },
       undefined,
       {
@@ -8606,6 +8953,12 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     if (this.configured) return;
     this.configured = true;
     ++this.configurationGeneration;
+    const gen = this.configurationGeneration;
+    serveWatcherSchedulerTicks((req, sig) =>
+      this.configured && gen === this.configurationGeneration
+        ? this.localScheduler.handleClockTick(req, sig)
+        : Promise.resolve({ status: 'not_ready' }),
+    );
     this.unsubscribeChatWatcherSetting = onAppAdvisorProjectAgentAccessChange(
       () => {
         noteWatcherDeliveryAuthorityChange();
@@ -8633,13 +8986,273 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           error,
         ),
       );
+    const daemonHealth = getElectronDaemonHealth();
+    this.lastDaemonRecoverySequence = daemonHealth.getRecoverySequence();
+    this.unsubscribeDaemonHealth?.();
+    this.unsubscribeDaemonHealth = daemonHealth.onStatusChanged((status) => {
+      const sequence = daemonHealth.getRecoverySequence();
+      const sequenceAdvanced = sequence > this.lastDaemonRecoverySequence;
+      if (status.state !== 'ok') {
+        this.daemonOutageObserved = true;
+      }
+      const recovered = status.state === 'ok' || sequenceAdvanced;
+      this.lastDaemonRecoverySequence = sequence;
+      if (!recovered || !this.configured) return;
+      if (!this.startupReconciliationCompleted) {
+        if (
+          this.startupRecoveryPending &&
+          this.startupReconciliation === null
+        ) {
+          this.clearStartupRetryTimer();
+          void this.reconcileAtStartup();
+        } else if (
+          this.daemonOutageObserved ||
+          this.postStartupRecoveryPending ||
+          sequenceAdvanced
+        ) {
+          // Startup reconciliation is deferred or in flight; defer post-startup
+          // recovery until it completes instead of dropping or racing it.
+          this.daemonOutageObserved = false;
+          this.postStartupRecoveryDemandEpoch += 1;
+          this.postStartupRecoveryPending = true;
+        }
+        return;
+      }
+      if (
+        this.daemonOutageObserved ||
+        this.postStartupRecoveryPending ||
+        sequenceAdvanced
+      ) {
+        this.daemonOutageObserved = false;
+        this.clearPostStartupRetryTimer();
+        void this.reconcileAfterDaemonRecovery(this.configurationGeneration);
+      }
+    });
     if (!options?.deferStartupRecovery) void this.reconcileAtStartup();
+  }
+
+  private clearStartupRetryTimer(): void {
+    if (this.startupRetryTimer) {
+      clearTimeout(this.startupRetryTimer);
+      this.startupRetryTimer = null;
+    }
+  }
+
+  private clearPostStartupRetryTimer(): void {
+    if (this.postStartupRetryTimer) {
+      clearTimeout(this.postStartupRetryTimer);
+      this.postStartupRetryTimer = null;
+    }
+  }
+
+  private schedulePostStartupRecoveryRetry(generation: number): void {
+    if (!this.configured || generation !== this.configurationGeneration) return;
+    this.postStartupRecoveryDemandEpoch += 1;
+    this.postStartupRecoveryPending = true;
+    if (!this.startupReconciliationCompleted) return;
+    if (this.postStartupRetryTimer) return;
+    const delay = this.postStartupRetryDelayMs;
+    this.postStartupRetryDelayMs = Math.min(
+      this.postStartupRetryDelayMs * 2,
+      30_000,
+    );
+    this.postStartupRetryTimer = setTimeout(() => {
+      this.postStartupRetryTimer = null;
+      if (
+        !this.configured ||
+        generation !== this.configurationGeneration ||
+        !this.postStartupRecoveryPending
+      )
+        return;
+      void this.reconcileAfterDaemonRecovery(generation);
+    }, delay);
+    this.postStartupRetryTimer.unref?.();
+  }
+
+  private notePostStartupOutageIfUnavailable(error: unknown): void {
+    if (
+      error instanceof CanopyOperationError &&
+      error.payload.kind === 'unavailable' &&
+      this.configured
+    ) {
+      this.schedulePostStartupRecoveryRetry(this.configurationGeneration);
+    }
+  }
+
+  private async reconcilePendingInlineConfirmations(
+    generation: number,
+  ): Promise<{ confirmedWatcherIds: Set<string>; allSucceeded: boolean }> {
+    const confirmedWatcherIds = new Set<string>();
+    let allSucceeded = true;
+    if (!this.configured || generation !== this.configurationGeneration)
+      return { confirmedWatcherIds, allSucceeded };
+    for (const [reservationId, acceptance] of Array.from(
+      this.pendingInlineConfirmations.entries(),
+    )) {
+      if (!this.configured || generation !== this.configurationGeneration)
+        return { confirmedWatcherIds, allSucceeded };
+      try {
+        const receipts = await this.confirmInlineChatWatchers(
+          reservationId,
+          acceptance,
+        );
+        for (const receipt of receipts) {
+          confirmedWatcherIds.add(receipt.watcherId);
+        }
+      } catch (error: unknown) {
+        if (!this.shouldRetryInlineConfirmationError(error)) {
+          this.pendingInlineConfirmations.delete(reservationId);
+          continue;
+        }
+        allSucceeded = false;
+        logMainProcessWarn(
+          'Pending inline watcher confirmation retry failed.',
+          error,
+        );
+      }
+    }
+    return { confirmedWatcherIds, allSucceeded };
+  }
+
+  private async replayConfirmedDeferredInlineEvents(
+    generation: number,
+    skipWatcherIds?: ReadonlySet<string>,
+  ): Promise<boolean> {
+    if (!this.configured || generation !== this.configurationGeneration)
+      return true;
+    const file = await this.readFile();
+    let allSucceeded = true;
+    for (const row of file.watchers) {
+      if (!this.configured || generation !== this.configurationGeneration)
+        return allSucceeded;
+      if (
+        skipWatcherIds?.has(row.id) ||
+        row.inlineReservationId ||
+        !row.inlineDeferredTerminal ||
+        row.chatDeliveryId ||
+        COMPLETED_STATUSES.has(row.status)
+      ) {
+        continue;
+      }
+      try {
+        if (row.inlineDeferredStop) {
+          void (await this.dispatchStoppedTerminal(
+            row.inlineDeferredTerminal,
+            row.id,
+          ));
+        } else {
+          await this.handleCanonicalChatTerminalEvent(
+            row.inlineDeferredTerminal,
+          );
+        }
+      } catch (error: unknown) {
+        if (!watcherAdmissionRefusal(error)) {
+          allSucceeded = false;
+          logMainProcessWarn(
+            'Confirmed deferred watcher terminal replay failed.',
+            error,
+          );
+        }
+      }
+    }
+    return allSucceeded;
+  }
+
+  private reconcileAfterDaemonRecovery(generation: number): Promise<void> {
+    if (!this.configured || generation !== this.configurationGeneration) {
+      return Promise.resolve();
+    }
+    if (!this.startupReconciliationCompleted) {
+      // Wait for deferred or in-flight startup reconciliation to finish first.
+      this.postStartupRecoveryDemandEpoch += 1;
+      this.postStartupRecoveryPending = true;
+      return this.startupReconciliation ?? Promise.resolve();
+    }
+    if (this.postStartupReconciliation) {
+      this.postStartupRecoveryRerun = true;
+      return this.postStartupReconciliation;
+    }
+    const passDemandEpoch = this.postStartupRecoveryDemandEpoch;
+    this.clearPostStartupRetryTimer();
+    const task = (async (): Promise<void> => {
+      await this.reconcileLocalWatchers(generation);
+      await this.resolvePriorProcessAutomationCorrelations(generation, {
+        includeCurrentProcess: true,
+      });
+      await this.resolveMissedAutomationRuns(generation);
+      const inlineConfirmResult =
+        await this.reconcilePendingInlineConfirmations(generation);
+      const deferredReplayOk = await this.replayConfirmedDeferredInlineEvents(
+        generation,
+        inlineConfirmResult.confirmedWatcherIds,
+      );
+      await this.resumeHeldChatWatcherDeliveries();
+      if (generation === this.configurationGeneration) {
+        const hasNewDemand =
+          this.postStartupRecoveryDemandEpoch !== passDemandEpoch;
+        const hasPendingWork =
+          !inlineConfirmResult.allSucceeded ||
+          !deferredReplayOk ||
+          this.pendingInlineConfirmations.size > 0 ||
+          this.pendingRefusedAutomationRuns.size > 0;
+        if (!hasNewDemand && !hasPendingWork) {
+          this.postStartupRecoveryPending = false;
+          this.postStartupRetryDelayMs = 1_000;
+        } else if (hasPendingWork || !this.postStartupRetryTimer) {
+          this.schedulePostStartupRecoveryRetry(generation);
+        }
+      }
+    })()
+      .catch((error: unknown) => {
+        logMainProcessWarn(
+          'Failed to reconcile watchers after daemon recovery.',
+          error,
+        );
+        if (generation === this.configurationGeneration) {
+          this.schedulePostStartupRecoveryRetry(generation);
+        }
+      })
+      .finally(() => {
+        if (this.postStartupReconciliation === task) {
+          this.postStartupReconciliation = null;
+        }
+        if (
+          this.postStartupRecoveryRerun &&
+          this.configured &&
+          generation === this.configurationGeneration
+        ) {
+          this.postStartupRecoveryRerun = false;
+          void this.reconcileAfterDaemonRecovery(generation);
+        }
+      });
+    this.postStartupReconciliation = task;
+    return task;
+  }
+
+  private scheduleStartupRecoveryRetry(generation: number): void {
+    if (!this.configured || generation !== this.configurationGeneration) return;
+    this.startupRecoveryPending = true;
+    if (this.startupRetryTimer) return;
+    const delay = this.startupRetryDelayMs;
+    this.startupRetryDelayMs = Math.min(this.startupRetryDelayMs * 2, 30_000);
+    this.startupRetryTimer = setTimeout(() => {
+      this.startupRetryTimer = null;
+      if (
+        !this.configured ||
+        generation !== this.configurationGeneration ||
+        !this.startupRecoveryPending
+      )
+        return;
+      void this.reconcileAtStartup();
+    }, delay);
+    this.startupRetryTimer.unref?.();
   }
 
   /** Run after interrupted-work repair and renderer readiness, once per process. */
   reconcileAtStartup(): Promise<void> {
     if (!this.configured) return Promise.resolve();
     if (this.startupReconciliation) return this.startupReconciliation;
+    this.clearStartupRetryTimer();
     const generation = this.configurationGeneration;
     this.initializeGitHubObservation(generation);
     this.startupReconciliation = (async (): Promise<void> => {
@@ -8665,10 +9278,31 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
             pendingReservationIds,
           );
       }
+      const deferredReplayOk =
+        await this.replayConfirmedDeferredInlineEvents(generation);
+      if (generation === this.configurationGeneration) {
+        this.startupRecoveryPending = false;
+        this.startupRetryDelayMs = 1_000;
+        this.startupReconciliationCompleted = true;
+        if (
+          this.daemonOutageObserved ||
+          this.postStartupRecoveryPending ||
+          this.pendingInlineConfirmations.size > 0 ||
+          this.pendingRefusedAutomationRuns.size > 0
+        ) {
+          this.daemonOutageObserved = false;
+          this.clearPostStartupRetryTimer();
+          void this.reconcileAfterDaemonRecovery(generation);
+        } else if (!deferredReplayOk) {
+          this.schedulePostStartupRecoveryRetry(generation);
+        }
+      }
     })().catch((error) => {
       logMainProcessError('Failed to reconcile interrupted watchers:', error);
-      if (generation === this.configurationGeneration)
+      if (generation === this.configurationGeneration) {
         this.startupReconciliation = null;
+        this.scheduleStartupRecoveryRetry(generation);
+      }
     });
     return this.startupReconciliation;
   }
@@ -8854,15 +9488,31 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
   }
 
   shutdown(): void {
+    serveWatcherSchedulerTicks(null);
     this.localScheduler.stop();
     getCloudRunWatcherObserver().stop();
     this.unsubscribeChatWatcherAccess?.();
     this.unsubscribeChatWatcherAccess = null;
     this.unsubscribeChatWatcherSetting?.();
     this.unsubscribeChatWatcherSetting = null;
+    this.unsubscribeDaemonHealth?.();
+    this.unsubscribeDaemonHealth = null;
+    this.clearStartupRetryTimer();
+    this.startupRecoveryPending = false;
+    this.startupReconciliationCompleted = false;
+    this.startupRetryDelayMs = 1_000;
+    this.clearPostStartupRetryTimer();
+    this.postStartupRecoveryPending = false;
+    this.postStartupRecoveryDemandEpoch = 0;
+    this.postStartupRecoveryRerun = false;
+    this.postStartupReconciliation = null;
+    this.postStartupRetryDelayMs = 1_000;
+    this.daemonOutageObserved = false;
     if (this.canonicalDeliveryRetry) clearTimeout(this.canonicalDeliveryRetry);
     this.canonicalDeliveryRetry = null;
     this.liveInlineReservations.clear();
+    this.pendingInlineConfirmations.clear();
+    this.pendingRefusedAutomationRuns.clear();
     this.ownInlineRegistrationWrites.clear();
     this.unsubmittedChatDeliveries.clear();
     this.configurationGeneration += 1;
@@ -13077,21 +13727,26 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     if (!isPipelineWatcherTriggerEvent(event)) {
       return;
     }
-    await this.fireMatchingWatchers(
-      (watcher) => watcherMatchesPipelineEvent(watcher, event),
-      event,
-      // An execution event names no worktree; its watchers may be anywhere.
-      UNOWNED_WATCHER_MUTATION_SCOPE,
-    );
-    // Automation correlations fire on terminal transitions only; pause
-    // notifications are deliberately not forwarded to automation watchers.
-    if (!isPipelinePauseEvent(event)) {
-      // CAN-5381: the chat the pipeline sent to rides on the delivered event.
-      await this.fireCorrelatedAutomationWatchers(
-        (correlation) => correlationMatchesPipelineEvent(correlation, event),
+    try {
+      await this.fireMatchingWatchers(
+        (watcher) => watcherMatchesPipelineEvent(watcher, event),
         event,
-        pipelineRunCompletion(event.executionId, event.state),
+        // An execution event names no worktree; its watchers may be anywhere.
+        UNOWNED_WATCHER_MUTATION_SCOPE,
       );
+      // Automation correlations fire on terminal transitions only; pause
+      // notifications are deliberately not forwarded to automation watchers.
+      if (!isPipelinePauseEvent(event)) {
+        // CAN-5381: the chat the pipeline sent to rides on the delivered event.
+        await this.fireCorrelatedAutomationWatchers(
+          (correlation) => correlationMatchesPipelineEvent(correlation, event),
+          event,
+          pipelineRunCompletion(event.executionId, event.state),
+        );
+      }
+    } catch (error: unknown) {
+      this.notePostStartupOutageIfUnavailable(error);
+      throw error;
     }
   }
 
@@ -13312,6 +13967,10 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     watcherIds: string[],
     note: string,
     ended?: AutomationRunCompletion,
+    expectedCorrelation?: {
+      readonly runId: string;
+      readonly recordedAt: string;
+    },
   ): Promise<void> {
     const ids = new Set(watcherIds);
     const build = (watcher: AppAdvisorWatcher): AppAdvisorAutomationRunEvent =>
@@ -13329,20 +13988,70 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           (watcher) =>
             ids.has(watcher.id) &&
             watcher.status === 'active' &&
-            watcher.trigger === 'automation_run',
+            watcher.trigger === 'automation_run' &&
+            (expectedCorrelation === undefined ||
+              (watcher.runtimeState?.kind === 'automation_run' &&
+                watcher.runtimeState.pendingCorrelation.runId ===
+                  expectedCorrelation.runId &&
+                watcher.runtimeState.pendingCorrelation.recordedAt ===
+                  expectedCorrelation.recordedAt)),
         );
         if (candidates.length === 0) return [];
         const watchers: AppAdvisorWatcher[] = [];
         const advisorPromptWatcherIds = new Set<string>();
+        const endedRefusalKeys = new Set<string>();
+        const admittedCandidates: Array<{
+          readonly watcher: AppAdvisorWatcher;
+          readonly refusalKey?: string;
+          readonly access: AppAdvisorAccessDecision | null;
+        }> = [];
         const writes = new WatcherRowWrites();
         let withheld = false;
         for (const watcher of candidates) {
+          const refusalKey =
+            watcher.runtimeState?.kind === 'automation_run'
+              ? automationRefusalKey(
+                  watcher.id,
+                  watcher.runtimeState.pendingCorrelation,
+                )
+              : undefined;
+          if (refusalKey !== undefined) {
+            const recordedRefusal =
+              this.pendingRefusedAutomationRuns.get(refusalKey);
+            if (recordedRefusal !== undefined) {
+              writes.endRecordedRefusal(watcher.id, recordedRefusal);
+              endedRefusalKeys.add(refusalKey);
+              continue;
+            }
+          }
           if (!(await writes.admit(watcher))) continue;
           // Classify against the event delivered, so a chat it names in the
           // Orchestrator is checked here and kept on the outbox for replays.
           const event = build(watcher);
           events.set(watcher.id, event);
           const access = await this.appAdvisorPromptAccess(watcher, event);
+          admittedCandidates.push({ watcher, refusalKey, access });
+        }
+        // Re-check pending refusals synchronously after all awaited admission
+        // and access calls so a refusal recorded while awaiting wins before
+        // any firing mutation or store write.
+        for (const { watcher, refusalKey, access } of admittedCandidates) {
+          if (refusalKey !== undefined) {
+            const recordedRefusal =
+              this.pendingRefusedAutomationRuns.get(refusalKey);
+            if (recordedRefusal !== undefined) {
+              writes.endRecordedRefusal(watcher.id, recordedRefusal);
+              endedRefusalKeys.add(refusalKey);
+              continue;
+            }
+            writes.addRecordedRefusalGuard(
+              watcher.id,
+              () => this.pendingRefusedAutomationRuns.get(refusalKey),
+              () => {
+                endedRefusalKeys.add(refusalKey);
+              },
+            );
+          }
           if (access && !access.allowed) {
             markAutomationRunWithheld(watcher);
             withheld = true;
@@ -13354,8 +14063,15 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         if (watchers.length === 0) {
           // CAN-9572: the write still runs for a refused custom Bot row,
           // which it ends (WatcherRowWrites.endRefusedCustomBotRows).
-          if (withheld || candidates.some(isCustomBotRow)) {
+          if (
+            withheld ||
+            endedRefusalKeys.size > 0 ||
+            candidates.some(isCustomBotRow)
+          ) {
             await this.writeFile(file, undefined, undefined, { rows: writes });
+            for (const key of endedRefusalKeys) {
+              this.pendingRefusedAutomationRuns.delete(key);
+            }
             this.notifyChange(file.watchers);
           }
           return [];
@@ -13375,6 +14091,9 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           watcher.updatedAt = now;
         }
         await this.writeFile(file, undefined, undefined, { rows: writes });
+        for (const key of endedRefusalKeys) {
+          this.pendingRefusedAutomationRuns.delete(key);
+        }
         this.notifyChange(file.watchers);
         return watchers
           .filter(({ id }) => writes.has(id))
@@ -13428,15 +14147,59 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         if (candidates.length === 0) return [];
         const watchers: AppAdvisorWatcher[] = [];
         const advisorPromptWatcherIds = new Set<string>();
+        const endedRefusalKeys = new Set<string>();
+        const admittedCandidates: Array<{
+          readonly watcher: AppAdvisorWatcher;
+          readonly refusalKey?: string;
+          readonly access: AppAdvisorAccessDecision | null;
+        }> = [];
         const writes = new WatcherRowWrites();
         let withheld = false;
         for (const watcher of candidates) {
+          const refusalKey =
+            watcher.runtimeState?.kind === 'automation_run'
+              ? automationRefusalKey(
+                  watcher.id,
+                  watcher.runtimeState.pendingCorrelation,
+                )
+              : undefined;
+          if (refusalKey !== undefined) {
+            const recordedRefusal =
+              this.pendingRefusedAutomationRuns.get(refusalKey);
+            if (recordedRefusal !== undefined) {
+              writes.endRecordedRefusal(watcher.id, recordedRefusal);
+              endedRefusalKeys.add(refusalKey);
+              continue;
+            }
+          }
           if (!(await writes.admit(watcher))) continue;
           // Classify against the event delivered, so a chat it names in the
           // Orchestrator is checked here and kept on the outbox for replays.
           const event = build(watcher);
           events.set(watcher.id, event);
           const access = await this.appAdvisorPromptAccess(watcher, event);
+          admittedCandidates.push({ watcher, refusalKey, access });
+        }
+        // Re-check pending refusals synchronously after all awaited admission
+        // and access calls so a refusal recorded while awaiting wins before
+        // any firing mutation or store write.
+        for (const { watcher, refusalKey, access } of admittedCandidates) {
+          if (refusalKey !== undefined) {
+            const recordedRefusal =
+              this.pendingRefusedAutomationRuns.get(refusalKey);
+            if (recordedRefusal !== undefined) {
+              writes.endRecordedRefusal(watcher.id, recordedRefusal);
+              endedRefusalKeys.add(refusalKey);
+              continue;
+            }
+            writes.addRecordedRefusalGuard(
+              watcher.id,
+              () => this.pendingRefusedAutomationRuns.get(refusalKey),
+              () => {
+                endedRefusalKeys.add(refusalKey);
+              },
+            );
+          }
           if (access && !access.allowed) {
             markAutomationRunWithheld(watcher);
             withheld = true;
@@ -13448,8 +14211,15 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         if (watchers.length === 0) {
           // CAN-9572: the write still runs for a refused custom Bot row,
           // which it ends (WatcherRowWrites.endRefusedCustomBotRows).
-          if (withheld || candidates.some(isCustomBotRow)) {
+          if (
+            withheld ||
+            endedRefusalKeys.size > 0 ||
+            candidates.some(isCustomBotRow)
+          ) {
             await this.writeFile(file, undefined, undefined, { rows: writes });
+            for (const key of endedRefusalKeys) {
+              this.pendingRefusedAutomationRuns.delete(key);
+            }
             this.notifyChange(file.watchers);
           }
           return [];
@@ -13469,6 +14239,9 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           watcher.updatedAt = now;
         }
         await this.writeFile(file, undefined, undefined, { rows: writes });
+        for (const key of endedRefusalKeys) {
+          this.pendingRefusedAutomationRuns.delete(key);
+        }
         this.notifyChange(file.watchers);
         return watchers
           .filter(({ id }) => writes.has(id))
@@ -13522,26 +14295,72 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
   /** Recheck durable dispatch targets; a resumable pause keeps its correlation. */
   private async resolvePriorProcessAutomationCorrelations(
     generation: number,
+    options?: { readonly includeCurrentProcess?: boolean },
   ): Promise<void> {
     const file = await this.readFile();
+    if (this.pendingRefusedAutomationRuns.size > 0) {
+      const activeCorrelationKeys = new Set<string>();
+      for (const row of file.watchers) {
+        if (
+          row.status === 'active' &&
+          row.runtimeState?.kind === 'automation_run'
+        ) {
+          activeCorrelationKeys.add(
+            automationRefusalKey(row.id, row.runtimeState.pendingCorrelation),
+          );
+        }
+      }
+      for (const key of Array.from(this.pendingRefusedAutomationRuns.keys())) {
+        if (!activeCorrelationKeys.has(key)) {
+          this.pendingRefusedAutomationRuns.delete(key);
+        }
+      }
+    }
     for (const watcher of file.watchers) {
       if (!this.configured || generation !== this.configurationGeneration)
         return;
       if (
         watcher.status !== 'active' ||
-        watcher.runtimeState?.kind !== 'automation_run' ||
-        Date.parse(watcher.runtimeState.pendingCorrelation.recordedAt) >=
-          PROCESS_STARTED_AT_MS
+        watcher.runtimeState?.kind !== 'automation_run'
+      )
+        continue;
+      const correlation = watcher.runtimeState.pendingCorrelation;
+      const refusalKey = automationRefusalKey(watcher.id, correlation);
+      const recordedRefusal = this.pendingRefusedAutomationRuns.get(refusalKey);
+      const recordedAtMs = Date.parse(correlation.recordedAt);
+      const isCurrentProcess =
+        Number.isFinite(recordedAtMs) && recordedAtMs >= PROCESS_STARTED_AT_MS;
+      if (
+        recordedRefusal === undefined &&
+        isCurrentProcess &&
+        !options?.includeCurrentProcess
       )
         continue;
       // CAN-9572: a refused custom Bot row whose work is complete ends with
       // the refusal recorded here; one still waiting keeps waiting.
       let complete = false;
       try {
+        if (recordedRefusal !== undefined) {
+          complete = true;
+          await this.endRefusedAutomationRun(
+            watcher,
+            recordedRefusal,
+            generation,
+          );
+          continue;
+        }
         const writes = new WatcherRowWrites();
         const admitted = await writes.admit(watcher);
         if (!admitted && !isCustomBotRow(watcher)) continue;
-        if (
+        if (isCurrentProcess) {
+          if (
+            !(await automationCorrelationAlreadyComplete(
+              watcher.runtimeState.pendingCorrelation,
+            ))
+          ) {
+            continue;
+          }
+        } else if (
           await automationCorrelationCanResume(
             watcher.runtimeState.pendingCorrelation,
           )
@@ -13608,25 +14427,45 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           return;
         await this.fireAutomationWatchersByIds(
           [watcher.id],
-          PRIOR_PROCESS_AUTOMATION_NOTE,
+          isCurrentProcess
+            ? DAEMON_RECOVERY_AUTOMATION_NOTE
+            : PRIOR_PROCESS_AUTOMATION_NOTE,
           completion,
+          {
+            runId: watcher.runtimeState.pendingCorrelation.runId,
+            recordedAt: watcher.runtimeState.pendingCorrelation.recordedAt,
+          },
         );
       } catch (error) {
         if (watcherAdmissionRefusal(error)) {
           // CAN-9572: refused after its admission was read: the row ends
           // with this refusal, not a later admission check.
-          if (complete && isCustomBotRow(watcher))
-            await this.endRefusedAutomationRun(
-              watcher,
-              await refusedCustomBotRowReason(watcher),
-              generation,
-            ).catch((endError: unknown) =>
+          if (complete && isCustomBotRow(watcher)) {
+            const reason =
+              this.pendingRefusedAutomationRuns.get(refusalKey) ??
+              (await refusedCustomBotRowReason(watcher));
+            try {
+              await this.endRefusedAutomationRun(watcher, reason, generation);
+            } catch (endError: unknown) {
+              if (
+                endError instanceof CanopyOperationError &&
+                endError.payload.kind === 'unavailable'
+              ) {
+                throw endError;
+              }
               logMainProcessError(
                 `Failed to reconcile automation watcher ${watcher.id}:`,
                 endError,
-              ),
-            );
+              );
+            }
+          }
           continue;
+        }
+        if (
+          error instanceof CanopyOperationError &&
+          error.payload.kind === 'unavailable'
+        ) {
+          throw error;
         }
         logMainProcessError(
           `Failed to reconcile automation watcher ${watcher.id}:`,
@@ -13650,6 +14489,16 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
   ): Promise<void> {
     if (watcher.runtimeState?.kind !== 'automation_run') return;
     const { runId, recordedAt } = watcher.runtimeState.pendingCorrelation;
+    const refusalKey = automationRefusalKey(watcher.id, { runId, recordedAt });
+    if (
+      this.configured &&
+      generation === this.configurationGeneration &&
+      !this.pendingRefusedAutomationRuns.has(refusalKey)
+    ) {
+      this.pendingRefusedAutomationRuns.set(refusalKey, reason);
+    }
+    const committedReason =
+      this.pendingRefusedAutomationRuns.get(refusalKey) ?? reason;
     await this.enqueueMutation(
       async () => {
         if (!this.configured || generation !== this.configurationGeneration)
@@ -13661,11 +14510,14 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           current.runtimeState?.kind !== 'automation_run' ||
           current.runtimeState.pendingCorrelation.runId !== runId ||
           current.runtimeState.pendingCorrelation.recordedAt !== recordedAt
-        )
+        ) {
+          this.pendingRefusedAutomationRuns.delete(refusalKey);
           return;
+        }
         const writes = new WatcherRowWrites();
-        writes.endRecordedRefusal(current.id, reason);
+        writes.endRecordedRefusal(current.id, committedReason);
         await this.writeFile(file, undefined, undefined, { rows: writes });
+        this.pendingRefusedAutomationRuns.delete(refusalKey);
         this.notifyChange(file.watchers);
       },
       undefined,
@@ -13711,6 +14563,12 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
       try {
         await this.resolveMissedAutomationRun(watcher, automationsService);
       } catch (error) {
+        if (
+          error instanceof CanopyOperationError &&
+          error.payload.kind === 'unavailable'
+        ) {
+          throw error;
+        }
         logMainProcessError(
           `Failed to replay a missed run for automation watcher ${watcher.id}:`,
           error,
@@ -14090,18 +14948,15 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     );
     file.watchers.splice(index, 1);
     delete watcher.pendingLocalDelivery;
-    await this.writeFile(file, undefined, undefined, { rows: writes });
+    await this.writeFile(
+      file,
+      undefined,
+      undefined,
+      { rows: writes },
+      undefined,
+      deliveryIds,
+    );
     if (!writes.has(watcher.id)) return false;
-    const previous = await this.loadCanonicalRows();
-    const released = releaseChatAuthorityReceipts(previous, deliveryIds);
-    if (released.some((row, position) => row !== previous[position])) {
-      this.canonicalSnapshot = null;
-      await writeCanonicalWatcherStore(
-        canonicalStorePath(),
-        retainChatAuthorityReceipts(released),
-        writes.assertCurrent,
-      );
-    }
     this.cancelPendingDelivery(watcher.id);
     this.presenterHeldWatcherIds.delete(watcher.id);
     for (const id of deliveryIds) this.unsubmittedChatDeliveries.delete(id);
@@ -15562,66 +16417,65 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
    * rows with a mutation: mutations receive copy-on-write views from
    * {@link readFile}.
    */
-  private async loadSnapshot(): Promise<WatchersFileSnapshot | null> {
-    const filePath = getAppAdvisorWatchersFilePath();
-    const signature = await watchersFileSignature(filePath);
-    if (signature === null) {
+  private applyLegacyRead(
+    legacy: { revision: string | null; raw: string | null } | undefined,
+  ): WatchersFileSnapshot | null {
+    const root = getDataDir();
+    if (!legacy || legacy.revision === null || legacy.raw === null) {
       this.snapshot = null;
       return null;
     }
     const cached = this.snapshot;
-    if (cached?.path === filePath && cached.signature === signature) {
+    if (cached?.path === root && cached.signature === legacy.revision) {
       return cached;
     }
-    const key = `${filePath}\0${signature}`;
-    if (this.snapshotLoad?.key !== key) {
-      const promise = (async (): Promise<WatchersFileSnapshot | null> => {
-        let raw: string;
-        try {
-          raw = await readFile(filePath, 'utf8');
-        } catch (error) {
-          if (isMissingFileError(error)) return null;
-          throw error;
-        }
-        return parseWatchersSnapshot(filePath, signature, raw);
-      })();
-      this.snapshotLoad = { key, promise };
-      // Overlapping reads of the same file version share one parse.
-      void promise
-        .then(
-          (snapshot) => {
-            if (this.snapshotLoad?.key === key && snapshot) {
-              this.snapshot = snapshot;
-            }
-          },
-          (): void => undefined,
-        )
-        .finally(() => {
-          if (this.snapshotLoad?.key === key) this.snapshotLoad = null;
-        });
-    }
-    return this.snapshotLoad.promise;
+    const parsed = parseWatchersSnapshot(root, legacy.revision, legacy.raw);
+    this.snapshot = parsed;
+    return parsed;
   }
 
-  private async loadCanonicalRows(): Promise<unknown[]> {
-    const path = canonicalStorePath();
-    const signature = await watchersFileSignature(path);
-    if (signature === null) {
+  private applyCanonicalRead(
+    canonical: { revision: string | null; rows: unknown[] } | undefined,
+  ): unknown[] {
+    const root = getDataDir();
+    if (!canonical || canonical.revision === null) {
       this.canonicalSnapshot = null;
       return [];
     }
     if (
-      this.canonicalSnapshot?.path === path &&
-      this.canonicalSnapshot.signature === signature
-    )
+      this.canonicalSnapshot?.path === root &&
+      this.canonicalSnapshot.signature === canonical.revision
+    ) {
       return this.canonicalSnapshot.rows;
-    const diskRows = await readCanonicalWatcherStore(path);
-    const rows = diskRows.map((raw) => {
-      const decoded = decodeCanonicalRow(raw);
-      return isPersistedWatcher(decoded) ? loadCachedWatcher(decoded) : decoded;
-    });
-    this.canonicalSnapshot = { path, signature, rows };
+    }
+    const rows = decodeCanonicalStoreRows(canonical.rows);
+    this.canonicalSnapshot = {
+      path: root,
+      signature: canonical.revision,
+      rows,
+    };
     return rows;
+  }
+
+  private async loadSnapshot(): Promise<WatchersFileSnapshot | null> {
+    const read = await readWatcherStore('legacy');
+    return this.applyLegacyRead(read.legacy);
+  }
+
+  private async loadCanonicalRows(): Promise<unknown[]> {
+    const read = await readWatcherStore('canonical');
+    return this.applyCanonicalRead(read.canonical);
+  }
+
+  private async loadStorePair(): Promise<{
+    snapshot: WatchersFileSnapshot | null;
+    sidecar: unknown[];
+  }> {
+    const read = await readWatcherStore('both');
+    return {
+      snapshot: this.applyLegacyRead(read.legacy),
+      sidecar: this.applyCanonicalRead(read.canonical),
+    };
   }
 
   /**
@@ -15635,10 +16489,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
   }
 
   private async readStoreCopy(): Promise<AppAdvisorWatchersFile> {
-    const [snapshot, sidecar] = await Promise.all([
-      this.loadSnapshot(),
-      this.loadCanonicalRows(),
-    ]);
+    const { snapshot, sidecar } = await this.loadStorePair();
     return {
       version: 1,
       updatedAt: snapshot?.updatedAt ?? new Date().toISOString(),
@@ -15662,10 +16513,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
    * inside a mutation instead.
    */
   private async readSharedWatchers(): Promise<Readonly<ChatWatcherRecord>[]> {
-    const [snapshot, sidecar] = await Promise.all([
-      this.loadSnapshot(),
-      this.loadCanonicalRows(),
-    ]);
+    const { snapshot, sidecar } = await this.loadStorePair();
     return retainRecentCompletedWatchers([
       ...(snapshot?.watchers ?? []),
       ...committedCanonicalRows(sidecar, snapshot?.watchers ?? []).filter(
@@ -15680,6 +16528,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     removedLegacyDelegateIds?: ReadonlySet<string>,
     effect?: WatcherWriteEffect,
     ownRollback?: OwnWatcherRegistrationWrite,
+    extraReleaseDeliveryIds?: ReadonlySet<string>,
   ): Promise<void> {
     return withinChatWaitPhase('persistence', async () => {
       for (;;) {
@@ -15690,6 +16539,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
             removedLegacyDelegateIds,
             effect,
             ownRollback,
+            extraReleaseDeliveryIds,
           );
           if (effect && 'rows' in effect) {
             effect.rows.finish();
@@ -15712,28 +16562,15 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     removedLegacyDelegateIds: ReadonlySet<string> = new Set(),
     effect?: WatcherWriteEffect,
     ownRollback?: OwnWatcherRegistrationWrite,
+    extraReleaseDeliveryIds?: ReadonlySet<string>,
   ): Promise<void> {
     checkRegistrationSignal(signal);
-    // Refuse the pair before either installer can publish a partial mutation.
-    for (const namespace of [
-      'app_advisor_watchers',
-      'app_advisor_watchers_canonical',
-    ] as const) {
-      assertAdmittedWriter(
-        namespace,
-        'electron_main',
-        'main/app-advisor/watchers',
-        STORAGE_OWNERSHIP,
-      );
-    }
-    const filePath = getAppAdvisorWatchersFilePath();
-    const dir = dirname(filePath);
-    await mkdir(dir, { recursive: true });
-    const snapshot = await this.loadSnapshot();
+    const storeRead = await readWatcherStore('both', signal);
+    const expectedLegacyRevision = storeRead.legacy?.revision ?? null;
+    const expectedCanonicalRevision = storeRead.canonical?.revision ?? null;
+    const snapshot = this.applyLegacyRead(storeRead.legacy);
     const previousLegacy = snapshot?.watchers ?? [];
     const rowWrites = effect && 'rows' in effect ? effect.rows : undefined;
-    const guardLegacyPublication =
-      effect && 'target' in effect && effect.guardLegacyPublication;
     const admissionPending =
       effect && 'target' in effect ? effect.admissionPending : undefined;
     const isPending = (row: AppAdvisorWatcher): boolean =>
@@ -15751,9 +16588,10 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     const rawLegacyDelegates = (snapshot?.legacyDelegateRows ?? []).filter(
       (raw) => !removesLegacyDelegate(raw),
     );
+    const storedCanonicalRaw = storeRead.canonical?.rows ?? [];
     const storedCanonical = ownRollback
-      ? await readCanonicalWatcherStore(canonicalStorePath())
-      : await this.loadCanonicalRows();
+      ? storedCanonicalRaw
+      : this.applyCanonicalRead(storeRead.canonical);
     let rollbackRows: { legacy: unknown[]; canonical: unknown[] } | undefined;
     if (ownRollback) {
       const keep = (row: unknown): boolean => {
@@ -15764,16 +16602,17 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
             !ownRollback.createdIds.includes(id))
         );
       };
-      const legacy = snapshot
-        ? parseLegacyWatcherFile(await readFile(filePath, 'utf8')).watchers
-        : [];
+      const legacy =
+        storeRead.legacy?.raw !== null && storeRead.legacy?.raw !== undefined
+          ? parseLegacyWatcherFile(storeRead.legacy.raw).watchers
+          : [];
       rollbackRows = {
         legacy: legacy.filter(keep),
-        canonical: storedCanonical.filter(keep),
+        canonical: storedCanonicalRaw.filter(keep),
       };
       if (
         rollbackRows.legacy.length === legacy.length &&
-        rollbackRows.canonical.length === storedCanonical.length
+        rollbackRows.canonical.length === storedCanonicalRaw.length
       )
         return;
     }
@@ -15958,6 +16797,19 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         row.receipts.some((receipt) => retainedIds.has(receipt.watcherId)),
     );
     const releaseIds = new Set<string>();
+    if (extraReleaseDeliveryIds && extraReleaseDeliveryIds.size > 0) {
+      const liveDeliveryIds = new Set(
+        persistedWatchers.flatMap((row) => [
+          ...(row.pendingLocalDelivery?.deliveryId
+            ? [row.pendingLocalDelivery.deliveryId]
+            : []),
+          ...(row.chatDeliveryId ? [row.chatDeliveryId] : []),
+        ]),
+      );
+      for (const id of extraReleaseDeliveryIds) {
+        if (receiptIds.has(id) && !liveDeliveryIds.has(id)) releaseIds.add(id);
+      }
+    }
     const lifecycleRows: ChatWatcherRecord[] = [
       ...persistedWatchers,
       ...previousLegacy,
@@ -16000,10 +16852,10 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         ),
     ];
     this.canonicalSnapshot = null;
-    const publish = (
+    const publish = <Result>(
       scopedEffect: WatcherWriteEffect | undefined,
-      write: (beforePublish?: () => true) => Promise<void>,
-    ): Promise<void> =>
+      write: (beforePublish?: () => true) => Promise<Result>,
+    ): Promise<Result> =>
       scopedEffect
         ? 'rows' in scopedEffect
           ? write(scopedEffect.rows.assertBeforePublish)
@@ -16013,82 +16865,135 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
               write,
             )
         : write();
-    await publish(effect, (beforePublish) =>
-      writeCanonicalWatcherStore(
-        canonicalStorePath(),
-        rollbackRows?.canonical ?? sidecarRows,
-        beforePublish,
-      ),
-    );
-    rowWrites?.noteCanonicalPublication(
+    const stagedCanonicalIds = batchId ? newCanonicalIds : new Set<string>();
+    const canonicalPublishedIds = rowWrites?.changedCanonicalRowIds(
       storedCanonical,
       sidecarRows,
-      batchId ? newCanonicalIds : new Set(),
+      stagedCanonicalIds,
     );
-    const serialized = `${JSON.stringify({
-      ...updatedFile,
-      watchers: rollbackRows?.legacy ?? [
-        ...updatedFile.watchers.map(pendingRow),
-        ...rawLegacyDelegates,
-      ],
-    })}\n`;
-    const tempPath = join(
-      dir,
-      `.app-advisor-watchers-${process.pid}-${randomUUID()}.tmp`,
-    );
-    let renamed = false;
-    try {
-      const handle = await open(tempPath, 'wx', 0o600);
-      try {
-        checkRegistrationSignal(signal);
-        await handle.writeFile(serialized, 'utf8');
-        checkRegistrationSignal(signal);
-        await handle.sync();
-      } finally {
-        await handle.close();
-      }
-      checkRegistrationSignal(signal);
-      await publish(
-        batchId || rowWrites || guardLegacyPublication ? effect : undefined,
-        (beforePublish) => {
-          beforePublish?.();
-          return rename(tempPath, filePath);
-        },
-      );
-      renamed = true;
-      rowWrites?.noteLegacyPublication();
-      await fsyncDirectory(dir);
-    } finally {
-      if (!renamed) {
-        await unlink(tempPath).catch(() => undefined);
-      }
-    }
-    if (!rollbackRows && (batchId || releaseIds.size)) {
-      // Residual: crash before promotion + downgrade before the next new-reader write can lose the witness.
-      await publish(batchId ? effect : undefined, (beforePublish) =>
-        writeCanonicalWatcherStore(
-          canonicalStorePath(),
-          retainChatAuthorityReceipts(
+    const canonicalBotFences = rowWrites
+      ? rowWrites.botFences()
+      : batchBotFences(effect);
+    const legacyBotFences = rowWrites
+      ? rowWrites.botFences(canonicalPublishedIds)
+      : batchBotFences(effect);
+    const promotedCanonicalRows =
+      !rollbackRows && (batchId || releaseIds.size)
+        ? retainChatAuthorityReceipts(
             releaseChatAuthorityReceipts(
               committedCanonicalRows(sidecarRows, updatedFile.watchers),
               releaseIds,
             ),
-          ),
-          beforePublish,
-        ),
-      );
+          )
+        : undefined;
+    const legacyWatchers = rollbackRows?.legacy ?? [
+      ...updatedFile.watchers.map(pendingRow),
+      ...rawLegacyDelegates,
+    ];
+    const needsLiveAdmission = Boolean(
+      canonicalBotFences?.length ||
+      legacyBotFences?.length ||
+      (rowWrites
+        ? rowWrites.hasChecks()
+        : effect !== undefined &&
+          !('rows' in effect) &&
+          effect.admission !== undefined),
+    );
+    checkRegistrationSignal(signal);
+    let commitResult: Awaited<ReturnType<typeof commitWatcherStore>>;
+    let lastAdmissionRefusal: Error | undefined;
+    try {
+      commitResult = await publish(effect, async (beforePublish) => {
+        const verifier = needsLiveAdmission
+          ? registerWatcherAdmissionVerifier((stage) => {
+              if (!beforePublish) return { outcome: 'admitted' };
+              if (rowWrites) {
+                return rowWrites.checkAdmissionForStage(
+                  stage === 'legacy' ? canonicalPublishedIds : undefined,
+                );
+              }
+              try {
+                beforePublish();
+                return { outcome: 'admitted' };
+              } catch (refusalError: unknown) {
+                lastAdmissionRefusal =
+                  refusalError instanceof Error ? refusalError : undefined;
+                return { outcome: 'refused' };
+              }
+            })
+          : undefined;
+        try {
+          return await commitWatcherStore(
+            {
+              expectedCanonicalRevision,
+              expectedLegacyRevision,
+              canonicalRows: toStoreJsonRows(
+                rollbackRows?.canonical ?? sidecarRows,
+              ),
+              legacy: {
+                version: 1,
+                updatedAt: updatedFile.updatedAt,
+                watchers: toStoreJsonRows(legacyWatchers),
+              },
+              ...(promotedCanonicalRows
+                ? {
+                    promotedCanonicalRows: toStoreJsonRows(
+                      promotedCanonicalRows,
+                    ),
+                  }
+                : {}),
+              ...(canonicalBotFences?.length ? { canonicalBotFences } : {}),
+              ...(legacyBotFences?.length ? { legacyBotFences } : {}),
+              ...(verifier ? { admissionToken: verifier.token } : {}),
+            },
+            beforePublish,
+            signal,
+          );
+        } finally {
+          verifier?.dispose();
+        }
+      });
+    } catch (error) {
+      const mismatch = parseFenceMismatchDetails(error);
+      if (mismatch) {
+        if (rowWrites) {
+          if (mismatch.canonicalPublished) {
+            rowWrites.noteCanonicalPublication(
+              storedCanonical,
+              sidecarRows,
+              stagedCanonicalIds,
+            );
+          }
+          if (mismatch.legacyPublished) rowWrites.noteLegacyPublication();
+          rowWrites.refuseFenceMismatch(mismatch.rowIds, mismatch.botIds);
+          throw new WatcherRowPublishRefused();
+        }
+        throw (
+          lastAdmissionRefusal ??
+          new DiscoveryError('not_found', 'Bot was not found.')
+        );
+      }
+      throw error;
     }
+    rowWrites?.noteCanonicalPublication(
+      storedCanonical,
+      sidecarRows,
+      stagedCanonicalIds,
+    );
+    rowWrites?.noteLegacyPublication();
     if (!rollbackRows)
       for (const deliveryId of Array.from(releaseIds))
         this.unsubmittedChatDeliveries.delete(deliveryId);
-    // Parse what was written, so the snapshot holds exactly what a read of
-    // the file would produce without reading it back.
-    const signature = await watchersFileSignature(filePath);
-    this.snapshotLoad = null;
+    // Parse what the daemon committed, so the snapshot holds exactly what a
+    // read of the store would produce without a follow-up RPC.
     this.snapshot =
-      signature === null
-        ? null
-        : parseWatchersSnapshot(filePath, signature, serialized);
+      commitResult.legacyRevision !== null && commitResult.legacyRaw !== null
+        ? parseWatchersSnapshot(
+            getDataDir(),
+            commitResult.legacyRevision,
+            commitResult.legacyRaw,
+          )
+        : null;
     if (!rollbackRows && this.ownInlineRegistrationWrites.size > 0) {
       const retained = new Set(
         retainedReservations.map(({ reservationId }) => reservationId),

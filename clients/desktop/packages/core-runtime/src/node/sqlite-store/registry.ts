@@ -1,4 +1,4 @@
-import { isAbsolute, join, relative, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path';
 import { SqliteStoreError, toSqliteStoreError } from './errors';
 import type { SqliteStoreHost } from './host';
 import {
@@ -107,6 +107,21 @@ export function registeredDatabase(
   const database = entry?.host === host ? entry.databases.get(key) : undefined;
   if (!database) throw new SqliteStoreError('INVALID_REQUEST');
   return database;
+}
+
+export function registeredFolderDatabaseNames(
+  database: RegisteredDatabase,
+): readonly string[] {
+  const folder = dirname(database.identity);
+  const names = new Set<string>();
+  for (const { databases } of hosts.values()) {
+    for (const sibling of databases.values()) {
+      if (dirname(sibling.identity) === folder) {
+        names.add(basename(sibling.path));
+      }
+    }
+  }
+  return Array.from(names);
 }
 
 export function shutdownSqliteStoreHosts(): Promise<void> {

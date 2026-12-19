@@ -154,6 +154,43 @@ export async function registerPlanExploreTarget(
   });
 }
 
+/** A strict ownership read of one sentinel plan id (CAN-9905). */
+export type StrictPlanExploreTargetRead =
+  | { readonly status: 'ok'; readonly target: PlanExploreTargetRef | null }
+  | { readonly status: 'unverified' };
+
+/**
+ * Reads `planId`'s registered owner without the lenient fallback: only a
+ * missing file (no row can exist) or a fully validated v1 registry answers
+ * `ok`. An unreadable, corrupt or malformed registry is `unverified`, so a
+ * destructive caller keeps the sentinel's data instead of treating it as
+ * unowned.
+ */
+export async function readPlanExploreTargetStrict(
+  planId: string,
+): Promise<StrictPlanExploreTargetRead> {
+  let raw: string;
+  try {
+    raw = await readFile(getPlanExploreRegistryFilePath(), 'utf8');
+  } catch (error) {
+    return isRecord(error) && error.code === 'ENOENT'
+      ? { status: 'ok', target: null }
+      : { status: 'unverified' };
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return { status: 'unverified' };
+  }
+  if (!isPlanExploreRegistryFile(parsed)) return { status: 'unverified' };
+  const target = ownTarget(parsed, planId);
+  return {
+    status: 'ok',
+    target: target ? withCurrentWorktreeId(target) : null,
+  };
+}
+
 /**
  * Look up `planId`'s registered takeover target. When `expected` is given,
  * returns `null` unless the registered row matches that scope, so a stale or

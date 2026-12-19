@@ -335,6 +335,28 @@ export {
 
 export { TRANSCRIPT_PROSE_CLASS } from './transcript-prose';
 
+function MarkdownOrderedList({
+  children,
+  ...props
+}: ComponentPropsWithoutRef<'ol'>): JSX.Element {
+  // Markdown produces one direct child per item. Reserve the widest marker
+  // for the whole list, including lists that cross from 99 to 100.
+  const count = Array.isArray(children) ? children.length : 1;
+  const last = (props.start ?? 1) + count - 1;
+  const style =
+    last >= 100
+      ? {
+          ...props.style,
+          '--canopy-list-extra-digits': String(last).length - 2,
+        }
+      : props.style;
+  return (
+    <ol {...props} style={style}>
+      {children}
+    </ol>
+  );
+}
+
 export const DEFAULT_MARKDOWN_OVERRIDES: MarkdownToJSX.Overrides = {
   a: sanitizedAnchorOverride(),
   pre: MarkdownCodeBlock,
@@ -370,7 +392,7 @@ export const DEFAULT_MARKDOWN_OVERRIDES: MarkdownToJSX.Overrides = {
     checked,
     readOnly,
   }: ComponentPropsWithoutRef<'input'>): JSX.Element => (
-    <span className="inline-flex pr-1.5 align-middle">
+    <span className="canopy-task-marker inline-flex pr-1.5 align-middle">
       <Checkbox checked={checked} readOnly={readOnly} disabled />
     </span>
   ),
@@ -390,15 +412,25 @@ export const DEFAULT_MARKDOWN_OPTIONS: MarkdownToJSX.Options = {
   overrides: DEFAULT_MARKDOWN_OVERRIDES,
 };
 
-/**
- * Options for markdown produced by an agent (chat transcripts on desktop and in
- * Remote Control). Identical to {@link DEFAULT_MARKDOWN_OPTIONS} except that
- * filesystem paths never render as navigable site links.
- */
-export const TRANSCRIPT_MARKDOWN_OPTIONS: MarkdownToJSX.Options = {
+// A list or quote owns the side of its markers or rule. Let the browser
+// determine that side per block, even when a reply switches languages.
+const AUTO_DIRECTION = { dir: 'auto' };
+
+export const TRANSCRIPT_PROSE_OPTIONS: MarkdownToJSX.Options = {
   ...DEFAULT_MARKDOWN_OPTIONS,
   overrides: {
     ...DEFAULT_MARKDOWN_OVERRIDES,
+    ul: { props: AUTO_DIRECTION },
+    ol: { component: MarkdownOrderedList, props: AUTO_DIRECTION },
+    blockquote: { props: AUTO_DIRECTION },
+  },
+};
+
+/** Agent transcripts never render filesystem paths as navigable site links. */
+export const TRANSCRIPT_MARKDOWN_OPTIONS: MarkdownToJSX.Options = {
+  ...TRANSCRIPT_PROSE_OPTIONS,
+  overrides: {
+    ...TRANSCRIPT_PROSE_OPTIONS.overrides,
     a: TranscriptMarkdownAnchor,
   },
 };

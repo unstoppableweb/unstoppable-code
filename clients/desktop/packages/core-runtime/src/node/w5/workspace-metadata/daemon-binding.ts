@@ -260,7 +260,10 @@ export interface W5DaemonMetadataBindingOptions {
    */
   readonly host: W5CommitLogHostPort;
   /** Direct reads outside the commit log; defaults to Node reads. */
-  readonly readFile?: (filePath: string) => Promise<W5FileRead>;
+  readonly readFile?: (
+    filePath: string,
+    signal?: AbortSignal,
+  ) => Promise<W5FileRead>;
   readonly warn?: (message: string, context: Record<string, unknown>) => void;
   /** The worker-plane Git probe (`git-dir`); absent, no folder is a repository. */
   readonly isRepository?: (repoPath: string) => Promise<boolean>;
@@ -474,7 +477,10 @@ export interface W5DaemonMetadataBinding {
   /** The workspace index, as the commands read it. */
   readonly index: StoredWorkspaceIndexRepository;
   /** A workspace's stored `workspace.json`. */
-  readManifest(workspaceId: string): Promise<WorkspaceManifestRead>;
+  readManifest(
+    workspaceId: string,
+    signal?: AbortSignal,
+  ): Promise<WorkspaceManifestRead>;
   /** The commands for one wire call of `principalId`. */
   forCall(
     principalId: string,
@@ -1024,7 +1030,8 @@ export function createW5DaemonMetadataBinding(
     store,
     retry,
     index,
-    readManifest: (workspaceId) => manifestRepository.read(workspaceId),
+    readManifest: (workspaceId, signal) =>
+      manifestRepository.read(workspaceId, signal),
     branchRename,
     worktreeList: settingsList,
     coworkCreate: createCowork,

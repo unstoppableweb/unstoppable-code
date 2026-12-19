@@ -5,19 +5,27 @@ import type {
   LifecycleJournalEntryMatch,
   LifecycleJournalInspection,
   LifecycleJournalQuarantineResult,
+  LifecycleJournalUnreadableEntry,
 } from '@canopy/protocol/remote-control/shell/lifecycle-journal';
 import { LifecycleJournalQuarantineRequestSchema } from '@canopy/protocol/remote-control/shell/lifecycle-journal';
+import type {
+  CoreWorktreeRecoveryJournalReadEntry,
+  CoreWorktreeRecoveryJournalReadResult,
+} from '@canopy/protocol/canopy-core';
 
 import {
   type SetAsideHost,
-  inspectLifecycleJournal as inspect,
   LifecycleJournalQuarantineRefusedError,
   type LifecycleJournalMoveProgress,
   type LifecycleJournalLocationProjector,
   portableLifecycleJournalLocationLabel as portable,
   lifecycleJournalLocationLabel as local,
 } from '@canopy/core-runtime/node/w5/destructive-journal-move-aside';
-import { moveJournalEntry } from '../canopy-runtime/daemon-destructive-journal-client';
+import {
+  inspectJournalEntries,
+  journalInspectionDrained,
+  moveJournalEntry,
+} from '../canopy-runtime/daemon-destructive-journal-client';
 import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
 import {
   getDataDir,
@@ -25,13 +33,11 @@ import {
   getW5QuarantinedLifecycleDir,
 } from './paths';
 import { logMainProcessWarn } from './main-process-logging';
-import { readWorkspaceIndexEntries } from './sidebar-items';
-import { readWorkspaceWorktrees } from './workspace-persistence';
+import { isWorkspaceWorktreeRecentlyRemoved } from './workspace-persistence';
 import {
   setAsideLifecycleJournalPrefix,
   setAsideRecordFolderName,
   SET_ASIDE_RECORD_FILE,
-  lifecycleJournalSlotName,
   withExclusiveLifecycleJournalAccess,
   withSharedLifecycleJournalAccess,
 } from './w5-destructive-recovery';
@@ -46,50 +52,101 @@ export function portableLifecycleJournalLocationLabel(path: string): string {
 export function lifecycleJournalLocationLabel(path: string): string {
   return local(path, homedir(), hostOperatingSystem() === 'win32');
 }
-/**
- * Hashed slots of listed projects and worktrees. Best effort: an unreadable
- * index only loses names, since a name is shown on a positive match alone.
- */
-async function listedSlots(): Promise<Map<string, LifecycleJournalEntryMatch>> {
-  const slots = new Map<string, LifecycleJournalEntryMatch>();
-  let workspaces;
-  try {
-    workspaces = await readWorkspaceIndexEntries();
-  } catch {
-    return slots;
+
+function projectReadEntry(
+  entry: CoreWorktreeRecoveryJournalReadEntry,
+): LifecycleJournalUnreadableEntry {
+  const { match } = entry;
+  if (!match) {
+    return {
+      name: entry.name,
+      kind: entry.kind,
+      identity: entry.identity,
+      identityVerified: entry.identityVerified,
+    };
   }
-  for (const workspace of workspaces) {
-    slots.set(lifecycleJournalSlotName(workspace.id), {
-      kind: 'project',
-      workspaceId: workspace.id,
-      projectName: workspace.name,
-    });
-    if (workspace.type === 'cowork') continue;
-    const worktrees = await readWorkspaceWorktrees(workspace.id, {
-      persistRemovalCleanup: false,
-    }).catch(() => []);
-    for (const worktree of worktrees)
-      slots.set(lifecycleJournalSlotName(workspace.id, worktree.uuid), {
-        kind: 'worktree',
-        workspaceId: workspace.id,
-        worktreeId: worktree.uuid,
-        projectName: workspace.name,
-        worktreeName: worktree.label ?? worktree.branchName,
-      });
+  if (match.kind === 'worktree') {
+    if (
+      isWorkspaceWorktreeRecentlyRemoved(
+        match.workspaceId,
+        match.worktreeId,
+        match.worktreeCreatedAt,
+      )
+    ) {
+      return {
+        name: entry.name,
+        kind: entry.kind,
+        identity: entry.identity,
+        identityVerified: entry.identityVerified,
+      };
+    }
+    const projectedMatch: LifecycleJournalEntryMatch = {
+      kind: 'worktree',
+      workspaceId: match.workspaceId,
+      worktreeId: match.worktreeId,
+      projectName: match.projectName,
+      worktreeName: match.worktreeName,
+    };
+    return {
+      name: entry.name,
+      kind: entry.kind,
+      identity: entry.identity,
+      identityVerified: entry.identityVerified,
+      match: projectedMatch,
+    };
   }
-  return slots;
+  return {
+    name: entry.name,
+    kind: entry.kind,
+    identity: entry.identity,
+    identityVerified: entry.identityVerified,
+    match,
+  };
 }
 
-export function inspectLifecycleJournal(
+/**
+ * Runs the daemon inspection under main's shared journal access. A failure
+ * reaches the caller at once, but when the daemon never answered the
+ * dispatched scan the access stays held until core-daemon confirms that scan
+ * drained, so no main exclusive writer (D3-3b-2 set-aside) enters while it
+ * may still run.
+ */
+function inspectUnderSharedAccess(): Promise<CoreWorktreeRecoveryJournalReadResult> {
+  return new Promise((resolve, reject) => {
+    withSharedLifecycleJournalAccess(async () => {
+      try {
+        resolve(await inspectJournalEntries());
+      } catch (error) {
+        reject(
+          error instanceof Error
+            ? error
+            : new Error(
+                'The worktree recovery journal could not be inspected.',
+              ),
+        );
+        await journalInspectionDrained(error);
+      }
+    }).catch(reject);
+  });
+}
+
+export async function inspectLifecycleJournal(
   label: LifecycleJournalLocationProjector = portableLifecycleJournalLocationLabel,
 ): Promise<LifecycleJournalInspection> {
-  return inspect(label, {
-    directory: getW5DestructiveLifecycleDir(),
-    quarantine: getW5QuarantinedLifecycleDir(),
-    listedSlots,
-    withSharedLifecycleJournalAccess,
-    warn: logMainProcessWarn,
-  });
+  const result = await inspectUnderSharedAccess();
+  const locationLabel = label(getW5DestructiveLifecycleDir());
+  if (result.status === 'clear') {
+    return { status: 'clear', locationLabel };
+  }
+  if (result.status === 'directory-unreadable') {
+    return { status: 'directory-unreadable', locationLabel };
+  }
+  return {
+    status: 'unreadable-entries',
+    locationLabel,
+    quarantineLocationLabel: label(getW5QuarantinedLifecycleDir()),
+    entries: result.entries.map(projectReadEntry),
+  };
 }
 
 export async function quarantineLifecycleJournalEntry(

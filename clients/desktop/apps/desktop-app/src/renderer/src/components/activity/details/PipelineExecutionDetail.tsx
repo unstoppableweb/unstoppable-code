@@ -1,3 +1,5 @@
+import { executionBotModeBlock } from '@canopy/execution-engine/pipelines/bot-mode-block';
+import { DesktopBotModeBlockNotice } from '@/components/bots/DesktopBotModeBlockNotice';
 import { WorkflowReportRegion } from '@canopy/ui-shared/components';
 import {
   gitHubRepositoryOfReviewUrl,
@@ -831,6 +833,9 @@ export function PipelineExecutionDetail({
       : title;
 
   const handleBodyScroll = useRetainedBodyScroll(bodyRef, state !== undefined);
+  // CAN-10162 R5: a run that failed only on a Bot's mode.
+  const runBotModeBlock =
+    state === undefined ? undefined : executionBotModeBlock(state);
   const renderNav = (nav: JSX.Element): ReactNode =>
     navigation === undefined ? (
       nav
@@ -1015,6 +1020,14 @@ export function PipelineExecutionDetail({
                 {visibleSelection === null ? (
                   <>
                     {pauseResumeContent}
+                    {runBotModeBlock !== undefined && (
+                      // CAN-10162 R5: a run a Bot's mode stopped waits on the
+                      // person; its step keeps the gate's own text.
+                      <DesktopBotModeBlockNotice
+                        block={runBotModeBlock}
+                        workflowName={state.pipeline_snapshot.name}
+                      />
+                    )}
                     {state.error && (
                       <Notice
                         errorSource="pipeline-execution-detail"

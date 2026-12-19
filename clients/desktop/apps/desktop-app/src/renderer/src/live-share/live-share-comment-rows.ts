@@ -13,7 +13,12 @@ import type {
  */
 
 function isCommentRow(message: TurnMessage): boolean {
-  return message.blocks.some((block) => block.type === 'live_share_comment');
+  return message.blocks.some(
+    (block) =>
+      block.type === 'live_share_comment' ||
+      // Arrival and departure lines stand on their own too (CAN-10563).
+      block.type === 'live_share_presence',
+  );
 }
 
 /** Groups already lifted, so a turn that didn't change keeps its identity. */

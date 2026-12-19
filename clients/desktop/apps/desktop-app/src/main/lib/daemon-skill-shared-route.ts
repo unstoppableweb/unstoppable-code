@@ -1,28 +1,42 @@
+import { BRAND } from '@canopy/brand/current';
 import {
   CanopyOperationError,
   type PlatformOperatingSystem,
 } from '@canopy/core-runtime';
 import type {
+  CreateSharedSkillRequest,
   DesktopSharedSkillDetail,
   ListSharedSkillsRequest,
   ListSharedSkillsResponse,
   SharedSkillDetail,
   SharedSkillPublicShareInfo,
+  UpdateSharedSkillRequest,
 } from '@canopy/desktop-shared/types/skills';
 import type { CatalogSkillSharedListResult } from '@canopy/protocol/canopy-core';
 import {
+  SKILL_SHARE_SCOPES,
+  type SharedSkillCreateBody,
+  type SharedSkillUpdateBody,
+  type SkillShareScope,
+} from '@canopy/protocol/skills';
+import {
   CanopyCloudClientError,
   type CanopyCloudConditionalResult,
+  type CanopyCloudCredentialContext,
 } from '../canopy-cloud/client';
 import { isRemoteBridgeSender } from '../remote-control/host/bridge-window';
 import {
   assertSharedSkillsSupported,
+  createSharedSkill,
   deleteSharedSkill,
   getSharedSkill,
   listSharedSkillLane,
   listSharedSkills,
+  prepareSharedSkillCreate,
+  prepareSharedSkillUpdate,
   publishSkillPublicShare,
   revokeSkillPublicShare,
+  updateSharedSkill,
 } from '../skills/canopy-server-client';
 import {
   assertSkillContext,
@@ -35,15 +49,17 @@ import {
   getSharedSkillInstallIds,
   getSharedSkillWithInstallState,
 } from '../skills/skill-install-context';
+import { ShareOperationError } from '../sharing/share-operation-result';
 import {
+  PluginSharedOutageError,
   routeShared,
   type PluginSharedRoutedOutcome,
   type SharedCloudRouteSpec,
 } from './daemon-plugin-shared-route';
 
 // CAN-9911 S2: shared skills on core-daemon on all three OSes (CAN-10540 adds
-// the delete). Main keeps its checks and installed copies; nothing here writes
-// `<data>/skills`.
+// the delete, create and update). Main keeps its checks and installed copies;
+// nothing here writes `<data>/skills`.
 export const DAEMON_SKILL_SHARED_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = { darwin: true, linux: true, win32: true };
@@ -118,7 +134,7 @@ async function route<T>(
   send: Send,
   inProcess: () => Promise<T>,
   gate: Gate,
-  beforeSend?: () => Promise<void>,
+  beforeSend?: (account: string) => Promise<void>,
 ): Promise<PluginSharedRoutedOutcome<unknown, T>> {
   const write = op !== 'list' && op !== 'get';
   try {
@@ -336,4 +352,210 @@ export async function revokeSkillPublicShareViaDaemon(
     gate,
     accessCheck(skillId, gate),
   );
+}
+
+/** Main's link credentials for a share from a local skill. */
+type ShareCredentials =
+  | {
+      readonly credentialContext: CanopyCloudCredentialContext;
+      readonly accountId: string;
+    }
+  | undefined;
+
+const ACCOUNT_MISMATCH = 'core.catalog.skill.shared.accountMismatch';
+
+/** Main's checks build the body in `beforeSend`, which always runs first. */
+function preparedBody<T>(body: T | undefined, op: string): T {
+  if (body === undefined)
+    throw new Error(`The shared skill ${op} was sent before its checks ran.`);
+  return body;
+}
+
+type Fields = { readonly [key: string]: unknown };
+
+function isFields(value: unknown): value is Fields {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isText(value: unknown): value is string {
+  return typeof value === 'string';
+}
+
+function isTextOrNull(value: unknown): boolean {
+  return value === null || typeof value === 'string';
+}
+
+function isShareScope(value: unknown): value is SkillShareScope {
+  return SKILL_SHARE_SCOPES.some((scope) => scope === value);
+}
+
+/** Every field `SharedSkillDetail` requires, checked on a daemon reply. */
+function isSharedSkillDetail(value: unknown): value is SharedSkillDetail {
+  if (!isFields(value)) return false;
+  const { owner, createdBy, publicShare } = value;
+  return (
+    isText(value.id) &&
+    isText(value.name) &&
+    isText(value.description) &&
+    isText(value.contentHash) &&
+    isShareScope(value.shareScope) &&
+    isFields(owner) &&
+    isText(owner.type) &&
+    isFields(createdBy) &&
+    isText(createdBy.id) &&
+    isTextOrNull(createdBy.name) &&
+    isTextOrNull(createdBy.email) &&
+    isText(value.createdAt) &&
+    isText(value.updatedAt) &&
+    typeof value.canUpdate === 'boolean' &&
+    typeof value.canDelete === 'boolean' &&
+    (publicShare === null || isFields(publicShare)) &&
+    isText(value.rawSkill)
+  );
+}
+
+/**
+ * A daemon reply as the share detail main returns and links from. An
+ * incomplete one fails as a plain error: after a create or update the write
+ * may have landed, so the share classifier reports an unknown outcome rather
+ * than a definite refusal.
+ */
+function sharedSkillDetailOf(value: unknown): SharedSkillDetail {
+  if (isSharedSkillDetail(value)) return value;
+  throw new Error(
+    'The background service returned an incomplete shared skill.',
+  );
+}
+
+/**
+ * A create or update (CAN-10540), with its failures as main's share
+ * classifier reads them. A window's pre-send outage and a changed account
+ * both refuse before anything is sent: the outage as a retryable connection
+ * failure, as for shared plugins (CAN-9913 7.11aq).
+ */
+async function routeShare<T>(
+  op: 'create' | 'update',
+  send: Send,
+  inProcess: () => Promise<T>,
+  gate: Gate,
+  beforeSend: (account: string) => Promise<void>,
+): Promise<PluginSharedRoutedOutcome<unknown, T>> {
+  try {
+    return await routeShared(
+      SKILL,
+      op,
+      true,
+      send,
+      inProcess,
+      beforeSend,
+      gate,
+    );
+  } catch (error) {
+    if (error instanceof PluginSharedOutageError)
+      throw new ShareOperationError('connection', error.message, 'access');
+    if (
+      error instanceof CanopyOperationError &&
+      error.payload.code === ACCOUNT_MISMATCH
+    )
+      throw new ShareOperationError('authentication', error.message, 'access');
+    throw cloudError(error);
+  }
+}
+
+/**
+ * Main links the local skill under `credentials.accountId`, so the share
+ * must go to that account: refused before the send when the call's account
+ * is another.
+ */
+function assertShareAccount(
+  credentials: ShareCredentials,
+  account: string,
+): void {
+  if (credentials !== undefined && credentials.accountId !== account)
+    throw new CanopyOperationError({
+      kind: 'failed_precondition',
+      code: ACCOUNT_MISMATCH,
+      message: `The signed-in ${BRAND.displayName} account changed. Try again.`,
+      retry: { kind: 'never' },
+    });
+}
+
+/**
+ * `skills:shared-create` (CAN-10540). Main's checks run just before the send
+ * and build the body; the caller keeps the audience check and the link.
+ */
+export async function createSharedSkillViaDaemon(
+  event: Sender,
+  request: CreateSharedSkillRequest,
+  credentials?: ShareCredentials,
+): Promise<SharedSkillDetail> {
+  const gate = await gateFor(event);
+  let body: SharedSkillCreateBody | undefined;
+  const routed = await routeShare(
+    'create',
+    (client, signal, account) =>
+      client.instruction(
+        'core.catalog.skill.shared.create',
+        { ...preparedBody(body, 'create'), ...bind(account) },
+        { signal },
+      ),
+    () =>
+      credentials
+        ? createSharedSkill(request, credentials.credentialContext)
+        : createSharedSkill(request),
+    gate,
+    async (account) => {
+      assertShareAccount(credentials, account);
+      body = await prepareSharedSkillCreate(request);
+    },
+  );
+  if (!routed.routed) return routed.result;
+  return sharedSkillDetailOf(routed.result);
+}
+
+/**
+ * `skills:shared-update` (CAN-10540). Under resource contexts its read of the
+ * share and the transition check run in process just before the send, as
+ * main's in-process update runs them just before its PUT.
+ */
+export async function updateSharedSkillViaDaemon(
+  event: Sender,
+  request: UpdateSharedSkillRequest,
+  credentials?: ShareCredentials,
+): Promise<SharedSkillDetail> {
+  const gate = await gateFor(event);
+  let body: SharedSkillUpdateBody | undefined;
+  const routed = await routeShare(
+    'update',
+    (client, signal, account) => {
+      const { revokePublicShare, ...fields } = preparedBody(body, 'update');
+      return client.instruction(
+        'core.catalog.skill.shared.update',
+        {
+          skillId: request.skillId,
+          ...fields,
+          // A copy: the params type is an open record, which an interface isn't.
+          ...(revokePublicShare && {
+            revokePublicShare: { ...revokePublicShare },
+          }),
+          ...bind(account),
+        },
+        { signal },
+      );
+    },
+    () =>
+      credentials
+        ? updateSharedSkill(request, credentials.credentialContext)
+        : updateSharedSkill(request),
+    gate,
+    async (account) => {
+      assertShareAccount(credentials, account);
+      body = await prepareSharedSkillUpdate(
+        request,
+        credentials?.credentialContext,
+      );
+    },
+  );
+  if (!routed.routed) return routed.result;
+  return sharedSkillDetailOf(routed.result);
 }

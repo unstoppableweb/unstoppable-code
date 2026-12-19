@@ -1705,12 +1705,68 @@ static const char *memory_entry(int folder, const char *name,
              : MEMORY_FOLDER_CHANGED;
 }
 
+// A rename that never replaces an entry at the target (CAN-9912): the
+// "absent" target the caller checked stays free until the rename lands, so a
+// file created there after the check is refused with EEXIST, not
+// overwritten. Linux renameat2(RENAME_NOREPLACE), Darwin
+// renameatx_np(RENAME_EXCL); where the file system has neither, linkat (which
+// never replaces a name) and then unlinkat of the source. If that unlinkat
+// fails the file keeps both names and the call fails: no name is removed
+// that the call did not create.
+static int memory_rename_noreplace(int from_fd, const char *from_name,
+                                   int to_fd, const char *to_name) {
+#if defined(__APPLE__)
+  if (renameatx_np(from_fd, from_name, to_fd, to_name, RENAME_EXCL) == 0)
+    return 0;
+  if (errno != ENOTSUP && errno != EINVAL) return -1;
+#elif defined(__linux__) && defined(SYS_renameat2)
+  if (syscall(SYS_renameat2, from_fd, from_name, to_fd, to_name,
+              (unsigned int)(1U << 0)) == 0)
+    return 0;
+  if (errno != EINVAL && errno != ENOSYS && errno != ENOTSUP &&
+      errno != EOPNOTSUPP)
+    return -1;
+#endif
+  if (linkat(from_fd, from_name, to_fd, to_name, 0)) return -1;
+  return unlinkat(from_fd, from_name, 0);
+}
+
+// folderEntryCommit("mkdir" | "rmdir", anchor, dir, parentFolder, dirEntry)
+// (CAN-9912): creates a private (0700) directory, or removes an empty one,
+// relative to the parent folder handle memory_folder reaches and checks.
+// "mkdir" takes dirEntry "absent" and never replaces a name (EEXIST);
+// "rmdir" takes the directory's "<dev>:<ino>" and removes it only while the
+// name is still that directory (never a link), and only when empty.
+static const char *memory_directory(const char *anchor, char **components,
+                                    const char *folder_id,
+                                    const char *entry_id, bool making) {
+  const char *name = NULL;
+  const char *code = MEMORY_FOLDER_CHANGED;
+  if (making != !strcmp(entry_id, MEMORY_FOLDER_ABSENT))
+    return "ERR_MEMORY_FOLDER_COMMIT";
+  int folder = memory_folder(anchor, components, folder_id, &name, &code);
+  if (folder < 0) return code;
+  struct stat entry;
+  if (making)
+    code = mkdirat(folder, name, 0700) ? memory_errno_code(errno) : NULL;
+  else if (fstatat(folder, name, &entry, AT_SYMLINK_NOFOLLOW))
+    code = memory_errno_code(errno);
+  else if (!S_ISDIR(entry.st_mode) || !memory_identity(&entry, entry_id))
+    code = MEMORY_FOLDER_CHANGED;
+  else
+    code = unlinkat(folder, name, AT_REMOVEDIR) ? memory_errno_code(errno)
+                                                : NULL;
+  close(folder);
+  return code;
+}
+
 // folderEntryCommit("unlink", anchor, from, fromFolder, fromEntry)
 // folderEntryCommit("rename" | "link", anchor, from, fromFolder, fromEntry,
 //                   to, toFolder, toEntry)
 // `from` and `to` are the components below `anchor`, the entry name last;
 // the folder and entry identities are "<dev>:<ino>", or "absent" for a
-// target the caller found free.
+// target the caller found free. A rename to an "absent" target never
+// replaces a name created after the check (memory_rename_noreplace).
 static napi_value folder_entry_commit(napi_env env, napi_callback_info info) {
   size_t argc = 8;
   napi_value args[8];
@@ -1729,6 +1785,12 @@ static napi_value folder_entry_commit(napi_env env, napi_callback_info info) {
   from_folder = copy_string(env, args[3]);
   from_entry = copy_string(env, args[4]);
   if (!operation || !anchor || !from || !from_folder || !from_entry) goto done;
+  bool making = !strcmp(operation, "mkdir");
+  if (making || !strcmp(operation, "rmdir")) {
+    if (argc == 5)
+      code = memory_directory(anchor, from, from_folder, from_entry, making);
+    goto done;
+  }
   bool removal = !strcmp(operation, "unlink");
   bool renaming = !strcmp(operation, "rename");
   bool linking = !strcmp(operation, "link");
@@ -1749,9 +1811,12 @@ static napi_value folder_entry_commit(napi_env env, napi_callback_info info) {
   code = memory_entry(from_fd, from_name, from_entry, true);
   if (!code && !removal) code = memory_entry(to_fd, to_name, to_entry, false);
   if (code) goto done;
-  int result = removal    ? unlinkat(from_fd, from_name, 0)
-               : renaming ? renameat(from_fd, from_name, to_fd, to_name)
-                          : linkat(from_fd, from_name, to_fd, to_name, 0);
+  bool exclusive = renaming && !strcmp(to_entry, MEMORY_FOLDER_ABSENT);
+  int result =
+      removal     ? unlinkat(from_fd, from_name, 0)
+      : exclusive ? memory_rename_noreplace(from_fd, from_name, to_fd, to_name)
+      : renaming  ? renameat(from_fd, from_name, to_fd, to_name)
+                  : linkat(from_fd, from_name, to_fd, to_name, 0);
   code = result ? memory_errno_code(errno) : NULL;
 done:
   if (from_fd >= 0) close(from_fd);
@@ -1814,7 +1879,8 @@ done:
 }
 
 #define CONFINED_WRITE_MAX_SEGMENTS 64
-#define CONFINED_WRITE_MAX_BYTES (8u * 1024u * 1024u)
+// 32 MiB: the largest store a caller persists (script-actions, CAN-9910).
+#define CONFINED_WRITE_MAX_BYTES (32u * 1024u * 1024u)
 
 static bool write_all_fd(int fd, const uint8_t *data, size_t length,
                          const char **code) {

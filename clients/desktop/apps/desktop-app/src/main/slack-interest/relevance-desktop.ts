@@ -1,15 +1,15 @@
 // ---------------------------------------------------------------------------
-// A Slack session's relevance check, served on this computer (CAN-9803):
-// how relevant an untagged Slack post is to this computer's owner, from the
-// background helper model against this computer's own interest profile.
+// A Slack session's relevance check, served on this computer (CAN-9803,
+// CAN-9910): how relevant an untagged Slack post is to this computer's owner,
+// from the background helper model against the daemon's own interest profile.
 // The web asks only the computers whose owners' profiles matched the post,
 // and gives the reply to the most relevant one, or to nobody.
 //
 // No score (`null`), so this computer never answers the post, while Slack
 // listening is off, when a new Orchestrator chat would start on a harness
-// that can't hold an ambient turn (only Claude can, CAN-9801), before this
-// computer has built its profile, or when the helper model can't score. The post is data for the score only; nothing is
-// stored or logged.
+// that can't hold an ambient turn (only Claude can, CAN-9801), before
+// core-daemon has built its profile, or when the helper model can't score.
+// The post is data for the score only; nothing is stored or logged.
 // ---------------------------------------------------------------------------
 
 import { APP_ADVISOR_PROJECT_ID } from '@canopy/protocol/chat-targets';
@@ -22,7 +22,7 @@ import {
   getProviderForModel,
 } from '@canopy/desktop-shared/types';
 import { readPreferencesFile } from '../lib/preferences-store';
-import { currentSlackInterestTerms, slackListeningOn } from './desktop-sync';
+import { readCurrentSlackInterestTermsOnDaemon } from './terms-route';
 
 /** The relevance check's one field, or null when the request isn't one. */
 function postTextOf(request: unknown): string | null {
@@ -59,11 +59,11 @@ export async function serveSlackRelevance(
 ): Promise<HostedSlackRelevanceReply> {
   const text = postTextOf(request);
   if (text === null) throw new Error('A relevance check takes { text }.');
-  if (!(await slackListeningOn()) || !(await newOrchestratorChatTakesAmbient()))
+  const { listening, terms } = await readCurrentSlackInterestTermsOnDaemon();
+  if (!listening || !(await newOrchestratorChatTakesAmbient()))
     return { score: null };
   // No profile built yet (the first minute after start): no score, rather
   // than a build that couldn't finish inside the web's window.
-  const terms = currentSlackInterestTerms();
   if (terms === null || terms.length === 0) return { score: null };
   const { scoreSlackRelevance } =
     await import('../bots/slack-relevance-triage');

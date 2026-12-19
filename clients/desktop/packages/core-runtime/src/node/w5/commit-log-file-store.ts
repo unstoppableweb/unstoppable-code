@@ -150,9 +150,12 @@ export interface W5CommitLogFileStoreBindings {
   getHost: () => W5CommitLogHostPort | Promise<W5CommitLogHostPort>;
   warn: (message: string, context: Record<string, unknown>) => void;
   /** Fresh file images from the host-selected disk or record-port reader. */
-  readFile: (filePath: string) => Promise<W5FileRead>;
+  readFile: (filePath: string, signal?: AbortSignal) => Promise<W5FileRead>;
   /** Fresh reads that bypass pending record-port batches for writes. */
-  readFileForCommit?: (filePath: string) => Promise<W5FileRead>;
+  readFileForCommit?: (
+    filePath: string,
+    signal?: AbortSignal,
+  ) => Promise<W5FileRead>;
   /** Admits every target a scope staged before its decision. */
   admit: W5StorageAdmission;
   /** Admits an unscoped replace its operation did not admit. */
@@ -363,12 +366,14 @@ export function createW5CommitLogFileStore(
   const readThroughHost = async (
     filePath: string,
     forCommit = false,
+    signal?: AbortSignal,
   ): Promise<W5FileRead> => {
+    signal?.throwIfAborted();
     const attempt = ready;
     const readSource = forCommit
       ? (bindings.readFileForCommit ?? readFile)
       : readFile;
-    const read = await readSource(filePath);
+    const read = await readSource(filePath, signal);
     forgetRecoveryIfUnreachable(attempt, w5ReadUnreachable(read));
     return read;
   };
@@ -655,7 +660,8 @@ export function createW5CommitLogFileStore(
         };
       });
     },
-    async read(filePath): Promise<W5FileRead> {
+    async read(filePath, signal): Promise<W5FileRead> {
+      signal?.throwIfAborted();
       const scope = currentW5CommitScope();
       if (scope && scope.store !== store)
         throw new Error('A W5 scope cannot span stores');
@@ -667,12 +673,14 @@ export function createW5CommitLogFileStore(
       try {
         await recover();
       } catch (error) {
+        if (signal?.aborted) throw error;
         return {
           state: 'unreadable',
           ...(error instanceof Error ? { error } : {}),
         };
       }
-      return readThroughHost(filePath, Boolean(scope));
+      signal?.throwIfAborted();
+      return readThroughHost(filePath, Boolean(scope), signal);
     },
     replace: stageFile,
     remove: (filePath, storage, removal) =>

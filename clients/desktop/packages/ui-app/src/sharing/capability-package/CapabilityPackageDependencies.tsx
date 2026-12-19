@@ -15,6 +15,7 @@ import {
   Heading,
   ErrorBanner,
   Notice,
+  type ErrorBannerProps,
 } from '@canopy/ui-shared/components';
 import { QuestionMarkIcon } from '@canopy/ui-shared/icons';
 import {
@@ -29,6 +30,7 @@ import {
   PIPELINE_PACKAGE_PUBLISHER_NO_CREDENTIALS_NOTE,
   PIPELINE_PACKAGE_PUBLISHER_SETUP_HEADING,
 } from '@canopy/ui-shared/lib/pipeline-package-display';
+import type { AppError } from '@canopy/protocol/app-errors';
 import type {
   PipelinePackageAnalysisSummary,
   PipelinePackageEnvironmentRequirement,
@@ -130,6 +132,18 @@ interface CapabilityPackageDependenciesProps {
   errored: boolean;
   /** Why the analysis failed, shown beneath the generic failure copy. */
   errorReason?: string | null;
+  /**
+   * The failure's typed error when it has its own repair step (a background
+   * service outage). It shows as the standard failure banner, with the
+   * actions its recovery allows, in place of the generic copy and reason.
+   */
+  errorAppError?: AppError | null;
+  /**
+   * Renders that banner in place of the shared `ErrorBanner`. Desktop passes
+   * its own, which offers Restart app for a background service the app must
+   * relaunch to reconnect.
+   */
+  ErrorBanner?: (props: ErrorBannerProps) => JSX.Element | null;
   /** Optional resource ids the publisher has opted in to. */
   selectedOptionalResourceIds: readonly string[];
   onToggleOptionalResource: (resourceId: string) => void;
@@ -394,6 +408,8 @@ export function CapabilityPackageDependencies({
   loading,
   errored,
   errorReason,
+  errorAppError,
+  ErrorBanner: Banner = ErrorBanner,
   selectedOptionalResourceIds,
   onToggleOptionalResource,
   onRetry,
@@ -443,6 +459,28 @@ export function CapabilityPackageDependencies({
           testIdPrefix={testIdPrefix}
           summary={LOADING_LABEL}
           toggle={null}
+        />
+      </Stack>
+    );
+  }
+
+  if (errored && errorAppError) {
+    // The banner owns recovery: Try again only where the error's recovery
+    // and its operation allow one, so a Restart-only outage offers no retry.
+    return (
+      <Stack
+        as="section"
+        gap="inline"
+        data-testid={`${testIdPrefix}-dependencies`}
+        data-state="error"
+      >
+        <SummaryRow testIdPrefix={testIdPrefix} summary={null} toggle={null} />
+        <Banner
+          className="w-full"
+          error={errorAppError}
+          errorSource="capability-package-dependencies-analysis"
+          testId={`${testIdPrefix}-dependencies-error`}
+          {...(disabled ? {} : { onRetry })}
         />
       </Stack>
     );

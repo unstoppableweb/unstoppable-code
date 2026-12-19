@@ -1,6 +1,10 @@
 // Browser-safe: protocol values plus transport types only.
 import { isCanopyLostReply } from '@canopy/core-transport/lost-reply';
-import { markCanopyAnswer, markCanopyInvalidResult } from './outcome';
+import {
+  CanopyOutcomeUnknownError,
+  markCanopyAnswer,
+  markCanopyInvalidResult,
+} from './outcome';
 import type { CanopyFramedConnection } from '@canopy/core-transport/types';
 import {
   CANOPY_HOST_EXECUTION_MEMBER,
@@ -13,6 +17,7 @@ import {
   CORE_ERROR_REFERENCE_CAPABILITY,
   WORKER_GIT_BRANCH_LIST_CANCEL,
   CORE_CHAT_TRANSCRIPT_SEARCH_CANCEL,
+  CORE_WORKSPACE_ITEM_ROLLBACK_PROMOTED_CANCEL,
   CORE_CHAT_TRANSCRIPT_SEARCH_SCHEMA_REVISION,
   WORKER_GIT_BRANCH_LIST_SCHEMA_REVISION,
   CoreClientLeaseEvictedSchema,
@@ -581,20 +586,29 @@ class ClientSession {
       };
       // CAN-9912: the cancel a revision-2 branch list waits on the core for.
       let draining: CanopyClientError | null = null;
+      // CAN-9912: a rollback retired without the core's answer may still be
+      // moving files, so it never reports the cancel as settled.
+      let unacknowledged: CanopyClientError | null = null;
       const abandon = (error: CanopyClientError, expired = false): void => {
         if (!this.pending.has(id)) return;
         // Keep the connection and sibling requests alive. Only this revision
         // admits remote-default effects and understands their cancellation.
-        if (
-          !draining &&
+        // CAN-9912: a Cowork rollback drains the same way, so an aborted
+        // caller never settles while the core may still remove files.
+        const drainCancel =
           method === 'worker.git.branch.list' &&
           this.accepted?.manifest.schemaRevisions?.get(method) ===
             WORKER_GIT_BRANCH_LIST_SCHEMA_REVISION
-        ) {
+            ? WORKER_GIT_BRANCH_LIST_CANCEL
+            : method === 'core.workspace.item.rollbackPromoted' &&
+                this.accepted?.manifest.has('operations', method)
+              ? CORE_WORKSPACE_ITEM_ROLLBACK_PROMOTED_CANCEL
+              : undefined;
+        if (!draining && drainCancel !== undefined) {
           void this.connection
             .send({
               jsonrpc: CANOPY_JSON_RPC_VERSION,
-              method: WORKER_GIT_BRANCH_LIST_CANCEL,
+              method: drainCancel,
               params: { requestId: id },
             })
             .catch((failure: unknown) =>
@@ -606,6 +620,8 @@ class ClientSession {
             // started has drained, and none can start later. The deadline
             // still bounds the wait, and connection loss still settles it.
             draining = error;
+            if (drainCancel === CORE_WORKSPACE_ITEM_ROLLBACK_PROMOTED_CANCEL)
+              unacknowledged = new CanopyOutcomeUnknownError();
             this.pending.set(id, {
               respond: () => {
                 release();
@@ -613,7 +629,7 @@ class ClientSession {
               },
               fail: () => {
                 release();
-                reject(error);
+                reject(unacknowledged ?? error);
               },
             });
             spec.signal?.removeEventListener('abort', onAbort);
@@ -643,7 +659,7 @@ class ClientSession {
         this.rememberAbandoned(id);
         if (!draining) spec.abandoned?.(id);
         release();
-        reject(draining ?? error);
+        reject(unacknowledged ?? draining ?? error);
       };
       const onAbort = (): void => abandon(interrupted(cancelled()));
       // Registered before sending, so no reply can outrun its call.

@@ -626,6 +626,27 @@ export function createCanopyDaemonHostLaunch(
           }
         }
       }
+      // CAN-9911 (M8): forward only GITHUB_TOKEN and GH_TOKEN to core-daemon
+      // so private-repository skill installs keep working without broadening
+      // supervision.childEnvironment (which also serves W5 maintenance and
+      // other supervised children). Core-daemon strips both variables before
+      // launching execution hosts and user-facing child processes. Omit blank,
+      // header-unsafe, or conflicting case variants rather than blocking launch.
+      for (const tokenKey of ['GITHUB_TOKEN', 'GH_TOKEN'] as const) {
+        const values = Object.entries(options.environmentSource)
+          .filter(
+            ([key, value]) =>
+              (platform === 'win32' ? key.toUpperCase() : key) === tokenKey &&
+              value !== undefined,
+          )
+          .map(([, value]) => value);
+        if (new Set(values).size === 1) {
+          const tokenValue = values[0]?.trim();
+          if (tokenValue && /^[\x21-\x7e]{1,4096}$/.test(tokenValue)) {
+            env[tokenKey] = tokenValue;
+          }
+        }
+      }
       // CAN-9909: forward standard proxy environment variables and branded
       // speech-model development override URLs to core-daemon. Control
       // characters in proxy URLs are replaced with an explicit invalid

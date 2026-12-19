@@ -1865,7 +1865,8 @@ export const WORKER_PIPELINE_STREAM_DEFINITIONS = defineCanopyStreamRegistry(
       // 17: the owner's definition sources and visibility (CAN-9910).
       // 18: `owner.automation.run.execute` revision 2, live runs (CAN-9910).
       // 19: `owner.w5.liveState.*` live-state drain in `core:w5` (CAN-9912).
-      version: 19,
+      // 20: `owner.watcher.scheduler.tick` local watcher clock in `core:watchers` (CAN-9910 advwatch S3).
+      version: 20,
       placement: 'target-selectable',
       idempotency: 'inherent',
       requiredGrants: [WORKER_PIPELINE_GRANTS.host],

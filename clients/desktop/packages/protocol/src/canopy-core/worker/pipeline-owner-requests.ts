@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { BotModeStepBlockSchema } from '../../bots/bot-mode-step-block';
 
 import { canopyJsonValueSchemaWithin } from '../errors';
 import { servedRevisionGated } from '../served-revision-gate';
@@ -205,6 +206,7 @@ export const WORKER_PIPELINE_OWNER_ACTIONS = [
   'owner.w5.liveState.drain',
   'owner.w5.liveState.release',
   'owner.w5.liveState.commit',
+  'owner.watcher.scheduler.tick',
 ] as const;
 export type WorkerPipelineOwnerAction =
   (typeof WORKER_PIPELINE_OWNER_ACTIONS)[number];
@@ -246,6 +248,7 @@ export const WORKER_PIPELINE_OWNER_SCOPES = [
   'core:catalog',
   'core:automation',
   'core:w5',
+  'core:watchers',
 ] as const;
 export type WorkerPipelineOwnerScope =
   (typeof WORKER_PIPELINE_OWNER_SCOPES)[number];
@@ -333,6 +336,7 @@ export const WORKER_PIPELINE_OWNER_SERVED_REVISIONS = Object.freeze({
   'owner.w5.liveState.drain': 1,
   'owner.w5.liveState.release': 1,
   'owner.w5.liveState.commit': 1,
+  'owner.watcher.scheduler.tick': 1,
 } as const satisfies Partial<Record<WorkerPipelineOwnerAction, number>>);
 
 const OWNER_SERVED_REVISION_BY_ACTION = new Map<string, number>(
@@ -1784,6 +1788,14 @@ export const WORKER_PIPELINE_OWNER_REQUEST_MEMBERS = [
     holderId: W5_LIVE_STATE_HOLDER_ID,
     worktree: W5_LIVE_STATE_WORKTREE,
   }),
+  z.strictObject({
+    action: z.literal('owner.watcher.scheduler.tick'),
+    watcherIds: z.array(text(256).min(1)).min(1).max(1_000),
+    revision: z
+      .string()
+      .regex(/^[a-f0-9]{64}$/)
+      .nullable(),
+  }),
 ] as const;
 
 /** What core answers an owner request with, apart from host-local values. */
@@ -2473,6 +2485,8 @@ export const WorkerPipelineOwnerResultSchema = z.discriminatedUnion('kind', [
       .string()
       .max(WORKER_PIPELINE_OWNER_BOT_MODE_MESSAGE_MAX)
       .optional(),
+    /** A refusal's structured reason, for the run's surfaces. */
+    block: BotModeStepBlockSchema.optional(),
   }),
   /**
    * `busy`: a pass was already running and takes these next; `not_ready`:
@@ -2517,6 +2531,11 @@ export const WorkerPipelineOwnerResultSchema = z.discriminatedUnion('kind', [
     kind: z.literal('w5.liveState.commit'),
     holderId: W5_LIVE_STATE_HOLDER_ID,
     done: z.literal(true),
+  }),
+  z.strictObject({
+    kind: z.literal('watcher.scheduler.tick'),
+    status: z.enum(['done', 'busy', 'not_ready']),
+    nextCheckInMs: z.number().int().min(0).max(86_400_000).optional(),
   }),
 ]);
 export type WorkerPipelineOwnerResult = z.output<
@@ -2620,6 +2639,7 @@ export const WORKER_PIPELINE_OWNER_RESULT_KIND: Readonly<
   'owner.w5.liveState.drain': 'w5.liveState.drain',
   'owner.w5.liveState.release': 'w5.liveState.release',
   'owner.w5.liveState.commit': 'w5.liveState.commit',
+  'owner.watcher.scheduler.tick': 'watcher.scheduler.tick',
 });
 
 const OWNER_ACTIONS: ReadonlySet<string> = new Set(

@@ -1,16 +1,23 @@
 import {
   CORE_CATALOG_SKILL_SHARED_INSTRUCTION_DEFINITIONS,
   CORE_CATALOG_SKILL_SHARED_QUERY_DEFINITIONS,
+  CatalogSkillSharedDetailSchema,
   CatalogSkillSharedPageSchema,
   CatalogSkillSharedPublishResultSchema,
   CatalogSkillSharedSummarySchema,
+  type CatalogSkillSharedCreateParams,
   type CatalogSkillSharedListParams,
   type CatalogSkillSharedListResult,
+  type CatalogSkillSharedUpdateParams,
 } from '@canopy/protocol/canopy-core';
 import {
   PIPELINE_PACKAGE_CLIENT_VERSION,
   PIPELINE_PACKAGE_VERSION_HEADER,
 } from '@canopy/protocol/pipelines';
+import {
+  sharedSkillCreateBody,
+  sharedSkillUpdateBody,
+} from '@canopy/protocol/skills';
 import {
   defineRuntimeModule,
   type RuntimeModule,
@@ -50,6 +57,11 @@ export function createCoreCatalogSkillSharedModule(port: {
     metadata: context.metadata,
     retryable: read,
   });
+  // Main's create and update send this client's package version and never
+  // step down: only the read negotiates.
+  const packageHeaders = {
+    [PIPELINE_PACKAGE_VERSION_HEADER]: String(PIPELINE_PACKAGE_CLIENT_VERSION),
+  };
 
   return defineRuntimeModule({
     name: 'core.catalog.skill.shared',
@@ -171,6 +183,35 @@ export function createCoreCatalogSkillSharedModule(port: {
             method: 'DELETE',
             ...call(context, false),
             result: DISCARD_BODY,
+          }),
+        // CAN-10540: main's `createSharedSkill` and `updateSharedSkill`
+        // sends. Main has checked the share and its bytes and links its local
+        // skill after the answer; the body is built as main builds it.
+        'core.catalog.skill.shared.create': (
+          params: CatalogSkillSharedCreateParams,
+          context: CanopyHandlerContext,
+        ) =>
+          cloudRequest(cloud, {
+            operation: 'core.catalog.skill.shared.create',
+            path: `${port.apiPrefix}/skills`,
+            method: 'POST',
+            body: sharedSkillCreateBody(params),
+            headers: packageHeaders,
+            ...call(context, false),
+            result: CatalogSkillSharedDetailSchema,
+          }),
+        'core.catalog.skill.shared.update': (
+          params: CatalogSkillSharedUpdateParams,
+          context: CanopyHandlerContext,
+        ) =>
+          cloudRequest(cloud, {
+            operation: 'core.catalog.skill.shared.update',
+            path: skillPath(params.skillId),
+            method: 'PUT',
+            body: sharedSkillUpdateBody(params),
+            headers: packageHeaders,
+            ...call(context, false),
+            result: CatalogSkillSharedDetailSchema,
           }),
       },
       streams: {},

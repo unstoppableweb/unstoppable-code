@@ -19,6 +19,8 @@ export interface WorkflowRecordAad {
 export type WorkflowSealedStorageErrorCode =
   | 'secure_storage_unavailable'
   | 'key_file_invalid'
+  /** The daemon's copy hit a seed conflict: its keys can't be trusted (CAN-10549). */
+  | 'key_conflict'
   | 'envelope_invalid'
   | 'authentication_failed';
 
@@ -114,6 +116,88 @@ function copyKey(key: Uint8Array): Buffer {
     );
   }
   return Buffer.from(key);
+}
+
+/** The key document's version, as `workflow-vault-keys-v1.bin` holds it. */
+export const WORKFLOW_RECORD_KEY_DOCUMENT_VERSION = 1;
+
+/** A decoded key document; the holder zero-fills the keys. */
+export type WorkflowRecordKeyBuffers = Readonly<
+  Record<WorkflowKeyPurpose, Buffer>
+>;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/** Only the canonical base64 of exactly one key. */
+function decodeDocumentKey(value: unknown): Buffer | null {
+  if (typeof value !== 'string') return null;
+  const key = Buffer.from(value, 'base64');
+  if (
+    key.byteLength === WORKFLOW_RECORD_KEY_BYTES &&
+    key.toString('base64') === value
+  )
+    return key;
+  key.fill(0);
+  return null;
+}
+
+/**
+ * The key document main's key file and the daemon's vault copy both hold:
+ * `version: 1` and three canonical base64 keys. Throws `key_file_invalid`
+ * for anything else. One decoder, so both holders agree on one state.
+ */
+export function decodeWorkflowRecordKeyDocument(
+  document: string | Uint8Array,
+): WorkflowRecordKeyBuffers {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(
+      typeof document === 'string'
+        ? document
+        : Buffer.from(
+            document.buffer,
+            document.byteOffset,
+            document.byteLength,
+          ).toString('utf8'),
+    );
+  } catch {
+    throw new WorkflowSealedStorageError('key_file_invalid');
+  }
+  if (
+    !isRecord(parsed) ||
+    parsed.version !== WORKFLOW_RECORD_KEY_DOCUMENT_VERSION
+  )
+    throw new WorkflowSealedStorageError('key_file_invalid');
+  const transcript = decodeDocumentKey(parsed.transcriptDekBase64);
+  const attachment = decodeDocumentKey(parsed.attachmentDekBase64);
+  const metadata = decodeDocumentKey(parsed.metadataDekBase64);
+  if (!transcript || !attachment || !metadata) {
+    for (const key of [transcript, attachment, metadata]) key?.fill(0);
+    throw new WorkflowSealedStorageError('key_file_invalid');
+  }
+  return Object.freeze({ transcript, attachment, metadata });
+}
+
+/** The canonical document: the field order and encoding main writes. */
+export function encodeWorkflowRecordKeyDocument(
+  keys: WorkflowRecordKeys,
+): string {
+  const encode = (key: Uint8Array): string => {
+    if (key.byteLength !== WORKFLOW_RECORD_KEY_BYTES)
+      throw new WorkflowSealedStorageError('key_file_invalid');
+    // A view, not a copy: no extra key buffer to zero-fill.
+    return Buffer.from(key.buffer, key.byteOffset, key.byteLength).toString(
+      'base64',
+    );
+  };
+  return JSON.stringify({
+    version: WORKFLOW_RECORD_KEY_DOCUMENT_VERSION,
+    transcriptDekBase64: encode(keys.transcript),
+    attachmentDekBase64: encode(keys.attachment),
+    metadataDekBase64: encode(keys.metadata),
+  });
 }
 
 /** Copies the keys, so a caller reusing its buffers can't change them. */

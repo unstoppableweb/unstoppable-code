@@ -168,6 +168,59 @@ function classifyCloudHostError(
   };
 }
 
+type HostOperationRefusal = Readonly<{
+  operationKind: 'unavailable' | 'capability_unavailable';
+  retry: 'never' | 'same_request';
+}>;
+
+/** A typed host refusal (`operation`, revision 3), when complete. */
+function hostOperationRefusal(
+  detail: CoreAgentSharingSerializedHostError,
+): HostOperationRefusal | undefined {
+  return detail.kind === 'operation' &&
+    detail.operationKind !== undefined &&
+    detail.retry !== undefined
+    ? { operationKind: detail.operationKind, retry: detail.retry }
+    : undefined;
+}
+
+// The seam's own fixed sentences (desktop `daemonUnavailableError` and
+// `daemonNotOfferedError`), so a share failure never echoes host text.
+const HOST_SERVICE_UNAVAILABLE_MESSAGE =
+  "The app's background service is unavailable. Try again in a moment.";
+const HOST_SERVICE_NOT_OFFERED_MESSAGE =
+  'Restart the app to update its background service, then try again.';
+
+/**
+ * CAN-10577: the typed host refusal as this operation's error, with the same
+ * kind and retry. A host step that sent no Cloud write claims `effects:
+ * 'none'`, which IPC presentation requires (`OPERATION_CODE_PRESENTATIONS`);
+ * one that did proves nothing, so it presents as unexpected.
+ */
+function hostOperationError(
+  refusal: HostOperationRefusal,
+  message: string,
+  writeSent: boolean,
+): CanopyOperationError {
+  const notOffered = refusal.operationKind === 'capability_unavailable';
+  return new CanopyOperationError({
+    kind: refusal.operationKind,
+    code: notOffered
+      ? 'core.agentSharing.hostServiceNotOffered'
+      : refusal.retry === 'same_request'
+        ? 'core.agentSharing.hostServiceUnavailable'
+        : 'core.agentSharing.hostServiceUnavailableNotRetried',
+    message:
+      message.trim().length > 0
+        ? message
+        : notOffered
+          ? HOST_SERVICE_NOT_OFFERED_MESSAGE
+          : HOST_SERVICE_UNAVAILABLE_MESSAGE,
+    retry: { kind: refusal.retry },
+    details: { effects: writeSent ? 'unknown' : 'none' },
+  });
+}
+
 export function classifyAgentShareFailure(
   error: unknown,
   stage: ShareFailureStage,
@@ -217,6 +270,25 @@ export function classifyAgentShareFailure(
                 failureStage === 'finish' ? 'committed' : 'not-committed',
               retryable: false,
             }),
+      };
+    }
+    const refusal = hostOperationRefusal(error.detail);
+    const refusalStage = error.detail.shareStage ?? stage;
+    // A refusal after the publication write was sent proves nothing about
+    // it: that stays the generic, uncertain failure below.
+    if (refusal && !(refusalStage === 'publish' && writeSent)) {
+      const notOffered = refusal.operationKind === 'capability_unavailable';
+      const committed = refusalStage === 'finish';
+      return {
+        version: 1,
+        kind: 'unavailable',
+        stage: refusalStage,
+        message: notOffered
+          ? HOST_SERVICE_NOT_OFFERED_MESSAGE
+          : HOST_SERVICE_UNAVAILABLE_MESSAGE,
+        commitState: committed ? 'committed' : 'not-committed',
+        retryable:
+          !committed && !notOffered && refusal.retry === 'same_request',
       };
     }
     if (
@@ -284,6 +356,9 @@ const AGENT_SHARING_ERROR_CODES: ReadonlySet<string> =
     'core.agentSharing.unauthorized',
     'core.agentSharing.hostUnavailable',
     'core.agentSharing.unavailable',
+    'core.agentSharing.hostServiceUnavailable',
+    'core.agentSharing.hostServiceUnavailableNotRetried',
+    'core.agentSharing.hostServiceNotOffered',
   ]);
 
 /**
@@ -335,6 +410,13 @@ export function toAgentSharingOperationError(
   }
   if (error instanceof AgentSharingHostError) {
     const { detail } = error;
+    const refusal = hostOperationRefusal(detail);
+    if (refusal)
+      return hostOperationError(
+        refusal,
+        detail.message,
+        detail.writeSent === true,
+      );
     if (
       detail.cloudCode === 'missing-api-key' ||
       detail.cloudCode === 'cloud-not-configured' ||

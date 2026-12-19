@@ -29,11 +29,16 @@ import {
   resolve,
   sep,
 } from 'node:path';
-import type { ArchivedChatEntry, PersistedChatTab } from './documents';
+import type {
+  ArchivedChatEntry,
+  ChatRuntimeState,
+  PersistedChatTab,
+} from './documents';
 import type {
   PersistedChatMessage,
   PersistedToolOutputReference,
 } from '@canopy/agent-transcript/types';
+import { isInputLedger } from '@canopy/agent-transcript/chat-state/chat-input-delivery';
 import { PersistedToolOutputReferenceSchema } from '@canopy/protocol/canopy-core';
 import type { StorageOwnershipRow } from '../../../storage';
 import type { ChatStorageWriterPrincipal } from '../../agent/hosting';
@@ -175,6 +180,8 @@ export interface ChatMigrationSource {
   /** The legacy family files this source was built from. */
   consumedSources?: readonly string[];
   assertUnchanged?: () => Promise<void>;
+  /** Check a caller's lease immediately before selecting the new manifest. */
+  beforePublish?: () => void;
   /** The caller holds a settled scope lease until migration finishes. */
   chats: AsyncIterable<ChatMigrationEntry>;
 }
@@ -190,6 +197,149 @@ export interface ChatStorageV2Descriptor {
   workspaceRoot: string;
   scopeId: string;
   legacyPaths?: readonly string[];
+}
+
+/**
+ * Whether any chat in `indexes` still has an unsettled turn, an admitting or
+ * dispatching queued send, or an in-flight input-delivery row. Settled parked
+ * queued sends (`status: 'queued'` with no active turn / admitting /
+ * dispatching / in-flight delivery) are permitted for read-only archive capture.
+ */
+export function hasUnsettledArchiveRuntime(indexes: {
+  live: ChatLiveIndex;
+  archive: ChatArchiveIndex;
+}): boolean {
+  if (
+    Object.values(indexes.live.runtimeByChatId).some(
+      (runtime) =>
+        (runtime.status !== 'queued' && ACTIVE_STATUSES.has(runtime.status)) ||
+        runtime.activeTurn !== undefined ||
+        runtime.turn?.current !== undefined ||
+        runtime.queuedMessages?.some(
+          (row) => row.admitting === true || row.dispatching === true,
+        ) === true,
+    )
+  ) {
+    return true;
+  }
+  for (const tab of [
+    ...indexes.live.tabs,
+    ...indexes.archive.archived.map((entry) => entry.tab),
+  ]) {
+    if (!isInputLedger(tab.inputDelivery)) continue;
+    if (
+      tab.inputDelivery.rows.some(
+        (row) =>
+          row.state === 'sending' ||
+          row.state === 'pending' ||
+          row.state === 'cancelling',
+      )
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+type ArchivedInputDeliveryRow = NonNullable<
+  PersistedChatTab['inputDelivery']
+>['rows'][number];
+
+/**
+ * Projects one kept delivery receipt from its recorded attempt evidence. The
+ * row's current `text`/`payload` may hold a later edit saved without
+ * resubmitting, and `draft` may hold an editor draft; neither was ever
+ * submitted, so both are replaced by the evidence attempt's record and the
+ * editor fields are dropped. An attempt without a payload snapshot (a forked
+ * receipt) keeps only its recorded text in a minimal payload with the row's
+ * ids; a receipt with no recorded attempt text is omitted.
+ */
+function projectArchivedInputDeliveryRow(
+  row: ArchivedInputDeliveryRow,
+): ArchivedInputDeliveryRow | undefined {
+  const evidence: ArchivedInputDeliveryRow['attempts'][number] | undefined =
+    row.attempts.find((attempt) => attempt.id === row.currentAttemptId) ??
+    row.attempts[row.attempts.length - 1];
+  const projected: ArchivedInputDeliveryRow = { ...row };
+  delete projected.draft;
+  delete projected.editResubmits;
+  delete projected.editToken;
+  if (evidence === undefined) return undefined;
+  const snapshot = evidence.payloadSnapshot;
+  if (snapshot !== undefined) {
+    projected.payload = snapshot;
+    projected.text = evidence.displayText ?? snapshot.text;
+    return projected;
+  }
+  // `submittedText` is the host submission and may carry host-only context.
+  const attemptedText = evidence.displayText;
+  if (attemptedText === undefined) return undefined;
+  projected.text = attemptedText;
+  projected.payload = {
+    projectId: row.payload.projectId,
+    worktreeId: row.payload.worktreeId,
+    chatId: row.payload.chatId,
+    userMessageId: row.payload.userMessageId,
+    text: attemptedText,
+  };
+  return projected;
+}
+
+/**
+ * Projects a tab's `inputDelivery` ledger for read-only archive capture:
+ * retains committed delivery receipts (`picked-up`, `uncertain`, or `cancelled`
+ * rows that recorded at least one attempt), projected from their recorded
+ * attempt evidence, and omits undispatched queued/draft input payloads, unsent
+ * edits and editor drafts so unsent prompt text and host-owned request
+ * payloads are not retained after the live queue is wiped.
+ */
+export function sanitizeArchivedTabInputDelivery<
+  T extends { inputDelivery?: PersistedChatTab['inputDelivery'] },
+>(tab: T): { tab: T; changed: boolean } {
+  if (!isInputLedger(tab.inputDelivery)) return { tab, changed: false };
+  const keptRows = tab.inputDelivery.rows.flatMap((row) => {
+    if (
+      row.state !== 'picked-up' &&
+      row.state !== 'uncertain' &&
+      !(row.state === 'cancelled' && row.attempts.length > 0)
+    ) {
+      return [];
+    }
+    const projected = projectArchivedInputDeliveryRow(row);
+    return projected === undefined ? [] : [projected];
+  });
+  if (JSON.stringify(keptRows) === JSON.stringify(tab.inputDelivery.rows)) {
+    return { tab, changed: false };
+  }
+  if (keptRows.length === 0) {
+    const copy = { ...tab };
+    delete copy.inputDelivery;
+    return { tab: copy, changed: true };
+  }
+  return {
+    tab: {
+      ...tab,
+      inputDelivery: {
+        ...tab.inputDelivery,
+        rows: keptRows,
+      },
+    },
+    changed: true,
+  };
+}
+
+/**
+ * Strict capture runtime check used outside read-only Work Entry archive
+ * capture: refuses any active turn status or queued message.
+ */
+export function hasUnsettledCaptureRuntime(indexes: {
+  live: ChatLiveIndex;
+}): boolean {
+  return Object.values(indexes.live.runtimeByChatId).some(
+    (runtime) =>
+      ACTIVE_STATUSES.has(runtime.status) ||
+      runtime.queuedMessageIds.length > 0,
+  );
 }
 
 const ACTIVE_STATUSES = new Set([
@@ -211,6 +361,7 @@ async function writeJson(
   record: ChatScopeRecord,
   path: string,
   value: unknown,
+  beforePublish?: () => void,
 ): Promise<void> {
   const temporary = `${path}.${randomUUID()}.tmp`;
   await mkdir(dirname(path), { recursive: true });
@@ -219,6 +370,7 @@ async function writeJson(
     await writeChatScopeRecordValues(record, temporary, [value], {
       pretty: false,
     });
+    beforePublish?.();
     await rename(temporary, path);
     renamed = true;
     recordChatStorageAtomicReplacement(path);
@@ -1131,6 +1283,7 @@ export class ChatStorageV2 {
         chatManifestRecord(this.sealing),
         this.manifestPath,
         manifest,
+        source.beforePublish,
       );
       await checkpoint('manifest');
       await this.validate(this.directory, sourceDigest);
@@ -1154,6 +1307,17 @@ export class ChatStorageV2 {
       recovery: ChatRecoveryIndex;
     }) => void,
     projection?: PortableChatProjection,
+    beforePublish?: () => void,
+    check?: () => void,
+    options?: {
+      /**
+       * Archival capture under a scope deletion fence: permits settled
+       * parked queued sends (no live turn, no admitting/dispatching rows),
+       * omits them from the saved archive runtime, and leaves the live scope
+       * untouched until wipe publishes.
+       */
+      readonly omitSettledQueuedSends?: boolean;
+    },
   ): Promise<void> {
     const prior =
       migrationTails.get(destination.directory) ?? Promise.resolve();
@@ -1273,11 +1437,13 @@ export class ChatStorageV2 {
             );
           }
           if (
-            Object.values(indexes.live.runtimeByChatId).some(
-              (runtime) =>
-                ACTIVE_STATUSES.has(runtime.status) ||
-                runtime.queuedMessageIds.length,
-            )
+            options?.omitSettledQueuedSends
+              ? hasUnsettledArchiveRuntime(indexes)
+              : Object.values(indexes.live.runtimeByChatId).some(
+                  (runtime) =>
+                    ACTIVE_STATUSES.has(runtime.status) ||
+                    runtime.queuedMessageIds.length,
+                )
           ) {
             throw new Error('Chat capture requires all active turns to settle');
           }
@@ -1329,7 +1495,61 @@ export class ChatStorageV2 {
             // unexpected external modifications before authority publication.
             if (sourceTreeDigest !== (await treeDigest(this.directory)))
               throw new Error('Chat capture source changed during copy');
-            if (projection || updateMetadata) {
+            let omittedQueuedSends = false;
+            if (options?.omitSettledQueuedSends) {
+              const nextRuntimeByChatId: Record<string, ChatRuntimeState> = {};
+              for (const [chatId, runtime] of Object.entries(
+                indexes.live.runtimeByChatId,
+              )) {
+                if (
+                  runtime.status === 'queued' ||
+                  runtime.queuedMessageIds.length > 0 ||
+                  (runtime.queuedMessages?.length ?? 0) > 0
+                ) {
+                  omittedQueuedSends = true;
+                  const cleaned: ChatRuntimeState = {
+                    ...runtime,
+                    status:
+                      runtime.status === 'queued' ? 'idle' : runtime.status,
+                    queuedMessageIds: [],
+                  };
+                  delete cleaned.queuedMessages;
+                  nextRuntimeByChatId[chatId] = cleaned;
+                } else {
+                  nextRuntimeByChatId[chatId] = runtime;
+                }
+              }
+              let tabsChanged = false;
+              const nextLiveTabs = indexes.live.tabs.map((tab) => {
+                const sanitized = sanitizeArchivedTabInputDelivery(tab);
+                if (sanitized.changed) tabsChanged = true;
+                return sanitized.tab;
+              });
+              let archivedTabsChanged = false;
+              const nextArchivedEntries = indexes.archive.archived.map(
+                (entry) => {
+                  const sanitized = sanitizeArchivedTabInputDelivery(entry.tab);
+                  if (!sanitized.changed) return entry;
+                  archivedTabsChanged = true;
+                  return { ...entry, tab: sanitized.tab };
+                },
+              );
+              if (omittedQueuedSends || tabsChanged || archivedTabsChanged) {
+                omittedQueuedSends = true;
+                indexes.live = {
+                  ...indexes.live,
+                  ...(tabsChanged ? { tabs: nextLiveTabs } : {}),
+                  runtimeByChatId: nextRuntimeByChatId,
+                };
+                if (archivedTabsChanged) {
+                  indexes.archive = {
+                    ...indexes.archive,
+                    archived: nextArchivedEntries,
+                  };
+                }
+              }
+            }
+            if (projection || updateMetadata || omittedQueuedSends) {
               if (sourceFormat !== 'v4') updateMetadata?.(indexes);
               await writeJson(
                 chatIndexRecord(destination.sealing, 'live-index.json'),
@@ -1372,6 +1592,7 @@ export class ChatStorageV2 {
                 throw new Error(
                   'Child stream parent was deleted during capture',
                 );
+            check?.();
             await clearPromotionDestination(destination.directory);
             await rename(staging, destination.directory);
             destination.committedSummary = undefined;
@@ -1386,17 +1607,20 @@ export class ChatStorageV2 {
               scopeId: destination.scopeId,
               migrationId,
               sourceRevision: indexes.live.revision,
-              sourceDigest: projection
-                ? await treeDigest(destination.directory)
-                : sourceDigest,
+              sourceDigest:
+                projection || omittedQueuedSends
+                  ? await treeDigest(destination.directory)
+                  : sourceDigest,
               cleanupComplete: true,
             };
+            check?.();
             await writeJson(
               chatManifestRecord(destination.sealing),
               destination.manifestPath,
               sourceFormat === 'v4'
                 ? ({ version: 4, ...copied } satisfies Format4StorageManifest)
                 : ({ version: 2, ...copied } satisfies StorageManifest),
+              beforePublish,
             );
           } finally {
             await rm(staging, { recursive: true, force: true });

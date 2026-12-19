@@ -1,7 +1,5 @@
-import {
-  CODE_REVIEW_CHAT_PROJECT_ID,
-  PLAN_EXPLORE_CHAT_PROJECT_ID,
-} from '@canopy/desktop-shared/types';
+import { CODE_REVIEW_CHAT_PROJECT_ID } from '@canopy/desktop-shared/types';
+import { isRetiredPlanChatScope } from '@canopy/desktop-shared/lib/retired-chat-scopes';
 import { isBotProjectId } from '@canopy/protocol/chat-targets';
 import type { WorkspaceContext } from '@canopy/protocol/workspace-context';
 import {
@@ -10,7 +8,6 @@ import {
 } from '../services/background-execution-context';
 import { getCodeReviewTarget } from './code-review-registry';
 import { logMainProcessWarn } from './main-process-logging';
-import { getPlanExploreTarget } from './plan-explore-registry';
 
 export type WorkOwnerOrganization =
   | { kind: 'organization'; organizationId: string }
@@ -25,9 +22,8 @@ export interface WorkOwnerTarget {
 async function resolveRealTarget(
   target: WorkOwnerTarget,
 ): Promise<WorkOwnerTarget | null> {
-  if (target.projectId === PLAN_EXPLORE_CHAT_PROJECT_ID) {
-    return getPlanExploreTarget(target.worktreeId);
-  }
+  // A legacy plan chat borrows no worktree, so its owner is unknown.
+  if (isRetiredPlanChatScope(target.projectId)) return null;
   if (target.projectId === CODE_REVIEW_CHAT_PROJECT_ID) {
     return getCodeReviewTarget(target.worktreeId);
   }

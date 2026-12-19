@@ -30,8 +30,9 @@ import { logMainProcessWarn } from '../lib/main-process-logging';
  * answers `worker.agent.providerUsage.load`. Main publishes a new revision
  * when its facts differ from the held ones: before each load and, once the
  * first load has run, after each reconnect and whenever cached usage, a
- * native sign-in, the account proxy inventory or the AI Credits routing
- * choice changes. A native sign-in change invalidates the held revision at
+ * native sign-in, the account proxy inventory, a durable account proxy
+ * opt-in or routing commit (before the proxy reconciles it) or the AI
+ * Credits routing choice changes. A native sign-in change invalidates the held revision at
  * once; a proxy or routing change invalidates it when the accounts the new
  * read lists differ. Any change fences in-flight loads until main has
  * checked its facts again, and a load that newer facts overtake is read
@@ -59,7 +60,7 @@ const DAEMON_UNAVAILABLE_CODE = 'worker.agent.providerUsage.daemonUnavailable';
 /** Main's own usage facts and their change signals; no provider I/O. */
 export interface ProviderUsageSnapshotSource {
   /** The curated projection over cached usage and the passive proxy state. */
-  read(): Promise<RemoteControlProviderUsageProjection>;
+  read(signal?: AbortSignal): Promise<RemoteControlProviderUsageProjection>;
   /** Cached usage changed. */
   onChanged(listener: () => void): () => void;
   /**
@@ -70,7 +71,8 @@ export interface ProviderUsageSnapshotSource {
   onSignInChanged(listener: () => void): () => void;
   /**
    * Whose accounts the projection lists may have changed: the account
-   * proxy's connection or inventory, or the AI Credits routing choice.
+   * proxy's connection or inventory, a committed proxy opt-in or routing
+   * preference, or the AI Credits routing choice.
    */
   onAccountsChanged(listener: () => void): () => void;
 }
@@ -83,7 +85,9 @@ export interface ProviderUsageDaemonRoute {
 }
 
 /** The retryable outage refusal every unreachable-daemon path answers. */
-function unavailable(cause?: unknown): CanopyOperationError {
+export function createProviderUsageUnavailableError(
+  cause?: unknown,
+): CanopyOperationError {
   return new CanopyOperationError(
     {
       kind: 'unavailable',
@@ -95,6 +99,8 @@ function unavailable(cause?: unknown): CanopyOperationError {
     cause,
   );
 }
+
+const unavailable = createProviderUsageUnavailableError;
 
 /** The route's sessions on main's shared lane, with owner handover. */
 export function createProviderUsageRouteSessions(
@@ -181,10 +187,17 @@ function accountsOf(state: WorkerAgentProviderUsageSnapshotState): string {
 }
 
 /** Settles with `pending`, or refuses typed once `ms` passes. */
-function within<T>(pending: Promise<T>, ms: number): Promise<T> {
+function within<T>(
+  pending: Promise<T>,
+  ms: number,
+  onTimeout?: () => void,
+): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const expired = new Promise<never>((_resolve, reject) => {
-    timer = setTimeout(() => reject(unavailable()), ms);
+    timer = setTimeout(() => {
+      onTimeout?.();
+      reject(unavailable());
+    }, ms);
     timer.unref?.();
   });
   return Promise.race([pending, expired]).finally(() => clearTimeout(timer));
@@ -257,24 +270,43 @@ export function createProviderUsageDaemonRoute(options: {
     return true;
   };
 
-  /** The projection as a snapshot state; never a partial or raw one. */
-  const readState =
-    async (): Promise<WorkerAgentProviderUsageSnapshotState> => {
-      try {
-        const parsed = WorkerAgentProviderUsageProjectionSchema.safeParse(
-          await within(source.read(), CALL_TIMEOUT_MS),
-        );
-        if (parsed.success) return { kind: 'present', projection: parsed.data };
-        logMainProcessWarn('Provider usage snapshot failed its contract', {
-          issues: parsed.error.issues.length,
-        });
-      } catch (error) {
-        logMainProcessWarn('Provider usage snapshot could not be read', {
-          error: error instanceof Error ? error.name : 'unknown',
-        });
-      }
-      return { kind: 'absent', reason: 'unavailable' };
-    };
+  /**
+   * The projection as a snapshot state; never a partial or raw one. A read
+   * that missed its deadline also carries that retryable refusal, so the
+   * load answers it rather than the absent snapshot's `never`.
+   */
+  const readState = async (): Promise<{
+    readonly state: WorkerAgentProviderUsageSnapshotState;
+    readonly timedOut?: CanopyOperationError;
+  }> => {
+    const controller = new AbortController();
+    try {
+      const readPromise = source.read(controller.signal);
+      // Avoid unhandled rejections if `readPromise` settles after expiry.
+      void readPromise.catch(() => undefined);
+      const parsed = WorkerAgentProviderUsageProjectionSchema.safeParse(
+        await within(readPromise, CALL_TIMEOUT_MS, () => controller.abort()),
+      );
+      if (parsed.success)
+        return { state: { kind: 'present', projection: parsed.data } };
+      logMainProcessWarn('Provider usage snapshot failed its contract', {
+        issues: parsed.error.issues.length,
+      });
+    } catch (error) {
+      logMainProcessWarn('Provider usage snapshot could not be read', {
+        error: error instanceof Error ? error.name : 'unknown',
+      });
+      if (
+        error instanceof CanopyOperationError &&
+        error.payload.code === DAEMON_UNAVAILABLE_CODE
+      )
+        return {
+          state: { kind: 'absent', reason: 'unavailable' },
+          timedOut: error,
+        };
+    }
+    return { state: { kind: 'absent', reason: 'unavailable' } };
+  };
 
   const sync = async (): Promise<VerifiedSnapshot | undefined> => {
     const observed = generation;
@@ -286,7 +318,7 @@ export function createProviderUsageDaemonRoute(options: {
         return undefined;
       invalidate = false;
     }
-    const state = await readState();
+    const { state, timedOut } = await readState();
     if (observed !== generation) return undefined;
     // Only accounts that differ revoke the held revision; an unchanged
     // inventory refresh leaves it, and its loads, alone.
@@ -298,6 +330,8 @@ export function createProviderUsageDaemonRoute(options: {
       return undefined;
     if (!(await publish(state, observed)) || observed !== generation)
       return undefined;
+    // The daemon now holds nothing current; the caller may retry the read.
+    if (timedOut) throw timedOut;
     recheck = false;
     return {
       generation: observed,

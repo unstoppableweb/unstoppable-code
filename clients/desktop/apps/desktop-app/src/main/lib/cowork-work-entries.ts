@@ -51,10 +51,18 @@ import type { BotStartHold } from '../bots/bot-work-limit';
 import type { DeltaJournalCheckpointRotation } from '../services/chat-state-v2-backend';
 import { readWorkspaceDefaultLayoutMode } from '@canopy/desktop-shared/node/lib/panel-layout-mode';
 import {
+  getDataDir,
+  getWorktreeDataDir,
   getWorkspaceChatTabsFilePath,
   getWorkspaceChatArchivesFilePath,
   getWorkspaceChatJournalFilePath,
 } from './paths';
+import { withContainedFile } from '@canopy/core-runtime/node/path-safety';
+import {
+  CORE_PANEL_LAYOUT_WORKTREE_MAX_BYTES,
+  CorePanelLayoutWorktreeRawSchema,
+} from '@canopy/protocol/canopy-core';
+import { peekElectronDaemonHost } from '../canopy-runtime/electron-daemon-access';
 import {
   activateWorkEntryRegistryDurably,
   notifyWorkEntryListChanged,
@@ -1129,6 +1137,11 @@ interface CreateWorkEntryOptions {
   createdBy?: TaskCreator;
   /** CAN-10290: at the Bot's work limit, create and hold instead of refusing. */
   botHold?: BotStartHold;
+  /**
+   * Skips empty-entry reuse and creates a fresh Work Entry when the caller
+   * could not confirm pending panel-layout saves settled before creation.
+   */
+  skipEmptyEntryReuse?: boolean;
 }
 
 interface CreatedWorkEntry {
@@ -1185,6 +1198,90 @@ export async function createWorkEntry(
   );
 }
 
+type WorkEntryPanelLayoutReuseCheck =
+  | { readonly status: 'absent' }
+  | { readonly status: 'present'; readonly layout: unknown }
+  | { readonly status: 'unavailable' };
+
+async function readWorkEntryPanelLayoutOfflineReadOnly(
+  workspaceId: string,
+  entryId: string,
+): Promise<WorkEntryPanelLayoutReuseCheck> {
+  const filePath = join(
+    getWorktreeDataDir(workspaceId, entryId),
+    'panel-layout.json',
+  );
+  try {
+    const read = await withContainedFile(getDataDir(), filePath, async (fh) => {
+      const info = await fh.stat();
+      if (info.size > CORE_PANEL_LAYOUT_WORKTREE_MAX_BYTES) {
+        return { status: 'unavailable' as const };
+      }
+      const chunks: Buffer[] = [];
+      let total = 0;
+      const buf = Buffer.allocUnsafe(
+        Math.min(64 * 1024, CORE_PANEL_LAYOUT_WORKTREE_MAX_BYTES + 1),
+      );
+      for (;;) {
+        const remaining = CORE_PANEL_LAYOUT_WORKTREE_MAX_BYTES + 1 - total;
+        const toRead = Math.min(buf.length, remaining);
+        const { bytesRead } = await fh.read(buf, 0, toRead, null);
+        if (bytesRead === 0) break;
+        total += bytesRead;
+        if (total > CORE_PANEL_LAYOUT_WORKTREE_MAX_BYTES) {
+          return { status: 'unavailable' as const };
+        }
+        chunks.push(Buffer.from(buf.subarray(0, bytesRead)));
+      }
+      return {
+        status: 'ok' as const,
+        raw: Buffer.concat(chunks, total).toString('utf8'),
+      };
+    });
+    if (read.status === 'unavailable') return { status: 'unavailable' };
+    const parsed: unknown = JSON.parse(read.raw);
+    const validated = CorePanelLayoutWorktreeRawSchema.safeParse(parsed);
+    if (!validated.success) {
+      return { status: 'unavailable' };
+    }
+    return { status: 'present', layout: validated.data };
+  } catch (error) {
+    // Only confirmed absence (ENOENT) proves the candidate has no persisted
+    // layout; confinement refusals, I/O errors, over-depth/oversized payloads,
+    // and corrupt JSON skip reuse.
+    if (isErrnoException(error) && error.code === 'ENOENT') {
+      return { status: 'absent' };
+    }
+    return { status: 'unavailable' };
+  }
+}
+
+async function loadWorkEntryPanelLayoutForReuse(
+  workspaceId: string,
+  entryId: string,
+): Promise<WorkEntryPanelLayoutReuseCheck> {
+  if (peekElectronDaemonHost() !== undefined) {
+    try {
+      const result =
+        await panelLayoutPersistenceStore.loadWorktreeLayoutWithState(
+          workspaceId,
+          entryId,
+        );
+      if (result.fileState === 'absent') {
+        return { status: 'absent' };
+      }
+      if (result.fileState === 'present') {
+        return { status: 'present', layout: result.layout };
+      }
+      // Missing or 'corrupt' fileState never establishes absence.
+      return { status: 'unavailable' };
+    } catch {
+      return { status: 'unavailable' };
+    }
+  }
+  return readWorkEntryPanelLayoutOfflineReadOnly(workspaceId, entryId);
+}
+
 /** The planned entry a replay expected was removed before its transaction. */
 class ReplayedEntryGoneError extends Error {}
 
@@ -1222,7 +1319,11 @@ async function createWorkEntryNow(
     }
     let file = priorFile ?? EMPTY_FILE;
 
-    if (!options?.title && !options?.id) {
+    if (
+      !options?.title &&
+      !options?.id &&
+      options?.skipEmptyEntryReuse !== true
+    ) {
       const hydrated = await hydrateMissingSummaries(workspaceId, file);
       file = hydrated.file;
       const emptyCandidates = file.entries
@@ -1249,19 +1350,25 @@ async function createWorkEntryNow(
             (!options?.sidebarItemGroupId || meta.pinned !== true),
         );
       for (const candidate of emptyCandidates) {
-        const layout = panelLayoutPersistenceStore.loadWorktreeLayout(
+        const layoutCheck = await loadWorkEntryPanelLayoutForReuse(
           workspaceId,
           candidate.id,
         );
-        if (
-          layout !== null &&
-          (typeof layout !== 'object' ||
-            !('hasUserChanges' in layout) ||
-            layout.hasUserChanges !== false)
-        ) {
-          const row = file.entries.find((entry) => entry.id === candidate.id);
-          if (row) row.hasUserChanges = true;
+        if (layoutCheck.status === 'unavailable') {
           continue;
+        }
+        if (layoutCheck.status === 'present') {
+          const { layout } = layoutCheck;
+          if (
+            typeof layout !== 'object' ||
+            layout === null ||
+            !('hasUserChanges' in layout) ||
+            layout.hasUserChanges !== false
+          ) {
+            const row = file.entries.find((entry) => entry.id === candidate.id);
+            if (row) row.hasUserChanges = true;
+            continue;
+          }
         }
         // Reuse checks inspect unopened history too. A legacy archive read via
         // the repository would migrate every rejected candidate under this lock.
@@ -1680,29 +1787,60 @@ function isBotFirstTaskId(projectId: string, entryId: string): boolean {
  * Removes a work entry's registry row. Per-worktree data removal
  * (`cleanupPersistedWorktreeData`) and session teardown are the caller's
  * responsibility — this only edits the registry.
+ *
+ * When `onlyIfUncustomized: true` is passed (for rolled-back Work Entries),
+ * the decision runs inside the registry's write queue: a user change
+ * (`hasUserChanges: true`) or a missing registry keeps the row and invokes
+ * `onKept`; otherwise the row is removed (or already absent).
  */
 export async function removeWorkEntryRow(
   projectId: string,
   entryId: string,
+  options?: {
+    readonly onlyIfUncustomized?: boolean;
+    readonly onKept?: () => void;
+  },
 ): Promise<void> {
   const workspaceId = resolveWorkEntryWorkspaceId(projectId);
-  if (isBotFirstTaskId(projectId, entryId)) {
-    // Removing a Bot's first Task keeps the durable proof it committed.
-    await workEntryRepository.transact(workspaceId, async (tx) => {
+  const onlyIfUncustomized = options?.onlyIfUncustomized === true;
+  let removed = true;
+  if (onlyIfUncustomized || isBotFirstTaskId(projectId, entryId)) {
+    removed = await workEntryRepository.transact(workspaceId, async (tx) => {
+      if (
+        onlyIfUncustomized &&
+        !(await workEntryRepository.readIfPresent(workspaceId))
+      ) {
+        return false;
+      }
       const file = await tx.read();
+      if (onlyIfUncustomized) {
+        const row = file.entries.find((entry) => entry.id === entryId);
+        if (!row) return true;
+        if (row.hasUserChanges === true) return false;
+      }
       const entries = file.entries.filter((entry) => entry.id !== entryId);
+      const changed = entries.length < file.entries.length;
+      if (onlyIfUncustomized && !changed) return true;
       await tx.write({
         ...file,
         entries,
-        ...(entries.length < file.entries.length
+        // Removing a Bot's first Task keeps the durable proof it committed.
+        ...(isBotFirstTaskId(projectId, entryId) && changed
           ? { firstTaskCommitted: true }
           : {}),
       });
+      return true;
     });
-  } else await workEntryRepository.removeRow(workspaceId, entryId);
-  liveSummaries.delete(summaryCacheKey(workspaceId, entryId));
-  // Removal shifts the registry index of every later sibling.
-  notifyWorkEntryListChanged(workspaceId);
+  } else {
+    await workEntryRepository.removeRow(workspaceId, entryId);
+  }
+  if (removed) {
+    liveSummaries.delete(summaryCacheKey(workspaceId, entryId));
+    // Removal shifts the registry index of every later sibling.
+    notifyWorkEntryListChanged(workspaceId);
+  } else {
+    options?.onKept?.();
+  }
 }
 
 /** Registry-only append used by the migration (no reuse semantics). */

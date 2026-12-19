@@ -41,6 +41,10 @@ import {
   reconcileArchivedGitRefsForWorkspace,
   recoverArchivedGitTeardownsForWorkspace,
 } from './archived-container-git';
+import {
+  readWorkEntriesFileStrict,
+  workEntryRegistryExists,
+} from './cowork-work-entries';
 import { readDestructiveRecoveryProtection } from './w5-destructive-recovery';
 
 export { DEFAULT_ARCHIVE_RETENTION_DAYS };
@@ -251,6 +255,32 @@ export async function purgeExpiredArchivedContainersForWorkspace(
       let count = 0;
       const recoveryProtection =
         await readDestructiveRecoveryProtection(projectId);
+      // Pending Work Entry generations whose row still exists in work-entries.json
+      // (for example after wipe succeeded but row removal failed) must keep their
+      // archive protected from automatic retention purge until the row is gone.
+      // Driven by the archive's `work-entry` kind rather than the in-memory
+      // workspace cache, so cold sweeps over unregistered Cowork workspaces
+      // still fail closed on unreadable registries and protect live rows.
+      let pendingWorkEntryGenerations: ReadonlyMap<string, string> | undefined;
+      let pendingWorkEntryLookupFailed = false;
+      let pendingWorkEntryLookupDone = false;
+      const loadPendingWorkEntryGenerations = async (): Promise<void> => {
+        if (pendingWorkEntryLookupDone) return;
+        pendingWorkEntryLookupDone = true;
+        try {
+          if (await workEntryRegistryExists(projectId)) {
+            const registry = await readWorkEntriesFileStrict(projectId);
+            pendingWorkEntryGenerations = new Map(
+              registry.entries.map((entry) => [entry.id, entry.createdAt]),
+            );
+          } else {
+            pendingWorkEntryGenerations = new Map();
+          }
+        } catch {
+          // Fail closed for Work Entry archives when their registry cannot be read.
+          pendingWorkEntryLookupFailed = true;
+        }
+      };
       for (const manifest of await listArchivedContainerManifests(projectId)) {
         // Locked containers are exempt until the user unlocks them (which
         // also restarts the retention window from the unlock time).
@@ -266,6 +296,15 @@ export async function purgeExpiredArchivedContainersForWorkspace(
         }
         if (recoveryProtection.protects(manifest.id)) {
           continue;
+        }
+        if (manifest.kind === 'work-entry' && !manifest.restoredTo) {
+          await loadPendingWorkEntryGenerations();
+          if (
+            pendingWorkEntryLookupFailed ||
+            pendingWorkEntryGenerations?.get(manifest.id) === manifest.createdAt
+          ) {
+            continue;
+          }
         }
         // Keep it until its Ledger mapping is durable elsewhere.
         if (!(await secureLedgerRestoreMapping(manifest))) continue;

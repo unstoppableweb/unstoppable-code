@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, type JSX } from 'react';
+import { useState, type JSX, type ReactNode } from 'react';
 import type { BotMode, EffectiveBotMode } from '@canopy/protocol/bots/bot-mode';
 import {
   Badge,
@@ -75,6 +75,11 @@ export interface BotModeDialogProps {
   readonly onRetry: () => void;
   readonly onChange: (mode: BotMode | null) => void;
   readonly onClose: () => void;
+  /**
+   * Why the dialog opened, when something else opened it (CAN-10162 R5: a
+   * workflow its mode stopped). Shown above the choices; it decides nothing.
+   */
+  readonly context?: ReactNode;
 }
 
 /**
@@ -92,6 +97,7 @@ export function BotModeDialog({
   onRetry,
   onChange,
   onClose,
+  context,
 }: BotModeDialogProps): JSX.Element {
   // While the Autopilot confirmation waits, its button is the primary.
   const [autopilotPending, setAutopilotPending] = useState(false);
@@ -119,6 +125,7 @@ export function BotModeDialog({
           How much should <span className={REPLAY_MASK_CLASS}>{botName}</span>{' '}
           do on its own?
         </Heading>
+        {context}
         {view === null ? (
           loadFailed ? (
             <ErrorState

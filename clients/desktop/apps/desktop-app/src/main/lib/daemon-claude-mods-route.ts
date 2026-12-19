@@ -7,12 +7,11 @@ import {
   CanopyOperationError,
   type PlatformOperatingSystem,
 } from '@canopy/core-runtime';
+import { RetiredChatScopeError } from './retired-chat-scope-guard';
 import { bumpClaudeModConsentEpoch } from '@canopy/desktop-shared/node/claude/claude-mod-consent-epoch';
 import { resolveClaudeModConfigDirectory } from '@canopy/desktop-shared/node/claude/claude-mod-admission-launch';
-import {
-  CODE_REVIEW_CHAT_PROJECT_ID,
-  PLAN_EXPLORE_CHAT_PROJECT_ID,
-} from '@canopy/desktop-shared/types';
+import { isRetiredPlanChatScope } from '@canopy/desktop-shared/lib/retired-chat-scopes';
+import { CODE_REVIEW_CHAT_PROJECT_ID } from '@canopy/desktop-shared/types';
 import {
   CORE_CATALOG_CLAUDE_MODS_GRANTS,
   type CanopyCallerDescriptor,
@@ -59,9 +58,10 @@ import {
  *
  * Selected on macOS, Linux, and Windows (`win32: true`) over main's proven
  * desktop peer. Core-daemon owns the preferences read/write and plugin digest
- * inspection; main supplies the evaluated feature flag, translates in-memory
- * borrowing chat scopes (`plan-explore-chat`, `code-review-chat`) to their
- * target workspace/worktree ids, sends only a SHA-256 hash of its canonical
+ * inspection; main supplies the evaluated feature flag, translates the
+ * borrowing `code-review-chat` scope to its target workspace/worktree ids,
+ * refuses reads for a legacy plan chat (`RetiredChatScopeError`, before any
+ * daemon dispatch), sends only a SHA-256 hash of its canonical
  * Claude config directory (never a host path), and applies post-commit live
  * session reload / consent-epoch notifications for Claude sessions hosted in
  * Electron main.
@@ -106,10 +106,10 @@ function resolveBorrowingContext(
   context: ClaudeModsChatContext | undefined,
 ): CatalogClaudeModsChatContext | undefined {
   if (!context) return undefined;
-  if (
-    context.projectId !== PLAN_EXPLORE_CHAT_PROJECT_ID &&
-    context.projectId !== CODE_REVIEW_CHAT_PROJECT_ID
-  ) {
+  // A legacy plan chat borrows no worktree. Its updates still reach the
+  // daemon unchanged: a revocation must never be refused, and an `allow`
+  // answers `plugin-not-found` there.
+  if (context.projectId !== CODE_REVIEW_CHAT_PROJECT_ID) {
     return context;
   }
   try {
@@ -200,6 +200,11 @@ async function acquireSession(
 export async function getClaudeModsInDaemon(
   args: ClaudeModsGetArgs,
 ): Promise<ClaudeModsState> {
+  // Permanent, so refused before any daemon selection rather than reported
+  // as a retryable outage.
+  if (args.context && isRetiredPlanChatScope(args.context.projectId)) {
+    throw new RetiredChatScopeError();
+  }
   if (!selectDaemonClaudeMods()) {
     throw daemonUnavailableError('same_request');
   }

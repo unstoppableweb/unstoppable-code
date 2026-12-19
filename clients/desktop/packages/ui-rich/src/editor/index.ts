@@ -39,6 +39,8 @@ export {
   focusEditor,
   insertTextAtCursor,
   replaceInterimRange,
+  replaceTextBeforeCursor,
+  textBeforeCursor,
   resetEditor,
   restoreEditorContent,
   serializeEditorValue,

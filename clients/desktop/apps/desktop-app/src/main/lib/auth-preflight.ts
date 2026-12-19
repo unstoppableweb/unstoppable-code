@@ -1,5 +1,5 @@
 import { getCachedAccountMcpConnection } from '../canopy-cloud/mcp-connections';
-import { readMcpAccountIndexEntry } from '../mcp/account-routing';
+import { lookupMcpAccountIndexEntry } from '../mcp/account-routing';
 // ---------------------------------------------------------------------------
 // Send-time authentication preflight (CAN-1814 PR 5).
 //
@@ -13,8 +13,9 @@ import { readMcpAccountIndexEntry } from '../mcp/account-routing';
 // ## Zero network I/O — the load-bearing constraint
 //
 // Every read below is local: the encrypted MCP OAuth token store, the
-// `mcp-servers/server-<id>.json` files, the preferences file, and the chat's
-// own persisted selections. Nothing here POSTs, spawns, or opens a browser.
+// device MCP servers as this computer's background service reads them
+// (CAN-10371), the preferences file, and the chat's own persisted
+// selections. Nothing here POSTs, spawns, or opens a browser.
 //
 //   - CAN-399. `plugins/mcp-inventory.ts` infers whether an HTTP MCP server
 //     needs OAuth by POSTing `initialize` upstream
@@ -44,9 +45,9 @@ import type {
 } from '@canopy/desktop-shared/types';
 import type {
   McpHttpAuthHandler,
-  McpServerFile,
+  McpServerFileView,
+  McpServersIndexFile,
 } from '@canopy/execution-engine/types/mcp-servers';
-import { normalizeMcpServerFile } from '@canopy/execution-engine/types/mcp-servers';
 import { chatSurfaceUsesGlobalPluginDefaults } from '@canopy/desktop-shared/lib/effective-plugin-selections';
 import {
   getMcpHttpAuthDefault,
@@ -54,8 +55,15 @@ import {
 } from '@canopy/execution-engine/lib/mcp-http-auth';
 import { toAuthDiagnosticDetail } from '@canopy/execution-engine/agent-failures/auth-diagnostic-detail';
 import { TurnAuthPreflightBlockedError } from './auth-preflight-error';
-import { safeReadJsonAsync } from './fs-utils';
-import { getMcpServerFilePath } from './paths';
+import {
+  MCP_SERVER_READ_DEADLINE_MS,
+  MCP_SERVER_VIEW_READ_CONCURRENCY,
+  isDaemonReadableServerId,
+  readMcpServerIndexFromDaemon,
+  readMcpServerViewFromDaemon,
+  type McpServerIndexRead,
+} from './daemon-mcp-server-route';
+import { mapWithConcurrency } from './concurrency';
 import { readPreferencesFile } from './preferences-store';
 import {
   getMcpOAuthAuthStatus,
@@ -182,22 +190,24 @@ function mcpAuthFailureClass(
 }
 
 /**
- * Read one server file. ASYNC deliberately: this runs on the Electron main
- * thread once per selected MCP server on every send, and `readFileSync` there
- * blocks the event loop (CAN-1814 review). Still purely local — see the
+ * Read one server's redacted view through the daemon's lock-free `get`
+ * (CAN-10371). This runs once per selected MCP server on every send, so it
+ * stays async and off the event loop. Still purely local — see the
  * zero-network note in this module's header.
  */
-async function readMcpServerFile(
+async function readMcpServerView(
   serverId: string,
-): Promise<McpServerFile | null> {
+  deadline: AbortSignal,
+): Promise<McpServerFileView | null> {
   try {
-    return normalizeMcpServerFile(
-      await safeReadJsonAsync<unknown>(getMcpServerFilePath(serverId)),
-      serverId,
-    );
+    const read = await readMcpServerViewFromDaemon(serverId, {
+      signal: deadline,
+    });
+    return read.kind === 'found' ? read.file : null;
   } catch {
-    // Unknown is not broken. `plugin-resolver.ts` warns and skips an
-    // unreadable server, so the turn is not blocked on it either.
+    // Unknown is not broken: an outage or an unreadable server contributes
+    // no blocker. `plugin-resolver.ts` warns and skips an unreadable server,
+    // so the turn is not blocked on it either.
     return null;
   }
 }
@@ -229,19 +239,31 @@ async function readMcpServerFile(
  * none. Every `null` below is a deliberate "cannot be proven broken from
  * cache", not an oversight — see {@link resolveMcpBlockers}.
  */
+function enabledHttpConfig(
+  file: McpServerFileView | null,
+  configId: string,
+): McpServerFileView['server']['configs'][number] | null {
+  if (!file || file.server.definition.type !== 'http') return null;
+  const config = file.server.configs.find((entry) => entry.id === configId);
+  return config?.enabled ? config : null;
+}
+
 async function resolveMcpBlockerForRef(
+  file: McpServerFileView | null,
   ref: { serverId: string; configId: string },
   selections: ChatTabPluginSelections,
   defaultHandler: McpHttpAuthHandler,
+  index: McpServerIndexRead,
 ): Promise<AuthDependencyFailure | null> {
-  const file = await readMcpServerFile(ref.serverId);
-  if (!file) return null;
+  const config = enabledHttpConfig(file, ref.configId);
+  if (!file || !config) return null;
   const { definition } = file.server;
-  if (definition.type !== 'http') return null;
-  const config = file.server.configs.find((entry) => entry.id === ref.configId);
-  if (!config?.enabled) return null;
 
-  const indexEntry = await readMcpAccountIndexEntry(definition.id);
+  // An index the daemon couldn't classify, with no row for this server,
+  // leaves its handler and binding unknown, and unknown is not broken.
+  const lookup = lookupMcpAccountIndexEntry(index, definition.id);
+  if (lookup.kind === 'unknown') return null;
+  const indexEntry = lookup.kind === 'row' ? lookup.fields : undefined;
   const { handler } = getMcpHttpAuthHandler(
     selections,
     { kind: 'standalone', serverId: definition.id, configId: config.id },
@@ -309,12 +331,135 @@ async function resolveMcpBlockerForRef(
   };
 }
 
+type McpRef = { serverId: string; configId: string };
+
+/**
+ * The refs the index doesn't rule out: a command server, or a selected
+ * config it lists as disabled, can't contribute a blocker. Skipping only
+ * ever drops a blocker, so a row that lags its server file costs at worst
+ * the mid-turn failure this module accepts (see header). A ref with no row
+ * is kept.
+ */
+function refsIndexAllows<T extends McpRef>(
+  index: McpServersIndexFile,
+  refs: readonly T[],
+): T[] {
+  const rows = new Map(index.servers.map((row) => [row.id, row]));
+  return refs.filter((ref) => {
+    const row = rows.get(ref.serverId);
+    return (
+      !row ||
+      (row.type === 'http' &&
+        !row.configs.some(
+          (config) => config.id === ref.configId && !config.enabled,
+        ))
+    );
+  });
+}
+
+/**
+ * The views of the servers `refs` name that the index allows and `known`
+ * lacks. Concurrent, not sequential: these are independent local reads on
+ * the send path. Bounded, so a large selection can't exhaust the shared
+ * daemon session. Once `deadline` passes nothing more is read, and an
+ * unread view is unknown.
+ */
+async function readViewsIndexAllows(
+  index: McpServersIndexFile,
+  refs: readonly McpRef[],
+  known: ReadonlyMap<string, McpServerFileView | null>,
+  deadline: AbortSignal,
+): Promise<Map<string, McpServerFileView | null>> {
+  const serverIds = Array.from(
+    new Set(refsIndexAllows(index, refs).map((ref) => ref.serverId)),
+  ).filter((serverId) => !known.has(serverId));
+  const read = await mapWithConcurrency(
+    serverIds,
+    MCP_SERVER_VIEW_READ_CONCURRENCY,
+    async (serverId): Promise<[string, McpServerFileView | null]> => [
+      serverId,
+      deadline.aborted ? null : await readMcpServerView(serverId, deadline),
+    ],
+  );
+  return new Map([...known, ...read]);
+}
+
+interface DeviceServerReads {
+  readonly index: McpServerIndexRead;
+  readonly views: Map<string, McpServerFileView | null>;
+}
+
+/** `null` when the index can't be read: unknown, and unknown is not broken. */
+function readDeviceIndex(
+  deadline: AbortSignal,
+): Promise<McpServerIndexRead | null> {
+  return readMcpServerIndexFromDaemon({ signal: deadline }).catch(
+    (): null => null,
+  );
+}
+
+/** The index, then the views it allows; `null` as {@link readDeviceIndex}. */
+async function readDeviceServers(
+  refs: readonly McpRef[],
+  deadline: AbortSignal,
+): Promise<DeviceServerReads | null> {
+  const index = await readDeviceIndex(deadline);
+  if (!index) return null;
+  return {
+    index,
+    views: await readViewsIndexAllows(index.index, refs, new Map(), deadline),
+  };
+}
+
 async function resolveMcpBlockers(
   selections: ChatTabPluginSelections,
   overlayPreferences: PreferencesData | undefined,
 ): Promise<AuthDependencyFailure[]> {
+  // One deadline for every daemon read below, so a slow service holds the
+  // send for one read deadline at most, not one per batch of reads.
+  const batch = new AbortController();
+  const timer = setTimeout(() => batch.abort(), MCP_SERVER_READ_DEADLINE_MS);
+  try {
+    return await resolveMcpBlockersBy(
+      selections,
+      overlayPreferences,
+      batch.signal,
+    );
+  } finally {
+    clearTimeout(timer);
+    // A prefetch an early return discarded sends no further read.
+    batch.abort();
+  }
+}
+
+async function resolveMcpBlockersBy(
+  selections: ChatTabPluginSelections,
+  overlayPreferences: PreferencesData | undefined,
+  deadline: AbortSignal,
+): Promise<AuthDependencyFailure[]> {
+  // Started from the selected device refs while the effective refs resolve,
+  // which takes longer; a ref the effective set adds (from a Collection) is
+  // read after. The only waste is a read for a ref the policy turns off.
+  // An id no device file can have (an account-only server) has no view, so
+  // it can't block and needs no device read at all.
+  const selected = (selections.mcpServerRefs ?? []).filter(
+    (ref) =>
+      ref.owner?.type !== 'organization' &&
+      isDaemonReadableServerId(ref.serverId),
+  );
+  const prefetched =
+    selected.length > 0 ? readDeviceServers(selected, deadline) : undefined;
   const refs = await resolveEffectivePluginSelectionRefs(selections);
-  if (refs.mcpServerRefs.length === 0) return [];
+
+  const seen = new Set<string>();
+  const uniqueRefs = refs.mcpServerRefs.filter((ref) => {
+    if (!isDaemonReadableServerId(ref.serverId)) return false;
+    const dependencyId = `${ref.serverId}:${ref.configId}`;
+    if (seen.has(dependencyId)) return false;
+    seen.add(dependencyId);
+    return true;
+  });
+  if (uniqueRefs.length === 0) return [];
 
   // The overlay already read preferences for the surfaces it applies to; only
   // the app-managed surfaces it skips pay for a read here, and only when there
@@ -323,27 +468,72 @@ async function resolveMcpBlockers(
     overlayPreferences ?? (await readPreferencesFile().catch(() => null));
   const defaultHandler = preferences?.mcpHttpAuthDefaultHandler ?? 'canopy';
 
-  const seen = new Set<string>();
-  const uniqueRefs = refs.mcpServerRefs.filter((ref) => {
-    const dependencyId = `${ref.serverId}:${ref.configId}`;
-    if (seen.has(dependencyId)) return false;
-    seen.add(dependencyId);
-    return true;
-  });
-
-  // Concurrent, not sequential: these are independent local reads and this runs
-  // on the send path, so awaiting them one at a time made latency scale with
-  // the number of selected servers for no reason. Order is preserved because
-  // `Promise.all` resolves positionally, which keeps the checklist's primary
-  // row stable.
-  const resolved = await Promise.all(
-    uniqueRefs.map((ref) =>
-      resolveMcpBlockerForRef(ref, selections, defaultHandler),
+  const device = await (prefetched ?? readDeviceServers(uniqueRefs, deadline));
+  if (!device) return [];
+  const views = await readViewsIndexAllows(
+    device.index.index,
+    uniqueRefs,
+    device.views,
+    deadline,
+  );
+  // Blockers keep the selection's order, which keeps the checklist's
+  // primary row stable.
+  const blockersOf = async (
+    refsToJudge: readonly McpRef[],
+    index: McpServerIndexRead,
+    current: ReadonlyMap<string, McpServerFileView | null>,
+  ): Promise<Array<{ ref: McpRef; blocker: AuthDependencyFailure }>> => {
+    const allowed = refsIndexAllows(index.index, refsToJudge);
+    const judged = await Promise.all(
+      allowed.map((ref) =>
+        resolveMcpBlockerForRef(
+          current.get(ref.serverId) ?? null,
+          ref,
+          selections,
+          defaultHandler,
+          index,
+        ),
+      ),
+    );
+    return allowed.flatMap((ref, at) => {
+      const blocker = judged[at];
+      return blocker ? [{ ref, blocker }] : [];
+    });
+  };
+  const first = await blockersOf(uniqueRefs, device.index, views);
+  if (!prefetched || first.length === 0) {
+    return first.map(({ blocker }) => blocker);
+  }
+  // A blocker counts only on reads started after the refs resolved: a
+  // rebind, a re-enable or a token saved meanwhile clears it. So the index
+  // and the prefetched views of the blocking servers are read again,
+  // together, under the same deadline; an unblocked send reads nothing more.
+  const blockingRefs = first.map(({ ref }) => ref);
+  const staleIds = Array.from(
+    new Set(
+      blockingRefs
+        .map((ref) => ref.serverId)
+        .filter((serverId) => device.views.has(serverId)),
     ),
   );
-  return resolved.filter(
-    (blocker): blocker is AuthDependencyFailure => blocker !== null,
+  const [index, reread] = await Promise.all([
+    readDeviceIndex(deadline),
+    mapWithConcurrency(
+      staleIds,
+      MCP_SERVER_VIEW_READ_CONCURRENCY,
+      async (serverId): Promise<[string, McpServerFileView | null]> => [
+        serverId,
+        deadline.aborted ? null : await readMcpServerView(serverId, deadline),
+      ],
+    ),
+  ]);
+  if (!index) return [];
+  const settled = await blockersOf(
+    blockingRefs,
+    index,
+    new Map([...views, ...reread]),
   );
+  return settled.map(({ blocker }) => blocker);
 }
 
 /**

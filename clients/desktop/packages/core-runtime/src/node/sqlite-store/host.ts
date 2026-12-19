@@ -1,4 +1,5 @@
 import { lstat } from 'node:fs/promises';
+import { dirname } from 'node:path';
 import { Worker } from 'node:worker_threads';
 import type { PlatformOperatingSystem } from '../../platform/platform-services';
 import { STORAGE_OWNERSHIP } from '../../storage/storage-ownership.generated';
@@ -14,17 +15,24 @@ import {
   fromPortableSqliteStoreError,
   toSqliteStoreError,
 } from './errors';
+import { imageGrants } from './image-grant';
 import { exactPathIdentity, isLosslessAbsolutePath } from './path-identity';
 import { refuseUnsupportedPlatform } from './platform-gate';
 import { isIdempotencyKey } from './receipts';
-import { registeredDatabase, type RegisteredDatabase } from './registry';
 import {
+  registeredDatabase,
+  registeredFolderDatabaseNames,
+  type RegisteredDatabase,
+} from './registry';
+import {
+  callTimeout,
   isSqliteStoreDatabaseInfo,
   isSqliteStoreStats,
   isSqliteStoreWorkerData,
   isSqliteStoreWorkerMessage,
   isSqliteStoreWriteResult,
   monotonicNow,
+  remainingCallMs,
   type SqliteStoreDatabaseInfo,
   type SqliteStoreStats,
   type SqliteStoreWorkerData,
@@ -102,8 +110,8 @@ interface Active {
   readonly call: Call;
   readonly deadline: number;
   readonly file: string | undefined;
-  readonly timer: ReturnType<typeof setTimeout>;
-  grant: 'idle' | 'checking' | 'denied';
+  timer: ReturnType<typeof setTimeout>;
+  grant: 'idle' | 'checking' | 'denied' | 'waitingImage' | 'holdingImage';
 }
 
 interface Settings {
@@ -173,10 +181,12 @@ function shutdownError(): SqliteStoreError {
   return new SqliteStoreError('STORE_SHUT_DOWN');
 }
 
-function interrupted(call: Call): SqliteStoreError {
-  return call.operation.type === 'call' && call.operation.kind === 'write'
-    ? new SqliteStoreError('STORE_OUTCOME_UNKNOWN')
-    : unavailable();
+function interrupted(active: Active, reason?: 'timeout'): SqliteStoreError {
+  const { operation } = active.call;
+  const write = operation.type === 'call' && operation.kind === 'write';
+  if (reason === 'timeout' && (!write || active.grant === 'waitingImage'))
+    return callTimeout();
+  return write ? new SqliteStoreError('STORE_OUTCOME_UNKNOWN') : unavailable();
 }
 
 async function fileIdentity(
@@ -223,8 +233,12 @@ type Grant = Extract<
   SqliteStoreWorkerMessage,
   { type: 'identity_grant_request' }
 >;
-type Diagnostics = Pick<SqliteStoreStats, 'checkpointIncomplete'>;
+type Diagnostics = Pick<
+  SqliteStoreStats,
+  'checkpointIncomplete' | 'copyFolders'
+>;
 const emptyDiagnostics: Diagnostics = {
+  copyFolders: 0,
   checkpointIncomplete: 0,
 };
 
@@ -244,6 +258,8 @@ function deferred<Value>(): Deferred<Value> {
   return { promise, resolve, reject };
 }
 
+const RECOVERY_CLEANUP_MS = 1_000;
+
 class Session {
   public readonly worker: Worker;
   public identity: string | undefined;
@@ -254,6 +270,8 @@ class Session {
   private acknowledged = false;
   private forced = false;
   private closeId: number | undefined;
+  private readonly imageSession = {};
+  private unconfirmedImage: number | undefined;
   private nextId = 0;
   private timer: ReturnType<typeof setTimeout> | undefined;
   private readonly exit = deferred<void>();
@@ -295,6 +313,7 @@ class Session {
       ...this.ref,
       shared: false,
       claimFreshFile: file === undefined && this.config.soleWriter,
+      folderDatabaseNames: registeredFolderDatabaseNames(this.ref),
     };
     const request: SqliteStoreWorkerRequest = {
       ...call.operation,
@@ -302,8 +321,15 @@ class Session {
       database,
       deadline,
     };
-    const timer = setTimeout((): void => this.fail(), call.timeoutMs);
-    this.active = { call, id, deadline, file, timer, grant: 'idle' };
+    const arm = (): ReturnType<typeof setTimeout> =>
+      setTimeout(
+        (): void => {
+          const active = this.active;
+          if (active?.id === id && this.live(active)) active.timer = arm();
+        },
+        Math.ceil(remainingCallMs(deadline)),
+      );
+    this.active = { call, id, deadline, file, timer: arm(), grant: 'idle' };
     try {
       this.worker.postMessage(request);
     } catch {
@@ -360,8 +386,8 @@ class Session {
 
   private live(active: Active): boolean {
     if (this.retiring || this.active !== active) return false;
-    if (monotonicNow() < active.deadline) return true;
-    this.fail();
+    if (remainingCallMs(active.deadline) > 0) return true;
+    this.fail('timeout');
     return false;
   }
 
@@ -398,9 +424,49 @@ class Session {
     }
   }
 
+  private ownsFile(identity: string): boolean {
+    return (
+      this.identity === identity &&
+      names.get(this.ref.identity) === this &&
+      files.get(identity) === this
+    );
+  }
+
+  private requestImage(active: Active): void {
+    const identity = this.identity;
+    if (
+      !identity ||
+      active.file !== identity ||
+      active.grant !== 'idle' ||
+      !this.ownsFile(identity)
+    )
+      return this.fail();
+    active.grant = 'waitingImage';
+    const live = (): boolean => {
+      if (!this.live(active)) return false;
+      if (active.grant === 'waitingImage' && this.ownsFile(identity))
+        return true;
+      this.fail();
+      return false;
+    };
+    const grant = (): void => {
+      active.grant = 'holdingImage';
+      this.unconfirmedImage = active.id;
+      this.control({ type: 'image_grant', id: active.id });
+    };
+    imageGrants.request(this.imageSession, active.id, grant, live);
+  }
+
   private receive(value: unknown): void {
     if (this.exited) return;
     if (!isSqliteStoreWorkerMessage(value)) return this.fail();
+    if (
+      value.type === 'image_grant_released' &&
+      value.id === this.unconfirmedImage
+    ) {
+      this.unconfirmedImage = undefined;
+      if (this.retiring && this.closeId === undefined) this.terminate();
+    }
     if (this.retiring) {
       if (value.type === 'closed' && value.id === this.closeId) {
         this.acknowledged = true;
@@ -428,6 +494,12 @@ class Session {
     if (!active || active.id !== value.id || !this.live(active)) return;
     if (value.type === 'identity_grant_request') {
       void this.grant(active, value);
+    } else if (value.type === 'image_grant_request') {
+      this.requestImage(active);
+    } else if (value.type === 'image_grant_released') {
+      if (active.grant !== 'holdingImage') return;
+      active.grant = 'idle';
+      imageGrants.release(this.imageSession, active.id);
     } else if (value.type === 'identity_grant_declined') {
       if (active.grant !== 'idle' || value.identity !== this.identity)
         return this.fail();
@@ -462,33 +534,43 @@ class Session {
     this.active = undefined;
   }
 
-  private retire(): void {
+  private retire(reason?: 'timeout'): void {
     this.retiring = true;
+    imageGrants.retire(this.imageSession);
     clearTimeout(this.timer);
     this.finishStats(emptyDiagnostics);
     const active = this.active;
     if (!active) return;
     this.clearActive();
-    active.call.reject(interrupted(active.call));
+    active.call.reject(interrupted(active, reason));
     if (!this.exited) this.control({ type: 'retire', id: active.id });
   }
 
-  private fail(): void {
+  private fail(reason?: 'timeout'): void {
     if (this.retiring) return;
-    this.retire();
-    this.terminate();
+    this.retire(reason);
+    if (reason === 'timeout' && this.unconfirmedImage !== undefined) {
+      this.timer = setTimeout(
+        (): void => this.terminate(),
+        RECOVERY_CLEANUP_MS,
+      );
+    } else this.terminate();
     this.pump();
   }
 
   private terminate(): void {
-    if (this.exited) return;
+    if (this.exited || this.forced) return;
+    clearTimeout(this.timer);
     this.forced = true;
     void this.worker.terminate().catch((): undefined => undefined);
   }
 
   private observedExit(code: number): void {
     this.exited = true;
+    clearTimeout(this.timer);
     if (!this.retiring) this.retire();
+    if (this.unconfirmedImage === undefined)
+      imageGrants.workerExited(this.imageSession);
     if (this.identity && files.get(this.identity) === this)
       files.delete(this.identity);
     if (names.get(this.ref.identity) === this) names.delete(this.ref.identity);
@@ -765,24 +847,31 @@ export function createSqliteStoreHost(
     let activeCalls = 0;
     let queuedCalls = 0;
     const samples: Promise<Diagnostics>[] = [];
+    const folders = new Map<string, number>();
     for (const queue of queues.values()) {
       queuedCalls += queue.queued;
       const session = queue.session;
       if (!session) continue;
       if (session.active) activeCalls++;
-      samples.push(session.stats());
+      samples.push(
+        session.stats().then((sample): Diagnostics => {
+          const folder = dirname(queue.ref.exactIdentity);
+          folders.set(
+            folder,
+            Math.max(folders.get(folder) ?? 0, sample.copyFolders),
+          );
+          return sample;
+        }),
+      );
     }
     const reports = await Promise.all(samples);
     const checkpointIncomplete = reports.reduce(
       (sum, report) => sum + report.checkpointIncomplete,
       0,
     );
-    return {
-      activeCalls,
-      queuedCalls,
-      checkpointIncomplete,
-      copyFolders: 0,
-    };
+    let copyFolders = 0;
+    for (const count of folders.values()) copyFolders += count;
+    return { activeCalls, queuedCalls, checkpointIncomplete, copyFolders };
   }
 
   async function stop(): Promise<void> {

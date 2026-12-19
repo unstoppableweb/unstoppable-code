@@ -19,6 +19,8 @@ interface Boundary {
   owners: Set<symbol>;
   /** Owners whose removal has no answer yet. */
   uncertain: Set<symbol>;
+  /** Cleanup callbacks released once an uncertain removal settles. */
+  uncertainSettlementCallbacks: Set<() => void>;
 }
 
 export interface DirectoryEffectAdmission {
@@ -287,6 +289,7 @@ async function runDirectoryMutation(
 
 export function beginDirectoryDeletion(directory: string): {
   settle: (outcome: DirectoryDeletionOutcome) => void;
+  retainUntilUncertainSettled: (callback: () => void) => void;
   writeEvidence: (
     path: string,
     write: (lease: DirectoryMutationLease) => Promise<void>,
@@ -298,12 +301,21 @@ export function beginDirectoryDeletion(directory: string): {
     epoch: 0,
     owners: new Set<symbol>(),
     uncertain: new Set<symbol>(),
+    uncertainSettlementCallbacks: new Set<() => void>(),
   };
   boundary.epoch = ++epoch;
   boundary.owners.add(owner);
   boundaries.set(target, boundary);
   let evidenceActive = true;
+  const retainedCallbacks: Array<() => void> = [];
   return {
+    retainUntilUncertainSettled(callback) {
+      if (!boundary.owners.has(owner)) {
+        callback();
+        return;
+      }
+      retainedCallbacks.push(callback);
+    },
     settle(outcome) {
       if (!boundary.owners.has(owner)) return;
       evidenceActive = false;
@@ -313,8 +325,20 @@ export function beginDirectoryDeletion(directory: string): {
       // unresolved local owners; boot retirement replay acquires no new fence.
       if (outcome === 'uncertain') {
         boundary.uncertain.add(owner);
+        for (const callback of retainedCallbacks) {
+          boundary.uncertainSettlementCallbacks.add(callback);
+        }
+        retainedCallbacks.length = 0;
         return;
       }
+      for (const callback of retainedCallbacks) {
+        try {
+          callback();
+        } catch {
+          // Settlement must release every retained callback even if one throws.
+        }
+      }
+      retainedCallbacks.length = 0;
       boundary.owners.delete(owner);
       boundary.uncertain.delete(owner);
       // A later removal of the same directory answers every unanswered one.
@@ -337,6 +361,15 @@ export function beginDirectoryDeletion(directory: string): {
 function answer(boundary: Boundary): void {
   for (const owner of boundary.uncertain) boundary.owners.delete(owner);
   boundary.uncertain.clear();
+  const callbacks = Array.from(boundary.uncertainSettlementCallbacks);
+  boundary.uncertainSettlementCallbacks.clear();
+  for (const callback of callbacks) {
+    try {
+      callback();
+    } catch {
+      // Settlement must release every remaining callback even if one throws.
+    }
+  }
   boundary.epoch = ++epoch;
 }
 

@@ -1,14 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import {
-  CanopyClientError,
-  runAgentHostWrite,
-  type AgentHostWriteAttempt,
-} from '@canopy/core-client';
-import { hostPlatformOperatingSystem } from '@canopy/core-platform';
-import {
-  CanopyOperationError,
-  type PlatformOperatingSystem,
-} from '@canopy/core-runtime';
+import { runAgentHostWrite } from '@canopy/core-client';
+import type { PlatformOperatingSystem } from '@canopy/core-runtime';
 import { CanopyOutcomeUnknownError } from '@canopy/core-client/outcome';
 import { PrimaryChatProtectedError } from '@canopy/core-runtime/node/chat/host/messaging/primary-chat-protected-error';
 import {
@@ -18,21 +10,32 @@ import {
 import {
   CORE_CHAT_SCOPE_FENCE_TTL_MS,
   CORE_CHAT_SCOPE_GRANTS,
-  type CORE_CHAT_SCOPE_INSTRUCTION_DEFINITIONS,
   type CanopyCallerDescriptor,
-  type CanopySchemaInput,
-  type CanopySchemaOutput,
 } from '@canopy/protocol/canopy-core';
-import type { WorkspaceType } from '@canopy/protocol/workspace-type';
 import { hasCodeReviewTargetRowSync } from '../lib/code-review-registry';
 import {
   getWorkspaceType,
   hasCompleteWorkspaceRegistryIndex,
 } from '../lib/workspace-registry';
 import {
+  chatScopeWritesUnservedError,
   daemonOwnsChatScope,
   daemonServedChatScope,
 } from './daemon-chat-scope-owner';
+import {
+  assertAppliedFenceCompletion,
+  assertArchivedContainerCaptureLocation,
+  hasScopeCode,
+  hostPlatform,
+  normalizeScopeWriteError,
+  type ChatScopeRoute,
+  type ChatScopeRouteOptions,
+  type DaemonChatScopeWrite,
+  type ScopeKey,
+  type ScopeOperation,
+  type ScopeParams,
+  type ScopeResult,
+} from './daemon-chat-scope-route-helpers';
 import type { ElectronDaemonClient } from './electron-daemon-host';
 
 /*
@@ -65,11 +68,9 @@ import type { ElectronDaemonClient } from './electron-daemon-host';
  * cowork `home` target it has not typed, is refused retryably instead
  * (Codex Run 4 I1, Run 5 I1).
  *
- * Not served yet (S27b): capture, import and copy of chat storage, and any
- * other write Electron main would make inside a fence. Under the daemon route
- * ChatStateService refuses them, and the public fence methods its callers
- * wrap them in, with `chatScopeWritesUnservedError` before any fence or
- * write, so no deletion is left half done.
+ * S27b: Work Entry archival captures under the storage fence it will
+ * complete with wipe after the container is published. Generic capture,
+ * import, copy and arbitrary in-process writes remain refused.
  *
  * Electron main keeps its own command admission and drain around a routed
  * fence, as its sessions still run here. A routed fence lives for the
@@ -88,42 +89,14 @@ export const DAEMON_CHAT_SCOPE_PLATFORMS: Readonly<
 /** A routed fence's lifetime: the protocol's cap, as a fence is never extended. */
 export const DAEMON_CHAT_SCOPE_ROUTE_TTL_MS = CORE_CHAT_SCOPE_FENCE_TTL_MS.max;
 
-// The scope operations stay out of the composed core registries (scope.ts),
-// so their types come from their own definitions.
-type ScopeDefinitions = typeof CORE_CHAT_SCOPE_INSTRUCTION_DEFINITIONS;
-type ScopeParams<Name extends ScopeOperation> = CanopySchemaInput<
-  ScopeDefinitions[Name]['params']
->;
-type ScopeResult<Name extends ScopeOperation> = CanopySchemaOutput<
-  ScopeDefinitions[Name]['result']
->;
-
-type ScopeOperation =
-  | 'core.chat.scope.flush'
-  | 'core.chat.scope.deletion.begin'
-  | 'core.chat.scope.deletion.complete'
-  | 'core.chat.scope.deletion.abort';
-
-/** One routed scope instruction's daemon side; tests inject them. */
-export type DaemonChatScopeWrite = <Name extends ScopeOperation>(
-  operation: Name,
-  params: ScopeParams<Name>,
-  attempt: AgentHostWriteAttempt,
-) => Promise<ScopeResult<Name>>;
-
-export interface ChatScopeRouteOptions {
-  readonly route?: () => AgentHostRoute;
-  readonly daemon?: DaemonChatScopeWrite;
-  readonly platform?: () => PlatformOperatingSystem | null;
-  /** A project's registered workspace type; tests inject it. */
-  readonly workspaceType?: (projectId: string) => WorkspaceType | null;
-  /** Whether main's registry has published a complete index; tests inject it. */
-  readonly registryComplete?: () => boolean;
-  /** Whether main's code review registry holds this key; tests inject it. */
-  readonly hasCodeReviewRow?: (scopeKey: string) => boolean;
-}
-
-type ScopeKey = { readonly projectId: string; readonly worktreeId: string };
+// The contract types and pure validators live in a sibling module so this
+// route stays a thin forwarder; re-exported for existing importers.
+export type {
+  ArchiveChatCapture,
+  ChatScopeRoute,
+  ChatScopeRouteOptions,
+  DaemonChatScopeWrite,
+} from './daemon-chat-scope-route-helpers';
 
 // The owner policy lives in its own module so this route stays a thin
 // forwarder; re-exported for its existing importers.
@@ -134,40 +107,10 @@ export {
   chatScopeWritesUnservedError,
   daemonChatScopeDecided,
   daemonServesChatScope,
+  ownerDecisionScope,
 } from './daemon-chat-scope-owner';
 
-/** The scope operations ChatStateService routes. */
-export interface ChatScopeRoute {
-  /**
-   * Whether the daemon serves this scope's operations now. Under the daemon
-   * route a scope it does not serve yet that main's registry has not decided
-   * throws {@link chatScopeOwnerUnresolvedError}, before any store access.
-   */
-  isDaemon(scope: ScopeKey): boolean;
-  /** `core.chat.scope.flush`, outside any fence. */
-  flush(scope: ScopeKey): Promise<void>;
-  /**
-   * Runs `operation` inside a daemon fence: complete on success, abort on
-   * failure. A complete that does not apply aborts the fence and fails.
-   */
-  withFence<T>(
-    scope: ScopeKey,
-    fence: 'service' | 'storage',
-    operation: () => Promise<T>,
-  ): Promise<T>;
-  /** A storage fence completed with `wipe`; answers the removed chat ids. */
-  wipe(scope: ScopeKey): Promise<readonly string[]>;
-}
-
 const owner = new AbortController();
-
-function hostPlatform(): PlatformOperatingSystem | null {
-  try {
-    return hostPlatformOperatingSystem();
-  } catch {
-    return null;
-  }
-}
 
 /** Electron main's chat scope session; the import tabs route shares it. */
 export async function daemonSession(): Promise<ElectronDaemonClient> {
@@ -201,7 +144,7 @@ export const electronDaemonChatScopeWrite: DaemonChatScopeWrite = async (
   const client = await daemonSession();
   attempt.markReached();
   attempt.markDispatched();
-  // One call site for the four instructions; each name and its params agree
+  // One call site for the scope instructions; each name and its params agree
   // by the DaemonChatScopeWrite signature.
   return client.instruction(
     operation as 'core.chat.scope.flush',
@@ -223,10 +166,6 @@ export function resolveChatScopeRoute(
       : 'in_process';
   };
 }
-
-const hasScopeCode = (error: unknown, code: string): boolean =>
-  error instanceof CanopyOperationError &&
-  error.payload.code === `core.chat.scope.${code}`;
 
 export function createChatScopeRoute(
   options: ChatScopeRouteOptions = {},
@@ -253,12 +192,7 @@ export function createChatScopeRoute(
             : electronDaemonChatScopeWrite(operation, params, attempt),
       });
     } catch (error) {
-      // A lost reply stays CanopyOutcomeUnknownError: the caller reconciles
-      // under the same key instead of reading it as a refusal.
-      if (error instanceof CanopyOutcomeUnknownError) throw error;
-      throw error instanceof CanopyClientError
-        ? new CanopyOperationError(error.payload, error)
-        : error;
+      throw normalizeScopeWriteError(error);
     }
   };
   const meta = (): { idempotencyKey: string } => ({
@@ -330,7 +264,7 @@ export function createChatScopeRoute(
         scope: daemonServedChatScope(scope),
       });
     },
-    withFence: async (scope, fence, operation) => {
+    withFence: async (scope, fence, operation, shouldCommit) => {
       const fenceId = await begin(scope, fence);
       let result: Awaited<ReturnType<typeof operation>>;
       try {
@@ -341,6 +275,10 @@ export function createChatScopeRoute(
         await abort(fenceId);
         throw error;
       }
+      if (shouldCommit && !shouldCommit()) {
+        if (!(await abort(fenceId))) throw chatScopeWritesUnservedError();
+        return result;
+      }
       // CAN-9199 CQ-2c-0: the daemon commits the scope's queue deletion
       // (discarding its queued sends) only on a complete it applied; an
       // abort or expiry rolls it back. So this answers success only once
@@ -349,10 +287,7 @@ export function createChatScopeRoute(
       try {
         const completed = await complete(fenceId, false);
         // A schema-valid refusal did not apply either.
-        if (completed.outcome !== 'applied')
-          throw new PrimaryChatProtectedError(
-            completed.refusal?.operation ?? 'delete',
-          );
+        assertAppliedFenceCompletion(completed);
       } catch (error) {
         // An expired fence reopened the scope while the operation ran.
         if (hasScopeCode(error, 'leaseExpired')) throw error;
@@ -361,6 +296,37 @@ export function createChatScopeRoute(
         throw error;
       }
       return result;
+    },
+    archiveWorkEntry: async (scope, publish) => {
+      const fenceId = await begin(scope, 'storage');
+      const { projectId, worktreeId: containerId } = scope;
+      let captured = false;
+      try {
+        await publish(async (project, container, idempotencyKey) => {
+          if (project !== projectId || container !== containerId || captured)
+            throw chatScopeWritesUnservedError();
+          const result = await sendScope('core.chat.scope.capture', {
+            scope,
+            fenceId,
+            destination: { kind: 'archivedContainer', projectId, containerId },
+            _meta: { idempotencyKey },
+          });
+          assertArchivedContainerCaptureLocation(
+            result,
+            projectId,
+            containerId,
+          );
+          captured = true;
+          return result;
+        });
+        if (!captured) throw chatScopeWritesUnservedError();
+        // Never acquire a new wipe fence after a slow capture. An expired
+        // fence may already have admitted another write to the live scope.
+        assertAppliedFenceCompletion(await complete(fenceId, true));
+      } catch (error) {
+        await abort(fenceId);
+        throw error;
+      }
     },
     wipe: async (scope) => {
       const fenceId = await begin(scope, 'storage');

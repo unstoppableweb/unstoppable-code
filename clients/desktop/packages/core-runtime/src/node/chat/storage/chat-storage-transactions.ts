@@ -3,13 +3,26 @@ import {
   admitChatStorageWriter,
   type ChatStorageWriterAdmission,
 } from './chat-delta-journal/writer-lock';
-import { mkdir, rename, rm, stat } from 'node:fs/promises';
+import {
+  copyFile,
+  link,
+  mkdir,
+  mkdtemp,
+  readdir,
+  rename,
+  rm,
+  stat,
+} from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import type { PersistedChatMessage } from '@canopy/agent-transcript/types';
 import type { PersistedToolOutputReference } from '@canopy/agent-transcript/types';
 import type { TranscriptStreamRegistration } from '@canopy/protocol/canopy-core';
-import { storedArtifactRefsOf } from './chat-artifact-references';
+import {
+  storedArtifactDirectories,
+  storedArtifactRefsOf,
+} from './chat-artifact-references';
 import {
   checkActiveSidecarMessageRecordBudget,
   decodeActiveRowAnchors,
@@ -712,6 +725,8 @@ export class ChatStorageTransactions {
     created: CreatedArtifacts = new CreatedArtifacts(),
     beforePublish?: () => void,
     preparePublish?: () => Promise<void>,
+    onPublished?: () => void,
+    onJournalDurable?: () => void,
   ): Promise<ChatStorageIndexes> {
     // Local diagnostics time the commit from queue admission; timing never
     // changes what or when the transaction writes.
@@ -913,10 +928,14 @@ export class ChatStorageTransactions {
             // A directory-sync error after rename still leaves a journal that
             // recovery can observe. Its referenced payloads must remain intact.
             published = true;
+            onPublished?.();
           },
           preparePublish,
           beforePublish,
         );
+        // atomicValues completed fsyncDirectory(dirname(this.journalPath));
+        // durability of the journal rename is now confirmed before apply().
+        onJournalDurable?.();
         // The journal record carries the live, archive, and recovery indexes.
         recordChatStorageIndexSerializations(3);
         await this.checkpoint('journal');
@@ -1500,6 +1519,11 @@ export class ChatStorageTransactions {
     );
     await fsyncDirectory(this.store.directory);
     await this.store.recordPublishedIndexes(indexes);
+    // Re-open child delete fences only after canonical indexes are published,
+    // covering both direct commits and in-process journal recovery replays.
+    for (const write of pending.writes)
+      if (write.kind !== 'delete' && write.create)
+        this.transcripts.childDeleteFence.restoreIfDeleted(write.chatId);
     await this.checkpoint('indexes');
     for (const write of pending.writes)
       if (write.kind === 'delete') await this.transcripts.remove(write.chatId);
@@ -1510,5 +1534,378 @@ export class ChatStorageTransactions {
         force: true,
       });
     return indexes;
+  }
+}
+
+async function listOptionalDirectoryNames(
+  directory: string,
+): Promise<string[]> {
+  try {
+    return await readdir(directory);
+  } catch (error) {
+    if (isErrnoException(error) && error.code === 'ENOENT') return [];
+    throw error;
+  }
+}
+
+async function copyOptionalFile(source: string, target: string): Promise<void> {
+  try {
+    await copyFile(source, target);
+  } catch (error) {
+    if (isErrnoException(error) && error.code === 'ENOENT') return;
+    throw error;
+  }
+}
+
+async function linkOrCopyOptionalFile(
+  source: string,
+  target: string,
+): Promise<void> {
+  try {
+    await link(source, target);
+  } catch (error) {
+    if (isErrnoException(error) && error.code === 'ENOENT') return;
+    await copyOptionalFile(source, target);
+  }
+}
+
+async function copyOptionalTree(
+  source: string,
+  target: string,
+  copyEntry: (from: string, to: string) => Promise<void>,
+): Promise<void> {
+  let entries;
+  try {
+    entries = await readdir(source, { withFileTypes: true });
+  } catch (error) {
+    if (isErrnoException(error) && error.code === 'ENOENT') return;
+    throw error;
+  }
+  await mkdir(target, { recursive: true });
+  for (const entry of entries) {
+    const from = join(source, entry.name);
+    const to = join(target, entry.name);
+    if (entry.isDirectory()) await copyOptionalTree(from, to, copyEntry);
+    else if (entry.isFile()) await copyEntry(from, to);
+  }
+}
+
+async function copyPendingChatFiles(
+  source: string,
+  target: string,
+  chatId: string,
+  rootNames: readonly string[],
+): Promise<void> {
+  const prefix = `${chatId}.`;
+  for (const name of rootNames)
+    if (
+      name.startsWith(prefix) &&
+      (['jsonl', 'index.json', 'turns.json', 'active.json'].some(
+        (extension) => name === `${prefix}${extension}`,
+      ) ||
+        name.endsWith('.append.tmp'))
+    )
+      await copyOptionalFile(join(source, name), join(target, name));
+  await copyOptionalTree(
+    join(source, 'message-index', chatId),
+    join(target, 'message-index', chatId),
+    copyOptionalFile,
+  );
+  for (const directory of storedArtifactDirectories())
+    await copyOptionalTree(
+      join(source, directory, chatId),
+      join(target, directory, chatId),
+      linkOrCopyOptionalFile,
+    );
+}
+
+async function parsePendingTransaction(
+  store: ChatStorageV2,
+): Promise<PendingCommit | undefined> {
+  const journalPath = join(store.directory, 'metadata-journal.jsonl');
+  const journalRecord = chatIndexRecord(
+    store.sealing,
+    'metadata-journal.jsonl',
+  );
+  const text = await readChatScopeRecordText(journalRecord, journalPath);
+  if (!text.trim()) return undefined;
+  const parsed: unknown = JSON.parse(text);
+  if (
+    !isRecord(parsed) ||
+    parsed.v !== 2 ||
+    typeof parsed.transactionId !== 'string' ||
+    !Number.isSafeInteger(parsed.expectedRevision) ||
+    Number(parsed.expectedRevision) < 0 ||
+    !Array.isArray(parsed.writes) ||
+    !parsed.writes.every(isPreparedWrite)
+  )
+    return undefined;
+  assertIndexes(parsed.indexes);
+  if (parsed.indexes.live.revision !== Number(parsed.expectedRevision) + 1)
+    return undefined;
+  const pending: PendingCommit = {
+    v: 2,
+    transactionId: parsed.transactionId,
+    expectedRevision: Number(parsed.expectedRevision),
+    indexes: parsed.indexes,
+    writes: parsed.writes,
+  };
+  const effectChatIds = new Set<string>();
+  const indexedIds = new Set([
+    ...pending.indexes.live.tabs.map((tab) => tab.id),
+    ...pending.indexes.archive.archived.map((entry) => entry.tab.id),
+  ]);
+  for (const write of pending.writes) {
+    assertTranscriptIdentity(write.chatId);
+    if (effectChatIds.has(write.chatId)) return undefined;
+    if (write.kind !== 'delete' && !indexedIds.has(write.chatId))
+      return undefined;
+    effectChatIds.add(write.chatId);
+  }
+  assertChatStorageIndexes(pending.indexes, {
+    pendingTranscriptChatIds: new Set(
+      pending.writes
+        .filter((write) => write.create)
+        .map((write) => write.chatId),
+    ),
+  });
+  for (const name of ['live-index.json', 'archive-index.json']) {
+    const current: unknown = JSON.parse(
+      await readChatScopeRecordText(
+        chatIndexRecord(store.sealing, name),
+        join(store.directory, name),
+      ),
+    );
+    if (
+      !isRecord(current) ||
+      (current.revision !== pending.expectedRevision &&
+        current.revision !== pending.expectedRevision + 1)
+    )
+      return undefined;
+  }
+  return pending;
+}
+
+/**
+ * Read-only view of an unapplied v2 transaction journal's committed indexes.
+ * Takes no writer lock: if a writer selected `metadata-journal.jsonl` and
+ * exited before `apply()` finished, callers can still observe the selected
+ * chat and archive counts without opening a writer on the scope.
+ */
+export async function readPendingTransactionIndexes(
+  store: ChatStorageV2,
+): Promise<ChatStorageIndexes | undefined> {
+  return (await parsePendingTransaction(store))?.indexes;
+}
+
+export interface PendingTransactionView {
+  readonly indexes: ChatStorageIndexes;
+  transcript(chatId: string): ChatTranscriptLog;
+  dispose(): Promise<void>;
+}
+
+/**
+ * Read-only projection of an unapplied v2 `metadata-journal.jsonl` transaction
+ * and its staged `pending-transcripts/<txId>` payloads. Metadata-only reads
+ * (`chatIds` absent or empty) return the validated pending indexes directly
+ * without touching scratch disk; selected chat reads materialize ONLY the
+ * requested chats in a disposable scratch directory and stream replacement
+ * payloads with bounded memory, never mutating the canonical scope or
+ * acquiring a writer lock.
+ */
+export async function openPendingTransactionView(
+  store: ChatStorageV2,
+  chatIds?: readonly string[],
+): Promise<PendingTransactionView | undefined> {
+  const pending = await parsePendingTransaction(store);
+  if (!pending) return undefined;
+  assertTranscriptIdentity(pending.transactionId);
+  const canonicalRoot = join(store.directory, 'transcripts');
+  const canonical = new ChatTranscriptLog(canonicalRoot, undefined, {
+    readOnly: true,
+    sealing: store.sealing,
+  });
+  const selectedIds = new Set(chatIds ?? []);
+  const transcriptWrites = pending.writes
+    .map((write, index) => ({ write, index }))
+    .filter(
+      ({ write }) => write.kind !== 'delete' && selectedIds.has(write.chatId),
+    );
+  if (transcriptWrites.length === 0) {
+    return {
+      indexes: pending.indexes,
+      transcript: () => canonical,
+      dispose: () => Promise.resolve(undefined),
+    };
+  }
+  const scratch = await mkdtemp(join(tmpdir(), 'chat-v2-pending-'));
+  try {
+    const scratchRoot = join(scratch, 'transcripts');
+    await mkdir(scratchRoot, { recursive: true });
+    const rootNames = await listOptionalDirectoryNames(canonicalRoot);
+    const materialized = new Set<string>();
+    for (const { write } of transcriptWrites) {
+      assertTranscriptIdentity(write.chatId);
+      materialized.add(write.chatId);
+      await copyPendingChatFiles(
+        canonicalRoot,
+        scratchRoot,
+        write.chatId,
+        rootNames,
+      );
+    }
+    const writable = new ChatTranscriptLog(scratchRoot, undefined, {
+      sealing: store.sealing,
+    });
+    const fields: TranscriptFieldMode =
+      (await store.format()) === 'v4' ? 'format4-verify' : 'legacy';
+    let indexes = pending.indexes;
+    for (const { write, index } of transcriptWrites) {
+      const payloadPath = join(
+        store.directory,
+        'pending-transcripts',
+        pending.transactionId,
+        `${index}.jsonl`,
+      );
+      const codec = chatStagedTranscriptRowCodec(
+        store.sealing,
+        write.chatId,
+        `pending-transcripts/${pending.transactionId}/${index}.jsonl`,
+      );
+      const ids = new Set<string>();
+      const rawHash = createHash('sha256');
+      let count = 0;
+      for await (const {
+        message,
+        bytes: jsonBytes,
+      } of readCompleteTranscriptRows(payloadPath, codec)) {
+        if (ids.has(message.id))
+          throw new Error('Duplicate prepared message id');
+        ids.add(message.id);
+        count += 1;
+        rawHash.update(jsonBytes).update('\n');
+        for await (const reference of writable.artifacts.referenceClosure(
+          write.chatId,
+          message,
+        ))
+          await writable.artifacts.verify(write.chatId, reference);
+        const logical = await writable.artifacts.expandBlocks(
+          write.chatId,
+          message,
+        );
+        for (const block of logical.blocks)
+          for (const ref of storedArtifactRefsOf(block))
+            if (ref.family === 'visual')
+              await writable.artifacts.verifyArtifact(write.chatId, ref);
+      }
+      if (count !== write.count)
+        throw new Error('Prepared transcript failed integrity validation');
+      if (rawHash.digest('hex') !== write.sha256) {
+        const canonicalHash = createHash('sha256');
+        for await (const message of readCompleteTranscriptMessages(
+          payloadPath,
+          codec,
+        ))
+          canonicalHash.update(JSON.stringify(message)).update('\n');
+        if (canonicalHash.digest('hex') !== write.sha256)
+          throw new Error('Prepared transcript failed integrity validation');
+      }
+      const transcriptPath = join(scratchRoot, `${write.chatId}.jsonl`);
+      try {
+        await stat(transcriptPath);
+      } catch (error) {
+        if (
+          !write.create ||
+          !(isErrnoException(error) && error.code === 'ENOENT')
+        )
+          throw error;
+        await writable.initialize(write.chatId);
+      }
+      const anchors =
+        write.anchors === undefined ? undefined : decodeAnchors(write.anchors);
+      if (write.kind === 'replace') {
+        const activeCount = write.activeTailCount ?? 0;
+        if (
+          !Number.isSafeInteger(activeCount) ||
+          activeCount < 0 ||
+          activeCount > write.count
+        )
+          throw new Error('Invalid replacement active suffix');
+        const mutable: PersistedChatMessage[] = [];
+        const prior = indexedTab(indexes, write.chatId);
+        await writable.replace(
+          write.chatId,
+          (async function* (): AsyncGenerator<PersistedChatMessage> {
+            let ordinal = 0;
+            for await (const message of readCompleteTranscriptMessages(
+              payloadPath,
+              codec,
+            )) {
+              if (ordinal++ < write.count - activeCount) yield message;
+              else mutable.push(message);
+            }
+          })(),
+          Math.max(
+            indexes.live.revision,
+            (prior?.transcript.transcriptRevision ?? 0) + 1,
+          ),
+          fields,
+        );
+        if (mutable.length)
+          await writable.writeActive(write.chatId, mutable, anchors, fields);
+      } else {
+        const messages: PersistedChatMessage[] = [];
+        for await (const message of readCompleteTranscriptMessages(
+          payloadPath,
+          codec,
+        ))
+          messages.push(message);
+        if (write.appendCommittedCount !== undefined) {
+          await writable.append(
+            write.chatId,
+            messages,
+            anchors,
+            appendActiveTailCount(write),
+            fields,
+          );
+        } else if (write.kind === 'append') {
+          await writable.append(
+            write.chatId,
+            messages,
+            anchors,
+            undefined,
+            fields,
+          );
+        } else if (write.kind === 'active-replace') {
+          await writable.replaceActive(write.chatId, messages, anchors, fields);
+        } else {
+          await writable.writeActive(write.chatId, messages, anchors, fields);
+        }
+      }
+      const descriptor = await writable.descriptor(write.chatId);
+      indexes = withTranscriptDescriptor(indexes, write.chatId, descriptor);
+    }
+    assertChatStorageIndexes(indexes, {
+      pendingTranscriptChatIds: new Set(
+        pending.writes
+          .filter((write) => write.create && !materialized.has(write.chatId))
+          .map((write) => write.chatId),
+      ),
+    });
+    const scratchLog = new ChatTranscriptLog(scratchRoot, undefined, {
+      readOnly: true,
+      sealing: store.sealing,
+    });
+    return {
+      indexes,
+      transcript: (chatId) =>
+        materialized.has(chatId) ? scratchLog : canonical,
+      dispose: async () => {
+        await rm(scratch, { recursive: true, force: true });
+      },
+    };
+  } catch (error) {
+    await rm(scratch, { recursive: true, force: true }).catch(() => undefined);
+    throw error;
   }
 }

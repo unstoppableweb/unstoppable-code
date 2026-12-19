@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { CanopyClientError } from '@canopy/core-client';
 import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import {
   CORE_SCRIPT_GRANTS,
@@ -51,7 +52,8 @@ const MAX_PLAN_ATTEMPTS = 3;
 
 function isRevisionConflict(error: unknown): boolean {
   return (
-    error instanceof CanopyOperationError &&
+    (error instanceof CanopyOperationError ||
+      error instanceof CanopyClientError) &&
     error.payload.code === 'core.script.revisionConflict'
   );
 }
@@ -66,6 +68,8 @@ async function applyPlan(
   options: { caller: CanopyCallerDescriptor },
   target: CoreScriptTarget,
   desired: (current: ScriptOverrides) => ScriptInputMap | undefined,
+  baseSettings?: ScriptOverrides,
+  onBaseSettings?: (settings: ScriptOverrides) => void,
 ): Promise<void> {
   const { settings = {}, revision } = await preserveRuntimeCauseError(
     dispatcher.query(
@@ -74,7 +78,13 @@ async function applyPlan(
       options,
     ),
   );
-  const changes = planLocalScriptChanges(settings, desired(settings));
+  const effectiveBase = baseSettings ?? settings;
+  onBaseSettings?.(effectiveBase);
+  const changes = planLocalScriptChanges(
+    settings,
+    desired(settings),
+    onBaseSettings ? { base: effectiveBase } : undefined,
+  );
   for (const [index, change] of changes.entries()) {
     const expected =
       revision === undefined ? {} : { expectedRevision: revision + index };
@@ -93,17 +103,36 @@ async function applyPlan(
   }
 }
 
-/** Plans again from fresh settings when another write lands first. */
+/**
+ * Plans again from fresh settings when another write lands first. Full-map
+ * saves reconcile replans against the settings observed at the first read's
+ * base revision, so concurrent additions, edits, and deletions by other
+ * clients on untouched scripts survive the replan.
+ */
 async function saveTargetScripts(
   dispatcher: ScriptSaveDispatcher,
   caller: CanopyCallerDescriptor,
   target: CoreScriptTarget,
   desired: (current: ScriptOverrides) => ScriptInputMap | undefined,
+  { preserveConcurrent = true }: { preserveConcurrent?: boolean } = {},
 ): Promise<void> {
   const options = saving(caller);
+  let baseSettings: ScriptOverrides | undefined;
+  const captureBase = preserveConcurrent
+    ? (settings: ScriptOverrides): void => {
+        baseSettings ??= settings;
+      }
+    : undefined;
   for (let attempt = 1; ; attempt += 1) {
     try {
-      await applyPlan(dispatcher, options, target, desired);
+      await applyPlan(
+        dispatcher,
+        options,
+        target,
+        desired,
+        baseSettings,
+        captureBase,
+      );
       return;
     } catch (error) {
       if (attempt < MAX_PLAN_ATTEMPTS && isRevisionConflict(error)) continue;
@@ -152,8 +181,11 @@ export async function saveWorkspaceScripts(
 
 function isRepositoryNotFound(error: unknown): boolean {
   return (
-    error instanceof ScriptHookSettingsRefusedError &&
-    error.reason === 'not-found'
+    (error instanceof ScriptHookSettingsRefusedError &&
+      error.reason === 'not-found') ||
+    ((error instanceof CanopyOperationError ||
+      error instanceof CanopyClientError) &&
+      error.payload.code === 'core.script.notFound')
   );
 }
 
@@ -228,5 +260,6 @@ export async function mergeWorkspaceScriptCommands(
     caller,
     { kind: 'workspace-root', workspaceId: request.workspaceId },
     (current) => mergeScriptCommands(current, commands),
+    { preserveConcurrent: false },
   );
 }

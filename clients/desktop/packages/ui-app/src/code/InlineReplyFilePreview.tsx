@@ -214,10 +214,10 @@ function PreviewTable({
   return (
     <div
       data-testid="inline-reply-file-preview"
-      className={`min-w-0 ${REPLAY_BLOCK_CLASS}`}
+      className={`canopy-reply-file-preview min-w-0 ${REPLAY_BLOCK_CLASS}`}
     >
       <div className="flex min-w-0 max-w-full justify-start px-3">
-        <div className="min-w-0 max-w-full">
+        <div className="min-w-0 w-full">
           <div className={TRANSCRIPT_PROSE_CLASS}>
             <MarkdownTableBlock>
               <thead>

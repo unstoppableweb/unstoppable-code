@@ -4,6 +4,10 @@ import {
 } from '@canopy/core-runtime/node/audit-transcript';
 import { isErrnoException } from '../lib/type-guards';
 import {
+  isCodexAccountCutoverPending,
+  isCodexAccountTransitionDraining,
+} from '../auth/codex-account-transition';
+import {
   assertRetainedLibraryAuditAccess,
   assertWorkflowChatScopeAccess,
   isWorkflowChatScope,
@@ -3710,7 +3714,22 @@ export interface ObservabilityReadRouteState {
 
 export class ObservabilityService {
   private readonly codexAccountListeners = new Set<() => void>();
-  private codexAccountUsagePending = false;
+  /**
+   * Monotonic Codex account fence generation (CAN-9909). Every transition
+   * fence advances this generation and invalidates in-flight Codex usage
+   * reads; only a read started at the current generation after cutover is
+   * confirmed can advance `codexAccountUsageClearedGeneration` to clear it.
+   */
+  private codexAccountFenceGeneration = 0;
+  private codexAccountUsageClearedGeneration = 0;
+  /**
+   * Monotonic cutover generations (CAN-9909): a failed or skipped suspend
+   * latches `codexAccountUnconfirmedCutoverGeneration` unless superseded by a
+   * confirmed cutover at a newer generation, blocking all Codex usage reads
+   * until a later confirmed cutover replaces the shared app-server.
+   */
+  private codexAccountConfirmedCutoverGeneration = 0;
+  private codexAccountUnconfirmedCutoverGeneration = 0;
   private readonly listeners = new Set<
     (event: AgentObservabilityUpdateEvent) => void
   >();
@@ -4183,30 +4202,103 @@ export class ObservabilityService {
     };
   }
 
+  private isCodexCutoverUnconfirmed(): boolean {
+    return (
+      this.codexAccountUnconfirmedCutoverGeneration >
+      this.codexAccountConfirmedCutoverGeneration
+    );
+  }
+
   /**
    * Whether the Codex summary may still describe the account before the last
-   * sign-in change: true until a usage read of the new account settles.
+   * sign-in change: true until a confirmed post-cutover usage read of the new
+   * account settles.
    */
   isCodexAccountUsagePending(): boolean {
-    return this.codexAccountUsagePending;
+    return (
+      this.codexAccountUsageClearedGeneration <
+        this.codexAccountFenceGeneration ||
+      this.isCodexCutoverUnconfirmed() ||
+      isCodexAccountTransitionDraining() ||
+      isCodexAccountCutoverPending()
+    );
   }
 
   /**
    * A Codex sign-in change main applied itself (a managed or terminal
    * sign-in, or a confirmed auth transition), which `account/updated` on the
-   * admin connection may never report. Fences the cached Codex summary and
-   * reads the new account's usage (CAN-9909).
+   * admin connection may never report. Always fences the cached Codex summary
+   * with a monotonic generation; latches an unconfirmed cutover generation when
+   * `cutoverConfirmed === false` (failed/skipped suspend), clears it when a
+   * same-or-newer `cutoverConfirmed === true` settles, and starts a
+   * replacement usage read only once no drain or unconfirmed cutover remains
+   * (CAN-9909).
    */
-  noteCodexAccountTransition(): void {
-    this.fenceCodexAccountUsage();
+  noteCodexAccountTransition(options?: {
+    readonly cutoverConfirmed?: boolean;
+    readonly cutoverGeneration?: number;
+  }): void {
+    const generation =
+      options?.cutoverGeneration ??
+      Math.max(
+        this.codexAccountConfirmedCutoverGeneration,
+        this.codexAccountUnconfirmedCutoverGeneration,
+      ) + 1;
+    if (options?.cutoverConfirmed === false) {
+      if (generation > this.codexAccountUnconfirmedCutoverGeneration) {
+        this.codexAccountUnconfirmedCutoverGeneration = generation;
+      }
+    } else if (options?.cutoverConfirmed === true) {
+      if (generation > this.codexAccountConfirmedCutoverGeneration) {
+        this.codexAccountConfirmedCutoverGeneration = generation;
+      }
+    }
     this.resetCodexMonitor();
-    void this.refreshCodexUsage();
+    this.fenceCodexAccountUsage();
+    if (
+      !this.isCodexCutoverUnconfirmed() &&
+      !isCodexAccountTransitionDraining() &&
+      !isCodexAccountCutoverPending()
+    ) {
+      void this.refreshCodexUsage();
+    }
   }
 
   private fenceCodexAccountUsage(): void {
-    this.codexAccountUsagePending = true;
+    this.codexAccountFenceGeneration += 1;
+    // Supersede any in-flight Codex usage read started before this fence so
+    // it can never clear the fence or republish the previous account.
+    this.beginProviderUsageRefresh('codex');
     for (const listener of Array.from(this.codexAccountListeners)) {
-      listener();
+      try {
+        listener();
+      } catch (error) {
+        // A failing subscriber must not strand the sign-in transition or skip
+        // masking the usage overview.
+        logMainProcessWarn(
+          'observability: codex account fence listener failed',
+          {
+            error: error instanceof Error ? error.name : 'unknown',
+          },
+        );
+      }
+    }
+    if (!this.disposing) {
+      const overview = this.buildUsageOverview();
+      for (const listener of Array.from(this.listeners)) {
+        try {
+          listener({ type: 'usage', usage: overview });
+        } catch (error) {
+          // A failing usage subscriber must not prevent sign-in cutover or
+          // worker suspension from proceeding (CAN-9909).
+          logMainProcessWarn(
+            'observability: codex account fence usage subscriber failed',
+            {
+              error: error instanceof Error ? error.name : 'unknown',
+            },
+          );
+        }
+      }
     }
   }
 
@@ -4218,6 +4310,9 @@ export class ObservabilityService {
   nativeUsageForResume(
     provider: MergedUsageRefreshProvider,
   ): ProviderUsageSummary {
+    if (provider === 'codex' && this.isCodexAccountUsagePending()) {
+      return createEmptyProviderUsage('codex');
+    }
     return this.usageProviders[provider];
   }
 
@@ -4225,6 +4320,9 @@ export class ObservabilityService {
   nativeUsageReadObservation(
     provider: MergedUsageRefreshProvider,
   ): QuotaObservation | undefined {
+    if (provider === 'codex' && this.isCodexAccountUsagePending()) {
+      return undefined;
+    }
     return this.usageReadBySummary.get(this.usageProviders[provider]);
   }
 
@@ -10227,7 +10325,9 @@ export class ObservabilityService {
       ...this.antigravityAccountOverview(),
       providers: [
         { ...this.usageProviders.claude },
-        { ...this.usageProviders.codex },
+        this.isCodexAccountUsagePending()
+          ? createEmptyProviderUsage('codex')
+          : { ...this.usageProviders.codex },
         ...(this.copilotUsage ? [{ ...this.copilotUsage }] : []),
         ...(this.cursorUsage ? [{ ...this.cursorUsage }] : []),
       ],
@@ -10512,10 +10612,14 @@ export class ObservabilityService {
     options: {
       readonly interactive?: boolean;
       readonly provider?: 'claude' | 'codex';
+      readonly signal?: AbortSignal;
     } = {},
   ): Promise<void> {
+    if (options.signal?.aborted) return;
     await this.initializeAccountProxyUsage();
-    if (!this.disposing) await this.accountProxyQuotaUsage.refresh(options);
+    if (!this.disposing && !options.signal?.aborted) {
+      await this.accountProxyQuotaUsage.refresh(options);
+    }
   }
 
   /**
@@ -11192,10 +11296,27 @@ export class ObservabilityService {
   }
 
   private async refreshCodexUsage(): Promise<void> {
+    if (
+      this.isCodexCutoverUnconfirmed() ||
+      isCodexAccountTransitionDraining() ||
+      isCodexAccountCutoverPending()
+    ) {
+      // Never query the shared app-server while old sessions drain or a
+      // cutover failed/was skipped: it may still answer for the old account.
+      this.beginProviderUsageRefresh('codex');
+      return;
+    }
     const read = startQuotaObservation();
+    const startedFenceGeneration = this.codexAccountFenceGeneration;
     const refreshVersion = this.beginProviderUsageRefresh('codex');
+    const isCurrentCodexRead = (): boolean =>
+      this.isCurrentProviderUsageRefresh('codex', refreshVersion) &&
+      startedFenceGeneration === this.codexAccountFenceGeneration &&
+      !this.isCodexCutoverUnconfirmed() &&
+      !isCodexAccountTransitionDraining() &&
+      !isCodexAccountCutoverPending();
     try {
-      const sources = await this.readCodexUsageSources(refreshVersion);
+      const sources = await this.readCodexUsageSources(isCurrentCodexRead);
       if (!sources) {
         return;
       }
@@ -11212,10 +11333,10 @@ export class ObservabilityService {
             ? [rateLimits.rateLimits]
             : [];
 
-      if (!this.isCurrentProviderUsageRefresh('codex', refreshVersion)) {
+      if (!isCurrentCodexRead()) {
         return;
       }
-      this.codexAccountUsagePending = false;
+      this.codexAccountUsageClearedGeneration = startedFenceGeneration;
       this.usageProviders.codex = {
         ...this.usageProviders.codex,
         ...buildCodexAccountUsageSummary(account),
@@ -11257,10 +11378,10 @@ export class ObservabilityService {
       this.recordActiveAccountSnapshot(this.usageProviders.codex);
       this.emit({ type: 'usage', usage: this.buildUsageOverview() });
     } catch (error) {
-      if (!this.isCurrentProviderUsageRefresh('codex', refreshVersion)) {
+      if (!isCurrentCodexRead()) {
         return;
       }
-      this.codexAccountUsagePending = false;
+      this.codexAccountUsageClearedGeneration = startedFenceGeneration;
       const accountSummary =
         error instanceof CodexRateLimitsReadError
           ? buildCodexAccountUsageSummary(error.account)
@@ -11303,7 +11424,7 @@ export class ObservabilityService {
    * branch and every mock string literal are dead-code-eliminated from
    * production builds. A runtime env var can never reach it in a shipped app.
    */
-  private async readCodexUsageSources(refreshVersion: number): Promise<{
+  private async readCodexUsageSources(isCurrentRead: () => boolean): Promise<{
     account: GetAccountResponse;
     rateLimits: GetAccountRateLimitsResponse | null;
   } | null> {
@@ -11318,6 +11439,7 @@ export class ObservabilityService {
         mockOrigin,
         '/__mock/codex/account',
       );
+      if (!isCurrentRead()) return null;
       const account = parseGetAccountResponsePayload(accountPayload);
       if (!account) {
         throw new Error('Invalid mock Codex account payload');
@@ -11333,6 +11455,7 @@ export class ObservabilityService {
         mockOrigin,
         '/__mock/codex/ratelimits',
       );
+      if (!isCurrentRead()) return null;
       const rateLimits = parseGetAccountRateLimitsPayload(rateLimitsPayload);
       if (!rateLimits) {
         throw new Error('Invalid mock Codex rate-limit payload');
@@ -11342,6 +11465,7 @@ export class ObservabilityService {
 
     const client = this.getCodexMonitor();
     const account = await client.readAccount(false);
+    if (!isCurrentRead()) return null;
     if (account.account === null) {
       return { account, rateLimits: null };
     }
@@ -11357,13 +11481,17 @@ export class ObservabilityService {
         );
       }
 
-      if (!this.isCurrentProviderUsageRefresh('codex', refreshVersion)) {
+      if (!isCurrentRead()) {
         return null;
       }
 
       this.resetCodexMonitor(client);
       const retryClient = this.getCodexMonitor();
       const retryAccount = await retryClient.readAccount(false);
+      if (!isCurrentRead()) return null;
+      if (retryAccount.account === null) {
+        return { account: retryAccount, rateLimits: null };
+      }
       try {
         return {
           account: retryAccount,
@@ -11438,7 +11566,13 @@ export class ObservabilityService {
           this.fenceCodexAccountUsage();
         }
         this.resetCodexMonitor(monitor);
-        void this.refreshCodexUsage();
+        if (
+          !this.isCodexCutoverUnconfirmed() &&
+          !isCodexAccountTransitionDraining() &&
+          !isCodexAccountCutoverPending()
+        ) {
+          void this.refreshCodexUsage();
+        }
       }),
       admin.onRateLimitsUpdated(() => {
         void this.refreshCodexUsage();

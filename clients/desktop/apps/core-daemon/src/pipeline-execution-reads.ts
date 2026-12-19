@@ -7,7 +7,6 @@ import {
   readdir,
   readFile,
   realpath,
-  stat,
 } from 'node:fs/promises';
 import * as path from 'node:path';
 import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
@@ -27,6 +26,7 @@ import {
 } from '@canopy/core-runtime';
 import {
   readFilesystemScope,
+  type FilesystemRoot,
   type FilesystemScopeResolver,
 } from '@canopy/core-runtime/node';
 import {
@@ -40,6 +40,7 @@ import {
   CORE_PIPELINE_EXECUTION_CALLER_GRANTS,
   corePipelineExecutionNotFoundError,
   corePipelineExecutionOwnedElsewhereError,
+  corePipelineExecutionSourceUnavailableError,
   corePipelineExecutionWriteRefusedError,
   corePipelineInvalidLogPathError,
   corePipelineInvalidReportPathError,
@@ -57,8 +58,17 @@ import {
   type PipelineDefinitionStore,
 } from '@canopy/core-runtime/node/pipeline/store';
 import { createDaemonPipelineDefinitionStoreEnvironment } from '@canopy/core-runtime/node/pipeline/store/daemon';
+import {
+  discoverProjectPipelineFiles as discoverSharedProjectPipelineFiles,
+  UNATTENDED_PROJECT_DISCOVERY_LIMITS,
+  validateProjectCheckoutRoot,
+  type ProjectPipelineDiscoveryHost,
+} from '@canopy/core-runtime/node/pipeline/project/discovery';
+import { attachProjectPipelineShareLinksReadOnly } from '@canopy/core-runtime/node/pipeline/project/share-links-store';
+import { measureSerializedBytes } from '@canopy/core-runtime/node/serialized-size-budget';
 import type { CanopyJsonSourcePort } from '@canopy/core-runtime/node/script/canopy-json-port';
 import type { CoreWorkspaceReadsLoader } from '@canopy/core-runtime/node/workspace/core-workspace-read-module';
+import { COWORK_WORKSPACE_FILE_ROOT_ID } from '@canopy/protocol/ui-labels';
 import {
   CURRENT_EXECUTION_STATE_VERSION,
   ExecutionStateWriteRefusedError,
@@ -70,6 +80,8 @@ import {
 } from '@canopy/execution-engine/node/pipelines/executor/execution-state';
 import { readStepLogFile } from '@canopy/execution-engine/node/pipelines/executor/step-log-positions';
 import {
+  CORE_PIPELINE_WORKTREE_EXECUTION_LIST_DEFAULT_LIMIT,
+  CORE_PIPELINE_WORKTREE_EXECUTION_LIST_MAX_LIMIT,
   CorePipelineAdvisorSnapshotSchema,
   normalizePipelineAdvisorSnapshot,
   type CorePipelineAdvisorSnapshot,
@@ -78,30 +90,57 @@ import {
   CorePipelineExecutionSetHiddenResultSchema,
   CorePipelineHistoryViewSchema,
   CorePipelineQueuedEntrySchema,
+  CorePipelineWorktreeShareLinkSchema,
   type CanopyJsonValue,
   type CanopyWorkspaceScope,
   type CorePipelineWorktreeListItem,
+  type CorePipelineWorktreeLocalOnlyProject,
+  type CorePipelineWorktreeShareLink,
   type CorePipelineExecutionState,
   type CorePipelineQueuedEntry,
 } from '@canopy/protocol/canopy-core';
 import {
   hasOnlyLocalPipelineTriggers,
   normalizeWorkflowProvenanceLog,
+  type PipelineExecutionScope,
+  type PipelineInfo,
+  type PipelineTriggerType,
   type WorkflowProvenanceLog,
 } from '@canopy/protocol/pipelines';
 import { daemonBundledPipelinesDir } from './execution-hosts';
 import type { PipelineLocalMetadataFile } from '@canopy/core-runtime/node/pipeline/store';
 import { DAEMON_PIPELINE_LOCAL_METADATA_CODEC } from '@canopy/core-runtime/node/pipeline/store/daemon';
 import { createDaemonPipelineLocalMetadataStore } from './pipeline-local-metadata';
+import { withPublicAdvisorError } from './pipeline-advisor';
 
 type LocalMetadataFile = PipelineLocalMetadataFile<Record<string, unknown>>;
 
 export { CORE_PIPELINE_EXECUTION_CALLER_GRANTS, loadExecutionState };
 
 const PROJECT_PIPELINE_ID_PREFIX = 'project--';
-const DEFAULT_WORKTREE_EXECUTION_LIST_LIMIT = 50;
-const MAX_PROJECT_PIPELINE_FILES = 200;
-const MAX_PROJECT_PIPELINE_FILE_BYTES = 1_048_576;
+const STORED_PIPELINE_MAX_SERIALIZED_BYTES =
+  UNATTENDED_PROJECT_DISCOVERY_LIMITS.maxSerializedBytes;
+
+function projectBoundedShareLink(
+  remote: unknown,
+): CorePipelineWorktreeShareLink | undefined {
+  if (!isRecord(remote)) return undefined;
+  const parsed = CorePipelineWorktreeShareLinkSchema.safeParse({
+    ...(remote.accountId !== undefined ? { accountId: remote.accountId } : {}),
+    remoteId: remote.remoteId,
+    shareScope: remote.shareScope,
+  });
+  return parsed.success ? parsed.data : undefined;
+}
+
+function isPortableRelativePath(value: string): boolean {
+  if (!value || value.includes('\\') || value.startsWith('/')) return false;
+  if (/^[a-zA-Z]:/.test(value)) return false;
+  const segments = value.split('/');
+  return segments.every(
+    (segment) => segment.length > 0 && segment !== '.' && segment !== '..',
+  );
+}
 
 export interface DaemonPipelineExecutionReadsOptions {
   readonly dataRoot: string;
@@ -191,11 +230,6 @@ function buildStepLogFilePath(
     'logs',
     `${sanitizePathSegment(jobId)}--${sanitizePathSegment(stepId)}${attemptSuffix}${iterationSuffix}${recoverySuffix}.log`,
   );
-}
-
-function isWithinDir(parent: string, child: string): boolean {
-  const rel = path.relative(parent, child);
-  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
 }
 
 async function readJsonFileOrNull(filePath: string): Promise<unknown> {
@@ -302,104 +336,186 @@ function projectPipelinesDirs(
   return [path.join(checkoutRoot, '.canopy', 'pipelines')];
 }
 
-function getProjectPipelineId(relativeFilePath: string): string {
-  const normalized = relativeFilePath.split(path.sep).join('/');
-  return `${PROJECT_PIPELINE_ID_PREFIX}${normalized}`;
-}
-
-interface DiscoveredProjectPipeline {
+interface DiscoveredWorktreeProjectPipeline {
   readonly pipelineId: string;
+  readonly name: string;
+  readonly description: string;
+  readonly icon: string;
   readonly relativeFilePath: string;
+  readonly checkoutRelativePath: string;
   readonly filename: string;
   readonly createdAt: string;
   readonly updatedAt: string;
+  readonly triggerTypes?: PipelineTriggerType[];
+  readonly stepCount?: number;
+  readonly scopes?: PipelineExecutionScope[];
+  readonly content: Record<string, unknown>;
   readonly document: string;
+  readonly remote?: CorePipelineWorktreeShareLink;
 }
 
-async function discoverProjectPipelineFiles(
-  checkoutRoot: string,
-  canopyJson?: Pick<CanopyJsonSourcePort, 'candidates'>,
-): Promise<{ files: DiscoveredProjectPipeline[]; truncated: boolean }> {
-  const discovered: DiscoveredProjectPipeline[] = [];
-  const seenIds = new Set<string>();
-  const dirs = projectPipelinesDirs(checkoutRoot, canopyJson);
+async function discoverWorktreeProjectPipelines(
+  checkoutRoot: FilesystemRoot,
+  dataRoot: string,
+  platform: StorageHostPlatform,
+  canopyJson: Pick<CanopyJsonSourcePort, 'candidates'> | undefined,
+  attachShareLinks: boolean,
+  signal: AbortSignal,
+): Promise<{
+  files: DiscoveredWorktreeProjectPipeline[];
+  truncated: boolean;
+}> {
+  const validated = await validateProjectCheckoutRoot(
+    checkoutRoot.absolutePath,
+    dataRoot,
+  );
+  if (!validated.valid) {
+    return { files: [], truncated: true };
+  }
+  const { realCheckoutRoot } = validated;
+  const resolvedCheckout = path.resolve(checkoutRoot.absolutePath);
+  const projectPipelinesDirCandidates = (root: string): string[] =>
+    projectPipelinesDirs(root, canopyJson);
+  const discoveryHost: ProjectPipelineDiscoveryHost = {
+    projectPipelinesDirCandidates,
+    defaultShell: () => (platform === 'win32' ? 'powershell' : 'bash'),
+  };
 
-  for (const rootDir of dirs) {
-    let realRoot: string;
-    try {
-      realRoot = await realpath(rootDir);
-      if (!(await stat(realRoot)).isDirectory()) continue;
-    } catch {
+  const capturedByFilePath = new Map<
+    string,
+    { readonly content: Record<string, unknown>; readonly raw: string }
+  >();
+  let scanned;
+  try {
+    scanned = await discoverSharedProjectPipelineFiles(
+      discoveryHost,
+      resolvedCheckout,
+      UNATTENDED_PROJECT_DISCOVERY_LIMITS,
+      'full',
+      (info, pipeline, _serializedBytes, rawDocument) => {
+        if (info.filePath) {
+          capturedByFilePath.set(info.filePath, {
+            content: toPlainRecord(pipeline),
+            raw: rawDocument,
+          });
+        }
+      },
+      {
+        excludedDescendantRoots: checkoutRoot.excludedDescendantRoots,
+        signal,
+      },
+    );
+  } catch (error) {
+    // An aborted read ends here instead of reading on as a partial catalog.
+    signal.throwIfAborted();
+    process.emitWarning(
+      `Project workflow discovery failed; the worktree list is partial: ${
+        error instanceof Error ? error.message : String(error)
+      }`,
+      { code: 'PIPELINE_DISCOVERY_FAILED' },
+    );
+    return { files: [], truncated: true };
+  }
+
+  let pipelines: PipelineInfo[] = scanned.pipelines;
+  if (attachShareLinks && pipelines.length > 0) {
+    pipelines = attachProjectPipelineShareLinksReadOnly(
+      {
+        dataRoot,
+        projectPipelinesDirCandidates,
+        flushDirectorySync,
+        platform,
+      },
+      pipelines,
+      resolvedCheckout,
+      scanned.existingFilePaths,
+      realCheckoutRoot,
+    );
+  }
+
+  const discovered: DiscoveredWorktreeProjectPipeline[] = [];
+  const seenIds = new Set<string>();
+  // A parsed definition this projection cannot carry is a partial list, not
+  // a silent omission.
+  let truncated = scanned.truncated;
+  for (const info of pipelines) {
+    if (seenIds.has(info.id)) continue;
+    const captured = info.filePath
+      ? capturedByFilePath.get(info.filePath)
+      : undefined;
+    if (!info.filePath || !captured) {
+      truncated = true;
       continue;
     }
-    const walk = async (dir: string): Promise<void> => {
-      if (discovered.length >= MAX_PROJECT_PIPELINE_FILES) return;
-      let entries;
-      try {
-        entries = await readdir(dir, { withFileTypes: true });
-      } catch {
-        return;
-      }
-      entries.sort((a, b) => a.name.localeCompare(b.name));
-      for (const entry of entries) {
-        if (discovered.length >= MAX_PROJECT_PIPELINE_FILES) return;
-        const fullPath = path.join(dir, entry.name);
-        let entryStat;
-        try {
-          entryStat = await lstat(fullPath);
-        } catch {
-          continue;
-        }
-        if (entryStat.isSymbolicLink()) continue;
-        if (entryStat.isDirectory()) {
-          await walk(fullPath);
-          continue;
-        }
-        if (!entryStat.isFile()) continue;
-        const ext = path.extname(entry.name).toLowerCase();
-        if (ext !== '.yml' && ext !== '.yaml') continue;
-        if (entryStat.size > MAX_PROJECT_PIPELINE_FILE_BYTES) continue;
-        let realFile: string;
-        try {
-          realFile = await realpath(fullPath);
-        } catch {
-          continue;
-        }
-        if (!isWithinDir(realRoot, realFile)) continue;
-        const rel = path.relative(realRoot, realFile).split(path.sep).join('/');
-        const pipelineId = getProjectPipelineId(rel);
-        if (seenIds.has(pipelineId)) continue;
-        let document: string;
-        try {
-          document = await readFile(realFile, 'utf8');
-        } catch {
-          continue;
-        }
-        seenIds.add(pipelineId);
-        const createdAt =
-          entryStat.birthtimeMs > 0
-            ? entryStat.birthtime.toISOString()
-            : entryStat.mtime.toISOString();
-        discovered.push({
-          pipelineId,
-          relativeFilePath: rel,
-          filename: rel,
-          createdAt,
-          updatedAt: entryStat.mtime.toISOString(),
-          document,
-        });
-      }
-    };
-    await walk(realRoot);
+    const checkoutRel = path
+      .relative(resolvedCheckout, info.filePath)
+      .split(path.sep)
+      .join('/');
+    const rel = info.filename.split(path.sep).join('/');
+    if (!isPortableRelativePath(rel) || !isPortableRelativePath(checkoutRel)) {
+      truncated = true;
+      continue;
+    }
+    seenIds.add(info.id);
+    const remote = projectBoundedShareLink(info.remote);
+    discovered.push({
+      pipelineId: info.id,
+      name: info.name,
+      description: info.description,
+      icon: info.icon,
+      relativeFilePath: rel,
+      checkoutRelativePath: checkoutRel,
+      filename: rel,
+      createdAt: info.createdAt,
+      updatedAt: info.updatedAt,
+      ...(info.triggerTypes ? { triggerTypes: info.triggerTypes } : {}),
+      ...(info.stepCount !== undefined ? { stepCount: info.stepCount } : {}),
+      ...(info.scopes ? { scopes: info.scopes } : {}),
+      content: captured.content,
+      document: captured.raw,
+      ...(remote ? { remote } : {}),
+    });
   }
-  const truncated = discovered.length >= MAX_PROJECT_PIPELINE_FILES;
+
   if (truncated) {
     process.emitWarning(
-      `Project workflow discovery reached its ${MAX_PROJECT_PIPELINE_FILES}-file limit; additional workflows may be omitted.`,
+      `Project workflow discovery was partial; additional workflows may be omitted.`,
       { code: 'PIPELINE_DISCOVERY_TRUNCATED' },
     );
   }
   return { files: discovered, truncated };
+}
+
+async function readAutomationOwnedPipelineIds(
+  automationsPath: string,
+  localMetadataRaw: LocalMetadataFile,
+): Promise<ReadonlySet<string>> {
+  const raw = await readJsonFileOrNull(automationsPath);
+  if (!isRecord(raw) || !Array.isArray(raw.activities)) {
+    return new Set();
+  }
+  const owned = new Set<string>();
+  for (const activity of raw.activities) {
+    if (!isRecord(activity) || typeof activity.id !== 'string') continue;
+    const action = activity.action;
+    if (
+      !isRecord(action) ||
+      action.type !== 'worktree_pipeline' ||
+      action.pipelineSource !== 'user' ||
+      typeof action.pipelineId !== 'string' ||
+      action.pipelineId.length === 0
+    ) {
+      continue;
+    }
+    const metadata = readUserPipelineMetadataRecord(
+      localMetadataRaw,
+      action.pipelineId,
+    );
+    if (metadata?.ownerAutomationId === activity.id) {
+      owned.add(action.pipelineId);
+    }
+  }
+  return owned;
 }
 
 // Leave room for the response envelope and the list's JSON delimiters.
@@ -487,7 +603,11 @@ async function readAdvisor(
     executionId,
   );
   if (!stored) return null;
-  const snapshot = CorePipelineAdvisorSnapshotSchema.parse(stored);
+  // A failure text main's watcher stored can carry provider text or host
+  // paths: only a fixed message crosses the daemon boundary (CAN-9910).
+  const snapshot = CorePipelineAdvisorSnapshotSchema.parse(
+    withPublicAdvisorError(stored),
+  );
   if (!snapshot.pipelineStartedAt) {
     const state = await readAdvisorJson(root, `${executionId}.json`);
     if (
@@ -643,7 +763,7 @@ export function createDaemonPipelineExecutionReadHost(
   const resolveWorktreeCheckoutRoot = async (
     projectId: string,
     worktreeId: string,
-  ): Promise<string | null> => {
+  ): Promise<FilesystemRoot | null> => {
     if (options.resolveScope) {
       const scope: CanopyWorkspaceScope = {
         workspaceId: projectId,
@@ -655,15 +775,16 @@ export function createDaemonPipelineExecutionReadHost(
           await options.resolveScope(scope, 'roots'),
           'roots',
         );
-        const roots = catalog.roots
-          .filter((root) => root.kind !== 'attachments')
-          .map((root) => root.absolutePath);
-        if (roots.length === 1) {
-          return roots[0];
-        }
-        // Multiple roots: use in-process which picks the primary checkout root.
-        if (roots.length > 1) {
-          return null;
+        const workspace = catalog.byId.get(COWORK_WORKSPACE_FILE_ROOT_ID);
+        const nonAttachment = catalog.roots.filter(
+          (root) => root.kind !== 'attachments',
+        );
+        const root =
+          nonAttachment.find((entry) => entry.kind === 'workspace-root') ??
+          (workspace?.kind === 'standalone' ? workspace : undefined) ??
+          (nonAttachment.length === 1 ? nonAttachment[0] : undefined);
+        if (root) {
+          return root;
         }
       } catch {
         // scope resolver has no entry for this worktree
@@ -1059,20 +1180,33 @@ export function createDaemonPipelineExecutionReadHost(
       return { history: CorePipelineHistoryViewSchema.parse(history) };
     },
 
-    async listWorktreeExecutions({ projectId, worktreeId, limit }) {
-      const summaries = await listExecutionSummaries(executionsDir);
+    async listWorktreeExecutions({ projectId, worktreeId, limit }, context) {
+      context.signal.throwIfAborted();
+      const summaries = await listExecutionSummaries(executionsDir, {
+        signal: context.signal,
+      });
+      context.signal.throwIfAborted();
       const filtered = summaries.filter(
         (summary) =>
           summary.project_id === projectId &&
           summary.worktree_id === worktreeId,
       );
-      const effectiveLimit = limit ?? DEFAULT_WORKTREE_EXECUTION_LIST_LIMIT;
-      const selected = filtered.slice(0, effectiveLimit);
-      const loaded = await Promise.all(
-        selected.map((summary) =>
-          loadExecutionState(summary.id, executionsDir).catch(() => null),
-        ),
+      const effectiveLimit = Math.min(
+        limit ?? CORE_PIPELINE_WORKTREE_EXECUTION_LIST_DEFAULT_LIMIT,
+        CORE_PIPELINE_WORKTREE_EXECUTION_LIST_MAX_LIMIT,
       );
+      const selected = filtered.slice(0, effectiveLimit);
+      // Each load starts only while the request is live, so an aborted list
+      // that was already answered as cancelled reads no more state files.
+      const loaded = await Promise.all(
+        selected.map(async (summary) => {
+          context.signal.throwIfAborted();
+          return loadExecutionState(summary.id, executionsDir).catch(
+            () => null,
+          );
+        }),
+      );
+      context.signal.throwIfAborted();
       const executions: CorePipelineExecutionState[] = [];
       for (const state of loaded) {
         if (
@@ -1082,7 +1216,10 @@ export function createDaemonPipelineExecutionReadHost(
         ) {
           continue;
         }
-        executions.push(CorePipelineExecutionStateSchema.parse(state));
+        const parsed = CorePipelineExecutionStateSchema.safeParse(state);
+        if (parsed.success) {
+          executions.push(parsed.data);
+        }
       }
       return {
         executions,
@@ -1091,7 +1228,11 @@ export function createDaemonPipelineExecutionReadHost(
       };
     },
 
-    async getWorktreeExecution({ projectId, worktreeId, executionId }) {
+    async getWorktreeExecution(
+      { projectId, worktreeId, executionId },
+      context,
+    ) {
+      context.signal.throwIfAborted();
       const state = await loadExecutionState(executionId, executionsDir);
       if (
         !state ||
@@ -1107,7 +1248,11 @@ export function createDaemonPipelineExecutionReadHost(
       const resolvedWorktreeId =
         worktreeId ?? (await resolveDefaultWorktreeId(projectId, context));
       if (!resolvedWorktreeId) {
-        return { worktreeId: null, pipelines: [] };
+        return {
+          worktreeId: null,
+          pipelines: [],
+          complete: Boolean(options.resolveScope),
+        };
       }
       const checkoutRoot = await resolveWorktreeCheckoutRoot(
         projectId,
@@ -1122,78 +1267,162 @@ export function createDaemonPipelineExecutionReadHost(
           projectId,
           resolvedWorktreeId,
         );
-        if (!registered) return { worktreeId: null, pipelines: [] };
+        if (!registered) {
+          return { worktreeId: null, pipelines: [], complete: true };
+        }
       }
-      const items: CorePipelineWorktreeListItem[] = [];
-      const seenIds = new Set<string>();
+      const projectItems: CorePipelineWorktreeListItem[] = [];
+      const localOnlyProjectPipelines: CorePipelineWorktreeLocalOnlyProject[] =
+        [];
+      const allProjectIds = new Set<string>();
+      const effectivePlatform =
+        options.platform === undefined
+          ? hostOperatingSystem()
+          : options.platform;
+      let projectDiscoveryComplete = false;
+      // With a scope resolver the daemon decides this worktree's checkout: a
+      // registered worktree without roots here has no scan main may redo.
+      let projectDiscoveryPartial =
+        Boolean(options.resolveScope) && !checkoutRoot;
 
       if (checkoutRoot) {
-        const { files: projectFiles } = await discoverProjectPipelineFiles(
+        const discovery = await discoverWorktreeProjectPipelines(
           checkoutRoot,
+          options.dataRoot,
+          effectivePlatform,
           options.canopyJson,
+          true,
+          context.signal,
         );
-        for (const file of projectFiles) {
-          try {
-            const parsed = parseWorktreePipelineDocument(file.document);
-            if (hasOnlyLocalPipelineTriggers(parsed.triggerTypes)) continue;
-            seenIds.add(file.pipelineId);
-            items.push({
+        projectDiscoveryComplete =
+          Boolean(options.resolveScope) && !discovery.truncated;
+        // The daemon owned this checkout's scan: a partial or refused one is
+        // reported, never left for the caller to rescan without its checks.
+        projectDiscoveryPartial = discovery.truncated;
+        for (const file of discovery.files) {
+          allProjectIds.add(file.pipelineId);
+          if (hasOnlyLocalPipelineTriggers(file.triggerTypes)) {
+            localOnlyProjectPipelines.push({
               pipelineId: file.pipelineId,
-              name: parsed.content.name,
-              description: parsed.content.description ?? '',
-              icon: parsed.content.icon ?? '',
-              filename: file.filename,
-              source: 'project',
-              readonly: true,
-              createdAt: file.createdAt,
-              updatedAt: file.updatedAt,
-              relativeFilePath: file.relativeFilePath,
-              content: toPlainRecord(parsed.content),
-              document: file.document,
+              checkoutRelativePath: file.checkoutRelativePath,
             });
-          } catch {
-            // Skip malformed project files cleanly.
+            continue;
           }
+          projectItems.push({
+            pipelineId: file.pipelineId,
+            name: file.name,
+            description: file.description,
+            icon: file.icon,
+            filename: file.filename,
+            source: 'project',
+            readonly: true,
+            createdAt: file.createdAt,
+            updatedAt: file.updatedAt,
+            ...(file.triggerTypes ? { triggerTypes: file.triggerTypes } : {}),
+            ...(file.stepCount !== undefined
+              ? { stepCount: file.stepCount }
+              : {}),
+            ...(file.scopes ? { scopes: file.scopes } : {}),
+            relativeFilePath: file.relativeFilePath,
+            checkoutRelativePath: file.checkoutRelativePath,
+            ...(file.remote ? { remote: file.remote } : {}),
+            content: file.content,
+            document: file.document,
+          });
         }
       }
 
+      const storedItems: CorePipelineWorktreeListItem[] = [];
+      const shadowedStoredItems: CorePipelineWorktreeListItem[] = [];
+      const seenStoredIds = new Set<string>();
+      let automationOwnedIds: ReadonlySet<string> = new Set();
+      try {
+        automationOwnedIds = await readAutomationOwnedPipelineIds(
+          automationsPath,
+          localMetadata.read(),
+        );
+      } catch {
+        // Fail soft on corrupt local metadata so the worktree list still loads.
+      }
       const store = getDefinitionStore();
       const storedList = store.listStoredPipelines();
       if (storedList.success && storedList.data) {
         for (const info of storedList.data) {
-          if (seenIds.has(info.id)) continue;
+          context.signal.throwIfAborted();
+          if (seenStoredIds.has(info.id)) continue;
           if (
             info.source !== 'bundled' &&
             info.source !== 'project' &&
             info.source !== 'user'
-          )
+          ) {
             continue;
+          }
           const doc = store.getStoredPipelineText(info.id);
           if (!doc.success || !doc.data) continue;
           try {
             const parsed = parseWorktreePipelineDocument(doc.data);
-            if (hasOnlyLocalPipelineTriggers(parsed.triggerTypes)) continue;
-            seenIds.add(info.id);
-            items.push({
+            if (
+              measureSerializedBytes(
+                parsed.content,
+                STORED_PIPELINE_MAX_SERIALIZED_BYTES,
+              ).exceeded
+            ) {
+              continue;
+            }
+            const effectiveTriggers = info.triggerTypes ?? parsed.triggerTypes;
+            if (hasOnlyLocalPipelineTriggers(effectiveTriggers)) continue;
+            seenStoredIds.add(info.id);
+            const remote = projectBoundedShareLink(info.remote);
+            const item: CorePipelineWorktreeListItem = {
               pipelineId: info.id,
-              name: parsed.content.name,
-              description: parsed.content.description ?? info.description,
-              icon: parsed.content.icon ?? info.icon,
+              // Keep authoritative index metadata separate from the document
+              // so desktop main's rereadMatchesDiscovery can detect drift.
+              name: info.name,
+              description: info.description,
+              icon: info.icon,
               filename: info.filename,
               source: info.source,
               readonly: info.readonly,
               createdAt: info.createdAt,
               updatedAt: info.updatedAt,
+              ...(info.triggerTypes
+                ? { triggerTypes: [...info.triggerTypes] }
+                : { triggerTypes: [...parsed.triggerTypes] }),
+              ...(info.stepCount !== undefined
+                ? { stepCount: info.stepCount }
+                : {}),
+              ...(info.scopes ? { scopes: info.scopes } : {}),
+              ...(remote ? { remote } : {}),
+              ...(info.source === 'user' && automationOwnedIds.has(info.id)
+                ? { ownedByAutomation: true }
+                : {}),
               content: toPlainRecord(parsed.content),
               document: doc.data,
-            });
+            };
+            if (allProjectIds.has(info.id)) {
+              shadowedStoredItems.push(item);
+            } else {
+              storedItems.push(item);
+            }
           } catch {
             // Skip malformed stored files cleanly.
           }
         }
       }
 
-      return { worktreeId: resolvedWorktreeId, pipelines: items };
+      // Stored definitions first, then project definitions (project shadows stored).
+      return {
+        worktreeId: resolvedWorktreeId,
+        pipelines: [...storedItems, ...projectItems],
+        complete: projectDiscoveryComplete,
+        ...(projectDiscoveryPartial ? { projectDiscoveryPartial: true } : {}),
+        ...(shadowedStoredItems.length > 0
+          ? { shadowedStoredPipelines: shadowedStoredItems }
+          : {}),
+        ...(localOnlyProjectPipelines.length > 0
+          ? { localOnlyProjectPipelines }
+          : {}),
+      };
     },
 
     async getWorktreePipeline({ projectId, worktreeId, pipelineId }, context) {
@@ -1215,31 +1444,41 @@ export function createDaemonPipelineExecutionReadHost(
         );
         if (!registered) throw corePipelineWorktreeDefinitionNotFoundError();
       }
+      const effectivePlatform =
+        options.platform === undefined
+          ? hostOperatingSystem()
+          : options.platform;
       if (checkoutRoot && pipelineId.startsWith(PROJECT_PIPELINE_ID_PREFIX)) {
-        const { files: projectFiles } = await discoverProjectPipelineFiles(
-          checkoutRoot,
-          options.canopyJson,
-        );
+        const { files: projectFiles, truncated: projectDiscoveryPartial } =
+          await discoverWorktreeProjectPipelines(
+            checkoutRoot,
+            options.dataRoot,
+            effectivePlatform,
+            options.canopyJson,
+            false,
+            context.signal,
+          );
         const match = projectFiles.find(
           (file) => file.pipelineId === pipelineId,
         );
         if (match) {
-          let parsed;
-          try {
-            parsed = parseWorktreePipelineDocument(match.document);
-          } catch {
-            throw corePipelineWorktreeDefinitionNotFoundError();
-          }
-          if (hasOnlyLocalPipelineTriggers(parsed.triggerTypes)) {
+          if (hasOnlyLocalPipelineTriggers(match.triggerTypes)) {
             throw corePipelineWorktreeDefinitionNotFoundError();
           }
           return {
             worktreeId: resolvedWorktreeId,
             pipelineId: match.pipelineId,
             source: 'project',
-            content: toPlainRecord(parsed.content),
+            content: match.content,
             document: match.document,
           };
+        }
+        if (projectDiscoveryPartial) {
+          // The definition may exist past what the scan could read: report
+          // the partial scan instead of not-found or a stored shadow.
+          throw corePipelineExecutionSourceUnavailableError(
+            'Project workflow discovery was partial for this worktree.',
+          );
         }
       }
 

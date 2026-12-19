@@ -31,6 +31,11 @@ import {
 } from './paths';
 import { isErrnoException, isRecord } from './type-guards';
 import { isWorkEntryRegistryArtifactName } from './work-entry-registry-files';
+import {
+  isWorktreePanelLayoutPath,
+  relocateLegacyPanelLayoutThroughDaemon,
+  treeHoldsPanelLayout,
+} from './legacy-panel-layout-relocation';
 
 export const APP_WORKSPACES_MIGRATION_KEY = 'app_workspaces';
 export const APP_ADVISOR_HOME_MIGRATION_KEY = 'app_advisor_home';
@@ -144,23 +149,56 @@ async function removeIfEmpty(path: string): Promise<void> {
   }
 }
 
+/** A legacy layout a workspace tree move left in place for the daemon. */
+interface KeptPanelLayout {
+  readonly legacyPath: string;
+  readonly worktreeId: string;
+}
+
+/**
+ * With `keptLayouts`, the source is a workspace root: every
+ * `worktree-data/<key>/panel-layout.json` stays where it is and is recorded
+ * there instead of moving (CAN-9905), and a directory holding one is merged
+ * entry by entry rather than renamed or copied whole.
+ */
 async function mergeMissingEntries(
   sourceDir: string,
   destinationDir: string,
+  keptLayouts?: KeptPanelLayout[],
+  relativeDir = '',
 ): Promise<void> {
   await mkdir(destinationDir, { recursive: true });
   const entries = await readdir(sourceDir, { withFileTypes: true });
   for (const entry of entries) {
     const source = join(sourceDir, entry.name);
     const destination = join(destinationDir, entry.name);
-    if (!(await pathExists(destination))) {
+    const relative =
+      relativeDir === '' ? entry.name : `${relativeDir}/${entry.name}`;
+    if (keptLayouts !== undefined && isWorktreePanelLayoutPath(relative)) {
+      keptLayouts.push({
+        legacyPath: source,
+        worktreeId: relative.split('/')[1] ?? '',
+      });
+      continue;
+    }
+    const holdsLayout =
+      keptLayouts !== undefined &&
+      entry.isDirectory() &&
+      (relative === 'worktree-data' || relativeDir === 'worktree-data') &&
+      (await treeHoldsPanelLayout(
+        source,
+        relative === 'worktree-data' ? 2 : 1,
+      ));
+    if (!holdsLayout && !(await pathExists(destination))) {
       await movePath(source, destination);
       continue;
     }
     if (entry.isDirectory()) {
+      if (!(await pathExists(destination)))
+        await mkdir(destination, { recursive: true });
       const destinationStat = await stat(destination);
       if (destinationStat.isDirectory()) {
-        await mergeMissingEntries(source, destination);
+        await mergeMissingEntries(source, destination, keptLayouts, relative);
         await removeIfEmpty(source);
       }
     }
@@ -170,23 +208,48 @@ async function mergeMissingEntries(
 
 // Carries the Work Entry registry with its container, outside the registry
 // repository (CAN-4476): a one-time move behind the migration marker.
-async function migrateLegacyAppWorkspace(workspaceId: string): Promise<void> {
+/** False while a layout still waits for the daemon; the marker stays unset. */
+async function migrateLegacyAppWorkspace(
+  workspaceId: string,
+): Promise<boolean> {
   const source = join(getDataDir(), 'workspaces', workspaceId);
   const destination = getAppManagedChatWorkspaceDir(workspaceId);
   if (!(await pathExists(source))) {
-    return;
+    return true;
   }
   if (await isIndexedUserWorkspace(workspaceId)) {
-    return;
+    return true;
   }
-  if (await pathExists(destination)) {
-    // A previous launch already created the destination. Move only missing
-    // legacy entries across; leave conflicting source files in place rather
-    // than overwriting newer destination data.
-    await mergeMissingEntries(source, destination);
-    return;
+  const holdsLayouts = await treeHoldsPanelLayout(
+    join(source, 'worktree-data'),
+    2,
+  );
+  if (!holdsLayouts && !(await pathExists(destination))) {
+    await movePath(source, destination);
+    return true;
   }
-  await movePath(source, destination);
+  // A previous launch already created the destination, or the tree holds
+  // daemon-owned layouts. Move only missing legacy entries across; leave
+  // conflicting source files in place rather than overwriting newer
+  // destination data. Layouts never move: core-daemon copies each into its
+  // destination scope, and one the daemon can't take yet keeps the
+  // migration pending for the next launch (CAN-9905).
+  const keptLayouts: KeptPanelLayout[] = [];
+  await mergeMissingEntries(source, destination, keptLayouts);
+  let complete = true;
+  for (const layout of keptLayouts) {
+    if (layout.worktreeId === '') continue;
+    try {
+      await relocateLegacyPanelLayoutThroughDaemon(
+        layout.legacyPath,
+        workspaceId,
+        layout.worktreeId,
+      );
+    } catch {
+      complete = false;
+    }
+  }
+  return complete;
 }
 
 async function nextAvailableLegacyDestination(path: string): Promise<string> {
@@ -350,11 +413,13 @@ export async function migrateAppManagedChatWorkspaces(): Promise<void> {
     return isCodeReviewWorkspaceTreePending();
   });
   if (!(await hasMigrationRun(APP_WORKSPACES_MIGRATION_KEY))) {
+    let complete = true;
     for (const workspaceId of APP_MANAGED_CHAT_WORKSPACE_IDS) {
-      await migrateLegacyAppWorkspace(workspaceId);
+      if (!(await migrateLegacyAppWorkspace(workspaceId))) complete = false;
     }
-    // Unrecorded, the next launch retries the incomplete Code Review move.
-    if (!reviewTreePending)
+    // Unrecorded, the next launch retries the incomplete Code Review move
+    // and any layout the daemon could not take yet.
+    if (complete && !reviewTreePending)
       await markMigrationRun(APP_WORKSPACES_MIGRATION_KEY);
   }
   if (!(await hasMigrationRun(APP_ADVISOR_HOME_MIGRATION_KEY))) {
@@ -369,8 +434,8 @@ export async function migrateAppManagedChatWorkspaces(): Promise<void> {
   // migration shipped. Give it a distinct marker so installations that
   // already recorded `app_workspaces` still move any legacy metadata.
   if (!(await hasMigrationRun(PIPELINE_EDITOR_APP_WORKSPACE_MIGRATION_KEY))) {
-    await migrateLegacyAppWorkspace(PIPELINE_EDITOR_PROJECT_ID);
-    await markMigrationRun(PIPELINE_EDITOR_APP_WORKSPACE_MIGRATION_KEY);
+    if (await migrateLegacyAppWorkspace(PIPELINE_EDITOR_PROJECT_ID))
+      await markMigrationRun(PIPELINE_EDITOR_APP_WORKSPACE_MIGRATION_KEY);
   }
   if (!(await hasMigrationRun(PIPELINE_EDITOR_HOME_MIGRATION_KEY))) {
     await migrateLegacyPipelineEditorHome();

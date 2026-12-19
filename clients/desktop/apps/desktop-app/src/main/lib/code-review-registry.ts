@@ -397,6 +397,30 @@ export async function listCodeReviewTargets(
   return (await readRegistry(filePath)).targets;
 }
 
+/**
+ * Strictly confirms that `scopeKey` is absent from an existing, valid v1
+ * code-review registry file (CAN-9905). A missing, unreadable, or invalid
+ * registry returns `false` so deferred sweeps never authorize deletion on an
+ * unverified registry.
+ */
+export async function isCodeReviewTargetConfirmedAbsent(
+  scopeKey: string,
+  filePath = getCodeReviewRegistryFilePath(),
+): Promise<boolean> {
+  let raw: string;
+  try {
+    raw = await readFile(filePath, 'utf8');
+  } catch {
+    return false;
+  }
+  try {
+    const file = parseRegistry(raw);
+    return !Object.prototype.hasOwnProperty.call(file.targets, scopeKey);
+  } catch {
+    return false;
+  }
+}
+
 export async function removeCodeReviewTarget(
   scopeKey: string,
   expected: CodeReviewTargetEntry,

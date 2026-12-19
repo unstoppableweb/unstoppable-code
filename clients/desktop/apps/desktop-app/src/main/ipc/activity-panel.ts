@@ -4,6 +4,8 @@ import { rethrowGitReadOutage } from '../lib/git-error-classification';
 import { runWithGitRequestContext } from '@canopy/desktop-shared/node/git-request-context';
 import { withGitObservation } from '../lib/git-observation';
 import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
+import { RetiredChatScopeError } from '../lib/retired-chat-scope-guard';
+import { isRetiredPlanChatScope } from '@canopy/desktop-shared/lib/retired-chat-scopes';
 import { classifyError } from '@canopy/protocol/app-errors/classification';
 import { withWorktreeGitRead } from '../lib/worktree-read-availability';
 import {
@@ -717,6 +719,10 @@ export function registerActivityPanelHandlers(
   >(IPC_CHANNELS.activityChangedFiles, async (event, request) => {
     validateId(request.projectId, 'projectId');
     validateId(request.worktreeId, 'worktreeId');
+    // A legacy plan chat borrows no worktree; refuse before the read guard
+    // would answer it with the unavailable checkout's empty lists.
+    if (isRetiredPlanChatScope(request.projectId))
+      throw new RetiredChatScopeError();
     const route = runtime.daemonGitRoute?.();
     // The owner is taken before discovery's awaits, so a navigation during
     // them cancels this request instead of passing it to the next document.

@@ -18,8 +18,8 @@ import type {
 /**
  * Whether `core.vault.family.seed` serves a row: active, written by the
  * family operation, labeled (the generic authority never writes an unlabeled
- * row), and with a seed mode its custody serves (`converge` or
- * `create-only`; `newest-wins` waits on CAN-10239).
+ * row), and with a seed mode its custody serves (`converge`, `create-only`
+ * or `install-once`; `newest-wins` waits on CAN-10239).
  */
 export function vaultFamilySeedServed(row: DaemonVaultFamilyRow): boolean {
   return (
@@ -43,14 +43,15 @@ async function outcomeOf(
 ): Promise<'committed' | 'unchanged'> {
   if (mutation.kind === 'committed' || mutation.kind === 'unchanged')
     return mutation.kind;
+  if (mutation.kind === 'conflict') refused('core.vault.family.conflict');
   if (
     mutation.kind === 'blocked' &&
     ['locked', 'key_missing', 'unavailable'].includes(mutation.reason)
   )
     refused('core.vault.family.storageUnavailable');
   // The authority answers `stale` both for a legacy copy that changed after
-  // the module's check and for a cleared create-only family; only a re-read
-  // tells them apart.
+  // the module's check and for a cleared create-only or install-once family;
+  // only a re-read tells them apart.
   if (
     mutation.kind === 'absent' &&
     mutation.reason === 'stale' &&
@@ -66,7 +67,9 @@ async function outcomeOf(
  * {@link vaultFamilySeedServed} admits; anything else is `notServed`. It
  * checks the row's `maxBytes` and the legacy generation, then writes through
  * the family's authority with the row's seed meaning. Trusted composition
- * passes the families: today `user-environment-secrets` (CAN-10295).
+ * passes the families: `user-environment-secrets` (CAN-10295),
+ * `workflow-vault-keys` (CAN-10549) and, on Windows, the device key's mirror
+ * (CAN-5865).
  */
 export function createVaultFamilySeedModule(options: {
   readonly identity: GitHubCredentialIdentity;

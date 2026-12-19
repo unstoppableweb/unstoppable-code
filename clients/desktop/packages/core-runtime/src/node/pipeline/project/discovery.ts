@@ -18,8 +18,24 @@ import {
   type ShellType,
 } from '@canopy/pipeline-interop';
 import type { PipelineInfo } from '@canopy/protocol/pipelines';
-import { isPathInside } from '../../path-safety';
 import { measureSerializedBytes } from '../../serialized-size-budget';
+
+/**
+ * Segment-aware containment check (unlike `startsWith('..')`, does not reject
+ * valid filenames such as `..draft.yml` directly inside `parentDir`).
+ */
+function isPathInside(parentDir: string, childPath: string): boolean {
+  const relative = path.relative(
+    path.resolve(parentDir),
+    path.resolve(childPath),
+  );
+  return (
+    relative === '' ||
+    (relative !== '..' &&
+      !relative.startsWith(`..${path.sep}`) &&
+      !path.isAbsolute(relative))
+  );
+}
 
 /*
  * Project workflow discovery over a checkout's pipelines folders (moved from
@@ -156,18 +172,53 @@ function boundedString(value: unknown, maxLength: number): string {
  * budget; only the bounded set that was read is sorted, which keeps the
  * order deterministic for the files that made it in.
  */
+async function resolveExcludedRootForms(
+  excludedDescendantRoots: readonly string[] | undefined,
+): Promise<string[]> {
+  if (!excludedDescendantRoots || excludedDescendantRoots.length === 0) {
+    return [];
+  }
+  const forms = new Set<string>();
+  for (const excluded of excludedDescendantRoots) {
+    const resolved = path.resolve(excluded);
+    forms.add(resolved);
+    try {
+      forms.add(await realpath(resolved));
+    } catch {
+      // Missing excluded root still keeps its lexical form.
+    }
+  }
+  return Array.from(forms);
+}
+
+function isInsideAnyRoot(candidate: string, roots: readonly string[]): boolean {
+  return roots.some((root) => isPathInside(root, candidate));
+}
+
 async function enumerateYamlFiles(
   rootDir: string,
   maxEntries: number | undefined,
+  excludedRoots: readonly string[] = [],
+  signal?: AbortSignal,
 ): Promise<EnumeratedYamlFiles> {
   const files: string[] = [];
   const pendingDirs: string[] = [''];
   let visited = 0;
+  let truncated = false;
   while (pendingDirs.length > 0) {
+    signal?.throwIfAborted();
     const relativeDir = pendingDirs.shift() ?? '';
+    const currentDir = path.join(rootDir, relativeDir);
+    if (
+      excludedRoots.length > 0 &&
+      isInsideAnyRoot(path.resolve(currentDir), excludedRoots)
+    ) {
+      truncated = true;
+      continue;
+    }
     let dir: Awaited<ReturnType<typeof opendir>>;
     try {
-      dir = await opendir(path.join(rootDir, relativeDir));
+      dir = await opendir(currentDir);
     } catch (error) {
       if (getErrorCode(error) === 'ENOENT') continue;
       throw error;
@@ -176,6 +227,8 @@ async function enumerateYamlFiles(
     let exhausted = false;
     // Breaking out of the iteration closes the directory handle.
     for await (const entry of dir) {
+      // A flooded directory is streamed entry by entry; stop it promptly.
+      signal?.throwIfAborted();
       if (maxEntries !== undefined && visited >= maxEntries) {
         exhausted = true;
         break;
@@ -201,6 +254,13 @@ async function enumerateYamlFiles(
         ? path.join(relativeDir, entry.name)
         : entry.name;
       if (entry.isDirectory()) {
+        if (
+          excludedRoots.length > 0 &&
+          isInsideAnyRoot(path.resolve(rootDir, relativePath), excludedRoots)
+        ) {
+          truncated = true;
+          continue;
+        }
         pendingDirs.push(relativePath);
         continue;
       }
@@ -209,7 +269,7 @@ async function enumerateYamlFiles(
       }
     }
   }
-  return { files, truncated: false, visited };
+  return { files, truncated, visited };
 }
 
 /**
@@ -225,6 +285,16 @@ export type DiscoveryValidation = 'full' | 'scope';
  * lists every YAML candidate that exists, parsed or not, for the share-link
  * reconcile that the daemon runs after it.
  */
+export interface DiscoverProjectPipelinesOptions {
+  /** Descendant roots (e.g. child repos of a workspace root) that must never be scanned. */
+  readonly excludedDescendantRoots?: readonly string[];
+  /**
+   * Ends the scan between directories and files once aborted, so a caller
+   * that was answered as cancelled leaves no read running past its slot.
+   */
+  readonly signal?: AbortSignal;
+}
+
 export async function discoverProjectPipelineFiles(
   host: ProjectPipelineDiscoveryHost,
   cwd: string,
@@ -234,7 +304,9 @@ export async function discoverProjectPipelineFiles(
     info: PipelineInfo,
     pipeline: Pipeline,
     serializedBytes: number,
+    rawDocument: string,
   ) => void,
+  options?: DiscoverProjectPipelinesOptions,
 ): Promise<ProjectPipelineDiscovery> {
   const pipelines: PipelineInfo[] = [];
   const existingFilePaths: string[] = [];
@@ -251,12 +323,19 @@ export async function discoverProjectPipelineFiles(
   // the scan at arbitrary paths. The live, user-initiated path is not
   // contained this way, so a refusal is reported as truncation.
   const realCwd = limits ? await realpath(cwd) : null;
+  const excludedRoots = await resolveExcludedRootForms(
+    options?.excludedDescendantRoots,
+  );
 
+  const signal = options?.signal;
+  signal?.throwIfAborted();
   for (const pipelinesDir of host.projectPipelinesDirCandidates(cwd)) {
+    signal?.throwIfAborted();
     const normalizedDir = path.resolve(pipelinesDir);
     if (seenDirs.has(normalizedDir)) continue;
     seenDirs.add(normalizedDir);
 
+    let realPipelinesDirForCheck: string | null = null;
     if (realCwd !== null) {
       let realDir: string;
       try {
@@ -265,13 +344,29 @@ export async function discoverProjectPipelineFiles(
         if (getErrorCode(error) === 'ENOENT') continue;
         throw error;
       }
-      if (!isPathInside(realCwd, realDir)) {
+      if (
+        !isPathInside(realCwd, realDir) ||
+        isInsideAnyRoot(normalizedDir, excludedRoots) ||
+        isInsideAnyRoot(realDir, excludedRoots)
+      ) {
         truncated = true;
         continue;
       }
+      realPipelinesDirForCheck = realDir;
+    } else if (
+      excludedRoots.length > 0 &&
+      isInsideAnyRoot(normalizedDir, excludedRoots)
+    ) {
+      truncated = true;
+      continue;
     }
 
-    const enumerated = await enumerateYamlFiles(pipelinesDir, remainingEntries);
+    const enumerated = await enumerateYamlFiles(
+      pipelinesDir,
+      remainingEntries,
+      excludedRoots,
+      signal,
+    );
     if (enumerated.truncated) truncated = true;
     if (remainingEntries !== undefined) {
       remainingEntries = Math.max(0, remainingEntries - enumerated.visited);
@@ -289,30 +384,66 @@ export async function discoverProjectPipelineFiles(
         break;
       }
       filesSeen += 1;
+      // Outside the per-file catch, which skips errors without a code.
+      signal?.throwIfAborted();
 
       try {
-        const lstats = await lstat(absolutePath);
-        if (lstats.isSymbolicLink()) {
-          const [resolved, realPipelinesDir] = await Promise.all([
-            realpath(absolutePath),
-            realpath(pipelinesDir),
-          ]);
-          if (!isPathInside(realPipelinesDir, resolved)) {
+        let fileStats: { birthtime: Date; mtime: Date; size: number };
+        let raw: string;
+        if (limits && realPipelinesDirForCheck !== null) {
+          const remainingBytes = Math.max(0, limits.maxBytes - bytesRead);
+          const opened = await openAndReadBoundedFile(
+            absolutePath,
+            realPipelinesDirForCheck,
+            remainingBytes,
+            excludedRoots,
+          );
+          if (opened.outcome === 'skip') {
+            if (opened.truncated) truncated = true;
             continue;
           }
-        }
+          existingFilePaths.push(absolutePath);
+          if (opened.outcome === 'too-large') {
+            truncated = true;
+            continue;
+          }
+          bytesRead += opened.bytesRead;
+          fileStats = opened.stats;
+          raw = opened.raw;
+        } else {
+          const lstats = await lstat(absolutePath);
+          if (lstats.isSymbolicLink()) {
+            const [resolved, realPipelinesDir] = await Promise.all([
+              realpath(absolutePath),
+              realpath(pipelinesDir),
+            ]);
+            if (
+              !isPathInside(realPipelinesDir, resolved) ||
+              isInsideAnyRoot(resolved, excludedRoots)
+            ) {
+              continue;
+            }
+          } else if (
+            excludedRoots.length > 0 &&
+            isInsideAnyRoot(path.resolve(absolutePath), excludedRoots)
+          ) {
+            truncated = true;
+            continue;
+          }
 
-        const fileStats = await stat(absolutePath);
-        if (!fileStats.isFile()) {
-          continue;
+          const stats = await stat(absolutePath);
+          if (!stats.isFile()) {
+            continue;
+          }
+          existingFilePaths.push(absolutePath);
+          if (limits && bytesRead + stats.size > limits.maxBytes) {
+            truncated = true;
+            continue;
+          }
+          bytesRead += stats.size;
+          fileStats = stats;
+          raw = await readFile(absolutePath, 'utf8');
         }
-        existingFilePaths.push(absolutePath);
-        if (limits && bytesRead + fileStats.size > limits.maxBytes) {
-          truncated = true;
-          continue;
-        }
-        bytesRead += fileStats.size;
-        const raw = await readFile(absolutePath, 'utf8');
 
         const pipeline: Pipeline = parsePipelineText(raw);
         // Unattended: js-yaml keeps aliases as shared references, so a
@@ -382,7 +513,7 @@ export async function discoverProjectPipelineFiles(
             filePath: absolutePath,
           };
           pipelines.push(info);
-          captureBoundedDocument?.(info, pipeline, serializedBytes);
+          captureBoundedDocument?.(info, pipeline, serializedBytes, raw);
           continue;
         }
         pipelines.push({
@@ -442,14 +573,71 @@ export async function readProjectPipelinesWithinBounds(
    * the scheduler's discovery does, still writing nothing (CAN-5782).
    */
   validation: DiscoveryValidation = 'scope',
+  options?: DiscoverProjectPipelinesOptions,
 ): Promise<BoundedProjectPipelineDiscovery> {
   const { pipelines, truncated } = await discoverProjectPipelineFiles(
     host,
     cwd,
     limits,
     validation,
+    undefined,
+    options,
   );
   return { pipelines, truncated };
+}
+
+/**
+ * Validates that a checkout root resolves cleanly to its expected directory
+ * without symlink redirection: the root itself is a real directory (not a
+ * link), its realpath equals its real parent joined with its name, and a
+ * checkout under `dataRoot` resolves inside the real `dataRoot`. OS-level
+ * parent links (e.g. `/var` -> `/private/var`) stay allowed. Shared by the
+ * daemon's worktree list and main's compatibility reader so both scan only a
+ * checkout that passes the same checks.
+ */
+export async function validateProjectCheckoutRoot(
+  absolutePath: string,
+  dataRoot: string,
+): Promise<{ valid: true; realCheckoutRoot: string } | { valid: false }> {
+  const resolvedCheckout = path.resolve(absolutePath);
+  let rootLstat;
+  try {
+    rootLstat = await lstat(resolvedCheckout);
+  } catch {
+    return { valid: false };
+  }
+  if (!rootLstat.isDirectory() || rootLstat.isSymbolicLink()) {
+    return { valid: false };
+  }
+  let realCheckoutRoot: string;
+  let realParent: string;
+  try {
+    [realCheckoutRoot, realParent] = await Promise.all([
+      realpath(resolvedCheckout),
+      realpath(path.dirname(resolvedCheckout)),
+    ]);
+  } catch {
+    return { valid: false };
+  }
+  if (
+    realCheckoutRoot !== path.join(realParent, path.basename(resolvedCheckout))
+  ) {
+    return { valid: false };
+  }
+  const resolvedDataRoot = path.resolve(dataRoot);
+  if (isPathInside(resolvedDataRoot, resolvedCheckout)) {
+    let realDataRoot: string;
+    try {
+      realDataRoot = await realpath(resolvedDataRoot);
+    } catch {
+      return { valid: false };
+    }
+    const relFromDataRoot = path.relative(resolvedDataRoot, resolvedCheckout);
+    if (realCheckoutRoot !== path.join(realDataRoot, relFromDataRoot)) {
+      return { valid: false };
+    }
+  }
+  return { valid: true, realCheckoutRoot };
 }
 
 /** Read a uniquely named document without normalizing or reopening it. */
@@ -643,16 +831,147 @@ function parseBoundedPipelineText(raw: string): Pipeline {
  *   it, then the parsed document's serialized size is bounded before any
  *   caller normalizes or copies it.
  */
-export async function loadProjectPipelineWithinBounds(
+async function openAndReadBoundedFile(
+  absolutePath: string,
+  realDir: string,
+  maxBytes: number,
+  excludedRoots: readonly string[],
+): Promise<
+  | { readonly outcome: 'skip'; readonly truncated?: boolean }
+  | { readonly outcome: 'too-large' }
+  | {
+      readonly outcome: 'ok';
+      readonly raw: string;
+      readonly bytesRead: number;
+      readonly stats: { birthtime: Date; mtime: Date; size: number };
+    }
+> {
+  const resolvedFile = path.resolve(absolutePath);
+  if (isInsideAnyRoot(resolvedFile, excludedRoots)) {
+    return { outcome: 'skip', truncated: true };
+  }
+  let realFile: string;
+  try {
+    realFile = await realpath(resolvedFile);
+  } catch (error) {
+    const code = getErrorCode(error);
+    // A vanished file or a dangling link names no workflow and is skipped as
+    // before; a link loop is a candidate the scan could not read, so the
+    // list is reported partial.
+    if (code === 'ENOENT' || code === 'ENOTDIR') return { outcome: 'skip' };
+    if (code === 'ELOOP') return { outcome: 'skip', truncated: true };
+    throw error;
+  }
+  // A link leading out of the pipelines folder is a standing policy refusal,
+  // skipped as before rather than reported as a failed read.
+  if (!isPathInside(realDir, realFile)) {
+    return { outcome: 'skip' };
+  }
+  if (isInsideAnyRoot(realFile, excludedRoots)) {
+    return { outcome: 'skip', truncated: true };
+  }
+
+  let handle: FileHandle;
+  try {
+    handle = await open(
+      realFile,
+      fsConstants.O_RDONLY | OPEN_NO_FOLLOW | OPEN_NON_BLOCKING,
+    );
+  } catch (error) {
+    const code = getErrorCode(error);
+    if (code === 'ENOENT') return { outcome: 'skip' };
+    if (
+      code === 'ENOTDIR' ||
+      code === 'ELOOP' ||
+      code === 'EMLINK' ||
+      code === 'ENXIO'
+    ) {
+      return { outcome: 'skip', truncated: true };
+    }
+    throw error;
+  }
+  try {
+    const opened = await handle.stat({ bigint: true });
+    if (!opened.isFile()) return { outcome: 'skip' };
+    // Past this point the path checked out before the open: a different
+    // answer now is a swap mid-read, reported as partial.
+    const reachedPath = await realpath(resolvedFile);
+    if (!isPathInside(realDir, reachedPath)) {
+      return { outcome: 'skip', truncated: true };
+    }
+    if (isInsideAnyRoot(reachedPath, excludedRoots)) {
+      return { outcome: 'skip', truncated: true };
+    }
+    const reached = await stat(reachedPath, { bigint: true });
+    if (opened.dev !== reached.dev || opened.ino !== reached.ino) {
+      return { outcome: 'skip', truncated: true };
+    }
+    if (opened.size > BigInt(maxBytes)) {
+      return { outcome: 'too-large' };
+    }
+    const size = Number(opened.size);
+    const raw = await readBoundedText(handle, size, maxBytes);
+    const numStats = await handle.stat();
+    return {
+      outcome: 'ok',
+      raw,
+      bytesRead: size,
+      stats: {
+        birthtime: numStats.birthtime,
+        mtime: numStats.mtime,
+        size: numStats.size,
+      },
+    };
+  } catch (error) {
+    if (error instanceof ProjectPipelineFileRefusal) {
+      if (error.reason === 'too-large') return { outcome: 'too-large' };
+      return { outcome: 'skip', truncated: true };
+    }
+    const code = getErrorCode(error);
+    if (code === 'ENOENT') return { outcome: 'skip' };
+    if (code === 'ENOTDIR') return { outcome: 'skip', truncated: true };
+    throw error;
+  } finally {
+    await handle.close();
+  }
+}
+
+export interface LoadedBoundedProjectPipelineDocument {
+  readonly pipeline: Pipeline;
+  readonly raw: string;
+  readonly serializedBytes: number;
+}
+
+/**
+ * Same open-and-verify bounded read as {@link loadProjectPipelineWithinBounds},
+ * also returning the verified raw YAML text and measured serialized size so
+ * callers never reopen the file.
+ */
+export async function loadProjectPipelineDocumentWithinBounds(
   host: ProjectPipelineDiscoveryHost,
   cwd: string,
   filePath: string,
   limits: ProjectPipelineFileLimits = PROJECT_PIPELINE_FILE_LIMITS,
-): Promise<Pipeline> {
+  options?: DiscoverProjectPipelinesOptions,
+): Promise<LoadedBoundedProjectPipelineDocument> {
+  options?.signal?.throwIfAborted();
   const resolvedFile = path.resolve(filePath);
+  const excludedRoots = await resolveExcludedRootForms(
+    options?.excludedDescendantRoots,
+  );
+  options?.signal?.throwIfAborted();
+  if (isInsideAnyRoot(resolvedFile, excludedRoots)) {
+    throw new ProjectPipelineFileRefusal('outside-pipelines-directory');
+  }
   const realDir = await realPipelinesDirectoryFor(host, cwd, resolvedFile);
+  if (isInsideAnyRoot(realDir, excludedRoots)) {
+    throw new ProjectPipelineFileRefusal('outside-pipelines-directory');
+  }
   const realFile = await realpath(resolvedFile);
-  if (!isPathInside(realDir, realFile)) {
+  if (
+    !isPathInside(realDir, realFile) ||
+    isInsideAnyRoot(realFile, excludedRoots)
+  ) {
     throw new ProjectPipelineFileRefusal('outside-pipelines-directory');
   }
 
@@ -677,7 +996,10 @@ export async function loadProjectPipelineWithinBounds(
     const opened = await handle.stat({ bigint: true });
     if (!opened.isFile()) throw new ProjectPipelineFileRefusal('not-a-file');
     const reachedPath = await realpath(resolvedFile);
-    if (!isPathInside(realDir, reachedPath)) {
+    if (
+      !isPathInside(realDir, reachedPath) ||
+      isInsideAnyRoot(reachedPath, excludedRoots)
+    ) {
       throw new ProjectPipelineFileRefusal('outside-pipelines-directory');
     }
     const reached = await stat(reachedPath, { bigint: true });
@@ -691,10 +1013,30 @@ export async function loadProjectPipelineWithinBounds(
   } finally {
     await handle.close();
   }
+  // An abort that landed during the open or read returns nothing.
+  options?.signal?.throwIfAborted();
 
   const pipeline = parseBoundedPipelineText(raw);
-  if (measureSerializedBytes(pipeline, limits.maxSerializedBytes).exceeded) {
+  const measured = measureSerializedBytes(pipeline, limits.maxSerializedBytes);
+  if (measured.exceeded) {
     throw new ProjectPipelineFileRefusal('too-large-when-parsed');
   }
-  return pipeline;
+  return { pipeline, raw, serializedBytes: measured.bytes };
+}
+
+export async function loadProjectPipelineWithinBounds(
+  host: ProjectPipelineDiscoveryHost,
+  cwd: string,
+  filePath: string,
+  limits: ProjectPipelineFileLimits = PROJECT_PIPELINE_FILE_LIMITS,
+  options?: DiscoverProjectPipelinesOptions,
+): Promise<Pipeline> {
+  const loaded = await loadProjectPipelineDocumentWithinBounds(
+    host,
+    cwd,
+    filePath,
+    limits,
+    options,
+  );
+  return loaded.pipeline;
 }

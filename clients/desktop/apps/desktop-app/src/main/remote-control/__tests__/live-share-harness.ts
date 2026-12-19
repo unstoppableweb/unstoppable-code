@@ -11,6 +11,7 @@ import { tmpdir } from 'node:os';
 import * as paths from 'node:path';
 import {
   LiveShareHostScopeSchema,
+  LiveShareViewerHereItemSchema,
   type CoreChatEventsItem,
   type LiveShareHostFileWatchItem,
   type LiveShareHostScope,
@@ -18,6 +19,10 @@ import {
 } from '@canopy/protocol/canopy-core';
 import type { DeviceRelayDeviceInfo } from '@canopy/protocol/device-relay';
 import type { LiveShareViewerStatus } from '@canopy/protocol/live-share';
+import type {
+  LiveShareHelloPerson,
+  LiveShareHelloResult,
+} from '@canopy/protocol/remote-control';
 import {
   createFilesystemScopeResolver,
   readNativeRootIdentity,
@@ -36,8 +41,11 @@ import type { RuntimeModule } from '@canopy/core-runtime';
 import {
   filterLiveShareCommentEvents,
   forwardLiveShareCommentCall,
+  openLiveShareViewerHere,
   type LiveShareCommentForwardingPorts,
 } from '../../live-share/comment-forwarding';
+import { filterLiveShareLayoutChats } from '../../live-share/layout-forwarding';
+import { secretCheckedRange } from '../../live-share/range-check';
 import type {
   CanopyHandlerContext,
   CanopyStreamSink,
@@ -51,6 +59,10 @@ import {
   type LiveShareHostCore,
 } from '../live-share/host-transport';
 import { LiveShareViewerConnection } from '../live-share/viewer-connection';
+import {
+  createLiveShareTunnelOpen,
+  type LiveShareShownDevServers,
+} from '../../live-share/dev-servers';
 import type {
   RelayFrameSendFailure,
   RelayFrameSendOptions,
@@ -192,7 +204,7 @@ async function seedWorkspace(): Promise<{ shared: string; neighbor: string }> {
   return { shared, neighbor };
 }
 
-function chatSource(): {
+function chatSource(options: { readonly secondChat?: boolean } = {}): {
   source: LiveShareChatSource;
   push: (item: CoreChatEventsItem) => void;
   count: () => number;
@@ -227,6 +239,16 @@ function chatSource(): {
                     state: 'running',
                     createdAt: 'now',
                   },
+                  ...(options.secondChat
+                    ? [
+                        {
+                          chatId: 'chat-2',
+                          title: 'Fix flaky checkout test',
+                          state: 'idle',
+                          createdAt: 'now',
+                        },
+                      ]
+                    : []),
                 ]
               : [
                   {
@@ -304,6 +326,8 @@ export interface Harness {
   readonly ownerContext: () => CanopyHandlerContext;
   /** The owner hides the shared chat: viewers no longer see it. */
   readonly hideSharedChat: () => void;
+  /** Times the owner's windows were told who is here changed (CAN-10563). */
+  readonly presenceChanges: () => number;
 }
 
 export interface HarnessOptions {
@@ -319,6 +343,22 @@ export interface HarnessOptions {
   readonly failWatchOnOpen?: boolean;
   /** Held while it returns false, as a slow `secretSafeView` is. */
   readonly secretSafeReady?: () => boolean;
+  /** The shared entry's own name, for viewers whose hello asks for it. */
+  readonly entryName?: (
+    scope: LiveShareHostScope,
+  ) => Promise<string | undefined>;
+  /**
+   * Serves the dev-server tunnel (CAN-10565): the shown ports, as the
+   * owner's layout publish records them, with the real dialer and the real
+   * listener checks.
+   */
+  readonly tunnel?: { readonly shown: LiveShareShownDevServers };
+  /** The share's accepted people, for viewers whose hello asks for them. */
+  readonly people?: (
+    scope: LiveShareHostScope,
+  ) => Promise<readonly LiveShareHelloPerson[]>;
+  /** The shared entry has a second chat, `chat-2` (CAN-10563). */
+  readonly secondChat?: boolean;
 }
 
 export async function createHarness(
@@ -388,7 +428,7 @@ export async function createHarness(
     files,
     ...(readmit !== undefined && { readmitIntervalMs: readmit }),
   });
-  const chats = chatSource();
+  const chats = chatSource({ secondChat: options.secondChat === true });
   const admitted: LiveShareViewerIdentity[] = [];
   const admit = async (
     viewer: LiveShareViewerIdentity,
@@ -435,25 +475,76 @@ export async function createHarness(
     changed: (chatId) => {
       commentChanges.push(chatId);
     },
+    here: async (viewer, chatId, onItem, onEnd) => {
+      const stop = await commentModule.handlers.streams[
+        'core.liveShareComment.viewer.here'
+      ](
+        { viewer, chatId },
+        context(),
+        sinkFor(
+          (item) => onItem(LiveShareViewerHereItemSchema.parse(item)),
+          onEnd,
+        ),
+      );
+      return (): void => stop?.();
+    },
+    presenceChanged: () => {
+      presenceChanges += 1;
+    },
   };
+  let presenceChanges = 0;
   const core: LiveShareHostCore = {
     admit,
-    query: (viewer, operation, params) =>
-      operation === 'core.liveShareComment.viewer.list' ||
-      operation === 'core.liveShareComment.viewer.create' ||
-      operation === 'core.liveShareComment.viewer.delete'
-        ? forwardLiveShareCommentCall(commentPorts, viewer, operation, params)
-        : Promise.resolve(
-            operation.startsWith('core.liveShareHost.')
-              ? hostModule.handlers.queries[operation](
-                  { ...params, viewer },
-                  context(),
-                )
-              : transcript.queries[
-                  operation as keyof typeof transcript.queries
-                ]({ ...params, viewer } as never, context()),
-          ),
-    subscribe: async (viewer, operation, params, onItem, onEnd) => {
+    query: (viewer, operation, params, features) =>
+      // The owner's window check on a range read, as host-core runs it,
+      // with the canary standing in for a recorded secret.
+      operation === 'core.liveShareHost.files.readRange'
+        ? Promise.resolve(
+            hostModule.handlers.queries[operation](
+              { ...params, viewer },
+              context(),
+            ),
+          ).then((value) =>
+            secretCheckedRange(value, (bytes) =>
+              Buffer.from(bytes, 'base64').includes(CANARY)
+                ? Promise.reject(new Error('The bytes hold a recorded secret.'))
+                : Promise.resolve(),
+            ),
+          )
+        : operation === 'core.liveShareComment.viewer.list' ||
+            operation === 'core.liveShareComment.viewer.create' ||
+            operation === 'core.liveShareComment.viewer.delete'
+          ? forwardLiveShareCommentCall(
+              commentPorts,
+              viewer,
+              operation,
+              params,
+              features,
+            )
+          : Promise.resolve(
+              operation.startsWith('core.liveShareHost.')
+                ? hostModule.handlers.queries[operation](
+                    { ...params, viewer },
+                    context(),
+                  )
+                : transcript.queries[
+                    operation as keyof typeof transcript.queries
+                  ]({ ...params, viewer } as never, context()),
+            ),
+    subscribe: async (viewer, operation, params, onItem, onEnd, features) => {
+      if (operation === 'core.liveShareComment.viewer.here') {
+        const close = await openLiveShareViewerHere(
+          commentPorts,
+          viewer,
+          params,
+          onItem,
+          onEnd,
+        );
+        return (): void => {
+          close();
+          onEnd({ code: 'cancelled' });
+        };
+      }
       const stop =
         operation === 'core.liveShareHost.files.watch'
           ? await hostModule.handlers.streams[operation](
@@ -461,26 +552,44 @@ export async function createHarness(
               context(),
               sinkFor(onItem, onEnd),
             )
-          : operation === 'core.liveShareComment.viewer.events'
-            ? await commentModule.handlers.streams[operation](
+          : operation === 'core.liveShareHost.layout.watch'
+            ? await hostModule.handlers.streams[operation](
                 { viewer },
                 context(),
                 sinkFor(
-                  filterLiveShareCommentEvents(
-                    commentPorts,
+                  filterLiveShareLayoutChats(
+                    commentPorts.sharedChatIds,
                     viewer,
                     onItem,
                     () =>
-                      onEnd({ code: 'core.liveShareComment.storeUnavailable' }),
+                      onEnd({ code: 'core.liveShareHost.storeUnavailable' }),
                   ),
                   onEnd,
                 ),
               )
-            : await transcript.streams[operation](
-                { viewer },
-                context(),
-                sinkFor(onItem, onEnd),
-              );
+            : operation === 'core.liveShareComment.viewer.events'
+              ? await commentModule.handlers.streams[operation](
+                  { viewer },
+                  context(),
+                  sinkFor(
+                    filterLiveShareCommentEvents(
+                      commentPorts,
+                      viewer,
+                      onItem,
+                      () =>
+                        onEnd({
+                          code: 'core.liveShareComment.storeUnavailable',
+                        }),
+                      features,
+                    ),
+                    onEnd,
+                  ),
+                )
+              : await transcript.streams[operation](
+                  { viewer },
+                  context(),
+                  sinkFor(onItem, onEnd),
+                );
       // As the dispatcher does: closing a stream ends it with a cancelled
       // frame, delivered at once to the same listener.
       return (): void => {
@@ -535,12 +644,31 @@ export async function createHarness(
     identity: (): DeviceKeyPair => identity,
     core,
     active: options.active ?? ((): boolean => true),
+    ...(options.entryName && { entryName: options.entryName }),
+    ...(options.tunnel && {
+      tunnelOpen: createLiveShareTunnelOpen({
+        admit,
+        shown: options.tunnel.shown,
+        entryRoots: () => Promise.resolve([shared]),
+        active: options.active ?? ((): boolean => true),
+      }),
+    }),
+    ...(options.people && { people: options.people }),
     // Stands in for secretSafeView: the recorded value never leaves.
     secretSafe: async (value): Promise<unknown> => {
       const ready = options.secretSafeReady;
       if (ready) await waitFor(ready, 60_000);
+      // Bytes can't be redacted: a read whose bytes hold the value fails.
+      const json = JSON.stringify(value);
+      const bytes = /"content":"([A-Za-z0-9+/=]*)"/.exec(json);
+      if (
+        json.includes('"encoding":"base64"') &&
+        bytes?.[1] !== undefined &&
+        Buffer.from(bytes[1], 'base64').includes(CANARY)
+      )
+        throw new Error('The bytes hold a recorded secret.');
       const safe: unknown = JSON.parse(
-        JSON.stringify(value).split(CANARY).join('[secret:TOKEN]'),
+        json.split(CANARY).join('[secret:TOKEN]'),
       );
       return safe;
     },
@@ -566,6 +694,7 @@ export async function createHarness(
     commentChanges,
     ownerContext: context,
     hideSharedChat: chats.hideSharedChat,
+    presenceChanges: () => presenceChanges,
   };
 }
 
@@ -574,15 +703,19 @@ export interface Viewer {
   readonly relay: () => InMemoryLiveShareViewer | null;
   readonly statuses: LiveShareViewerStatus[];
   readonly frames: Array<{ subscriptionId: string; frame: unknown }>;
+  /** Each hello the host answered, as the viewer read it. */
+  readonly hellos: LiveShareHelloResult[];
 }
 
 export function createViewer(
   harness: Harness,
   grantId: string,
   userId: string,
+  options: { readonly helloFeatures?: readonly string[] } = {},
 ): Viewer {
   const identity = generateDeviceKeyPair();
   const statuses: LiveShareViewerStatus[] = [];
+  const hellos: LiveShareHelloResult[] = [];
   const frames: Array<{ subscriptionId: string; frame: unknown }> = [];
   let relay: InMemoryLiveShareViewer | null = null;
   const info = (): DeviceRelayDeviceInfo => ({
@@ -610,16 +743,18 @@ export function createViewer(
       );
       return relay;
     },
-    onStatus: (status): void => {
+    onStatus: (status, hello): void => {
       statuses.push(status);
+      if (hello) hellos.push(hello);
     },
     onOwnerOnline: (): void => undefined,
     onFrame: (subscriptionId, frame): void => {
       frames.push({ subscriptionId, frame });
     },
+    ...(options.helloFeatures && { helloFeatures: options.helloFeatures }),
   });
   connection.start();
-  return { connection, relay: () => relay, statuses, frames };
+  return { connection, relay: () => relay, statuses, frames, hellos };
 }
 
 /** Waits for real I/O (the grant list and files are on disk), not only the relay. */

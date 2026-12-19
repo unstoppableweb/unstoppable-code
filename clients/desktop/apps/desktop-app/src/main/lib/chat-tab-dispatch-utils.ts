@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import {
   IPC_CHANNELS,
   type AgentProviderType,
+  type ChatTabsFile,
   type PersistedChatTab,
 } from '@canopy/desktop-shared/types';
 import type { MemorySearchFact } from '@canopy/protocol/memory';
@@ -138,6 +139,108 @@ export async function upsertPersistedChatTabs(args: {
     for (const tab of args.tabs) {
       await waitForE2eHookChatPersistBarrier(tab);
     }
+  });
+}
+
+/** Attempts at one consistent live-and-archived read before giving up. */
+const HELD_CHAT_READ_ATTEMPTS = 5;
+
+/**
+ * The scope's live tabs and every chat id it holds, live or archived, read at
+ * one committed revision: the revision is read before and after both reads,
+ * and the reads are repeated while a commit lands between them, so a chat
+ * moving between live and archived cannot be missed by both.
+ */
+async function readHeldChatIds(scope: {
+  projectId: string;
+  worktreeId: string;
+}): Promise<{ live: ChatTabsFile; heldIds: Set<string> }> {
+  const chats = getChatStateService();
+  for (let attempt = 1; ; attempt += 1) {
+    const before = await chats.getCommittedRevision(scope);
+    const live = await chats.getCompatibilityTabs(scope);
+    const archives = await chats.getCompatibilityArchives(scope);
+    const after = await chats.getCommittedRevision(scope);
+    if (before === after)
+      return {
+        live,
+        heldIds: new Set<string>([
+          ...live.tabs.map((tab) => tab.id),
+          ...archives.archived.map((entry) => entry.tab.id),
+        ]),
+      };
+    if (attempt >= HELD_CHAT_READ_ATTEMPTS)
+      throw new Error('The chats kept changing while the import read them');
+  }
+}
+
+/**
+ * Inserts only tabs whose IDs are not already present (live or archived) in
+ * the scope, preserving existing tabs' contents and metadata untouched. Used
+ * by bulk import retries after an earlier receipt-recording failure so a
+ * reimport never overwrites a chat the user renamed or edited meanwhile.
+ *
+ * Held ids come from one committed revision (see {@link readHeldChatIds});
+ * only the import mints these ids, so an id absent there stays absent until
+ * this write. Inserted ids are the ones the committed write actually holds:
+ * the repository skips an id the user deleted, and that id is reported in
+ * `removedIds`, never as inserted. An id in `aliasIdsByTabId` the scope holds
+ * (an earlier run's id for the same session) counts as held under that id.
+ */
+export async function insertMissingPersistedChatTabs(args: {
+  projectId: string;
+  worktreeId: string;
+  tabs: PersistedChatTab[];
+  /** Earlier ids of the same chat, per tab id. */
+  aliasIdsByTabId?: ReadonlyMap<string, readonly string[]>;
+}): Promise<{
+  insertedIds: string[];
+  existingIds: string[];
+  removedIds: string[];
+  /** The held id, per tab id held under one of its aliases. */
+  heldAs: Map<string, string>;
+}> {
+  const heldAs = new Map<string, string>();
+  if (args.tabs.length === 0)
+    return { insertedIds: [], existingIds: [], removedIds: [], heldAs };
+  return enqueueChatTabMutation(args.projectId, args.worktreeId, async () => {
+    const scope = { projectId: args.projectId, worktreeId: args.worktreeId };
+    const { live, heldIds } = await readHeldChatIds(scope);
+    const inserted: PersistedChatTab[] = [];
+    const existingIds: string[] = [];
+    const seen = new Set<string>();
+    for (const tab of args.tabs) {
+      if (seen.has(tab.id)) continue;
+      seen.add(tab.id);
+      if (heldIds.has(tab.id)) {
+        existingIds.push(tab.id);
+        continue;
+      }
+      const alias = args.aliasIdsByTabId
+        ?.get(tab.id)
+        ?.find((id) => heldIds.has(id));
+      if (alias !== undefined) {
+        existingIds.push(tab.id);
+        heldAs.set(tab.id, alias);
+        continue;
+      }
+      inserted.push(tab);
+    }
+    if (inserted.length === 0)
+      return { insertedIds: [], existingIds, removedIds: [], heldAs };
+    const sentIds = inserted.map((tab) => tab.id);
+    const committed = await getChatStateService().replaceCompatibilityTabs(
+      scope,
+      { ...live, tabs: [...live.tabs, ...inserted] },
+      { changedTabIds: sentIds, removedTabIds: [] },
+    );
+    const committedIds = new Set(committed.tabs.map((tab) => tab.id));
+    const insertedIds = sentIds.filter((id) => committedIds.has(id));
+    const removedIds = sentIds.filter((id) => !committedIds.has(id));
+    for (const tab of inserted) {
+      if (committedIds.has(tab.id)) await waitForE2eHookChatPersistBarrier(tab);
+    }
+    return { insertedIds, existingIds, removedIds, heldAs };
   });
 }
 

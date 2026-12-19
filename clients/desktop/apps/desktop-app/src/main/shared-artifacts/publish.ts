@@ -821,8 +821,15 @@ export function createSharedArtifactPublisher(
         let resolved: ResolvedSharedArtifactSource;
         try {
           resolved = await deps.resolve(source);
-        } catch {
-          continue;
+        } catch (error) {
+          if (
+            error instanceof SharedArtifactHostedError &&
+            (error.kind === 'not_found' ||
+              error.kind === 'invalid_argument' ||
+              error.kind === 'failed_precondition')
+          )
+            continue;
+          throw error;
         }
         if (
           resolved.sourceKey === match.sourceKey &&

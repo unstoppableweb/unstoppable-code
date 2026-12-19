@@ -3,10 +3,12 @@
  * cards. Notes, prompts and attachment imports and lists are compatibility
  * projections over `core.workspace.item.*` on the desktop dispatcher:
  *
- * - Cowork workspaces keep the brand-managed subdirs under the cowork
- *   working folder (`../lib/standalone-workspace-files`). Chat draft files
- *   stay in private app data until promoted; discard uses core item deletion
- *   and receipt-based rollback stays on the compatibility writer.
+ * - Cowork workspaces keep notes, prompts, and pre-S2 attachment I/O under the
+ *   brand-managed subdirs (`../lib/standalone-workspace-files`), while
+ *   receipt-based rollback of promoted Cowork attachments runs exclusively on
+ *   `core-daemon` (`core.workspace.item.rollbackPromoted`, CAN-4735 / CAN-9912).
+ *   Chat draft files stay in private app data until promoted; discard uses core
+ *   item deletion.
  * - Code workspaces store notes/prompts machine-locally under
  *   `{dataDir}/workspaces/{workspaceId}/notes|prompts/` with branch-origin
  *   tracking (`../lib/workspace-items`), and keep attachments in the
@@ -15,6 +17,7 @@
  * The renderer is storage-agnostic: one `window.api.workspaceItems` surface.
  */
 import { canopyPermissionDeniedError } from '@canopy/core-runtime';
+import { CORE_WORKSPACE_ITEM_ROLLBACK_MAX_RECEIPTS } from '@canopy/protocol/canopy-core';
 import { encodeChatDraftAttachmentScope } from '@canopy/desktop-shared/lib/chat-draft-attachment-scope';
 import {
   IPC_CHANNELS,
@@ -42,9 +45,10 @@ import {
   type WorkspacePromptSaveRequest,
   type WorkspacePromptsListRequest,
 } from '@canopy/desktop-shared/types';
-import { rollbackPromotedCoworkAttachments } from '../lib/standalone-workspace-files';
 import { isSafeAttachmentLeaf } from '../lib/chat-draft-attachment-files';
 import { isDraftAttachmentWorkspace } from '../canopy-runtime/core-workspace-items-adapter';
+import { rollbackPromotedAttachmentsInDaemon } from '../canopy-runtime/daemon-workspace-items-route';
+import { preserveRuntimeCauseError } from '../canopy-runtime/runtime-cause-error';
 import { readWorkspacePromptBodyByPath } from '../lib/workspace-prompt-mentions';
 import { chooseFilesForEvent } from '../lib/dialog-window';
 import { validateId } from '../lib/validation';
@@ -70,6 +74,8 @@ import { registerIpcHandler } from './register';
 export interface WorkspaceItemsIpcRuntime {
   dispatcher: WorkspaceItemsDispatcher;
   resolveCaller: DesktopIpcCallerResolver;
+  /** Optional override for tests wiring an in-memory daemon route. */
+  rollbackPromotedAttachments?: typeof rollbackPromotedAttachmentsInDaemon;
 }
 
 function assertLocalDraftAttachmentAccess(
@@ -340,7 +346,10 @@ export function registerWorkspaceItemHandlers(
         runtime.resolveCaller(event),
         request.projectId,
       );
-      if (!Array.isArray(request.receipts))
+      if (
+        !Array.isArray(request.receipts) ||
+        request.receipts.length > CORE_WORKSPACE_ITEM_ROLLBACK_MAX_RECEIPTS
+      )
         throw new Error('Invalid attachment receipts');
       if (request.reconcileOnly !== undefined && request.reconcileOnly !== true)
         throw new Error('Invalid attachment receipt reconciliation mode');
@@ -351,7 +360,8 @@ export function registerWorkspaceItemHandlers(
           !isSafeAttachmentLeaf(receipt.filename) ||
           !Number.isSafeInteger(receipt.sizeBytes) ||
           receipt.sizeBytes < 0 ||
-          typeof receipt.createdAt !== 'string'
+          typeof receipt.createdAt !== 'string' ||
+          receipt.createdAt.length > 64
         )
           throw new Error('Invalid attachment receipt');
         const filenameKey = receipt.filename.normalize('NFD').toLowerCase();
@@ -365,10 +375,17 @@ export function registerWorkspaceItemHandlers(
           throw new Error('Invalid attachment receipt timestamp');
         seen.add(filenameKey);
       }
-      return rollbackPromotedCoworkAttachments(
-        request.projectId,
-        request.receipts,
-        request.reconcileOnly,
+      const rollbackParams: Parameters<
+        typeof rollbackPromotedAttachmentsInDaemon
+      >[0] = {
+        workspaceId: request.projectId,
+        receipts: request.receipts,
+        ...(request.reconcileOnly ? { reconcileOnly: true } : {}),
+      };
+      return preserveRuntimeCauseError(
+        runtime.rollbackPromotedAttachments
+          ? runtime.rollbackPromotedAttachments(rollbackParams)
+          : rollbackPromotedAttachmentsInDaemon(rollbackParams),
       );
     },
   );

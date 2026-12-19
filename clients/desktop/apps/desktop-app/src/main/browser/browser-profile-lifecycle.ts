@@ -22,17 +22,20 @@ import { KeyedAsyncLock } from '../lib/keyed-async-lock';
 const retirementAdmissions = new KeyedAsyncLock();
 const exclusiveRetirements = new Set<string>();
 
-export async function prepareTaskBrowserRetirement(
+async function recordTaskBrowserRetirement(
   projectId: string,
   worktreeId: string,
   exclusiveOwnerCreatedAt?: string,
-  /** Runs right before live views are disposed; a throw aborts the prepared
-   * retirement with no disposal. Remote callers recheck authorization here. */
-  beforeDispose?: () => void,
+  /**
+   * Whether the task had a browser slot before this retirement. A new
+   * retirement decides it in the repository transaction that marks the slot
+   * pending, so a concurrent first browser open is either seen or refused.
+   */
+  observeSlotExisted?: (existed: boolean) => void,
 ): Promise<string | null> {
   const service = getBrowserProfileService();
   await service.ensureReady();
-  const id = await retirementAdmissions.run(
+  return retirementAdmissions.run(
     JSON.stringify([projectId, worktreeId]),
     async () => {
       const owner = await resolveBrowserTaskOwner(
@@ -48,14 +51,31 @@ export async function prepareTaskBrowserRetirement(
           'scope_retired',
           'The browser task identity changed before deletion.',
         );
-      if (!owner) return null;
+      if (!owner) {
+        observeSlotExisted?.(false);
+        return null;
+      }
+      let slotExisted: boolean | undefined;
       const operationId = await prepareBrowserTaskRetirement(
         service.repository,
         service.dataRoot,
         owner,
         undefined,
         exclusiveOwnerCreatedAt === undefined,
+        (prepared) => {
+          slotExisted = prepared.slotExisted;
+        },
       );
+      if (observeSlotExisted) {
+        // No new retirement was recorded (one was already pending or done),
+        // so the slot is there and its browser may have been used.
+        if (slotExisted === undefined) {
+          const slot = await service.repository.getTask(owner.scope);
+          slotExisted =
+            slot !== null && slot.ownerCreatedAt === owner.createdAt;
+        }
+        observeSlotExisted(slotExisted);
+      }
       if (operationId && exclusiveRetirements.has(operationId))
         throw new BrowserProfileError(
           'operation_conflict',
@@ -65,6 +85,21 @@ export async function prepareTaskBrowserRetirement(
         exclusiveRetirements.add(operationId);
       return operationId;
     },
+  );
+}
+
+export async function prepareTaskBrowserRetirement(
+  projectId: string,
+  worktreeId: string,
+  exclusiveOwnerCreatedAt?: string,
+  /** Runs right before live views are disposed; a throw aborts the prepared
+   * retirement with no disposal. Remote callers recheck authorization here. */
+  beforeDispose?: () => void,
+): Promise<string | null> {
+  const id = await recordTaskBrowserRetirement(
+    projectId,
+    worktreeId,
+    exclusiveOwnerCreatedAt,
   );
   try {
     if (id) {
@@ -147,21 +182,94 @@ export async function abortTaskBrowserRetirement(
   exclusiveRetirements.delete(operationId);
 }
 
-/** Rollback of a newly created import/restore destination owns only that destination. */
+/**
+ * Rollback of a newly created import/restore destination owns only that
+ * destination. `decide` runs after the browser retirement is recorded and
+ * before any view is disposed or download cancelled (or right away when the
+ * owner has no browser to retire); a throw from it settles the retirement
+ * based on whether the owner row still remains (aborting only while it does)
+ * and disposes nothing. Once `decide` commits owner removal, disposal errors
+ * never abort retirement or skip `removeOwner` cleanup: retirement is still
+ * settled as `owner_removed` and cleanup still runs.
+ */
 export async function withBrowserTaskOwnerRemoval<T>(
   projectId: string,
   worktreeId: string,
   removeOwner: () => Promise<T>,
+  /**
+   * Runs once the retirement is recorded (new browser opens and downloads for
+   * the task are refused from then on) and before anything is disposed.
+   * `browserUsed` says the task had a browser slot before the retirement: a
+   * browser was opened for it, so it may hold downloads or saved files.
+   */
+  decide?: (browser: { readonly browserUsed: boolean }) => Promise<void>,
 ): Promise<T> {
-  const operationId = await prepareTaskBrowserRetirement(projectId, worktreeId);
+  if (!decide) {
+    const operationId = await prepareTaskBrowserRetirement(
+      projectId,
+      worktreeId,
+    );
+    try {
+      const result = await removeOwner();
+      await commitTaskBrowserRetirement(projectId, worktreeId);
+      return result;
+    } catch (error) {
+      await settleFailedTaskBrowserRetirement(operationId);
+      throw error;
+    }
+  }
+  let browserUsed = false;
+  const operationId = await recordTaskBrowserRetirement(
+    projectId,
+    worktreeId,
+    undefined,
+    (existed) => {
+      browserUsed = existed;
+    },
+  );
   try {
-    const result = await removeOwner();
-    await commitTaskBrowserRetirement(projectId, worktreeId);
-    return result;
+    await decide({ browserUsed });
   } catch (error) {
     await settleFailedTaskBrowserRetirement(operationId);
     throw error;
   }
+  // The owner row is now removed. Never abort retirement if view disposal
+  // rejects; still run sidecar cleanup and settle retirement as owner_removed.
+  let disposalError: { readonly error: unknown } | undefined;
+  if (operationId) {
+    try {
+      await getBrowserService()?.disposeWorktreeViews(projectId, worktreeId);
+    } catch (error) {
+      disposalError = { error };
+    }
+  }
+  let settledResult: { readonly value: T } | undefined;
+  let cleanupError: { readonly error: unknown } | undefined;
+  try {
+    settledResult = { value: await removeOwner() };
+  } catch (error) {
+    cleanupError = { error };
+  }
+  let commitError: { readonly error: unknown } | undefined;
+  if (operationId) {
+    try {
+      await commitTaskBrowserRetirement(
+        projectId,
+        worktreeId,
+        'owner_removed',
+        operationId,
+      );
+    } catch (error) {
+      commitError = { error };
+    }
+  }
+  if (cleanupError) throw cleanupError.error;
+  if (commitError) throw commitError.error;
+  if (disposalError) throw disposalError.error;
+  if (!settledResult) {
+    throw new Error('Browser task owner removal did not settle.');
+  }
+  return settledResult.value;
 }
 
 /** A failed archive may already have committed Git quarantine. Never infer rollback from a thrown error. */

@@ -1,8 +1,10 @@
 import {
+  lstat,
   mkdir,
   mkdtemp,
   readFile,
   realpath,
+  rename,
   rm,
   symlink,
   writeFile,
@@ -13,6 +15,7 @@ import type { CanopyWorkspaceScope } from '@canopy/protocol/canopy-core';
 import { readNativeRootIdentity } from '../catalog-revision';
 import { listFilesystemScopeRoots } from '../scope-queries';
 import type { WorkspaceFileRead } from '../../workspace/read-formats';
+import * as autoDeleteFs from '../../work-entries/auto-delete-fs';
 import {
   createFilesystemScopeResolver,
   type FilesystemScopeResolverOptions,
@@ -247,4 +250,120 @@ it('refuses untrusted host inputs at creation', async () => {
     await expect(
       createFilesystemScopeResolver({ ...options, ...identity }),
     ).rejects.toThrow('authority and target');
+});
+
+it('enforces auto-delete confinement, held-fd dir-sync, UTC-Z, and 50k cap', async () => {
+  const F = autoDeleteFs;
+  const E = F.AUTO_DELETE_FS_ERROR_CODES;
+  const ISO = '2026-12-19T01:00:00.000Z';
+  const er = (c: string): NodeJS.ErrnoException =>
+    Object.assign(new Error(c), { code: c });
+  const ref = { payload: { code: E.callerRefused } };
+  const root = paths.join(dataRoot, 'ad');
+  await mkdir(root, { recursive: true });
+  const base = { dataRoot: root, platform: process.platform };
+  const fs = F.createAutoDeleteFs({ ...base, canonicalDataRoot: root });
+  const bad = F.createAutoDeleteFs({ ...base, canonicalDataRoot: dataRoot });
+  const arms = paths.join(root, 'ws', 'arms.json');
+  expect(await fs.readConfinedUtf8(arms)).toBeNull();
+  await fs.writeAtomically(arms, '{"v":1}\n');
+  expect(await fs.readConfinedUtf8(arms)).toBe('{"v":1}\n');
+  const secret = paths.join(dataRoot, 's.json');
+  await writeFile(secret, 'no');
+  await writeFile(paths.join(dataRoot, 'arms.json'), 'outside');
+  const link = paths.join(root, 'ws', 'l.json');
+  const dl = paths.join(root, 'ws', 'dl');
+  await symlink(secret, link);
+  await symlink(dataRoot, dl);
+  expect(await fs.readConfinedUtf8(`${dl}/../arms.json`)).toBe('{"v":1}\n');
+  await expect(fs.readConfinedUtf8(link)).rejects.toMatchObject(ref);
+  await expect(fs.readConfinedUtf8(secret)).rejects.toMatchObject(ref);
+  await expect(bad.readConfinedUtf8(arms)).rejects.toMatchObject(ref);
+  const ok = F.isAutoDeleteUtcIsoTimestamp;
+  const u = F.isUnsupportedDirectorySyncError;
+  const z65 = `2026-12-19T01:00:00.${'1'.repeat(60)}Z`;
+  const goodZ = ['0000-02-29T00:00:00Z', '2026-12-19T01:00Z', z65];
+  const badZ = ['2026-02-29T00:00:00Z', '2026-12-19T01:00:00+01:00'];
+  expect(goodZ.every((v) => ok(v)) && !badZ.some((v) => ok(v))).toBe(true);
+  expect([u(er('ENOTSUP')), u(er('EIO'))]).toEqual([true, false]);
+  expect(F.directorySyncOpenFlags('win32')).toBe('r+');
+  const file = paths.join(dataRoot, 'archive-on-merge.json');
+  const { dev, ino } = await lstat(dataRoot, { bigint: true });
+  const [log, bL, eL, uL]: string[][] = [[], [], [], []];
+  let fl: string | number | undefined;
+  let [tries, disp] = [0, 0];
+  type Opt = { s?: Error; c?: Error; i?: bigint };
+  type DirH = autoDeleteFs.AutoDeleteDirectoryHandle;
+  const step = (l: string[], k: string, e?: Error): Promise<void> => {
+    l.push(k);
+    return e ? Promise.reject(e) : Promise.resolve();
+  };
+  const mkD = (l: string[], o: Opt = {}): DirH => ({
+    stat: () =>
+      Promise.resolve({ isDirectory: () => true, dev, ino: o.i ?? ino }),
+    sync: () => step(l, 's', o.s),
+    close: () => step(l, 'c', o.c),
+  });
+  const mark = (): void => {
+    disp += 1;
+  };
+  const win = F.createAutoDeleteFs({
+    dataRoot,
+    platform: 'win32',
+    openDirectory: (_d, f) => {
+      fl = f;
+      log.push('o');
+      return Promise.resolve(mkD(log));
+    },
+    renameFile: async (a, b) => {
+      log.push(`r${++tries}`);
+      if (tries === 1) throw er('EBUSY');
+      await rename(a, b);
+    },
+    sleep: () => Promise.resolve(),
+  });
+  await win.writeAtomically(file, 'ok\n', { markDispatched: mark });
+  expect([fl, disp, log]).toEqual(['r+', 2, ['o', 'r1', 'r2', 's', 'c']]);
+  expect(await readFile(file, 'utf8')).toBe('ok\n');
+  const wr = (l: string[], o?: Opt): Promise<void> =>
+    F.createAutoDeleteFs({
+      dataRoot,
+      platform: 'linux',
+      openDirectory: () => Promise.resolve(mkD(l, o)),
+    }).writeAtomically(file, 'x');
+  const eio = { code: 'EIO' };
+  await expect(wr(bL, { i: ino + 1n })).rejects.toMatchObject(ref);
+  await expect(wr(eL, { s: er('EIO') })).rejects.toMatchObject(eio);
+  await expect(wr([], { c: er('EIO') })).rejects.toMatchObject(eio);
+  await wr(uL, { s: er('EINVAL') });
+  expect([bL, eL, uL]).toEqual([['c'], ['s', 'c'], ['s', 'c']]);
+  const ac = new AbortController();
+  ac.abort();
+  const ab = { signal: ac.signal, markDispatched: mark };
+  const can = { payload: { code: E.cancelledBeforeCommit } };
+  await expect(win.writeAtomically(file, 'n', ab)).rejects.toMatchObject(can);
+  expect(disp).toBe(2);
+  const cap = F.AUTO_DELETE_MAX_HANDLED_MERGES;
+  const full = Array.from({ length: cap }, (_, i) => `w/t-${i}/${ISO}/a`);
+  const cur = { version: 1 as const, since: ISO, handled: full };
+  const ex = `w/t-new/${ISO}/b`;
+  const plan = F.planHandledMergeUpdate;
+  const add = { current: cur, addKeys: [ex] };
+  const lim = { payload: { code: E.handledMergeLimit } };
+  const capErr = Promise.resolve().then(() => plan(add));
+  await expect(capErr).rejects.toMatchObject(lim);
+  expect(() => plan({ ...add, maxHandled: cap + 1 })).toThrow(/Bad limit/);
+  const np = plan({ current: cur, addKeys: [full[0]] });
+  const p = plan({ ...add, dropHandled: [full[0]] });
+  const fb = plan({
+    current: null,
+    addKeys: [ex],
+    fallbackSince: '2026-12-18T01:00:00+02:00',
+    nowIso: ISO,
+  });
+  const h = p.records?.handled;
+  expect([np.kind, np.records === cur]).toEqual(['noop', true]);
+  expect([p.kind, p.records?.since, h?.length]).toEqual(['write', ISO, cap]);
+  const got = [h?.includes(full[0]), h?.at(-1), fb.records?.since];
+  expect(got).toEqual([false, ex, ISO]);
 });

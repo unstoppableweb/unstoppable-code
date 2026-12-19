@@ -127,6 +127,7 @@ import {
   type DaemonPreferencesRouteOptions,
 } from '../canopy-runtime/daemon-preferences-route';
 import { DAEMON_PIPELINE_OWNER_CLIENT_INSTANCE_ID } from '../canopy-runtime/daemon-owner-identity';
+import { noteAccountProxyPreferenceCommit } from '../account-proxy/preference-commits';
 import type { ElectronDaemonPreferenceSessions } from '../canopy-runtime/electron-daemon-access';
 import type { ElectronDaemonHealth } from '../canopy-runtime/electron-daemon-health';
 import { isDaemonPreferencesWriter } from '@canopy/core-runtime/node/preferences/daemon-writer-row';
@@ -618,6 +619,10 @@ const saveHooks: Omit<
       markGlobalApprovalRulesChanged();
     if (!hasUnsettledDaemonPreferencesWrite())
       markPreferencesAuthorityConfirmed();
+    // Synchronous at durability/adoption, before any client-local write or
+    // host effect: updates AI Credits routing cache and fences proxy usage
+    // and route lookups (CAN-9909).
+    noteAccountProxyPreferenceCommit(change);
   },
   afterSave: (change) => settleDomainCommit(change),
   onCommitted: (next) => applyDomainCommitted(next),
@@ -780,8 +785,14 @@ export function createDaemonDomainPreferences(
     ...(seam.onSnapshotChanged !== undefined && {
       onSnapshotChanged: seam.onSnapshotChanged,
     }),
-    beforeDiscoveredServed: (previous, next) =>
-      noteProviderModelConfigDefaultsChange({ previous, next }),
+    beforeDiscoveredServed: (previous, next) => {
+      if (seam.beforeDiscoveredServed) {
+        seam.beforeDiscoveredServed(previous, next);
+      } else {
+        noteProviderModelConfigDefaultsChange({ previous, next });
+        noteAccountProxyPreferenceCommit({ previous, next });
+      }
+    },
     // Resolved at each use, as the in-process document resolves them.
     paths: {
       get document(): string {
@@ -879,7 +890,7 @@ export function createDaemonOwnedDomainPreferences(
     ),
     // Paths resolve at each use, as the in-process document's do.
     store: new PreferenceOutboxStore(() => dirname(getPreferencesFilePath())),
-    readProjection: () => {
+    readProjection: (signal) => {
       const filePath = getPreferencesFilePath();
       return readPreferencesProjection(
         {
@@ -888,6 +899,7 @@ export function createDaemonOwnedDomainPreferences(
           usageDataDenials: createUsageDataDenialsPath(filePath),
         },
         USAGE_DATA_KEYS,
+        signal,
       );
     },
     usageDataKeys: USAGE_DATA_KEYS,
@@ -905,8 +917,14 @@ export function createDaemonOwnedDomainPreferences(
       invalidateRendererPreferencesCache();
       broadcastPreferencesChanged();
     },
-    beforeBaseChanges: (previous, next) =>
-      noteProviderModelConfigDefaultsChange({ previous, next }),
+    beforeDiscoveredServed: (previous, next) => {
+      noteProviderModelConfigDefaultsChange({ previous, next });
+      noteAccountProxyPreferenceCommit({ previous, next });
+    },
+    beforeBaseChanges: (previous, next) => {
+      noteProviderModelConfigDefaultsChange({ previous, next });
+      noteAccountProxyPreferenceCommit({ previous, next });
+    },
     log: daemonPreferencesLog,
   });
   // Main's usage-data policy, one-window switch and suggestions gate follow
@@ -2000,6 +2018,59 @@ export function resetPreferencesLoadErrorForTests(): void {
 
 export function readStoredPreferencesPayload(): Promise<StoredPreferencesPayloadRead> {
   return domainPreferences.readStoredPayload();
+}
+
+async function projectDomainPreferencesReadOnly(signal?: AbortSignal): Promise<{
+  readonly base: StoredDomainPreferences;
+  readonly projected: StoredDomainPreferences;
+}> {
+  signal?.throwIfAborted();
+  if (domainPreferences.projectReadOnly) {
+    return domainPreferences.projectReadOnly(signal);
+  }
+  const filePath = getPreferencesFilePath();
+  const projection = await readPreferencesProjection(
+    {
+      document: filePath,
+      lastGood: createPreferencesLastGoodPath(filePath),
+      usageDataDenials: createUsageDataDenialsPath(filePath),
+    },
+    USAGE_DATA_KEYS,
+    signal,
+  );
+  signal?.throwIfAborted();
+  const normalized = DESKTOP_PREFERENCES_CODEC.normalize(
+    projection.kind === 'read' ? { ...projection.preferences } : {},
+    'runtime',
+  );
+  return { base: normalized, projected: normalized };
+}
+
+/**
+ * Whether the preference outbox currently produces a pending local override for
+ * `groupChildBranchesWithBase`, evaluated through the outbox owner's parser,
+ * replay rules, and loaded state without writing or quarantining (CAN-9905).
+ */
+export async function hasPendingGroupChildBranchesPreferenceOverrideReadOnly(
+  signal?: AbortSignal,
+): Promise<boolean> {
+  const { base, projected } = await projectDomainPreferencesReadOnly(signal);
+  return (
+    base.groupChildBranchesWithBase !== projected.groupChildBranchesWithBase
+  );
+}
+
+/**
+ * Strictly read-only `groupChildBranchesWithBase` projection for sidebar group
+ * listing (CAN-9905): projects `preferences.json` / `last-good` plus any active
+ * outbox overlay via the outbox owner without initializing
+ * `client-preferences.json` or running preference recovery writes.
+ */
+export async function readGroupChildBranchesWithBaseReadOnly(
+  signal?: AbortSignal,
+): Promise<boolean> {
+  const { projected } = await projectDomainPreferencesReadOnly(signal);
+  return projected.groupChildBranchesWithBase;
 }
 
 /**

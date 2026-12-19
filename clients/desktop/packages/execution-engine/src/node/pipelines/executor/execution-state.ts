@@ -1,3 +1,5 @@
+import { parseBotModeStepBlock } from '@canopy/protocol/bots/bot-mode-step-block';
+import { executionBotModeBlock } from '../../../pipelines/bot-mode-block';
 import { normalizeStoredAgentAliasBase } from '@canopy/pipeline-interop/agent-alias-model';
 import * as fs from 'node:fs/promises';
 import { constants as fsConstants } from 'node:fs';
@@ -1682,6 +1684,7 @@ function toSummary(state: ExecutionState): ExecutionSummary {
     trigger_source: state.trigger_source,
     execution_context: state.execution_context,
     initiator: summaryInitiator(state.initiator),
+    bot_mode_block: executionBotModeBlock(state),
   };
 }
 
@@ -2245,7 +2248,15 @@ function parseExecutionStateDocument(
     for (const job of Object.values(parsed.jobs))
       if (isRecord(job) && isRecord(job.steps))
         for (const step of Object.values(job.steps))
-          if (isRecord(step)) dropUnknownFailureFields(step);
+          if (isRecord(step)) {
+            dropUnknownFailureFields(step);
+            // A garbled block is no block: the step reads as a plain failure.
+            if (
+              step.bot_mode_block !== undefined &&
+              parseBotModeStepBlock(step.bot_mode_block) === undefined
+            )
+              delete step.bot_mode_block;
+          }
   const typedState = parsed as ExecutionState;
   if (typedState.version === 7) {
     validateForeachState(asLegacyV7State(typedState), executionsDir);
@@ -2707,7 +2718,9 @@ function orderExecutionSummaries<T>(
 async function listCachedExecutionSummaries(
   executionsDir: string,
   unreadableFiles?: string[],
+  signal?: AbortSignal,
 ): Promise<ExecutionSummary[]> {
+  signal?.throwIfAborted();
   let fileNames: string[];
   try {
     fileNames = (await fs.readdir(executionsDir, { withFileTypes: true }))
@@ -2731,6 +2744,9 @@ async function listCachedExecutionSummaries(
     fileNames,
     EXECUTION_SUMMARY_READ_CONCURRENCY,
     async (fileName): Promise<ExecutionSummary | null> => {
+      // Outside the per-file catch: an aborted list stops reading state
+      // files instead of finishing the whole store scan.
+      signal?.throwIfAborted();
       try {
         const signature = await readStateFileSignature(
           path.join(executionsDir, fileName),
@@ -2774,8 +2790,13 @@ async function listCachedExecutionSummaries(
 
 export async function listExecutionSummaries(
   executionsDir: string,
+  options?: { readonly signal?: AbortSignal },
 ): Promise<ExecutionSummary[]> {
-  return listCachedExecutionSummaries(executionsDir);
+  return listCachedExecutionSummaries(
+    executionsDir,
+    undefined,
+    options?.signal,
+  );
 }
 
 export interface ExecutionSummariesForArchival {

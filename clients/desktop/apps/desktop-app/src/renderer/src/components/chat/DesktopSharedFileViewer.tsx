@@ -54,9 +54,7 @@ import {
   resolveFileRenderKind,
   type FileEditorSlot,
   type FileViewerProps,
-  type FileRichDocumentSlot,
 } from '@canopy/ui-app';
-import type { OfficePreviewCopy } from '@canopy/ui-rich/office';
 import type {
   FileTabViewMode,
   FileTreeRoot,
@@ -99,8 +97,10 @@ import { useFileTabUiStore } from '@/stores/fileTabUiStore';
 import { hasActiveSetupRun, useScriptsStore } from '@/stores/scriptsStore';
 import { registerFileTab } from '@/lib/file-viewer/follow-moved-file';
 import { resolveDesktopDocumentBytes } from '@/lib/file-viewer/desktop-document-bytes';
-import { createDesktopOfficeWorker } from '@/lib/file-viewer/desktop-office-worker';
-import { resolveDesktopPdfPreviewAssets } from '@/lib/pdf-preview-assets';
+import {
+  DESKTOP_DOCUMENT_KINDS,
+  useDesktopRichDocumentRenderer,
+} from '@/lib/file-viewer/desktop-rich-document';
 import { copyTextToClipboard } from '@/lib/clipboard';
 import {
   INSERT_CHAT_TEXT_EVENT,
@@ -170,35 +170,6 @@ function isSelectableDiffSource(
 }
 
 const SETUP_RUN_START_GRACE_MS = 10_000;
-
-const LazyPdfPreview = lazy(() =>
-  import('@canopy/ui-app/pdf-preview').then((module) => ({
-    default: module.FindablePdfPreview,
-  })),
-);
-
-const LazyDocxPreview = lazy(() =>
-  import('@canopy/ui-rich/office').then((module) => ({
-    default: module.DocxPreview,
-  })),
-);
-const LazyXlsxPreview = lazy(() =>
-  import('@canopy/ui-rich/office').then((module) => ({
-    default: module.XlsxPreview,
-  })),
-);
-const LazyPptxPreview = lazy(() =>
-  import('@canopy/ui-rich/office').then((module) => ({
-    default: module.PptxPreview,
-  })),
-);
-const SUPPORTED_DOCUMENT_KINDS = [
-  'pdf',
-  'docx',
-  'xlsx',
-  'pptx',
-  'video',
-] as const;
 
 const MonacoFileEditor = lazy(() =>
   import('./MonacoFileEditor').then((module) => ({
@@ -607,13 +578,6 @@ function DesktopSharedFileViewerImpl({
   const rendersAsImage = renderKind === 'image';
   const rendersAsHtml = renderKind === 'html';
   const rendersAsDocument = isRichDocumentRenderKind(renderKind);
-  const officePreviewCopy = useMemo<OfficePreviewCopy>(
-    () => ({
-      banner: pt(uiText.officePreview.banner),
-      truncationRecovery: pt(uiText.officePreview.truncationRecovery),
-    }),
-    [],
-  );
   // Reveal and default-app opening are offered for any previewable file with
   // a local path in a writable scope. Main applies each route's authorization;
   // scoped reveal also canonicalizes the path against the workspace roots.
@@ -963,50 +927,7 @@ function DesktopSharedFileViewerImpl({
         ),
     [filePath, projectId, worktreeId],
   );
-  const renderRichDocument = useCallback(
-    ({
-      bytes,
-      displayName,
-      onRenderFailure,
-      renderKind: slotKind,
-    }: FileRichDocumentSlot): JSX.Element => (
-      <Suspense fallback={<LoadingRegion layout="fill" />}>
-        {slotKind === 'docx' ? (
-          <LazyDocxPreview
-            bytes={bytes}
-            fileName={displayName}
-            createWorker={createDesktopOfficeWorker}
-            copy={officePreviewCopy}
-            onRenderFailure={onRenderFailure}
-          />
-        ) : slotKind === 'xlsx' ? (
-          <LazyXlsxPreview
-            bytes={bytes}
-            fileName={displayName}
-            createWorker={createDesktopOfficeWorker}
-            copy={officePreviewCopy}
-            onRenderFailure={onRenderFailure}
-          />
-        ) : slotKind === 'pptx' ? (
-          <LazyPptxPreview
-            bytes={bytes}
-            fileName={displayName}
-            createWorker={createDesktopOfficeWorker}
-            copy={officePreviewCopy}
-            onRenderFailure={onRenderFailure}
-          />
-        ) : (
-          <LazyPdfPreview
-            bytes={bytes}
-            fileName={displayName}
-            onRenderFailure={onRenderFailure}
-            resolveAssets={resolveDesktopPdfPreviewAssets}
-          />
-        )}
-      </Suspense>
-    ),
-    [officePreviewCopy],
-  );
+  const renderRichDocument = useDesktopRichDocumentRenderer();
 
   const resolveFileReference = useMemo(
     () =>
@@ -1941,7 +1862,7 @@ function DesktopSharedFileViewerImpl({
           documentRetryGeneration={documentRetryGeneration}
           resolveDocumentBytes={localFiles ? resolveDocumentBytes : undefined}
           renderRichDocument={renderRichDocument}
-          supportedDocumentKinds={SUPPORTED_DOCUMENT_KINDS}
+          supportedDocumentKinds={DESKTOP_DOCUMENT_KINDS}
           documentRecoveryHint={pt(uiText.officePreview.parseFailedRecovery)}
         />
         {!rendersAsDocument && viewMode !== 'diff' && richAnnotationMarkers}

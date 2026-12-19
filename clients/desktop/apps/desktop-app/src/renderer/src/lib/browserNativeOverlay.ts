@@ -42,6 +42,15 @@ export const BROWSER_NATIVE_VIEW_OVERLAY_SELECTOR = [
 const BROWSER_NATIVE_VIEW_OVERLAY_MARKER_SELECTOR = `[${BROWSER_NATIVE_VIEW_OVERLAY_ATTRIBUTE}]`;
 
 /**
+ * `"true"` on an overlay layer slot's placeholder once its controller could
+ * not open a layer to lift its content into: the content stays in this
+ * document and covers native pages like any overlay. Observed, so a page
+ * that left the slot out while a lift was expected checks again.
+ */
+export const OVERLAY_LAYER_UNLIFTABLE_ATTRIBUTE =
+  'data-overlay-layer-unliftable';
+
+/**
  * Marks an area where a native Browser view can be shown (`"true"`). The
  * notification corner's overlay layer lifts toasts above such an area, and
  * above a docked Orchestrator page ({@link ABOVE_BROWSER_NATIVE_PAGE_ATTRIBUTE}).
@@ -377,6 +386,7 @@ const OVERLAY_OBSERVED_ATTRIBUTES = [
   BROWSER_NATIVE_VIEW_OVERLAY_ATTRIBUTE,
   BROWSER_NATIVE_VIEW_AVAILABLE_ATTRIBUTE,
   ABOVE_BROWSER_NATIVE_PAGE_ATTRIBUTE,
+  OVERLAY_LAYER_UNLIFTABLE_ATTRIBUTE,
   'hidden',
   'role',
   'style',

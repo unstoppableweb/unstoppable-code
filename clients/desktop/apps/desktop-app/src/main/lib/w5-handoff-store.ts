@@ -152,14 +152,14 @@ export function createW5HandoffStore(
           ? s.captureForPreparation(request)
           : Promise.resolve({ status: 'unsupported' }),
       ),
-    capture: (request) =>
-      use((s) =>
-        s.capture
-          ? s.capture(request)
-          : Promise.reject(
-              new Error('The W5 store has no capture for query views.'),
-            ),
-      ),
+    // The caller's signal also covers the wait for the handoff (CAN-9905).
+    capture: (request, signal) =>
+      use(async (s) => {
+        signal?.throwIfAborted();
+        if (!s.capture)
+          throw new Error('The W5 store has no capture for query views.');
+        return s.capture(request, signal);
+      }),
   };
   handoffFailures.set(store, () => failure);
   return store;

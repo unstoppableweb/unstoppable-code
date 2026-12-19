@@ -131,9 +131,9 @@ import { getProjectPipelinesDirCandidates } from './config-paths';
 import type { PreferencesData } from '@canopy/desktop-shared/types';
 import type {
   RemoteControlPipelineExecutionListResult,
+  RemoteControlPipelineListResult,
   RemoteControlPipelineGetResult,
   RemoteControlPipelineRun,
-  RemoteControlPipelineSummary,
 } from '@canopy/protocol/remote-control/shell';
 import type {
   ApprovePipelineForSchedulesRequest,
@@ -263,6 +263,10 @@ import {
 } from '@canopy/execution-engine/node/pipelines/executor/step-log-positions';
 import { relativeToExecutionsDir } from '@canopy/execution-engine/node/pipelines/executor/execution-state';
 import {
+  CORE_PIPELINE_WORKTREE_EXECUTION_LIST_DEFAULT_LIMIT,
+  CORE_PIPELINE_WORKTREE_EXECUTION_LIST_MAX_LIMIT,
+} from '@canopy/protocol/canopy-core';
+import {
   getPipelineAdvisorInDaemon,
   listPipelineAdvisorsInDaemon,
   getPipelineExecutionInDaemon,
@@ -274,6 +278,11 @@ import {
   reconcilePendingPipelineExecutionVisibilityInDaemon,
   withPipelineExecutionVisibilityWrite,
 } from '../lib/daemon-pipeline-execution-route';
+import {
+  getWorktreePipelineExecutionThroughCore,
+  listWorktreePipelineExecutionsThroughCore,
+  listWorktreePipelinesThroughCore,
+} from '../canopy-runtime/pipeline-worktree-reads-dispatch';
 import { createElectronExecutionRuntime } from './execution-runtime';
 import {
   discoverProjectPipelines,
@@ -371,6 +380,10 @@ import {
   ResourceGuardError,
 } from '../resource-monitor';
 import { getPipelineAdvisorService } from './pipeline-advisor';
+import {
+  followPipelineAdvisorInDaemon,
+  runPipelineAdvisorThroughDaemon,
+} from './daemon-pipeline-advisor-route';
 import { withPipelineCrudTelemetry } from './instrumentation';
 import { getAppAdvisorWatcherService } from '../app-advisor/watchers';
 import {
@@ -5327,6 +5340,16 @@ export function registerExecutionHandlers(
   getWindow: () => BrowserWindow | null,
 ): void {
   setPipelineExecutionFanOut(pipelineExecutionFanOut(getWindow));
+  // CAN-9910 run-advisor S1: a watch that writes nothing follows the
+  // daemon's snapshot of the run it took over until that settles.
+  getPipelineAdvisorService().setHandoverFollow((executionId, watchWindow) => {
+    const { executionsDir } = createElectronExecutionRuntime();
+    followPipelineAdvisorInDaemon({
+      executionId,
+      project: (snapshot) => projectAdvisorSnapshot(snapshot, executionsDir),
+      getWindow: watchWindow,
+    }).catch(() => undefined);
+  });
   registerIpcHandler(
     PIPELINE_CHANNELS.EXECUTE,
     async (
@@ -5541,20 +5564,47 @@ export function registerExecutionHandlers(
     async (
       _event,
       request: { projectId: string; worktreeId?: string },
-    ): Promise<{ pipelines: RemoteControlPipelineSummary[] }> => {
+    ): Promise<RemoteControlPipelineListResult> => {
       const scope = worktreePipelineScope(request, { optionalWorktree: true });
-      // Always use in-process: daemon discovery is narrower (no symlinks, no
-      // extension pipelines), so the daemon list diverges from in-process on a
-      // valid worktree. Consistent with LIST_WORKTREE_EXECUTIONS.
-      const { listPipelines } = await import('../services/pipelines-service');
-      return {
-        pipelines: await listPipelines({
-          projectId: scope.projectId,
-          ...(scope.worktreeId === undefined
-            ? {}
-            : { worktreeId: scope.worktreeId }),
-        }),
-      };
+      const {
+        listPipelinesForWorktreeReadOnlyFallback,
+        projectWorktreePipelineList,
+        resolvePipelineListTarget,
+      } = await import('../services/pipelines-service');
+      const target = await resolvePipelineListTarget({
+        projectId: scope.projectId,
+        ...(scope.worktreeId === undefined
+          ? {}
+          : { worktreeId: scope.worktreeId }),
+      });
+      if (!target) return { pipelines: [] };
+      const daemon = await listWorktreePipelinesThroughCore({
+        projectId: target.workspaceLocalId,
+        worktreeId: target.worktreeLocalId,
+      });
+      // The daemon scanned this checkout itself when it answers complete or
+      // reports its scan partial (refused by checkout confinement or excluded
+      // roots, cut at its bounds, or failed). Main never rescans such a
+      // checkout: that would read past the daemon's root and exclusion checks.
+      const partial =
+        daemon.served && daemon.data.projectDiscoveryPartial === true;
+      if (daemon.served && (daemon.data.complete === true || partial)) {
+        // Authoritative scope miss or worktree mismatch: never fall back to a
+        // live write-granted scan.
+        if (
+          daemon.data.worktreeId === null ||
+          daemon.data.worktreeId !== target.worktreeLocalId
+        ) {
+          return { pipelines: [], ...(partial ? { truncated: true } : {}) };
+        }
+        return {
+          pipelines: await projectWorktreePipelineList(target, daemon.data),
+          ...(partial ? { truncated: true } : {}),
+        };
+      }
+      // Daemon unserved, split-worker, or legacy (missing `complete`): use the
+      // strictly side-effect-free compatibility reader.
+      return listPipelinesForWorktreeReadOnlyFallback(target);
     },
   );
 
@@ -5643,21 +5693,30 @@ export function registerExecutionHandlers(
       request: WorktreePipelineScope & { limit?: number },
     ): Promise<RemoteControlPipelineExecutionListResult> => {
       const scope = worktreePipelineScope(request);
-      // Always use in-process: same reasoning as GET_WORKTREE_EXECUTION.
-      // The daemon reads the same files but its strict project+worktree filter
-      // misses global-scope and directory-scope runs; re-merging both while
-      // preserving order and the limit bound adds complexity for minimal gain.
-      const limit =
+      const effectiveLimit =
         typeof request.limit === 'number' &&
         Number.isInteger(request.limit) &&
         request.limit > 0
-          ? Math.min(request.limit, 500)
-          : undefined;
+          ? Math.min(
+              request.limit,
+              CORE_PIPELINE_WORKTREE_EXECUTION_LIST_MAX_LIMIT,
+            )
+          : CORE_PIPELINE_WORKTREE_EXECUTION_LIST_DEFAULT_LIMIT;
+      const daemon = await listWorktreePipelineExecutionsThroughCore({
+        projectId: scope.projectId,
+        worktreeId: scope.worktreeId,
+        limit: effectiveLimit,
+      });
+      if (daemon.served) {
+        const { projectWorktreePipelineExecutions } =
+          await import('../services/pipelines-service');
+        return projectWorktreePipelineExecutions(scope, daemon.data);
+      }
       const { listPipelineExecutions } =
         await import('../services/pipelines-service');
       return listPipelineExecutions({
         ...scope,
-        ...(limit !== undefined ? { limit } : {}),
+        limit: effectiveLimit,
       });
     },
   );
@@ -5670,16 +5729,22 @@ export function registerExecutionHandlers(
     ): Promise<RemoteControlPipelineRun | null> => {
       const scope = worktreePipelineScope(request);
       validateId(request.executionId, 'executionId');
-      // Always use in-process: getPipelineExecution runs under the serialized
-      // projection queue and calls notifyPipelineRunUpdate. The daemon reads the
-      // same files but skips both, so daemon-only results can miss in-flight
-      // state updates and suppress run-update events.
       const { getPipelineExecution } =
         await import('../services/pipelines-service');
-      return getPipelineExecution({
-        ...scope,
-        executionId: request.executionId,
-      });
+      return getPipelineExecution(
+        {
+          ...scope,
+          executionId: request.executionId,
+        },
+        {
+          loadFromDaemon: () =>
+            getWorktreePipelineExecutionThroughCore({
+              projectId: scope.projectId,
+              worktreeId: scope.worktreeId,
+              executionId: request.executionId,
+            }),
+        },
+      );
     },
   );
 
@@ -5713,11 +5778,27 @@ export function registerExecutionHandlers(
       }
       try {
         validateId(executionId, 'executionId');
+        // A run main watches keeps its turn here until the watcher handover
+        // (CAN-9910 run-advisor S2), so it has one snapshot writer.
+        if (getPipelineAdvisorService().isWatching(executionId)) {
+          return {
+            success: true,
+            data: await getPipelineAdvisorService().runForExistingExecution({
+              executionId,
+              runtime: createElectronExecutionRuntime(),
+              getWindow,
+            }),
+          };
+        }
+        // Every other run's turn is core-daemon's: it writes the snapshot.
+        const { executionsDir } = createElectronExecutionRuntime();
         return {
           success: true,
-          data: await getPipelineAdvisorService().runForExistingExecution({
+          data: await runPipelineAdvisorThroughDaemon({
             executionId,
-            runtime: createElectronExecutionRuntime(),
+            executionsDir,
+            project: (snapshot) =>
+              projectAdvisorSnapshot(snapshot, executionsDir),
             getWindow,
           }),
         };

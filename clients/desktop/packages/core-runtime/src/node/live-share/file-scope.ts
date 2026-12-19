@@ -7,11 +7,15 @@ import {
   type LiveShareHostDirectoryEntry,
   type LiveShareHostFileWatchItem,
   type LiveShareHostScope,
+  type LiveShareRangeReadResult,
   type WorkerFilesystemFileReadResult,
   type WorkerFilesystemWatchItem,
 } from '@canopy/protocol/canopy-core';
 import {
   LIVE_SHARE_FILE_READ_MAX_BYTES,
+  LIVE_SHARE_RANGE_CHECK_MARGIN_BYTES,
+  liveShareRangeFileKind,
+  liveShareRangeFileMaxBytes,
   liveSharePathWithheldReason,
   type LiveShareWithheldFileReason,
 } from '@canopy/protocol/live-share';
@@ -31,6 +35,7 @@ import type {
 import {
   listFilesystemScopeDirectory,
   readFilesystemScopeFile,
+  readFilesystemScopeFileRange,
 } from '../filesystem/scope-queries';
 import { readFilesystemScope } from '../filesystem/scope-reader';
 import type { FilesystemScopeResolver } from '../filesystem/scope-resolver';
@@ -86,6 +91,26 @@ export function liveShareWithheld(
     code: LIVE_SHARE_HOST_ERROR_CODES.withheld,
     message: "This file isn't shared.",
     details: { reason },
+    retry: { kind: 'never' },
+  });
+}
+
+/** A range read whose file changed since the viewer's first chunk. */
+function liveShareFileChanged(): CanopyOperationError {
+  return new CanopyOperationError({
+    kind: 'failed_precondition',
+    code: LIVE_SHARE_HOST_ERROR_CODES.fileChanged,
+    message: 'The file changed while it was being read.',
+    retry: { kind: 'never' },
+  });
+}
+
+/** A range read of a file range reads don't serve (text, say). */
+function liveShareRangeUnsupported(): CanopyOperationError {
+  return new CanopyOperationError({
+    kind: 'failed_precondition',
+    code: LIVE_SHARE_HOST_ERROR_CODES.rangeUnsupported,
+    message: 'This file is not read in ranges.',
     retry: { kind: 'never' },
   });
 }
@@ -186,6 +211,21 @@ export interface LiveShareFileScope {
     fileRootId: string,
     relativePath: string,
   ): Promise<WorkerFilesystemFileReadResult>;
+  /**
+   * One chunk of a PDF, Office file or video, with `read`'s checks
+   * (CAN-10565). With `expect`, a file of another size or modification
+   * time answers `fileChanged`.
+   */
+  readRange(
+    scope: LiveShareHostScope,
+    request: {
+      fileRootId: string;
+      relativePath: string;
+      offset: number;
+      length: number;
+      expect?: { sizeBytes: number; mtimeMs: number };
+    },
+  ): Promise<LiveShareRangeReadResult>;
   watch(
     scope: LiveShareHostScope,
     fileRootId: string,
@@ -195,6 +235,16 @@ export interface LiveShareFileScope {
   ): Promise<(() => void) | void>;
   /** Whether the shared entry still exists on this computer. */
   exists(scope: LiveShareHostScope): Promise<boolean>;
+  /**
+   * The content root and relative path of one of the owner's own paths
+   * (CAN-10565), or null when a viewer may not read it: outside every
+   * content root, withheld by name, escaping its root or hard linked.
+   * The owner's layout names files by path; viewers get only this.
+   */
+  locate(
+    scope: LiveShareHostScope,
+    absolutePath: string,
+  ): Promise<{ fileRootId: string; relativePath: string } | null>;
 }
 
 export function createLiveShareFileScope(
@@ -308,6 +358,46 @@ export function createLiveShareFileScope(
       throw liveShareWithheld('symlink-escaping');
   };
 
+  /**
+   * Runs one trusted read with every viewer check (D7): a safe relative
+   * path whose name isn't withheld, in a content root, on disk inside that
+   * root, then the same checks again on the path the reader resolved and
+   * the handle it read, so a link swapped in after the first look is
+   * refused. The reader opens exactly one file through the observed io.
+   */
+  async function verifiedRead<Result>(
+    scope: LiveShareHostScope,
+    fileRootId: string,
+    relativePath: string,
+    reader: (readerIo: {
+      dependencies: Awaited<ReturnType<FilesystemScopeResolver>>;
+      io: FilesystemFileReadIo;
+    }) => Promise<Result>,
+  ): Promise<Result> {
+    requireSafePath(relativePath);
+    const named = withheldByName(relativePath);
+    if (named !== null) throw liveShareWithheld(named);
+    const root = await rootPath(scope, fileRootId, 'file');
+    const onDisk = await checkOnDisk(scope, root, relativePath, true);
+    if (onDisk !== null) throw liveShareWithheld(onDisk);
+    const seen: ReadObservation = { openedPath: null, opened: null };
+    const result = await reader({
+      dependencies: await options.resolveScope(workspaceScope(scope), 'file'),
+      io: observingReadIo(readIo, seen),
+    });
+    if (seen.openedPath === null || seen.opened === null)
+      throw liveShareWithheld('symlink-escaping');
+    if (seen.opened.nlink > 1) throw liveShareWithheld('hard-link');
+    // The root itself is never a file a viewer reads.
+    if (seen.openedPath === root) throw liveShareWithheld('symlink-escaping');
+    const resolved = await checkResolved(scope, root, seen.openedPath, false);
+    if (resolved !== null) throw liveShareWithheld(resolved);
+    // The handle is the file at this path: the reader refuses a handle whose
+    // dev and ino differ from an lstat of the path it opened, checked again
+    // after resolving that path a second time (`filesystem/file-reader.ts`).
+    return result;
+  }
+
   return {
     roots: async (scope) => {
       // One catalog read: the content roots, in catalog order.
@@ -382,38 +472,80 @@ export function createLiveShareFileScope(
       }
       return { entries, withheld };
     },
-    read: async (scope, fileRootId, relativePath) => {
-      requireSafePath(relativePath);
-      const named = withheldByName(relativePath);
-      if (named !== null) throw liveShareWithheld(named);
-      const root = await rootPath(scope, fileRootId, 'file');
-      const onDisk = await checkOnDisk(scope, root, relativePath, true);
-      if (onDisk !== null) throw liveShareWithheld(onDisk);
-      // The same checks again on the path the reader resolved and the handle
-      // it read, so a link swapped in after the first look is refused.
-      const seen: ReadObservation = { openedPath: null, opened: null };
-      const result = await readFilesystemScopeFile(
-        {
-          scope: workspaceScope(scope),
-          fileRootId,
-          relativePath,
-          maxBytes: LIVE_SHARE_FILE_READ_MAX_BYTES,
-        },
-        await options.resolveScope(workspaceScope(scope), 'file'),
-        { io: observingReadIo(readIo, seen) },
+    read: async (scope, fileRootId, relativePath) =>
+      redactedText(
+        await verifiedRead(scope, fileRootId, relativePath, (readerIo) =>
+          readFilesystemScopeFile(
+            {
+              scope: workspaceScope(scope),
+              fileRootId,
+              relativePath,
+              maxBytes: LIVE_SHARE_FILE_READ_MAX_BYTES,
+            },
+            readerIo.dependencies,
+            { io: readerIo.io },
+          ),
+        ),
+      ),
+    readRange: async (scope, request) => {
+      const { fileRootId, relativePath, offset, length, expect } = request;
+      // Only files the viewer renders from bytes: text never skips its
+      // redaction. Checked by name first, and again on the name read.
+      const named = liveShareRangeFileKind(relativePath);
+      if (named === null) throw liveShareRangeUnsupported();
+      // Nothing past the most a viewer reads of its kind (25 MiB a
+      // document, 100 MiB a video); the first chunk still tells the size.
+      if (offset >= liveShareRangeFileMaxBytes(named.kind))
+        throw liveShareWithheld('oversized');
+      // The chunk with a margin either side, from one handle, so the
+      // owner's computer checks for recorded secrets across the chunk's
+      // edges wherever the viewer puts them.
+      const windowStart = Math.max(
+        0,
+        offset - LIVE_SHARE_RANGE_CHECK_MARGIN_BYTES,
       );
-      if (seen.openedPath === null || seen.opened === null)
-        throw liveShareWithheld('symlink-escaping');
-      if (seen.opened.nlink > 1) throw liveShareWithheld('hard-link');
-      // The root itself is never a file a viewer reads.
-      if (seen.openedPath === root) throw liveShareWithheld('symlink-escaping');
-      const read = await checkResolved(scope, root, seen.openedPath, false);
-      if (read !== null) throw liveShareWithheld(read);
-      // The handle is the file at this path: `readFilesystemScopeFile`
-      // refuses a handle whose dev and ino differ from an lstat of the path
-      // it opened, checked again after resolving that path a second time
-      // (`filesystem/file-reader.ts`).
-      return redactedText(result);
+      const read = await verifiedRead(
+        scope,
+        fileRootId,
+        relativePath,
+        (readerIo) =>
+          readFilesystemScopeFileRange(
+            {
+              scope: workspaceScope(scope),
+              fileRootId,
+              relativePath,
+              offset: windowStart,
+              length:
+                offset -
+                windowStart +
+                length +
+                LIVE_SHARE_RANGE_CHECK_MARGIN_BYTES,
+            },
+            readerIo.dependencies,
+            { io: readerIo.io },
+          ),
+      );
+      const served = liveShareRangeFileKind(read.name);
+      if (served === null) throw liveShareRangeUnsupported();
+      if (
+        expect !== undefined &&
+        (expect.sizeBytes !== read.sizeBytes || expect.mtimeMs !== read.mtimeMs)
+      )
+        throw liveShareFileChanged();
+      const chunk = read.bytes.subarray(
+        offset - windowStart,
+        offset - windowStart + length,
+      );
+      return {
+        sizeBytes: read.sizeBytes,
+        mtimeMs: read.mtimeMs,
+        offset,
+        kind: served.kind,
+        mediaType: served.mediaType,
+        encoding: 'base64',
+        content: chunk.toString('base64'),
+        window: { offset: windowStart, content: read.bytes.toString('base64') },
+      };
     },
     watch: async (scope, fileRootId, cursor, context, sink) => {
       // Only a content root is watched; anything else is not shared.
@@ -441,6 +573,36 @@ export function createLiveShareFileScope(
         context,
         filtered,
       );
+    },
+    locate: async (scope, absolutePath) => {
+      if (!isAbsolute(absolutePath) || absolutePath.includes('\0')) return null;
+      const catalog = await readFilesystemScope(
+        workspaceScope(scope),
+        await options.resolveScope(workspaceScope(scope), 'file'),
+        'file',
+      );
+      let resolved: string;
+      try {
+        resolved = await io.realpath(absolutePath);
+      } catch {
+        return null;
+      }
+      // The innermost content root holding the file names it.
+      let best: { id: string; real: string } | null = null;
+      for (const root of catalog.roots) {
+        if (!isContentRoot(catalog, root)) continue;
+        const real = await io.realpath(root.absolutePath).catch(() => null);
+        if (real === null || real === resolved || !inside(real, resolved))
+          continue;
+        if (best === null || real.length > best.real.length)
+          best = { id: root.id, real };
+      }
+      if (best === null) return null;
+      const relativePath = relative(best.real, resolved).split(sep).join('/');
+      if (!isSafeFilesystemRelativePath(relativePath)) return null;
+      if (withheldByName(relativePath) !== null) return null;
+      const reason = await checkResolved(scope, best.real, resolved, true);
+      return reason === null ? { fileRootId: best.id, relativePath } : null;
     },
     exists: async (scope) => {
       try {

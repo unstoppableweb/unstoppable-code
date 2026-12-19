@@ -10,7 +10,9 @@ export type DaemonVaultFamily =
   | 'copilot-account'
   | 'cloud-account'
   | 'remote-control-device-key'
-  | 'remote-control-device-key.mirror';
+  | 'remote-control-device-key.mirror'
+  | 'workflow-vault-keys'
+  | 'mcp-server';
 
 export type VaultCredentialKind =
   CoreIntegrationCredentialSetParams['credentialKind'];
@@ -53,12 +55,22 @@ export interface DaemonVaultFamilyRow {
    * failed create (or failed replace of it) is replaced, committed
    * bytes are never overwritten, and a cleared family (a record or the clear
    * marker, no entry) stays cleared until a set; served only with `owned`
-   * custody ({@link servedVaultFamilySeed}); `newest-wins`: per record, the newest
+   * custody ({@link servedVaultFamilySeed}); `install-once`: `create-only`,
+   * except a held copy is `unchanged` only when its bytes equal the seed's
+   * (compared in constant time) and is otherwise a `conflict` that writes
+   * nothing, and with clear `never` a cleared family (its entry deleted out
+   * of band) takes the seed, also served only with `owned` custody;
+   * `newest-wins`: per record, the newest
    * `updatedAt` wins and tombstones count (declared for the future
    * `mcp-oauth-tokens` row, CAN-10239; not implemented); `none`: no seed.
    * A seed this core doesn't serve is refused, never treated as another mode.
    */
-  readonly seed: 'converge' | 'create-only' | 'newest-wins' | 'none';
+  readonly seed:
+    | 'converge'
+    | 'create-only'
+    | 'install-once'
+    | 'newest-wins'
+    | 'none';
   /**
    * `never` refuses every clear. A journaled row's clear is fenced (q-6): it
    * deletes only while the custody record is the one it read, and marks a
@@ -238,6 +250,74 @@ export const REMOTE_CONTROL_DEVICE_KEY_MIRROR_FAMILY_ROW: DaemonVaultFamilyRow =
     journalSlot: 'remote-control-device-key.mirror',
   } as const);
 
+/** Main's workflow key file under the data root, as the daemon composes its path. */
+export const WORKFLOW_VAULT_KEYS_FILE = 'workflow-vault-keys-v1.bin';
+
+/**
+ * CAN-10549 (WF-1b): Electron main's workflow data keys, the canonical
+ * `workflow-vault-keys-v1.bin` document (`version: 1` and three base64
+ * 32-byte keys), sealed to the spawn secret over core.vault.family.seed and
+ * resolved only in the daemon, by its record sealer. `owned` here means the
+ * vault copy is never replaced or deleted by a lookup when main's file
+ * changes or disappears, not that main stopped holding the keys: main and
+ * the vault both hold them, the named debt until every main sealer consumer
+ * moves and main stops creating keys (q-16 b).
+ */
+export const WORKFLOW_VAULT_KEYS_FAMILY_ROW: DaemonVaultFamilyRow =
+  Object.freeze({
+    family: 'workflow-vault-keys',
+    state: 'active',
+    owner: 'CAN-10549',
+    wire: Object.freeze({ op: 'family' }),
+    custody: 'owned',
+    seed: 'install-once',
+    clear: 'never',
+    codec: 'document',
+    label: 'Workflow data keys',
+    legacy: Object.freeze({ fileName: WORKFLOW_VAULT_KEYS_FILE }),
+    readPurposes: Object.freeze(['workflow-seal']),
+    epoch: false,
+    // The daemon's workflow-scoped flag selects it, never the device key's.
+    selection: 'composition',
+    executionRead: 'none',
+    // The seed module bounds the wire material, the ~333-character sealed
+    // `cvs1.` envelope; the authority bounds the 218-byte document.
+    maxBytes: 512,
+    journalSlot: 'workflow-vault-keys',
+  } as const);
+
+/**
+ * CAN-10581 (M-1a): reserves the MCP server secrets family, one document of
+ * every server's non-empty stored-secret slots with their destinations
+ * (`mcp-server-secrets-document.ts`), the OAuth client secret included.
+ * Inert: no writer, journal, seed or reader is composed, and the
+ * `stored-secret` `mcp.server` read-table row stays family null, so
+ * execution reads still come from the plaintext server files. M-1b owns
+ * the document and sets `selection: 'composition'` as a daemon flag
+ * activates the row; until then a reserved row mints nothing either way,
+ * and null keeps the daemon golden's composition-row list unchanged.
+ */
+export const MCP_SERVER_SECRETS_FAMILY_ROW: DaemonVaultFamilyRow =
+  Object.freeze({
+    family: 'mcp-server',
+    state: 'reserved',
+    owner: 'CAN-10581',
+    wire: Object.freeze({ op: 'none' }),
+    custody: 'owned',
+    seed: 'none',
+    clear: 'never',
+    codec: 'document',
+    label: 'MCP server secrets',
+    legacy: null,
+    readPurposes: Object.freeze([VAULT_FAMILY_EXECUTION_PURPOSE]),
+    epoch: false,
+    selection: null,
+    executionRead: 'debt',
+    // The user-environment-secrets bound, below the vault's 1 MB entry.
+    maxBytes: 900_000,
+    journalSlot: 'mcp-server',
+  } as const);
+
 /**
  * Closed custody table; reserving a family does not move its legacy writer.
  * `cloud-account` stays reserved unless trusted CAN-6997 composition selects
@@ -309,21 +389,27 @@ export const DAEMON_VAULT_FAMILY_ROWS: readonly DaemonVaultFamilyRow[] =
       journalSlot: null,
     } as const),
     REMOTE_CONTROL_DEVICE_KEY_MIRROR_FAMILY_ROW,
+    WORKFLOW_VAULT_KEYS_FAMILY_ROW,
+    MCP_SERVER_SECRETS_FAMILY_ROW,
   ]);
 
 /**
  * The `ifAbsent` meaning a row's seed is served with, or null when it is
- * refused. `create-only` takes effect with `owned` custody (CF-0b): under
- * `mirror` the read fence deletes any copy the legacy generation outran, so a
- * create-only seed would claim a copy the next read deletes. `converge` is
- * never served with `owned` custody: it would overwrite the vault's only copy.
+ * refused. `create-only` and `install-once` take effect with `owned` custody
+ * (CF-0b): under `mirror` the read fence deletes any copy the legacy
+ * generation outran, so such a seed would claim a copy the next read deletes.
+ * `converge` is never served with `owned` custody: it would overwrite the
+ * vault's only copy.
  */
 export function servedVaultFamilySeed(
   row: DaemonVaultFamilyRow,
-): 'converge' | 'create-only' | null {
+): 'converge' | 'create-only' | 'install-once' | null {
   if (row.seed === 'converge' && row.custody !== 'owned') return 'converge';
-  if (row.seed === 'create-only' && row.custody === 'owned')
-    return 'create-only';
+  if (
+    (row.seed === 'create-only' || row.seed === 'install-once') &&
+    row.custody === 'owned'
+  )
+    return row.seed;
   return null;
 }
 

@@ -32,7 +32,10 @@ export interface W5WorkspaceManifestConfig {
 export interface WorkspaceManifestRepository<
   Config extends W5WorkspaceManifestConfig = W5WorkspaceManifestConfig,
 > {
-  read(workspaceId: string): Promise<WorkspaceManifestRead>;
+  read(
+    workspaceId: string,
+    signal?: AbortSignal,
+  ): Promise<WorkspaceManifestRead>;
   remove(workspaceId: string): Promise<void>;
   /**
    * Runs `work` after every earlier queued task for this workspace settles,
@@ -129,8 +132,11 @@ export function createWorkspaceManifestRepository<
         { join: true },
       );
     },
-    async read(workspaceId: string): Promise<WorkspaceManifestRead> {
-      const read = await deps.store.read(deps.filePath(workspaceId));
+    async read(
+      workspaceId: string,
+      signal?: AbortSignal,
+    ): Promise<WorkspaceManifestRead> {
+      const read = await deps.store.read(deps.filePath(workspaceId), signal);
       if (read.state === 'present') {
         const parsed = readWorkspaceManifest(read);
         return parsed.authority === 'ok'

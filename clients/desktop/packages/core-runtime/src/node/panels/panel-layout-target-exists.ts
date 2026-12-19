@@ -1,9 +1,16 @@
 import { lstat } from 'node:fs/promises';
 import { join } from 'node:path';
 import {
+  APP_ADVISOR_PROJECT_ID,
   BOT_PRIMARY_SCOPE_ID,
+  CODE_REVIEW_CHAT_PROJECT_ID,
+  PLAN_EXPLORE_CHAT_PROJECT_ID,
+  SHARED_CONTAINER_VIEWER_PROJECT_ID,
+  botIdForProjectId,
   isBotProjectId,
+  isCustomBotProject,
 } from '@canopy/protocol/chat-targets';
+import { parseRegistryFile as parseBotRegistryFile } from '../bots/registry-store';
 import {
   ContainedPathRefusedError,
   resolveContainedRealPath,
@@ -108,6 +115,7 @@ function isErrorWithCode(error: unknown, code: string): boolean {
 async function botWorkspaceDirState(
   dataRoot: string,
   botDir: string,
+  allowUncreated = false,
 ): Promise<PanelLayoutModeTargetResolution> {
   try {
     await resolveContainedRealPath(dataRoot, botDir);
@@ -117,6 +125,9 @@ async function botWorkspaceDirState(
     }
     return { state: 'present' };
   } catch (error) {
+    if (allowUncreated && isErrorWithCode(error, 'ENOENT')) {
+      return { state: 'present' };
+    }
     if (
       error instanceof ContainedPathRefusedError ||
       isErrorWithCode(error, 'ENOENT') ||
@@ -390,6 +401,148 @@ async function workEntriesRegistryState(
  * before `core.panelLayout.mode.initialize` or `core.panelLayout.mode.save`
  * writes `panel-layout-mode.json` under its `worktree-data` tree.
  */
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isCodeReviewTargetEntry(value: unknown): boolean {
+  return (
+    isPlainRecord(value) &&
+    typeof value.projectId === 'string' &&
+    typeof value.worktreeId === 'string' &&
+    (value.incarnation === undefined ||
+      (typeof value.incarnation === 'string' &&
+        value.incarnation.length > 0)) &&
+    (value.state === undefined ||
+      value.state === 'active' ||
+      value.state === 'retiring') &&
+    (value.detached === undefined || value.detached === true)
+  );
+}
+
+function isPlanExploreTargetEntry(value: unknown): boolean {
+  return (
+    isPlainRecord(value) &&
+    typeof value.projectId === 'string' &&
+    typeof value.worktreeId === 'string'
+  );
+}
+
+async function codeReviewRegistryTargetState(
+  dataRoot: string,
+  scopeKey: string,
+): Promise<PanelLayoutModeTargetResolution> {
+  const read = await readBoundedContainedUtf8(
+    dataRoot,
+    join(
+      dataRoot,
+      'app-workspaces',
+      CODE_REVIEW_CHAT_PROJECT_ID,
+      'chats',
+      'registry.json',
+    ),
+  );
+  if (read.status === 'absent') {
+    return { state: 'absent' };
+  }
+  if (read.status === 'unreadable') {
+    return { state: 'uncertain' };
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(read.content);
+  } catch {
+    return { state: 'uncertain' };
+  }
+  if (
+    !isPlainRecord(parsed) ||
+    parsed.version !== 1 ||
+    !isPlainRecord(parsed.targets) ||
+    !Object.values(parsed.targets).every(isCodeReviewTargetEntry)
+  ) {
+    return { state: 'uncertain' };
+  }
+  if (!Object.prototype.hasOwnProperty.call(parsed.targets, scopeKey)) {
+    return { state: 'absent' };
+  }
+  const entry = parsed.targets[scopeKey];
+  if (
+    isPlainRecord(entry) &&
+    (entry.state === 'retiring' || entry.detached === true)
+  ) {
+    return { state: 'absent' };
+  }
+  return { state: 'present' };
+}
+
+async function planExploreRegistryTargetState(
+  dataRoot: string,
+  planId: string,
+): Promise<PanelLayoutModeTargetResolution> {
+  const read = await readBoundedContainedUtf8(
+    dataRoot,
+    join(dataRoot, 'plan-explore-chats', 'registry.json'),
+  );
+  if (read.status === 'absent') {
+    return { state: 'absent' };
+  }
+  if (read.status === 'unreadable') {
+    return { state: 'uncertain' };
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(read.content);
+  } catch {
+    return { state: 'uncertain' };
+  }
+  if (
+    !isPlainRecord(parsed) ||
+    parsed.version !== 1 ||
+    !isPlainRecord(parsed.targets) ||
+    !Object.values(parsed.targets).every(isPlanExploreTargetEntry)
+  ) {
+    return { state: 'uncertain' };
+  }
+  return Object.prototype.hasOwnProperty.call(parsed.targets, planId)
+    ? { state: 'present' }
+    : { state: 'absent' };
+}
+
+async function customBotRegistryState(
+  dataRoot: string,
+  workspaceId: string,
+): Promise<'active' | 'absent' | 'uncertain' | 'registry-absent'> {
+  const botId = botIdForProjectId(workspaceId);
+  if (botId === null) {
+    return 'absent';
+  }
+  const read = await readBoundedContainedUtf8(
+    dataRoot,
+    join(dataRoot, 'bots.json'),
+  );
+  if (read.status === 'absent') {
+    return 'registry-absent';
+  }
+  if (read.status === 'unreadable') {
+    return 'uncertain';
+  }
+  let decoded: unknown;
+  try {
+    decoded = JSON.parse(read.content);
+  } catch {
+    return 'uncertain';
+  }
+  const parsed = parseBotRegistryFile(decoded);
+  if (parsed.kind !== 'valid') {
+    return 'uncertain';
+  }
+  const record = parsed.records.find((candidate) => candidate.botId === botId);
+  if (record === undefined || record.deletedAt !== null) {
+    return 'absent';
+  }
+  return 'active';
+}
+
 export async function panelLayoutModeTargetExists(options: {
   readonly dataRoot: string;
   readonly container: 'app-workspaces' | 'workspaces';
@@ -409,11 +562,31 @@ export async function panelLayoutModeTargetExists(options: {
     isCancelled,
   } = options;
   if (container === 'app-workspaces') {
-    if (!isBotProjectId(workspaceId)) {
-      // Synthetic app-managed workspaces (shared-container-viewer, unindexed
-      // plan-explore-chat / code-review-chat / pipeline-editor) have no
-      // worktree or Work Entry registry.
+    if (workspaceId === CODE_REVIEW_CHAT_PROJECT_ID) {
+      return codeReviewRegistryTargetState(dataRoot, worktreeId);
+    }
+    if (workspaceId === PLAN_EXPLORE_CHAT_PROJECT_ID) {
+      return planExploreRegistryTargetState(dataRoot, worktreeId);
+    }
+    if (workspaceId === SHARED_CONTAINER_VIEWER_PROJECT_ID) {
+      // Viewer containers keep no per-target registry: their layouts and
+      // modes stay writable, and teardown fences them with the dataCleanup
+      // hold before the daemon removes them (CAN-9905).
       return { state: 'present' };
+    }
+    if (!isBotProjectId(workspaceId)) {
+      // Synthetic app-managed workspaces without a per-target registry
+      // (standalone-chat / pipeline-editor) remain writable.
+      return { state: 'present' };
+    }
+    if (isCustomBotProject(workspaceId)) {
+      const botState = await customBotRegistryState(dataRoot, workspaceId);
+      if (botState === 'absent') {
+        return { state: 'absent' };
+      }
+      if (botState === 'uncertain') {
+        return { state: 'uncertain' };
+      }
     }
     if (
       worktreeId === BOT_PRIMARY_SCOPE_ID ||
@@ -423,6 +596,7 @@ export async function panelLayoutModeTargetExists(options: {
       return botWorkspaceDirState(
         dataRoot,
         join(dataRoot, 'app-workspaces', workspaceId),
+        workspaceId === APP_ADVISOR_PROJECT_ID,
       );
     }
     return workEntriesRegistryState(
@@ -472,4 +646,116 @@ export async function panelLayoutModeTargetExists(options: {
     }
   }
   return { state: 'absent' };
+}
+
+export type PanelLayoutCleanupStorageKeyCheck = 'ok' | 'conflict' | 'uncertain';
+
+/**
+ * Verifies that a captured `storageKey` passed to daemon worktree-data cleanup
+ * does not belong to another listed worktree (and agrees with the target's row
+ * if still listed). Fails closed (`'uncertain'`) when a registry is unreadable
+ * or incomplete, or `'conflict'` when another worktree claims `storageKey`.
+ */
+export async function verifyPanelLayoutCleanupStorageKey(options: {
+  readonly dataRoot: string;
+  readonly container: 'app-workspaces' | 'workspaces';
+  readonly workspaceId: string;
+  readonly worktreeId: string;
+  readonly storageKey: string;
+}): Promise<PanelLayoutCleanupStorageKeyCheck> {
+  const { dataRoot, container, workspaceId, worktreeId, storageKey } = options;
+  if (container === 'app-workspaces') {
+    return storageKey === worktreeId ? 'ok' : 'conflict';
+  }
+  const worktreesRead = await readBoundedContainedUtf8(
+    dataRoot,
+    join(dataRoot, 'workspaces', workspaceId, 'worktrees.json'),
+  );
+  if (worktreesRead.status === 'unreadable') {
+    return 'uncertain';
+  }
+  if (worktreesRead.status === 'ok') {
+    const list = readWorktreeList(
+      { state: 'present', raw: worktreesRead.content },
+      workspaceId,
+    );
+    if (list.authority !== 'ok' || !list.complete) {
+      return 'uncertain';
+    }
+    if (
+      list.unreadableRowIds.includes(worktreeId) ||
+      list.unreadableRowIds.includes(storageKey)
+    ) {
+      return 'uncertain';
+    }
+    let readableTouches = 0;
+    for (const row of list.worktrees) {
+      const rowKey = row.storageKey ?? row.uuid;
+      // Require the canonical UUID hold whenever the row still exists so a
+      // legacy storageKey alias cannot authorize an unlink without fencing the
+      // canonical writer (CAN-9905).
+      const isTarget = row.uuid === worktreeId;
+      const claimsStorageKey =
+        rowKey === storageKey ||
+        row.uuid === storageKey ||
+        row.storageKey === worktreeId;
+      if (isTarget || claimsStorageKey) {
+        readableTouches += 1;
+      }
+      if (isTarget) {
+        if (rowKey !== storageKey) {
+          return 'conflict';
+        }
+        continue;
+      }
+      if (claimsStorageKey) {
+        return 'conflict';
+      }
+    }
+    const rawRows: unknown[] = Array.isArray(list.document.worktrees)
+      ? list.document.worktrees
+      : [];
+    let rawTouches = 0;
+    for (const rawRow of rawRows) {
+      const ids = rawWorktreeRowIdentifiers(rawRow);
+      if (ids.includes(worktreeId) || ids.includes(storageKey)) {
+        rawTouches += 1;
+      }
+    }
+    if (rawTouches !== readableTouches) {
+      return 'uncertain';
+    }
+  }
+  const workEntriesPath = join(
+    dataRoot,
+    'workspaces',
+    workspaceId,
+    'work-entries.json',
+  );
+  const workEntriesState = await workEntriesRegistryState(
+    dataRoot,
+    workEntriesPath,
+    storageKey,
+  );
+  if (workEntriesState.state === 'uncertain') {
+    return 'uncertain';
+  }
+  if (workEntriesState.state === 'present' && storageKey !== worktreeId) {
+    return 'conflict';
+  }
+  if (worktreesRead.status === 'ok' || storageKey === worktreeId) {
+    return 'ok';
+  }
+  // Cowork workspaces always key Work Entries by `entry.id`; refuse a
+  // mismatched storage key when work-entries.json is present.
+  try {
+    await resolveContainedRealPath(dataRoot, workEntriesPath);
+    await lstat(workEntriesPath);
+    return 'conflict';
+  } catch (error) {
+    if (isErrorWithCode(error, 'ENOENT')) {
+      return 'ok';
+    }
+    return 'uncertain';
+  }
 }

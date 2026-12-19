@@ -1,4 +1,5 @@
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
+import { registerPipelineWorktreeReadsDesktopSuite } from './pipeline-worktree-reads-desktop-suite';
 import * as path from 'node:path';
 import {
   createCanopyDispatcher,
@@ -224,6 +225,8 @@ import {
   type CoreWorkspaceItemImportResult,
   type CoreWorkspaceItemListParams,
   type CoreWorkspaceItemListResult,
+  type CoreWorkspaceItemRollbackPromotedParams,
+  type CoreWorkspaceItemRollbackPromotedResult,
   type CoreWorkspaceItemUpsertParams,
 } from '@canopy/protocol/canopy-core';
 import type { CoreWorkspaceItemScopeHost } from '@canopy/core-runtime/node/workspace/workspace-items';
@@ -3565,6 +3568,10 @@ describe('workspace items and context daemon route (CAN-9912)', () => {
       params: CoreWorkspaceItemDeleteParams,
     ): Promise<CoreWorkspaceItemDeleteResult>;
     function instruction(
+      name: 'core.workspace.item.rollbackPromoted',
+      params: CoreWorkspaceItemRollbackPromotedParams,
+    ): Promise<CoreWorkspaceItemRollbackPromotedResult>;
+    function instruction(
       name: 'core.workspace.context.set',
       params: CoreWorkspaceContextSetParams,
     ): Promise<CoreWorkspaceContextSnapshot>;
@@ -3578,12 +3585,14 @@ describe('workspace items and context daemon route (CAN-9912)', () => {
         | CoreWorkspaceItemImportParams
         | CoreWorkspaceItemUpsertParams
         | CoreWorkspaceItemDeleteParams
+        | CoreWorkspaceItemRollbackPromotedParams
         | CoreWorkspaceContextSetParams
         | CoreWorkspaceContextSyncAccountParams,
     ): Promise<
       | CoreWorkspaceItem
       | CoreWorkspaceItemImportResult
       | CoreWorkspaceItemDeleteResult
+      | CoreWorkspaceItemRollbackPromotedResult
       | CoreWorkspaceContextSnapshot
     > {
       if (name === 'core.workspace.context.set' && 'context' in input) {
@@ -5801,6 +5810,21 @@ describe('workspace attachment writes fail closed on daemon outage (CAN-9913 PR 
       expect(inProcessGet).not.toHaveBeenCalled();
       expect(inProcessUpsert).not.toHaveBeenCalled();
       expect(inProcessDelete).not.toHaveBeenCalled();
+
+      // Cowork promoted-attachment rollback is the daemon's alone (CAN-4735 / CAN-9912 S1):
+      // fails closed on a latched daemon with no in-process fallback.
+      await expect(
+        DaemonWorkspaceItemsRoute.rollbackPromotedAttachmentsInDaemon({
+          workspaceId: 'cowork-org-11111111-2222-3333-4444-555555555555',
+          receipts: [
+            {
+              filename: 'shot.png',
+              sizeBytes: 4,
+              createdAt: '2026-12-18T10:00:00.000Z',
+            },
+          ],
+        }),
+      ).rejects.toMatchObject(unavailable('latched'));
 
       // Remote Control bridge and agent callers never take the attachment route.
       const itemImport = {
@@ -13157,3 +13181,6 @@ describe('daemon execution status get route (CAN-9907 R208)', () => {
     }, 30_000);
   });
 });
+
+// CAN-9910: desktop worktree pipeline and execution read routes.
+registerPipelineWorktreeReadsDesktopSuite();

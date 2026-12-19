@@ -1,4 +1,5 @@
-import type { BigIntStats } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { type BigIntStats, lstatSync } from 'node:fs';
 import { lstat, open, unlink } from 'node:fs/promises';
 import { basename, join, sep } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -15,10 +16,16 @@ import type { CopyMainFile } from './main-file-copier';
 import {
   classifyExistingStoreMetadata,
   type ExistingStoreMetadata,
+  fileIncarnation,
   FOUNDATION_VERSION,
+  initializeDurability,
   META_TABLE,
   OWNERSHIP_MARK_SQL,
+  readDurability,
+  requireBatchedProof,
   STORE_ID,
+  type StoreDurability,
+  writeCommitToken,
 } from './metadata';
 import { applySqliteStoreMigration } from './migrations';
 import { isLosslessAbsolutePath, losslessRealpath } from './path-identity';
@@ -75,6 +82,10 @@ export interface StoreOpenOptions {
   readonly definition: SqliteStoreDefinition;
   readonly now: () => Date;
   readonly createFor?: StoreCreateAuthorization;
+  readonly existingFileOnly?: boolean;
+  readonly expectedIncarnation?: string;
+  readonly expectedToken?: string;
+  readonly commitToken?: boolean | 'read';
   readonly takeIdentityGrant?: (
     file: string,
     observed: BigIntStats,
@@ -107,6 +118,9 @@ export interface StoreOpenOptions {
 interface WritableStoreConnection {
   readonly db: DatabaseSync;
   readonly readOnly: false;
+  readonly incarnation: string;
+  readonly token: string | undefined;
+  readonly previousToken: string | undefined;
   readonly schemaVersion: number;
   readonly close: () => Promise<void>;
 }
@@ -349,7 +363,8 @@ async function createExclusive(
 function writeOwnershipMark(
   db: DatabaseSync,
   definition: SqliteStoreDefinition,
-): void {
+  batched: boolean,
+): StoreDurability {
   // DELETE mode removes the rollback journal at commit under normal locking.
   requireLockingMode(db, 'NORMAL');
   if (
@@ -361,15 +376,35 @@ function writeOwnershipMark(
   if (definition.autoVacuum === 'incremental') {
     db.exec('PRAGMA main.auto_vacuum = INCREMENTAL');
   }
-  runStoreTransaction(db, () => {
+  return runStoreTransaction(db, () => {
     db.exec(OWNERSHIP_MARK_SQL);
     const insert = db.prepare(
       `INSERT INTO main.${META_TABLE} (key, value) VALUES (?, ?)`,
     );
     insert.run(STORE_ID, definition.id);
     insert.run(FOUNDATION_VERSION, String(SQLITE_STORE_FOUNDATION_VERSION));
-    return { value: undefined, commit: true };
+    return { value: initializeDurability(db, batched), commit: true };
   });
+}
+
+export function setSynchronous(
+  db: DatabaseSync,
+  level: 'FULL' | 'NORMAL',
+): void {
+  const full = level === 'FULL';
+  db.exec(
+    full
+      ? 'PRAGMA main.synchronous = FULL'
+      : 'PRAGMA main.synchronous = NORMAL',
+  );
+  if (
+    db.prepare('PRAGMA main.synchronous').get()?.['synchronous'] !==
+    (full ? 2 : 1)
+  ) {
+    throw new SqliteStoreError('STORE_UNAVAILABLE', undefined, {
+      step: 'synchronous',
+    });
+  }
 }
 
 function requireLockingMode(
@@ -381,6 +416,18 @@ function requireLockingMode(
     mode.toLowerCase()
   ) {
     throw new SqliteStoreError('STORE_UNAVAILABLE');
+  }
+}
+
+function requireBatchedMigrationFence(
+  batched: boolean,
+  schemaVersion: number,
+  definition: SqliteStoreDefinition,
+): void {
+  if (batched && schemaVersion < definition.schemaVersion) {
+    throw new SqliteStoreError('STORE_UNSUPPORTED_SCHEMA', undefined, {
+      step: 'older_schema',
+    });
   }
 }
 
@@ -408,6 +455,7 @@ function configureWritable(
 function runOpenPrefix(
   db: DatabaseSync,
   definition: SqliteStoreDefinition,
+  batched: boolean,
   steps: OpenPrefixSteps,
 ): ExistingStoreMetadata {
   requireLockingMode(db, 'EXCLUSIVE');
@@ -418,8 +466,13 @@ function runOpenPrefix(
     metadata = classifyExistingStoreMetadata(
       createStatementCache(db),
       definition,
+      batched,
     );
     steps.check(metadata);
+    if (metadata.kind === 'supported') {
+      requireBatchedProof(metadata.durability);
+      requireBatchedMigrationFence(batched, metadata.schemaVersion, definition);
+    }
     db.exec('COMMIT');
   } catch (error) {
     try {
@@ -464,7 +517,7 @@ function requireLiveMetadata(
   live: ExistingStoreMetadata,
   schemaVersion: number,
   recovered: boolean,
-): void {
+): asserts live is Extract<ExistingStoreMetadata, { kind: 'supported' }> {
   if (recovered) {
     // The live classification must equal the proven copy result.
     if (live.kind !== 'supported' || live.schemaVersion !== schemaVersion) {
@@ -488,6 +541,98 @@ function requireLiveMetadata(
   }
 }
 
+function incarnationUnconfirmed(): SqliteStoreError {
+  return new SqliteStoreError('STORE_UNAVAILABLE', undefined, {
+    step: 'incarnation_unconfirmed',
+  });
+}
+
+interface CarriedProof {
+  readonly incarnation: string;
+  readonly token: string | undefined;
+}
+
+function requireCarriedProof(
+  carried: CarriedProof | undefined,
+  proof: StoreDurability,
+  file: string,
+  before: BigIntStats,
+  sides: SideSnapshot,
+  live: boolean,
+): void {
+  if (carried === undefined) return;
+  try {
+    const expected = new Map(sides);
+    if (live) {
+      const wal = lstatSync(`${file}-wal`, {
+        bigint: true,
+        throwIfNoEntry: false,
+      });
+      if (wal === undefined) expected.delete('-wal');
+      else if (wal.isFile() && wal.size === 0n && wal.nlink === 1n)
+        expected.set('-wal', wal);
+      else throw incarnationUnconfirmed();
+    }
+    requireSnapshotSync(file, before, expected, incarnationUnconfirmed);
+  } catch {
+    throw incarnationUnconfirmed();
+  }
+  if (
+    proof.creationId === undefined ||
+    fileIncarnation(proof.creationId, `${before.dev}:${before.ino}`) !==
+      carried.incarnation ||
+    proof.token !== carried.token ||
+    (proof.batched && proof.token === undefined)
+  ) {
+    throw new SqliteStoreError('STORE_MISMATCH', undefined, {
+      step: 'incarnation',
+    });
+  }
+}
+
+function requireSameProof(
+  expected: StoreDurability,
+  actual: StoreDurability,
+  recovered: boolean,
+): void {
+  if (
+    expected.creationId === actual.creationId &&
+    expected.token === actual.token &&
+    expected.batched === actual.batched
+  )
+    return;
+  if (recovered) {
+    throw new SqliteStoreError('STORE_DAMAGED', undefined, {
+      step: 'recovery_live_mismatch',
+    });
+  }
+  throw incarnationUnconfirmed();
+}
+
+function finishDurability(
+  db: DatabaseSync,
+  proof: StoreDurability,
+  rotate: boolean,
+): StoreDurability {
+  if (proof.creationId !== undefined && !rotate) return proof;
+  const sql = createStatementCache(db);
+  const result = runStoreTransaction(db, () => {
+    requireSameProof(proof, readDurability(sql), false);
+    let value: StoreDurability;
+    if (rotate) {
+      const token = randomUUID();
+      writeCommitToken(db, token);
+      value = { ...proof, token };
+    } else {
+      value = initializeDurability(db, false);
+    }
+    requireSameProof(value, readDurability(sql), false);
+    return { value, commit: true };
+  });
+  requireIdleStoreWorker(db);
+  return result;
+}
+
 export async function openSqliteStore(
   options: StoreOpenOptions,
 ): Promise<StoreConnection> {
@@ -500,8 +645,21 @@ export async function openSqliteStore(
     definition,
     now,
     createFor,
+    expectedIncarnation,
+    expectedToken,
+    commitToken,
   } = options;
   refuseUnsupportedPlatform(platform);
+  const batched = commitToken === true || commitToken === 'read';
+  const carried =
+    expectedIncarnation === undefined
+      ? undefined
+      : { incarnation: expectedIncarnation, token: expectedToken };
+  const existingOnly =
+    options.existingFileOnly === true || carried !== undefined;
+  if (expectedToken !== undefined && carried === undefined) {
+    throw incarnationUnconfirmed();
+  }
   const verifyAcl =
     platform === 'darwin' ? options.verifyDarwinFileAcl : undefined;
   if (platform === 'darwin' && verifyAcl === undefined) {
@@ -559,6 +717,13 @@ export async function openSqliteStore(
       : undefined;
     sides = inventory?.sides ?? new Map();
     const needsCreation = mainEntry === undefined;
+    if (existingOnly && needsCreation) {
+      throw new SqliteStoreError('STORE_UNAVAILABLE', undefined, {
+        step: 'file_absent',
+      });
+    }
+    if (existingOnly && inventory?.route === 'copy')
+      throw incarnationUnconfirmed();
     // On a recovery route, every read or verification of the original maps a
     // failure through the first snapshot.
     const snapshot: OriginalSnapshot | undefined =
@@ -582,6 +747,7 @@ export async function openSqliteStore(
       ) {
         throw new SqliteStoreError('STORE_WRITE_REFUSED');
       }
+      requireBatchedMigrationFence(batched, schemaVersion, definition);
       chain = await makeTrustedFolders(root, dataRoot, folder);
       const databaseFolder = chain[chain.length - 1];
       if (
@@ -632,6 +798,7 @@ export async function openSqliteStore(
     };
 
     let recovered = false;
+    let proof: StoreDurability | undefined;
     let recoveryGateNow = (): void => undefined;
     if (copyRoute !== undefined) {
       await original('probe', async (): Promise<void> => {
@@ -664,7 +831,13 @@ export async function openSqliteStore(
             gateNow();
           }),
         gateNow,
-        runOpenPrefix: (copy, steps) => runOpenPrefix(copy, definition, steps),
+        runOpenPrefix: (copy, steps) => {
+          const metadata = runOpenPrefix(copy, definition, batched, steps);
+          if (metadata.kind === 'supported') {
+            proof = metadata.durability;
+          }
+          return metadata;
+        },
       });
       recovered = true;
     } else if (!needsCreation) {
@@ -675,6 +848,7 @@ export async function openSqliteStore(
       const metadata = classifyExistingStoreMetadata(
         createStatementCache(db),
         definition,
+        batched,
       );
       if (metadata.kind === 'newer_foundation') {
         throw new SqliteStoreError('STORE_UNAVAILABLE', undefined, {
@@ -682,7 +856,10 @@ export async function openSqliteStore(
         });
       }
       schemaVersion = metadata.schemaVersion;
+      proof = metadata.durability;
+      requireCarriedProof(carried, proof, file, before, sides, false);
       if (metadata.kind === 'newer_schema') {
+        if (carried !== undefined) throw incarnationUnconfirmed();
         const protectedDb = db;
         const checkIdentity = async (): Promise<void> => {
           await requireSameCheckedChain(root, chain);
@@ -717,6 +894,8 @@ export async function openSqliteStore(
           close,
         );
       }
+      requireBatchedProof(proof);
+      requireBatchedMigrationFence(batched, schemaVersion, definition);
       db.close();
       db = undefined;
     }
@@ -724,25 +903,26 @@ export async function openSqliteStore(
     const url = pathToFileURL(file);
     url.searchParams.set('mode', 'rw');
     await original('live_open', checkBeforeWrite);
-    db = await original(
-      'live_open',
-      (): Promise<DatabaseSync> =>
-        Promise.resolve(
-          new DatabaseSync(url, {
-            readOnly: false,
-            enableForeignKeyConstraints: true,
-          }),
-        ),
-    );
+    db = await original('live_open', (): Promise<DatabaseSync> => {
+      recoveryGateNow();
+      return Promise.resolve(
+        new DatabaseSync(url, {
+          readOnly: false,
+          enableForeignKeyConstraints: true,
+        }),
+      );
+    });
     const live = db;
     await original('live_open', checkBeforeWrite);
     if (needsCreation) {
-      live.exec('PRAGMA main.synchronous = FULL');
-      writeOwnershipMark(live, definition);
+      setSynchronous(live, 'FULL');
+      proof = writeOwnershipMark(live, definition, batched);
       delete creation.unmarkedFile;
       requireIdleStoreWorker(live);
     }
     const liveVersion = schemaVersion;
+    const admittedProof = proof;
+    if (admittedProof === undefined) throw incarnationUnconfirmed();
     // No pager operation before `BEGIN EXCLUSIVE`, so SQLite reads the
     // `-wal` there, after the final gate of the same turn: the deadline, the
     // call liveness and the snapshot. `synchronous` loads the schema, so it
@@ -750,7 +930,7 @@ export async function openSqliteStore(
     await original(
       recovered ? 'live_check' : 'live_open',
       (): Promise<void> => {
-        runOpenPrefix(live, definition, {
+        runOpenPrefix(live, definition, batched, {
           beforeBegin: (): void => {
             if (recovered) {
               recoveryGateNow();
@@ -760,9 +940,18 @@ export async function openSqliteStore(
           },
           check: (metadata): void => {
             requireLiveMetadata(metadata, liveVersion, recovered);
+            requireCarriedProof(
+              carried,
+              metadata.durability,
+              file,
+              before,
+              sides,
+              true,
+            );
+            requireSameProof(admittedProof, metadata.durability, recovered);
           },
           afterCommit: (): void => {
-            live.exec('PRAGMA main.synchronous = FULL');
+            setSynchronous(live, 'FULL');
           },
           beforeTransaction: (): void => undefined,
         });
@@ -775,13 +964,27 @@ export async function openSqliteStore(
         definition,
         schemaVersion,
         now,
+        batched,
       );
       requireIdleStoreWorker(db);
     }
+    const admitted = finishDurability(
+      db,
+      admittedProof,
+      commitToken === true && !needsCreation,
+    );
+    if (admitted.creationId === undefined) throw incarnationUnconfirmed();
     const writableDb = db;
     return {
       db: writableDb,
       readOnly: false,
+      incarnation: fileIncarnation(
+        admitted.creationId,
+        `${before.dev}:${before.ino}`,
+      ),
+      token: commitToken === true ? admitted.token : undefined,
+      previousToken:
+        needsCreation && commitToken === true ? undefined : admittedProof.token,
       schemaVersion,
       close: (): Promise<void> =>
         Promise.resolve().then((): void => {

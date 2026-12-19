@@ -78,11 +78,20 @@ export function selectDaemonModelHarnessAssignments(): boolean {
 
 /** The daemon could not take the call; nothing was sent or written. */
 export class ModelHarnessOverridesDaemonUnavailableError extends Error {
-  constructor() {
+  /**
+   * Retrying won't help until the daemon changes: it is latched, too old to
+   * offer the operation, or serves another data folder (CAN-4706).
+   */
+  readonly persistent: boolean;
+
+  constructor(operation: string, options: { persistent?: boolean } = {}) {
     super(
-      "The app's background service is unavailable, so the model harness change was not saved. Try again in a moment.",
+      operation === OP_PUBLISH
+        ? "Couldn't load your model harness settings because the app's background service is unavailable. Try again in a moment."
+        : "The app's background service is unavailable, so the model harness change was not saved. Try again in a moment.",
     );
     this.name = 'ModelHarnessOverridesDaemonUnavailableError';
+    this.persistent = options.persistent === true;
   }
 }
 
@@ -118,7 +127,9 @@ async function acquireSession(
   }
   if (!(await isSameDataRoot(context.canonicalDataRoot, getDataDir()))) {
     noteUnavailable(operation, 'another data root spelling');
-    throw new ModelHarnessOverridesDaemonUnavailableError();
+    throw new ModelHarnessOverridesDaemonUnavailableError(operation, {
+      persistent: true,
+    });
   }
   const caller: CanopyCallerDescriptor = {
     principalId: 'local-desktop-user',
@@ -132,7 +143,9 @@ async function acquireSession(
   ).client;
   if (!session.manifest.has('operations', operation)) {
     noteUnavailable(operation, 'operation not advertised');
-    throw new ModelHarnessOverridesDaemonUnavailableError();
+    throw new ModelHarnessOverridesDaemonUnavailableError(operation, {
+      persistent: true,
+    });
   }
   return session;
 }
@@ -141,7 +154,9 @@ async function acquireSession(
 async function connect(operation: string): Promise<ElectronDaemonClient> {
   if (!selectDaemonModelHarnessAssignments()) {
     noteUnavailable(operation, 'not selected');
-    throw new ModelHarnessOverridesDaemonUnavailableError();
+    throw new ModelHarnessOverridesDaemonUnavailableError(operation, {
+      persistent: true,
+    });
   }
   try {
     return await acquireSession(operation);
@@ -150,7 +165,7 @@ async function connect(operation: string): Promise<ElectronDaemonClient> {
     if (reason !== null) {
       getElectronDaemonHealth().noteFallback('model_harness_overrides', reason);
       noteUnavailable(operation, reason);
-      throw new ModelHarnessOverridesDaemonUnavailableError();
+      throw new ModelHarnessOverridesDaemonUnavailableError(operation);
     }
     throw error;
   }
@@ -183,7 +198,7 @@ async function runOnDaemon<T>(
       reject(
         sent && operation !== OP_PUBLISH
           ? new ModelHarnessOverridesUnconfirmedError()
-          : new ModelHarnessOverridesDaemonUnavailableError(),
+          : new ModelHarnessOverridesDaemonUnavailableError(operation),
       );
       expiry.abort();
     }, deadlineMs);
@@ -208,7 +223,8 @@ async function runOnDaemonUntil<T>(
 ): Promise<T> {
   const session = await connect(operation);
   // Past the deadline: send nothing.
-  if (expiry.aborted) throw new ModelHarnessOverridesDaemonUnavailableError();
+  if (expiry.aborted)
+    throw new ModelHarnessOverridesDaemonUnavailableError(operation);
   try {
     return await call(session);
   } catch (error) {
@@ -219,14 +235,14 @@ async function runOnDaemonUntil<T>(
     const reason = daemonUnreachableReason(wrapped);
     if (reason !== null) {
       // A publish writes nothing: a connection lost mid-call is the daemon
-      // being unavailable, so main reads the file read-only instead.
+      // being unavailable, and main reads again later.
       if (operation === OP_PUBLISH) {
         getElectronDaemonHealth().noteFallback(
           'model_harness_overrides',
           reason,
         );
         noteUnavailable(operation, reason);
-        throw new ModelHarnessOverridesDaemonUnavailableError();
+        throw new ModelHarnessOverridesDaemonUnavailableError(operation);
       }
       throw new ModelHarnessOverridesUnconfirmedError();
     }

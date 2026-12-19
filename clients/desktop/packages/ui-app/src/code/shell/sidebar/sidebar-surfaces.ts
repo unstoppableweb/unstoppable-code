@@ -43,6 +43,22 @@ export const STICKY_CONTROLS_SELECTOR =
  */
 export const PROJECTS_HEADER_SELECTOR = '[data-sidebar-projects-header]';
 
+/**
+ * A rail section that scrolls away whole, header and rows, rather than
+ * joining the sticky stack the way the Chats header does: Bots and the
+ * "Shared with you" sections. The user's section order can put any of them
+ * ahead of Projects, and a host rail needs their height to know when the
+ * project rows reach the sticky band. The Chats rows have their own mark
+ * (`CHATS_CONTENT_SELECTOR`).
+ *
+ * Every section `SidebarSurface` can render ahead of Projects must carry one
+ * of the two marks. One without either goes uncounted, and the desktop
+ * rail's occlusion line drifts that section's height below the band: rows
+ * vanish into a blank gap as the rail scrolls. Marks never nest; the rail
+ * sums every marked element, so a nested one would count twice.
+ */
+export const SIDEBAR_FLOW_SECTION_SELECTOR = '[data-sidebar-flow-section]';
+
 /** The Projects stand-in pinned to the foot of the rail. */
 export const PROJECTS_PIN_SELECTOR = '[data-sidebar-projects-pin-bottom]';
 

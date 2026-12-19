@@ -45,7 +45,7 @@
  * Contention never blocks the event loop: each attempt runs with
  * `busy_timeout = 0` and a busy lock is retried after a short async delay.
  */
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import {
   chmod,
   link,
@@ -53,8 +53,12 @@ import {
   mkdir,
   open,
   readdir,
+  rename,
+  rmdir,
   realpath,
   rm,
+  unlink,
+  type FileHandle,
 } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -670,4 +674,370 @@ export async function admitChatStorageWriter(
     admission.ownershipRows,
   );
   await acquireChatScopeWriterLock(scopeDirectory);
+}
+
+// A Work Entry capture spans two processes. Main keeps its existing archive
+// operation and mutation locks while the daemon writes. The atomic rename
+// competes with cancellation (unlink), so even a lost RPC reply cannot let a
+// late writer start after main returns its locks to reset, restore or purge.
+function archiveTicket(root: string, key: string): string {
+  return join(
+    root,
+    '.capture-' + createHash('sha256').update(key).digest('hex'),
+  );
+}
+
+export async function withArchiveCaptureReservation<T>(
+  root: string,
+  key: string,
+  send: () => Promise<T>,
+): Promise<T> {
+  const ticket = archiveTicket(root, key);
+  await waitForActiveArchiveCaptureWriters(root, { cancelUnclaimed: true });
+  // Pre-seed one byte so truncating the already-open file to 0 bytes signals
+  // writer settlement in place without creating another directory entry.
+  const handle = await open(ticket, 'wx');
+  try {
+    await handle.writeFile('1');
+  } catch (error) {
+    await handle.close().catch(() => undefined);
+    await rm(ticket, { force: true }).catch(() => undefined);
+    throw error;
+  }
+  await handle.close();
+  try {
+    return await send();
+  } finally {
+    await settleArchiveCapture(root, ticket);
+  }
+}
+
+// Secondary fallback settlement marker if in-place truncation ever fails.
+const SETTLED_SUFFIX = '.settled';
+const UNCLAIMED_ARCHIVE_TICKET_PATTERN = /^\.capture-[0-9a-f]{64}$/;
+const CLAIMED_ARCHIVE_TICKET_PATTERN =
+  /^(\.capture-[0-9a-f]{64})\.writing-(\d+)$/;
+
+function isSharingErrno(code: unknown): boolean {
+  return code === 'EPERM' || code === 'EBUSY' || code === 'EACCES';
+}
+
+const PREFLIGHT_SHARING_RETRIES = 5;
+
+async function readArchiveDirectoryEntries(
+  root: string,
+  maxSharingRetries?: number,
+): Promise<string[]> {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await readdir(root);
+    } catch (error) {
+      const code = errnoCode(error);
+      // Neither a missing directory nor an overlong path can hold capture
+      // tickets; let the caller's own read/write surface ENAMETOOLONG.
+      if (code === 'ENOENT' || code === 'ENAMETOOLONG') return [];
+      if (
+        isSharingErrno(code) &&
+        (maxSharingRetries === undefined || attempt < maxSharingRetries)
+      ) {
+        await delay(
+          maxSharingRetries === undefined
+            ? RETRY_INTERVAL_MS
+            : 50 * (attempt + 1),
+        );
+        continue;
+      }
+      throw error;
+    }
+  }
+}
+
+async function cancelUnclaimedArchiveTicket(
+  ticket: string,
+  maxSharingRetries?: number,
+): Promise<boolean> {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      await unlink(ticket);
+      return true;
+    } catch (error) {
+      const code = errnoCode(error);
+      if (code === 'ENOENT') return false;
+      if (
+        isSharingErrno(code) &&
+        (maxSharingRetries === undefined || attempt < maxSharingRetries)
+      ) {
+        await delay(
+          maxSharingRetries === undefined
+            ? RETRY_INTERVAL_MS
+            : 50 * (attempt + 1),
+        );
+        continue;
+      }
+      throw error;
+    }
+  }
+}
+
+function isClaimedPidAlive(pid: number): boolean {
+  return (
+    Number.isSafeInteger(pid) &&
+    pid > 0 &&
+    pid <= 2147483647 &&
+    processAlive(pid)
+  );
+}
+
+async function isClaimedTicketSettled(
+  root: string,
+  name: string,
+  entries: ReadonlySet<string>,
+  pid: number,
+  options?: {
+    readonly maxSharingRetries?: number;
+    readonly sharingErrors?: Map<string, number>;
+  },
+): Promise<boolean> {
+  if (entries.has(name + SETTLED_SUFFIX)) {
+    options?.sharingErrors?.delete(name);
+    return true;
+  }
+  if (!isClaimedPidAlive(pid)) {
+    options?.sharingErrors?.delete(name);
+    return true;
+  }
+  try {
+    const stats = await lstat(join(root, name));
+    options?.sharingErrors?.delete(name);
+    if (stats.isFile() && stats.size === 0) return true;
+  } catch (error) {
+    const code = errnoCode(error);
+    if (code === 'ENOENT') {
+      options?.sharingErrors?.delete(name);
+      return true;
+    }
+    if (!isClaimedPidAlive(pid)) {
+      options?.sharingErrors?.delete(name);
+      return true;
+    }
+    const maxSharingRetries = options?.maxSharingRetries;
+    if (maxSharingRetries !== undefined) {
+      if (isSharingErrno(code)) {
+        const failures = (options?.sharingErrors?.get(name) ?? 0) + 1;
+        options?.sharingErrors?.set(name, failures);
+        if (failures <= maxSharingRetries) return false;
+      }
+      throw error;
+    }
+    // Sharing or transient error during settleArchiveCapture: keep waiting for
+    // an already-dispatched writer until it settles or exits.
+    return false;
+  }
+  return !isClaimedPidAlive(pid);
+}
+
+async function settleArchiveCapture(
+  root: string,
+  ticket: string,
+): Promise<void> {
+  // Cancel the unclaimed ticket. While it still exists, the daemon could
+  // claim it after main releases its archive locks; keep the reservation
+  // through sharing errors until cancellation is confirmed or the daemon
+  // claims it (ENOENT).
+  if (await cancelUnclaimedArchiveTicket(ticket)) return;
+  // The writer claimed the ticket. Its pid is local to this host, and
+  // process exit releases the reservation even after a hard crash. A
+  // settled writer truncates its ticket to 0 bytes (or marks it .settled)
+  // and releases the reservation at once, whatever is left of its ticket.
+  const prefix = basename(ticket) + '.writing-';
+  let names: string[];
+  for (;;) {
+    names = await readArchiveDirectoryEntries(root);
+    const entries = new Set(names);
+    let active = false;
+    for (const name of names) {
+      if (!name.startsWith(prefix) || name.endsWith(SETTLED_SUFFIX)) continue;
+      const pid = Number(name.slice(prefix.length));
+      if (!(await isClaimedTicketSettled(root, name, entries, pid))) {
+        active = true;
+        break;
+      }
+    }
+    if (!active) break;
+    await delay(RETRY_INTERVAL_MS);
+  }
+  // Best effort: a ticket still held stays behind; its key is never reused.
+  for (const name of names) {
+    if (!name.startsWith(prefix) || name.endsWith(SETTLED_SUFFIX)) continue;
+    try {
+      await removeArchiveTicket(join(root, name));
+      await rm(join(root, name + SETTLED_SUFFIX), {
+        recursive: true,
+        force: true,
+      });
+    } catch {
+      // Left for the next reservation of this archive.
+    }
+  }
+}
+
+/**
+ * Waits for any live cross-process daemon capture writer in `root` to settle
+ * and clears settled or dead tickets left by a prior Electron process.
+ * Pass `cancelUnclaimed: true` only while holding the archive workspace
+ * mutation lock so no concurrent in-process reservation owns an unclaimed
+ * ticket in `root`.
+ */
+export async function waitForActiveArchiveCaptureWriters(
+  root: string,
+  options: { readonly cancelUnclaimed?: boolean } = {},
+): Promise<void> {
+  if (options.cancelUnclaimed) {
+    const initial = await readArchiveDirectoryEntries(
+      root,
+      PREFLIGHT_SHARING_RETRIES,
+    );
+    for (const name of initial) {
+      if (!UNCLAIMED_ARCHIVE_TICKET_PATTERN.test(name)) continue;
+      await cancelUnclaimedArchiveTicket(
+        join(root, name),
+        PREFLIGHT_SHARING_RETRIES,
+      );
+    }
+  }
+  let names: string[];
+  const lstatSharingErrors = new Map<string, number>();
+  for (;;) {
+    names = await readArchiveDirectoryEntries(root, PREFLIGHT_SHARING_RETRIES);
+    const entries = new Set(names);
+    let active = false;
+    for (const name of names) {
+      const match = CLAIMED_ARCHIVE_TICKET_PATTERN.exec(name);
+      if (!match) continue;
+      const pid = Number(match[2]);
+      if (
+        !(await isClaimedTicketSettled(root, name, entries, pid, {
+          maxSharingRetries: PREFLIGHT_SHARING_RETRIES,
+          sharingErrors: lstatSharingErrors,
+        }))
+      ) {
+        active = true;
+        break;
+      }
+    }
+    if (!active) break;
+    await delay(RETRY_INTERVAL_MS);
+  }
+  for (const name of names) {
+    if (!CLAIMED_ARCHIVE_TICKET_PATTERN.test(name)) continue;
+    try {
+      await removeArchiveTicket(join(root, name));
+      await rm(join(root, name + SETTLED_SUFFIX), {
+        recursive: true,
+        force: true,
+      });
+    } catch {
+      // Still held; a later reservation tries again.
+    }
+  }
+}
+
+async function openArchiveTicketForSettlement(
+  path: string,
+): Promise<FileHandle> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await open(path, 'r+');
+    } catch (error) {
+      if (attempt >= 5 || !isSharingErrno(errnoCode(error))) throw error;
+      await delay(50 * (attempt + 1));
+    }
+  }
+}
+
+function isOwnedSingleLinkTicketFile(stats: {
+  isFile(): boolean;
+  nlink: number;
+  uid: number;
+}): boolean {
+  if (!stats.isFile() || stats.nlink !== 1) return false;
+  if (typeof process.getuid === 'function' && stats.uid !== process.getuid())
+    return false;
+  return true;
+}
+
+export async function withArchiveCaptureWriter<T>(
+  root: string,
+  key: string,
+  write: () => Promise<T>,
+): Promise<T> {
+  const ticket = archiveTicket(root, key);
+  const claimed = ticket + '.writing-' + process.pid;
+  const ticketStats = await lstat(ticket);
+  if (ticketStats.size === 0 || !isOwnedSingleLinkTicketFile(ticketStats))
+    storageUnavailable('Invalid archive reservation.');
+  await rename(ticket, claimed);
+  let handle: FileHandle | undefined;
+  let verifiedIdentity = false;
+  try {
+    handle = await openArchiveTicketForSettlement(claimed);
+    const openedStats = await handle.stat();
+    if (
+      !isOwnedSingleLinkTicketFile(openedStats) ||
+      openedStats.dev !== ticketStats.dev ||
+      openedStats.ino !== ticketStats.ino
+    ) {
+      storageUnavailable('Invalid archive reservation.');
+    }
+    verifiedIdentity = true;
+    return await write();
+  } finally {
+    // Signal settlement in place by truncating the verified open ticket to 0
+    // bytes (requires no new directory entry or disk blocks, so it succeeds
+    // even on a full volume or while a scanner blocks unlink). Re-verify
+    // single-link ownership before truncating; never truncate an unverified
+    // path. Cleanup never replaces the write's outcome.
+    let settledInPlace = false;
+    if (handle) {
+      if (verifiedIdentity) {
+        try {
+          const finalStats = await handle.stat();
+          if (
+            isOwnedSingleLinkTicketFile(finalStats) &&
+            finalStats.dev === ticketStats.dev &&
+            finalStats.ino === ticketStats.ino
+          ) {
+            await handle.truncate(0);
+            settledInPlace = true;
+          }
+        } catch {
+          // Fall through to remove or marker fallback.
+        }
+      }
+      await handle.close().catch(() => undefined);
+    }
+    try {
+      await removeArchiveTicket(claimed);
+    } catch {
+      if (!settledInPlace) {
+        await mkdir(claimed + SETTLED_SUFFIX).catch(() => undefined);
+      }
+    }
+  }
+}
+
+async function removeArchiveTicket(path: string): Promise<void> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      const stats = await lstat(path);
+      if (stats.isDirectory()) await rmdir(path);
+      else await unlink(path);
+      return;
+    } catch (error) {
+      const code = errnoCode(error);
+      if (code === 'ENOENT') return;
+      if (attempt >= 5 || !isSharingErrno(code)) throw error;
+      await delay(50 * (attempt + 1));
+    }
+  }
 }

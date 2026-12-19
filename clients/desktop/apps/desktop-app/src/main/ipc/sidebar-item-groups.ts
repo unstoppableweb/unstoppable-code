@@ -10,7 +10,19 @@ import {
   type SidebarItemGroupCommitOptions,
 } from '../services/sidebar-item-groups-service';
 import { assertSidebarChangeAuthorized } from '../services/chat-dispatch-authorization';
-import { remoteBridgeCommitGuard } from '../remote-control/host/bridge-window';
+import {
+  isRemoteBridgeSender,
+  listGoneRemoteBridgeIds,
+  remoteBridgeCommitGuard,
+} from '../remote-control/host/bridge-window';
+import {
+  listSidebarItemGroupsOnDaemon,
+  withSidebarGroupListFallbackDeadline,
+} from '../canopy-runtime/daemon-sidebar-group-route';
+import {
+  W5_PROJECTION_ONLY_READ,
+  withW5ProjectionOnlyRead,
+} from '../lib/w5-fallback-read';
 import { randomUUID } from 'node:crypto';
 import {
   CORE_SIDEBAR_GROUP_INSTRUCTION_DEFINITIONS,
@@ -316,7 +328,27 @@ export function registerSidebarItemGroupHandlers(): void {
   });
   registerIpcHandler<[SidebarItemGroupScope], SidebarItemGroup[]>(
     IPC_CHANNELS.sidebarItemGroupsList,
-    (_event, scope) => sidebarItemGroupsService.list(scope),
+    async (event, scope) => {
+      // Local windows read from core-daemon's W5 host (CAN-9905); paired
+      // remote windows (including a bridge torn down after the call was
+      // queued) keep main's own bounded read-only snapshot (CAN-8398).
+      const isRemoteBridge =
+        isRemoteBridgeSender(event.sender) ||
+        listGoneRemoteBridgeIds().includes(event.sender.id);
+      const daemonGroups = isRemoteBridge
+        ? null
+        : await listSidebarItemGroupsOnDaemon(scope);
+      return (
+        daemonGroups ??
+        withSidebarGroupListFallbackDeadline((signal) =>
+          isRemoteBridge
+            ? sidebarItemGroupsService.list(scope, { signal, paired: true })
+            : withW5ProjectionOnlyRead(W5_PROJECTION_ONLY_READ, () =>
+                sidebarItemGroupsService.list(scope, { signal }),
+              ),
+        )
+      );
+    },
   );
   registerIpcHandler<[unknown], SidebarItemGroup>(
     IPC_CHANNELS.sidebarItemGroupsCreate,

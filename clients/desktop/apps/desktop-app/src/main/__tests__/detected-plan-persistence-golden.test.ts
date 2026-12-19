@@ -1,16 +1,13 @@
 // Persistence contract behind detected-plans:scan and detected-plans:update:
-// the daemon's writer (CAN-9910), main's display read and main's removal of
-// a deleted worktree's file, all on the same file.
+// the daemon's writer (CAN-9910), its clear of a deleted worktree's file
+// (CAN-4494) and main's display read, all on the same file.
 import fs from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createDetectedPlansWriter } from '@canopy/core-runtime/node/plans/daemon-detected-plans';
 import type { DetectedPlanEntry } from '@canopy/desktop-shared/types';
 import { resolveDetectedPlansFilePath } from '../lib/resolve-worktree';
-import {
-  deleteDetectedPlansForWorktree,
-  readDetectedPlans,
-} from '../lib/detected-plan-persistence';
+import { readDetectedPlans } from '../lib/detected-plan-persistence';
 
 jest.mock('../lib/resolve-worktree', () => ({
   resolveDetectedPlansFilePath: jest.fn(),
@@ -18,7 +15,7 @@ jest.mock('../lib/resolve-worktree', () => ({
 
 const projectId = 'project';
 const worktreeId = 'worktree';
-// The daemon's writer over the same resolved file main reads and removes.
+// The daemon's writer over the same resolved file main reads.
 const writer = createDetectedPlansWriter((project, worktree) =>
   resolveDetectedPlansFilePath(project, worktree),
 );
@@ -28,6 +25,8 @@ const appendDetectedPlans = (
 const updateDetectedPlan = (
   ...args: Parameters<typeof writer.update>
 ): Promise<DetectedPlanEntry[]> => writer.update(...args);
+// The daemon's clear of a deleted worktree's file (core.plan.detected.clear).
+const clearDetectedPlans = (): Promise<boolean> => writer.clear(filePath);
 function entry(
   id: string,
   patch: Partial<DetectedPlanEntry> = {},
@@ -66,9 +65,8 @@ const mutations = [
       updateDetectedPlan(projectId, worktreeId, 'absent', {}),
   },
   {
-    name: 'delete',
-    run: (): Promise<void> =>
-      deleteDetectedPlansForWorktree(projectId, worktreeId),
+    name: 'clear',
+    run: (): Promise<boolean> => clearDetectedPlans(),
   },
 ];
 
@@ -190,7 +188,7 @@ test('missing state remains empty and all empty mutations stay usable', async ()
   await expect(
     updateDetectedPlan(projectId, worktreeId, 'absent', {}),
   ).resolves.toEqual([]);
-  await deleteDetectedPlansForWorktree(projectId, worktreeId);
+  await expect(clearDetectedPlans()).resolves.toBe(false);
   await expect(fs.readFile(filePath)).rejects.toMatchObject({ code: 'ENOENT' });
 });
 
@@ -243,7 +241,7 @@ test('healthy mutations retain tuple deduplication, existing identity, order and
   await expect(
     updateDetectedPlan(projectId, worktreeId, 'absent', {}),
   ).resolves.toEqual(expected);
-  await deleteDetectedPlansForWorktree(projectId, worktreeId);
+  await expect(clearDetectedPlans()).resolves.toBe(true);
   await expect(fs.readFile(filePath)).rejects.toMatchObject({ code: 'ENOENT' });
 });
 
@@ -274,13 +272,13 @@ test('valid UTF-8 paths, including literal replacement characters, stay mutable'
   await expect(readDetectedPlans(projectId, worktreeId)).resolves.toEqual(
     expected,
   );
-  await deleteDetectedPlansForWorktree(projectId, worktreeId);
+  await expect(clearDetectedPlans()).resolves.toBe(true);
   await expect(fs.readFile(filePath)).rejects.toMatchObject({ code: 'ENOENT' });
 });
 
-// Main's removal no longer shares the writer's queue: the writer is the
-// daemon's, and main removes a deleted worktree's file only under the fence's
-// dataCleanup hold, which admits no daemon write until it is released.
+// The clear shares the writer's per-file queue, and the daemon runs it only
+// under the fence's dataCleanup hold, which admits no other daemon write
+// until it is released.
 test('append, update and append share the writer per-file queue ordering', async () => {
   await Promise.all([
     appendDetectedPlans(projectId, worktreeId, [entry('first')]),

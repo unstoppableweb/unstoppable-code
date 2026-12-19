@@ -18,6 +18,7 @@ import type {
 } from '@canopy/protocol/models';
 import { supportsChatHarnessChoice } from '@canopy/desktop-shared/lib/chat-model-selection';
 import { AgentChatSendError } from './send-orchestration';
+import { freshPinAwaitsAssignments } from '../models/fresh-pin-harness';
 import { pinInheritingAgentToDestination } from '../agents/agent-default-model';
 import {
   resolveAgentModelRuntime,
@@ -79,7 +80,10 @@ export async function resolveCreationModelSelection(
     );
   // Naming the model's own harness chooses nothing, as it does for
   // chat.create: the chat is not pinned, so later model changes move it.
+  // Unread assignments can't say what the model's own harness is, so the
+  // choice stays a choice (a demoted one would be refused at its send).
   const executionHarness =
+    !freshPinAwaitsAssignments(known) &&
     options.executionHarness === getExecutionHarnessForModel(known)
       ? undefined
       : options.executionHarness;

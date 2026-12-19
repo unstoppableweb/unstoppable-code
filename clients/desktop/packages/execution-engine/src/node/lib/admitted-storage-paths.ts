@@ -49,6 +49,8 @@ const DATA_ROOT_FILES: ReadonlyMap<string, AdmittedStorageNamespace> = new Map([
   ['cowork-migration.json', 'cowork_migration_map'],
   ['cowork-migration.last-good.json', 'cowork_migration_map'],
   ['data-dir-adopted.json', 'data_dir_adoption_marker'],
+  // The external project imports ledger (CAN-9912): core-daemon's store alone.
+  ['external-project-imports.json', 'external_project_imports'],
   // The PR watcher's refresh ledger (CAN-9912): core-daemon's store alone.
   ['github-refresh-ledger.json', 'github_refresh_ledger'],
   ['invocable-inventory-cache.json', 'invocable_inventory_cache'],
@@ -72,6 +74,8 @@ const DATA_ROOT_FILES: ReadonlyMap<string, AdmittedStorageNamespace> = new Map([
   ['pipeline-package-installs.json', 'pipeline_package_installs'],
   ['plugins-cache.json', 'plugins_cache'],
   ['plugin-cache-index.json', 'plugin_cache_index'],
+  // Personal shell-alias preferences (CAN-9910): core-daemon's service alone.
+  ['script-aliases.json', 'personal_script_aliases'],
   // The shared-run comments registry (CAN-10301 A2): core-daemon's alone.
   ['shared-run-comments.json', 'shared_run_comments'],
   // The turn feedback outbox (CAN-9905 / CAN-4171): core-daemon's alone.
@@ -157,15 +161,17 @@ const PIPELINE_PREFERENCES_DAMAGED =
 const PREFERENCE_OUTBOX_DAMAGED = /^preference-outbox\.json\.damaged-.+$/;
 /**
  * Temporary files (`.<file>.<id>.tmp`) of the PID files' writer (CAN-9909),
- * the refresh ledger store (CAN-9912), the shared-run comments registry
- * (CAN-10301 A2) and the turn feedback outbox (CAN-9905 / CAN-4171).
+ * the external project imports ledger and refresh ledger stores (CAN-9912),
+ * the shared-run comments registry (CAN-10301 A2) and the turn feedback
+ * outbox (CAN-9905 / CAN-4171).
  */
 const DATA_ROOT_TEMP_FILE =
-  /^\.(claude-process-pids|codex-app-server-pids|github-refresh-ledger|shared-run-comments|turn-feedback-outbox)\.json\..+\.tmp$/;
+  /^\.(claude-process-pids|codex-app-server-pids|external-project-imports|github-refresh-ledger|shared-run-comments|turn-feedback-outbox)\.json\..+\.tmp$/;
 const DATA_ROOT_TEMP_ROWS: Readonly<Record<string, AdmittedStorageNamespace>> =
   {
     'claude-process-pids': 'claude_process_pids',
     'codex-app-server-pids': 'codex_app_server_pids',
+    'external-project-imports': 'external_project_imports',
     'github-refresh-ledger': 'github_refresh_ledger',
     'shared-run-comments': 'shared_run_comments',
     'turn-feedback-outbox': 'turn_feedback_outbox',
@@ -175,6 +181,7 @@ const PIPELINE_DEFINITION_FILE =
 const PROJECT_SHARE_LINKS_FILE = '.project-share-links.json';
 const VAULT_DATABASE_FILE = /^vault\.sqlite(?:-wal|-shm)?$/;
 const GITHUB_CREDENTIAL_FENCE_FILE = 'github-pat-fence.json';
+const WORKFLOW_VAULT_KEYS_CONFLICT_FILE = 'workflow-vault-keys.conflict';
 const NATIVE_ARTIFACT_FILES = new Set([
   'owner.json',
   'core-secret-protection.node',
@@ -650,6 +657,46 @@ function labsFileRow(
     : undefined;
 }
 
+/**
+ * The external project imports ledger's cross-process lock file,
+ * `<data>/.external-project-imports-locks/external-project-imports.json.lock`
+ * (CAN-9912): core-daemon's store alone writes it.
+ */
+const EXTERNAL_PROJECT_IMPORTS_LOCK_DIR = '.external-project-imports-locks';
+const EXTERNAL_PROJECT_IMPORTS_LOCK_FILE = 'external-project-imports.json.lock';
+
+function isExternalProjectImportsLockPath(
+  target: string,
+  dataRoot: string | null,
+): boolean {
+  if (basename(target).toLowerCase() !== EXTERNAL_PROJECT_IMPORTS_LOCK_FILE)
+    return false;
+  const parent = fold(dirname(target));
+  return dataRoot === null
+    ? basename(parent) === EXTERNAL_PROJECT_IMPORTS_LOCK_DIR
+    : parent === fold(resolve(dataRoot, EXTERNAL_PROJECT_IMPORTS_LOCK_DIR));
+}
+
+/**
+ * Workspace script review metadata, `<data>/workspaces/{}/script-actions.json`
+ * (CAN-9910): core-daemon's script-actions service alone writes it.
+ */
+const SCRIPT_ACTIONS_FILE = 'script-actions.json';
+
+function isWorkspaceScriptActionsPath(
+  target: string,
+  dataRoot: string | null,
+): boolean {
+  if (basename(target).toLowerCase() !== SCRIPT_ACTIONS_FILE) return false;
+  const workspaceDir = dirname(target);
+  const container = fold(dirname(workspaceDir));
+  if (basename(workspaceDir) === '' || container === fold(workspaceDir))
+    return false;
+  return dataRoot === null
+    ? basename(container) === 'workspaces'
+    : container === fold(resolve(dataRoot, 'workspaces'));
+}
+
 /** Whether `targetPath` has a curated row's file name; no data root needed. */
 export function isAdmittedStorageCandidate(targetPath: string): boolean {
   const target = resolve(targetPath);
@@ -669,6 +716,8 @@ export function isAdmittedStorageCandidate(targetPath: string): boolean {
     isLiveShareHostGrantsPath(target, null) ||
     diagnosticsLogRow(target, null) !== undefined ||
     isLiveShareCommentsPath(target, null) ||
+    isExternalProjectImportsLockPath(target, null) ||
+    isWorkspaceScriptActionsPath(target, null) ||
     dataRootFile(name) !== undefined ||
     isPluginCachePath(target, null) ||
     isCodexSeedPath(target, null) ||
@@ -677,6 +726,7 @@ export function isAdmittedStorageCandidate(targetPath: string): boolean {
     TERMINAL_RECORD_FILE.test(name) ||
     isBotMemoryPath(target, null) ||
     name === GITHUB_CREDENTIAL_FENCE_FILE ||
+    name === WORKFLOW_VAULT_KEYS_CONFLICT_FILE ||
     isNativeArtifactPath(target, null) ||
     name === 'vault' ||
     (basename(dirname(target)).toLowerCase() === 'vault' &&
@@ -744,6 +794,10 @@ function fileRowForPath(
   const diagnostics = diagnosticsLogRow(target, dataRoot);
   if (diagnostics !== undefined) return diagnostics;
   if (isLiveShareCommentsPath(target, dataRoot)) return 'live_share_comments';
+  if (isExternalProjectImportsLockPath(target, dataRoot))
+    return 'external_project_imports';
+  if (isWorkspaceScriptActionsPath(target, dataRoot))
+    return 'script_action_preferences';
   const secureRoot =
     secureDataRoot === undefined && dataRoot === null ? null : secureDataRoot;
   if (isNativeArtifactPath(target, dataRoot))
@@ -754,6 +808,12 @@ function fileRowForPath(
     (secureRoot === null || parent === fold(secureRoot))
   )
     return 'daemon_github_credential_fence';
+  if (
+    secureRoot !== undefined &&
+    name === WORKFLOW_VAULT_KEYS_CONFLICT_FILE &&
+    (secureRoot === null || parent === fold(secureRoot))
+  )
+    return 'daemon_workflow_vault_keys_conflict';
   if (
     secureRoot !== undefined &&
     ((name === 'vault' &&

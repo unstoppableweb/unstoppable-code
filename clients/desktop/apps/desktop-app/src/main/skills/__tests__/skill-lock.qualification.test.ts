@@ -1193,4 +1193,91 @@ describe('v1 directory and source-metadata migration', () => {
       `${SOURCE}/a`,
     ]);
   });
+
+  test('installSkillsReporting does not write source.json when aborted or expired during keepExisting access check', async () => {
+    const caller = new AbortController();
+    let accessCount = 0;
+    let sourceMetaPath = '';
+    jest.resetModules();
+    jest.doMock('fs/promises', (): typeof FsPromises => {
+      const actual = jest.requireActual<typeof FsPromises>('fs/promises');
+      return {
+        ...actual,
+        access: async (
+          target: Parameters<typeof FsPromises.access>[0],
+          mode?: number,
+        ): Promise<void> => {
+          if (String(target) === sourceMetaPath) {
+            accessCount += 1;
+            if (accessCount === 1) caller.abort(new Error('deadline expired'));
+          }
+          return actual.access(target, mode);
+        },
+      };
+    });
+    try {
+      const { installSkillsReporting } = await import('../skill-service');
+      const { getSourceMetadataPath } = await import('../paths');
+      sourceMetaPath = getSourceMetadataPath(SOURCE);
+      const beforeCommit = jest.fn();
+      const result = await installSkillsReporting('o/r', ['x'], {
+        keepExisting: true,
+        signal: caller.signal,
+        beforeCommit,
+      });
+      expect(accessCount).toBe(1);
+      expect(result.success).toBe(false);
+      expect(beforeCommit).not.toHaveBeenCalled();
+      expect(fs.existsSync(sourceMetaPath)).toBe(false);
+
+      // Lease expiry via beforeCommit after fsp.access also prevents source.json write.
+      const leaseErr = new Error('lease expired');
+      const liveCaller = new AbortController();
+      await expect(
+        installSkillsReporting('o/r', ['x'], {
+          keepExisting: true,
+          signal: liveCaller.signal,
+          beforeCommit: () => {
+            throw leaseErr;
+          },
+        }),
+      ).rejects.toBe(leaseErr);
+      expect(accessCount).toBe(2);
+      expect(fs.existsSync(sourceMetaPath)).toBe(false);
+    } finally {
+      jest.dontMock('fs/promises');
+    }
+  });
+
+  test('skillLinkCursor uses monotonic epoch+generation immune to backward clock jumps', async () => {
+    jest.resetModules();
+    const linkLog = await import('../skill-link-log');
+    const localId = `${SOURCE}/x`;
+    const cursor = linkLog.skillLinkCursor();
+    const nowSpy = jest.spyOn(Date, 'now').mockReturnValue(1_000);
+    try {
+      linkLog.logSkillLinkMove(localId, null);
+      expect(linkLog.walkSkillLinkMoves(localId, cursor).live).toBe(false);
+    } finally {
+      nowSpy.mockRestore();
+    }
+    expect(
+      linkLog.walkSkillLinkMoves(localId, {
+        epoch: 'prior-incarnation',
+        generation: 0,
+      }).live,
+    ).toBe(false);
+    expect(
+      linkLog.walkSkillLinkMoves(localId, linkLog.skillLinkGeneration() + 5)
+        .live,
+    ).toBe(false);
+    // Past the 256-move retention window, an older cursor is no longer live.
+    const evictedCursor = linkLog.skillLinkCursor();
+    for (let i = 0; i < 257; i += 1) {
+      linkLog.logSkillLinkMove(`${SOURCE}/other-${i}`, `${SOURCE}/moved-${i}`);
+    }
+    expect(
+      linkLog.walkSkillLinkMoves(`${SOURCE}/untouched`, evictedCursor).live,
+    ).toBe(false);
+  });
 });

@@ -257,6 +257,10 @@ function createNormalDesktopCapabilities(
     inAppBrowserPanel: true,
     repoRulesImport: true,
     scriptActions: true,
+    // Personal shell alias scanning is local desktop only; remote control windows cannot opt in.
+    scriptActionsShellAliases:
+      typeof window === 'undefined' ||
+      window.api?.remoteControl?.getContext().mode !== 'remote',
     // Tip dismissals live in the desktop preferences (CAN-4904).
     onboardingTips: true,
     // An agent's Slack tab (CAN-9847): main answers `off` while Slack isn't

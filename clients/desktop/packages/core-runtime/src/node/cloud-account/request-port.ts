@@ -140,6 +140,21 @@ export interface CloudAccountRequest {
    * `{ kind: 'response', status: 401, body: null, ... }` without evicting.
    */
   readonly requireValidated401?: boolean;
+  /**
+   * When true alongside `requireValidated401`:
+   * - a 4xx whose body cannot be read keeps its status with a null body
+   *   instead of `unreachable` (a 401 stays an unvalidated HTTP 401 without
+   *   evicting; 404 or 429 keeps its status); and
+   * - `fetch` uses `redirect: 'manual'` so a received 3xx is returned directly
+   *   with a null body as a definite refusal without following the redirect or
+   *   forwarding `Authorization` to its `Location`.
+   * Headers arrived, so neither is a lost reply. A failure before headers and
+   * any 5xx or 2xx body failure stay `unreachable`. Scoped to keyed custody
+   * writes so a broken-body or redirect refusal never marks an in-doubt delete
+   * as sent while existing reads keep `redirect: 'error'` and `unreachable`
+   * retries.
+   */
+  readonly keepRefusalStatusOnBodyError?: boolean;
 }
 
 export interface CloudAccountResponse {
@@ -360,6 +375,7 @@ interface Snapshot {
   readonly timeoutMs: number;
   readonly signal: AbortSignal | undefined;
   readonly requireValidated401: boolean;
+  readonly keepRefusalStatusOnBodyError: boolean;
 }
 
 function snapshot(
@@ -381,13 +397,18 @@ function snapshot(
     timeoutMs = defaultTimeoutMs,
     signal,
     requireValidated401 = false,
+    keepRefusalStatusOnBodyError = false,
   } = input;
   if (!validAudience(audience)) return refused('audience');
   if (!validPath(path)) return refused('path');
   if (!METHODS.has(method)) return refused('invalid_request');
   const headers = extraHeaders(rawHeaders);
   if (headers === null) return refused('invalid_request');
-  if (typeof requireValidated401 !== 'boolean')
+  if (
+    typeof requireValidated401 !== 'boolean' ||
+    typeof keepRefusalStatusOnBodyError !== 'boolean' ||
+    (keepRefusalStatusOnBodyError && !requireValidated401)
+  )
     return refused('invalid_request');
   for (const header of [ifNoneMatch, ifMatch, idempotencyKey])
     if (header !== undefined && !validHeaderValue(header))
@@ -428,6 +449,7 @@ function snapshot(
     timeoutMs,
     signal,
     requireValidated401,
+    keepRefusalStatusOnBodyError,
   };
 }
 
@@ -637,7 +659,9 @@ export function createCloudAccountRequestPort(options: {
         response = await fetcher(`${baseUrl}${request.path}`, {
           method: request.method,
           headers,
-          redirect: 'error',
+          // Opted-in keyed writes use `manual` so a 3xx is a definite refusal
+          // without following or forwarding Authorization; reads keep `error`.
+          redirect: request.keepRefusalStatusOnBodyError ? 'manual' : 'error',
           signal: AbortSignal.any(signals),
           ...(request.body !== undefined ? { body: request.body } : {}),
         });
@@ -648,6 +672,28 @@ export function createCloudAccountRequestPort(options: {
         return unreachable();
       } finally {
         headers.delete('authorization');
+      }
+
+      if (
+        request.keepRefusalStatusOnBodyError &&
+        (response.type === 'opaqueredirect' ||
+          (response.status >= 300 && response.status <= 399))
+      ) {
+        void response.body?.cancel().catch(() => undefined);
+        if (response.type === 'opaqueredirect')
+          return refused('invalid_response');
+        const fullRequestId3xx = rawRequestId(response);
+        const requestId3xx = boundedRequestId(fullRequestId3xx);
+        if (echoes(fullRequestId3xx, held.apiKey))
+          return refused('invalid_response');
+        return {
+          kind: 'response',
+          status: response.status,
+          body: null,
+          credentialGeneration: held.credentialGeneration,
+          accountId: held.accountId,
+          ...(requestId3xx !== undefined ? { requestId: requestId3xx } : {}),
+        };
       }
 
       if (response.status === 401) {
@@ -683,7 +729,10 @@ export function createCloudAccountRequestPort(options: {
         } catch {
           request.signal?.throwIfAborted();
           if (options.signal?.aborted) return refused('revoked');
-          return unreachable();
+          if (!request.keepRefusalStatusOnBodyError) return unreachable();
+          // The 401 arrived: an unreadable body leaves it unvalidated (kept
+          // below as a plain 401), never a lost reply.
+          read401 = { text: '', truncated: true };
         }
         if (echoes(read401.text, held.apiKey)) {
           await evict401();
@@ -766,6 +815,13 @@ export function createCloudAccountRequestPort(options: {
       } catch {
         request.signal?.throwIfAborted();
         if (options.signal?.aborted) return refused('revoked');
+        // A refusal's headers arrived: its status stands, with no body.
+        if (
+          request.keepRefusalStatusOnBodyError &&
+          response.status >= 400 &&
+          response.status <= 499
+        )
+          return { ...meta, body: null };
         return unreachable();
       }
       if (echoes(read.text, held.apiKey)) return refused('invalid_response');

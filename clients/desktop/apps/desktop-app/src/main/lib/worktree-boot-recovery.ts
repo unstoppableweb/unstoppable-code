@@ -13,7 +13,8 @@ import {
   reportDestructiveRecovery,
   replayJournaledTerminalRetirements,
 } from './w5-destructive-recovery';
-import { rm, stat } from 'node:fs/promises';
+import { lstat, readdir, readFile, rm, stat } from 'node:fs/promises';
+import { join } from 'node:path';
 import type { BrowserWindow } from 'electron';
 import {
   IPC_CHANNELS,
@@ -23,7 +24,9 @@ import {
 } from '@canopy/desktop-shared/types';
 import { getCurrentBranch, listRegisteredWorktreePaths } from './git';
 import {
+  getWorkspaceDir,
   getWorktreeDataDir,
+  getWorktreeDataRootDir,
   getWorktreeDir,
   getWorkspaceWorktreeDir,
   getWorkspaceWorktreeRepoDir,
@@ -36,6 +39,12 @@ import { listWorkspaceItems } from './workspace-service';
 import { startWorkspaceWorktreePostCreateSetup } from './workspace-worktree-runtime';
 import { mapWithConcurrency } from './concurrency';
 import { includedMemberCheckouts } from '@canopy/core-runtime/node/workspace/member-checkouts';
+import { readWorktreeList } from '@canopy/core-runtime/node/workspace/read-formats';
+import { WORK_ENTRIES_FILE_NAME } from './work-entry-registry-files';
+import {
+  queueWorktreeDataPurge,
+  requestWorktreeDataPurgeSweep,
+} from './worktree-data-purge-queue';
 import { reconcileWorktreeRecovery } from './worktree-repair';
 import { sendToWindow } from './window-send';
 import { WORKTREE_LIST_STORAGE, withStorageAdmission } from './w5-storage';
@@ -380,6 +389,95 @@ async function reconcileMissingReadyWorktree(
   return true;
 }
 
+/**
+ * Queues deferred daemon `panel-layout.json` cleanup for any orphaned
+ * `worktree-data/<storageKey>` folder (for example left behind by a headless
+ * CLI worktree deletion while Desktop was closed) once `worktrees.json` is
+ * confirmed complete and does not reference that storage key (CAN-9905).
+ */
+async function queueOrphanedWorktreePanelLayoutsForSweep(
+  workspaceId: string,
+): Promise<boolean> {
+  let queued = false;
+  const workspaceDir = getWorkspaceDir(workspaceId);
+  // Skip Cowork / Work Entry workspaces that use work-entries.json.
+  const hasWorkEntries = await lstat(
+    join(workspaceDir, WORK_ENTRIES_FILE_NAME),
+  ).then(
+    () => true,
+    () => false,
+  );
+  if (hasWorkEntries) return queued;
+
+  let rawWorktrees: string;
+  try {
+    rawWorktrees = await readFile(join(workspaceDir, 'worktrees.json'), 'utf8');
+  } catch {
+    return queued;
+  }
+  const list = readWorktreeList(
+    { state: 'present', raw: rawWorktrees },
+    workspaceId,
+  );
+  if (list.authority !== 'ok' || !list.complete) return queued;
+
+  const liveKeys = new Set<string>();
+  for (const row of list.worktrees) {
+    liveKeys.add(row.uuid);
+    liveKeys.add(row.storageKey ?? row.uuid);
+  }
+
+  const worktreeDataRoot = getWorktreeDataRootDir(workspaceId);
+  let rootStats;
+  try {
+    rootStats = await lstat(worktreeDataRoot);
+  } catch {
+    return queued;
+  }
+  if (rootStats.isSymbolicLink() || !rootStats.isDirectory()) return queued;
+
+  let entries: string[];
+  try {
+    entries = await readdir(worktreeDataRoot);
+  } catch {
+    return queued;
+  }
+  for (const storageKey of entries) {
+    if (liveKeys.has(storageKey)) continue;
+    const entryDir = join(worktreeDataRoot, storageKey);
+    const entryStats = await lstat(entryDir).catch(() => null);
+    if (
+      entryStats === null ||
+      entryStats.isSymbolicLink() ||
+      !entryStats.isDirectory()
+    ) {
+      continue;
+    }
+    const children = await readdir(entryDir).catch(() => null);
+    if (
+      children === null ||
+      !children.some((name) => name.toLowerCase() === 'panel-layout.json')
+    ) {
+      continue;
+    }
+    await queueWorktreeDataPurge({
+      projectId: workspaceId,
+      worktreeId: storageKey,
+      storageKey,
+      checkoutName: storageKey,
+      includePanelLayout: true,
+    }).then(
+      () => {
+        queued = true;
+      },
+      (error: unknown) => {
+        logReconcileError(workspaceId, storageKey, error);
+      },
+    );
+  }
+  return queued;
+}
+
 export async function reconcileGitPendingWorktrees(
   getWindow: () => BrowserWindow | null = () => null,
 ): Promise<void> {
@@ -528,6 +626,18 @@ export async function reconcileGitPendingWorktrees(
         }
       },
     );
+    const queuedOrphans = await queueOrphanedWorktreePanelLayoutsForSweep(
+      workspace.id,
+    ).catch((error: unknown) => {
+      logReconcileError(workspace.id, 'orphaned-panel-layout-sweep', error);
+      return false;
+    });
+    // The owner snapshot may already have swept before this pass queued
+    // them; sweep again now instead of waiting for the next owner lease.
+    if (queuedOrphans)
+      void requestWorktreeDataPurgeSweep().catch((error: unknown) => {
+        logReconcileError(workspace.id, 'orphaned-panel-layout-sweep', error);
+      });
     if (pendingWorktrees.length > 0 || recoveredReadyWorktrees.some(Boolean)) {
       // Startup no longer awaits recovery. W5e skips this process's commits
       // and the worktrees.json watcher is off while the daemon is live, so
@@ -537,4 +647,32 @@ export async function reconcileGitPendingWorktrees(
       });
     }
   }
+  // The sidebar listing hides an empty temporary multi-repo project, which
+  // is exactly what a CLI deletion of its last worktree leaves; its preserved
+  // layouts are still queued for the daemon sweep (CAN-9905).
+  const listed = new Set(workspaces.map((workspace) => workspace.id));
+  const hidden = await listWorkspaceItems({ includeEmptyTemporary: true })
+    .then((items) =>
+      items.filter((item) => item.type !== 'cowork' && !listed.has(item.id)),
+    )
+    .catch((error: unknown) => {
+      logReconcileError('*', 'orphaned-panel-layout-sweep', error);
+      return [];
+    });
+  let queuedHidden = false;
+  for (const workspace of hidden) {
+    if (
+      await queueOrphanedWorktreePanelLayoutsForSweep(workspace.id).catch(
+        (error: unknown) => {
+          logReconcileError(workspace.id, 'orphaned-panel-layout-sweep', error);
+          return false;
+        },
+      )
+    )
+      queuedHidden = true;
+  }
+  if (queuedHidden)
+    void requestWorktreeDataPurgeSweep().catch((error: unknown) => {
+      logReconcileError('*', 'orphaned-panel-layout-sweep', error);
+    });
 }

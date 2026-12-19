@@ -27,6 +27,7 @@ export * from './git-sync-writes';
 export * from './git-worktree-health';
 export type * from './local-sandbox';
 export * from './pipeline';
+export * from './pipeline-advisor';
 export * from './pipeline-detail';
 export * from './pipeline-host-values';
 export * from './pipeline-owner-requests';

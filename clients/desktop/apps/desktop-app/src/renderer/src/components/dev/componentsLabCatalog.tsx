@@ -70,6 +70,7 @@ import {
   BotModeIntroSpecimen,
   BotModeNudgeSpecimen,
 } from './componentsLabBotModeNudge';
+import { BotModeStopsSpecimen } from './componentsLabBotModeStops';
 import { BotTriggersSpecimen } from './componentsLabBotTriggers';
 import {
   AccountSignInSpecimen,
@@ -543,6 +544,15 @@ export const COMPONENTS_LAB_ENTRIES: readonly ComponentsLabEntry[] = [
     source: 'packages/ui-app/src/bots/bot-mode/BotModeNudgeCard.tsx',
     prs: [],
     View: BotModeNudgeSpecimen,
+  },
+  {
+    id: 'bot-mode-stops',
+    name: 'Bot mode workflow stops',
+    group: 'Unified',
+    note: 'A run step a Bot mode stopped (needs approval, not allowed, Autopilot only, mode unreadable) with Review Bot mode and the gate text under Details, and the schedules a mode keeps from running alone, paused or on, with and without Review.',
+    source: 'packages/ui-app/src/bots/bot-mode/BotModeBlockNotice.tsx',
+    prs: [],
+    View: BotModeStopsSpecimen,
   },
   {
     id: 'bot-mode-intro',

@@ -104,10 +104,39 @@ export type CoreWorkspaceContextEvent = z.output<
   typeof CoreWorkspaceContextEventSchema
 >;
 
-export const CoreWorkspaceContextGetParamsSchema = z.strictObject({});
+/**
+ * Minor schema revision 2 of `core.workspace.context.get` (protocol rule 5,
+ * CAN-10242): a caller that sends `revision: 2` also gets the context's
+ * `instanceId`, drawn each time the core's context starts. A restart starts
+ * the revision and `accountEpoch` over, never the instance. Send it only to
+ * a core that advertises the revision; an older core's strict params refuse
+ * it.
+ */
+const CORE_WORKSPACE_CONTEXT_GET_INSTANCE_REVISION = 2;
+export const CORE_WORKSPACE_CONTEXT_SCHEMA_REVISIONS: Readonly<
+  Record<string, number>
+> = {
+  'core.workspace.context.get': CORE_WORKSPACE_CONTEXT_GET_INSTANCE_REVISION,
+};
+
+export const CoreWorkspaceContextGetParamsSchema = z.union([
+  z.strictObject({}),
+  z.strictObject({
+    revision: z.literal(CORE_WORKSPACE_CONTEXT_GET_INSTANCE_REVISION),
+  }),
+]);
 export type CoreWorkspaceContextGetParams = z.output<
   typeof CoreWorkspaceContextGetParamsSchema
 >;
+
+export const CoreWorkspaceContextInstanceSnapshotSchema =
+  CoreWorkspaceContextSnapshotSchema.extend({ instanceId: id });
+/**
+ * Optional on the wire so the result stays compatible at version 1; a
+ * revision 2 caller checks it with the strict instance schema.
+ */
+const CoreWorkspaceContextGetResultSchema =
+  CoreWorkspaceContextSnapshotSchema.extend({ instanceId: id.optional() });
 
 export const CoreWorkspaceContextSetParamsSchema = z.strictObject({
   context: CoreWorkspaceContextSelectionSchema,
@@ -178,7 +207,7 @@ export const CORE_WORKSPACE_CONTEXT_QUERY_DEFINITIONS =
       idempotency: 'inherent',
       requiredGrants: [CORE_WORKSPACE_CONTEXT_GRANTS.read],
       params: CoreWorkspaceContextGetParamsSchema,
-      result: CoreWorkspaceContextSnapshotSchema,
+      result: CoreWorkspaceContextGetResultSchema,
       error: CoreWorkspaceContextErrorSchema,
     }),
   });

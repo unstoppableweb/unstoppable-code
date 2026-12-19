@@ -11,22 +11,29 @@ import type {
   LiveShareOwnerPerson,
   LiveShareOwnerResult,
   LiveShareOwnerState,
+  LiveShareOwnerTitlesResult,
 } from '@canopy/protocol/live-share';
 import type {
+  LiveShareOwnerHere,
   LiveShareHostEndedShare,
+  LiveShareHostScope,
   LiveShareHostShare,
   LiveShareHostShareEndParams,
 } from '@canopy/protocol/canopy-core';
+import type { LiveShareHelloPerson } from '@canopy/protocol/remote-control';
+import { liveSharePersonKey } from '@canopy/protocol/live-share';
 import {
   endLiveShareHostSharesInDaemon,
   getLiveShareHostShareInDaemon,
   listLiveShareHostEndedSharesInDaemon,
+  listLiveShareHostSharesInDaemon,
   putLiveShareHostShareInDaemon,
   putLiveShareHostViewerInDaemon,
   removeLiveShareHostShareInDaemon,
   removeLiveShareHostViewerInDaemon,
   settleLiveShareHostEndedShareInDaemon,
 } from '../canopy-runtime/daemon-live-share-route';
+import { readLiveShareOwnerHereInDaemon } from '../canopy-runtime/daemon-live-share-comment-route';
 import type { LiveShareHosting } from './hosting';
 import type { LiveShareWebCore } from './web-core-calls';
 
@@ -55,7 +62,8 @@ export interface LiveShareOwnerServiceOptions {
   readonly hosting: Pick<
     LiveShareHosting,
     'refresh' | 'endGrant' | 'viewingNow'
-  >;
+  > &
+    Partial<Pick<LiveShareHosting, 'followingNow'>>;
   /** This computer's grant list; core-daemon's by default. */
   readonly hostList?: LiveShareHostList;
   /** The signed-in account's id; null or undefined while signed out. */
@@ -64,6 +72,16 @@ export interface LiveShareOwnerServiceOptions {
   /** This computer's relay device ID, the share's host. */
   readonly hostDeviceId: () => Promise<string>;
   readonly log?: (message: string, details?: unknown) => void;
+  /** The clock for the forced-read interval; `Date.now` by default. */
+  readonly now?: () => number;
+  /**
+   * Who is in which of the entry's chats now (CAN-10563); core-daemon's
+   * `core.liveShareComment.owner.here` by default.
+   */
+  readonly here?: (
+    projectId: string,
+    entryId: string,
+  ) => Promise<LiveShareOwnerHere>;
 }
 
 /** This computer's own grant list (`core.liveShareHost.*`). */
@@ -72,6 +90,7 @@ export interface LiveShareHostList {
     projectId: string,
     entryId: string,
   ): Promise<{ share: LiveShareHostShare | null; admittedViewerIds: string[] }>;
+  list(): Promise<readonly LiveShareHostShare[]>;
   putShare(share: {
     shareId: string;
     kind: LiveShareEntryRef['kind'];
@@ -94,6 +113,7 @@ export interface LiveShareHostList {
 
 const DAEMON_HOST_LIST: LiveShareHostList = {
   get: getLiveShareHostShareInDaemon,
+  list: listLiveShareHostSharesInDaemon,
   putShare: putLiveShareHostShareInDaemon,
   removeShare: removeLiveShareHostShareInDaemon,
   endShare: endLiveShareHostSharesInDaemon,
@@ -108,6 +128,18 @@ function entryKey(
 ): string {
   return `${entry.projectId}\0${entry.entryId}`;
 }
+
+/** How long a viewer's hello waits for the owner's people read. */
+const HELLO_PEOPLE_WAIT_MS = 3_000;
+/**
+ * Reads of the web forced by someone here who has no name yet, per entry:
+ * the first at once, then at least this far apart, doubling while the same
+ * people stay unnamed (a web that predates identity, an open that hasn't
+ * landed) up to the most. Someone new unnamed, or everyone named, starts it
+ * over. Every viewer's hello refresh can ask.
+ */
+const FORCED_READ_FIRST_INTERVAL_MS = 15_000;
+const FORCED_READ_MAX_INTERVAL_MS = 5 * 60_000;
 
 /** The first retry of a web delete that failed, doubling to the most. */
 const ENDED_RETRY_FIRST_MS = 60_000;
@@ -170,6 +202,14 @@ export class LiveShareOwnerService {
     string,
     { owner: string | null | undefined; state: LiveShareOwnerState }
   >();
+  /**
+   * When presence last forced a read of the web, the wait after it, and the
+   * people here it was for, per entry.
+   */
+  private readonly forcedRead = new Map<
+    string,
+    { at: number; intervalMs: number; waiting: ReadonlySet<string> }
+  >();
 
   /** Ends the host list refused (core-daemon unreachable), tried again. */
   private readonly unended = new Map<string, LiveShareHostShareEndParams>();
@@ -183,6 +223,34 @@ export class LiveShareOwnerService {
     this.host = options.hostList ?? DAEMON_HOST_LIST;
   }
 
+  /**
+   * Whether presence may force a read of the web for this entry now; records
+   * it when so. `waiting` is who the read is for: the people here without a
+   * name (none for a first read). Someone new among them reads at once and
+   * starts the backoff over, so one person who stays unnamed (an earlier
+   * desktop that never opens) never keeps a newcomer waiting; otherwise
+   * reads are FORCED_READ_FIRST_INTERVAL_MS apart, doubling to the most.
+   */
+  private takeForcedRead(key: string, waiting: readonly string[]): boolean {
+    const now = this.now();
+    const forced = this.forcedRead.get(key);
+    const fresh =
+      forced === undefined || waiting.some((id) => !forced.waiting.has(id));
+    if (!fresh && now - forced.at < forced.intervalMs) return false;
+    this.forcedRead.set(key, {
+      at: now,
+      intervalMs: fresh
+        ? FORCED_READ_FIRST_INTERVAL_MS
+        : Math.min(forced.intervalMs * 2, FORCED_READ_MAX_INTERVAL_MS),
+      waiting: new Set(waiting),
+    });
+    return true;
+  }
+
+  private now(): number {
+    return (this.options.now ?? Date.now)();
+  }
+
   private serial<T>(run: () => Promise<T>): Promise<T> {
     const next = this.queue.then(run, run);
     this.queue = next.catch(() => undefined);
@@ -193,8 +261,50 @@ export class LiveShareOwnerService {
     return this.serial(() => this.stateNow(entry));
   }
 
-  /** The last read with fresh presence; a full read only when none exists. */
+  /**
+   * The last read with fresh presence; a full read only when none exists,
+   * or when someone here now has no name yet (CAN-10562), at most as often
+   * as the forced-read backoff allows.
+   */
   viewing(entry: LiveShareEntryRef): Promise<LiveShareOwnerResult> {
+    return this.viewingNow(entry).then((result) =>
+      this.withChats(entry, result),
+    );
+  }
+
+  /**
+   * Each person here with the chats they have open (CAN-10563), which turn
+   * the owner's composer to room mode in those chats. When that can't be
+   * read, nobody has a chat, so the composer stays as it was.
+   */
+  private async withChats(
+    entry: LiveShareEntryRef,
+    result: LiveShareOwnerResult,
+  ): Promise<LiveShareOwnerResult> {
+    if (!result.ok || !result.state.people.some((person) => person.viewing))
+      return result;
+    const here = await (this.options.here ?? readLiveShareOwnerHereInDaemon)(
+      entry.projectId,
+      entry.entryId,
+    ).catch(() => null);
+    if (here === null) return result;
+    const chats = new Map<string, string[]>();
+    for (const row of here.people)
+      chats.set(row.viewerId, [...(chats.get(row.viewerId) ?? []), row.chatId]);
+    return {
+      ...result,
+      state: {
+        ...result.state,
+        people: result.state.people.map((person) =>
+          person.viewing
+            ? { ...person, chatIds: chats.get(person.viewerId) ?? [] }
+            : person,
+        ),
+      },
+    };
+  }
+
+  private viewingNow(entry: LiveShareEntryRef): Promise<LiveShareOwnerResult> {
     const last = this.lastRead.get(entryKey(entry));
     if (!last || last.owner !== this.options.ownerAccountId())
       return this.state(entry);
@@ -202,6 +312,22 @@ export class LiveShareOwnerService {
       last.state.shareId === null
         ? []
         : this.options.hosting.viewingNow(last.state.shareId),
+    );
+    // Someone here without a name: they just opened the share, or their
+    // open hadn't reached the web at the last read (CAN-10562).
+    const key = entryKey(entry);
+    const unnamed = last.state.people
+      .filter(
+        (person) =>
+          viewing.has(person.viewerId) && person.external === undefined,
+      )
+      .map((person) => person.viewerId);
+    if (unnamed.length === 0) this.forcedRead.delete(key);
+    else if (this.takeForcedRead(key, unnamed)) return this.state(entry);
+    const following = new Set(
+      last.state.shareId === null
+        ? []
+        : (this.options.hosting.followingNow?.(last.state.shareId) ?? []),
     );
     return Promise.resolve({
       ok: true,
@@ -211,9 +337,88 @@ export class LiveShareOwnerService {
         people: last.state.people.map((person) => ({
           ...person,
           viewing: viewing.has(person.viewerId),
+          following: following.has(person.viewerId),
         })),
       },
     });
+  }
+
+  /**
+   * The share's accepted people for a viewer's hello (CAN-10562): each one
+   * who has opened it, by the email the owner entered for their grant, with
+   * their registered name and avatar. The last read's, or a fresh read when
+   * there is none or someone here now has no name yet (a person who just
+   * joined). Waits at most HELLO_PEOPLE_WAIT_MS for that read, then
+   * answers with what it has; never throws.
+   */
+  async people(scope: LiveShareHostScope): Promise<LiveShareHelloPerson[]> {
+    const entry: LiveShareEntryRef = {
+      kind: scope.kind,
+      projectId: scope.projectId,
+      entryId: scope.entryId,
+      title: scope.title,
+    };
+    const fromState = (
+      state: LiveShareOwnerState,
+    ): Promise<LiveShareHelloPerson[]> =>
+      state.shareId !== scope.shareId
+        ? Promise.resolve([])
+        : Promise.all(
+            state.people.flatMap((person) =>
+              person.external === undefined
+                ? []
+                : [
+                    liveSharePersonKey(scope.shareId, person.email).then(
+                      (key): LiveShareHelloPerson => ({
+                        key,
+                        ...(person.name !== undefined && { name: person.name }),
+                        ...(person.image !== undefined && {
+                          image: person.image,
+                        }),
+                        external: person.external === true,
+                      }),
+                    ),
+                  ],
+            ),
+          );
+    const key = entryKey(entry);
+    const last = this.lastRead.get(key);
+    const cached = (): Promise<LiveShareHelloPerson[]> =>
+      last && last.owner === this.options.ownerAccountId()
+        ? fromState(last.state)
+        : Promise.resolve([]);
+    // No read yet: a read that failed just now isn't tried again for every
+    // viewer's hello; the forced-read backoff applies to it too.
+    if (!last && !this.takeForcedRead(key, [])) return [];
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const waited = new Promise<null>((resolve) => {
+      timer = setTimeout(() => resolve(null), HELLO_PEOPLE_WAIT_MS);
+      timer.unref?.();
+    });
+    try {
+      const result = await Promise.race([
+        this.viewing(entry).catch(() => null),
+        waited,
+      ]);
+      return await (result?.ok === true ? fromState(result.state) : cached());
+    } catch {
+      return [];
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /**
+   * The owner's rows show these titles now (CAN-10561): each of this
+   * account's shares among them whose title differs takes the new one on
+   * this computer's list, which viewers' hellos read, and on the web, which
+   * their "Shared with you" lists read. Entries that aren't shared cost one
+   * read of the host list and no web call.
+   */
+  titles(
+    entries: readonly LiveShareEntryRef[],
+  ): Promise<LiveShareOwnerTitlesResult> {
+    return this.serial(() => this.titlesNow(entries));
   }
 
   add(
@@ -301,6 +506,7 @@ export class LiveShareOwnerService {
     if (ended.length === 0) return ended;
     for (const share of ended) {
       this.lastRead.delete(entryKey(share));
+      this.forcedRead.delete(entryKey(share));
       for (const grantId of share.viewerIds)
         this.options.hosting.endGrant(grantId);
     }
@@ -391,6 +597,65 @@ export class LiveShareOwnerService {
     if (!owner) return null;
     const { share } = await this.host.get(entry.projectId, entry.entryId);
     return share === null || share.ownerAccountId === owner ? owner : null;
+  }
+
+  private async titlesNow(
+    entries: readonly LiveShareEntryRef[],
+  ): Promise<LiveShareOwnerTitlesResult> {
+    const ownerAccountId = this.options.ownerAccountId();
+    if (!this.options.flagEnabled() || ownerAccountId == null)
+      return { ok: false, reason: 'unavailable' };
+    let shares: readonly LiveShareHostShare[];
+    try {
+      shares = await this.host.list();
+    } catch (error) {
+      this.logFailure(error);
+      return { ok: false, reason: 'failed' };
+    }
+    const byEntry = new Map(
+      shares
+        .filter((share) => share.ownerAccountId === ownerAccountId)
+        .map((share) => [entryKey(share), share]),
+    );
+    let updated = 0;
+    let failed = false;
+    for (const entry of entries) {
+      const share = byEntry.get(entryKey(entry));
+      if (!share || share.title === entry.title || share.kind !== entry.kind)
+        continue;
+      try {
+        // The web first: the host list keeps the old title until the web has
+        // the new one, so a failed web call is tried again with the next
+        // titles the owner's window sends.
+        const params = liveShareCreateParams(
+          entry,
+          await this.options.hostDeviceId(),
+        );
+        if (params === null) continue;
+        // The web keeps one share per entry, and share create updates its
+        // title. One it no longer has would come back as a new, empty share:
+        // delete that and leave this computer's list alone.
+        const web = await this.options.web.createShare(params);
+        if (web.shareId !== share.shareId) {
+          await this.options.web.deleteShare(web.shareId);
+          continue;
+        }
+        await this.host.putShare({
+          shareId: share.shareId,
+          kind: share.kind,
+          projectId: share.projectId,
+          entryId: share.entryId,
+          title: entry.title,
+          ownerAccountId,
+        });
+        updated += 1;
+      } catch (error) {
+        failed = true;
+        this.logFailure(error);
+      }
+    }
+    // A failure leaves the batch owed: the owner's window sends it again.
+    return failed ? { ok: false, reason: 'failed' } : { ok: true, updated };
   }
 
   private async stateNow(
@@ -581,12 +846,25 @@ export class LiveShareOwnerService {
     if (changed) await this.options.hosting.refresh();
     const admitted = new Set(admittedViewerIds);
     const viewing = new Set(this.options.hosting.viewingNow(share.shareId));
+    const following = new Set(
+      this.options.hosting.followingNow?.(share.shareId) ?? [],
+    );
     const people: LiveShareOwnerPerson[] = listed.map((viewer) => ({
       viewerId: viewer.viewerId,
       email: viewer.email,
+      // Who they are, once they've opened the share (CAN-10562); a web on
+      // an earlier version sends nobody's.
+      ...(viewer.profile?.name !== undefined && { name: viewer.profile.name }),
+      ...(viewer.profile?.image !== undefined && {
+        image: viewer.profile.image,
+      }),
+      ...(viewer.profile !== undefined && {
+        external: viewer.profile.external,
+      }),
       addedAt: viewer.addedAt,
       invited: !admitted.has(viewer.viewerId),
       viewing: viewing.has(viewer.viewerId),
+      following: following.has(viewer.viewerId),
     }));
     const state: LiveShareOwnerState = {
       canShare,

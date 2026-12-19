@@ -205,7 +205,8 @@ export async function routeShared<TInProcess>(
     expectedCloudAccountId: string,
   ) => Promise<unknown>,
   inProcess: () => Promise<TInProcess>,
-  beforeDaemonSend?: () => Promise<void>,
+  /** Main's pre-send checks, given the account the send will carry. */
+  beforeDaemonSend?: (expectedCloudAccountId: string) => Promise<void>,
   windowGate?: () => Promise<void>,
 ): Promise<PluginSharedRoutedOutcome<unknown, TInProcess>> {
   // CAN-9911: the account the call started on is authoritative end to end.
@@ -331,7 +332,7 @@ export async function routeShared<TInProcess>(
   // initiating account's.
   const expectedCloudAccountId = initiatingCloudAccountId;
   await runGate();
-  await beforeDaemonSend?.();
+  await beforeDaemonSend?.(expectedCloudAccountId);
   if (!onInitiatingAccount(expectedCloudAccountId)) {
     throw changed();
   }

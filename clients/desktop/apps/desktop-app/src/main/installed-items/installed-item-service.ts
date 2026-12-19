@@ -5,9 +5,7 @@ import {
   trackedCodexMarketplaces,
 } from './codex-load-errors';
 import { z } from 'zod';
-import { readFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
-import { isMissingFileError } from '@canopy/desktop-shared/node/lib/fs-utils';
 import { recordedListingName } from '@canopy/desktop-shared/lib/plugin-listing-name';
 import {
   INSTALLED_ITEM_MARKETPLACE_OWNED_REASON,
@@ -19,7 +17,6 @@ import {
   type InstalledItemTarget,
   type InstalledItemUninstallTarget,
 } from '@canopy/protocol/installed-items';
-import { normalizeMcpServerFile } from '@canopy/execution-engine/types/mcp-servers';
 import { isBuiltInPluginMarketplaceId } from '@canopy/protocol/plugins';
 import { claudeMarketplaceNames } from '@canopy/desktop-shared/node/cursor/inherited-cursor-plugins';
 import { resolvePluginInfoPath } from '../plugins/plugin-resolver';
@@ -37,7 +34,11 @@ import {
   readPreferencesFile,
   updatePreferencesFile,
 } from '../lib/preferences-store';
-import { getMcpServersIndexFilePath, getMcpServerFilePath } from '../lib/paths';
+import {
+  McpServerIndexUnreadableError,
+  isMcpServerReadRefusal,
+  readMcpServerIndexStrict,
+} from '../lib/daemon-mcp-server-route';
 import {
   runSerializedPluginMutation,
   setRemoteControlMcpConfigEnabled,
@@ -103,18 +104,27 @@ async function catalog(): Promise<
   return result.data;
 }
 
-async function readDeviceIndex(): Promise<{ servers: Array<{ id: string }> }> {
-  try {
-    return z
-      .object({
-        version: z.literal(1),
-        servers: z.array(z.object({ id: z.string().regex(/^[a-f0-9-]+$/) })),
-      })
-      .parse(JSON.parse(await readFile(getMcpServersIndexFilePath(), 'utf8')));
-  } catch (error) {
-    if (isMissingFileError(error)) return { servers: [] };
-    throw error;
-  }
+/**
+ * The device index from the daemon (CAN-10371). An outage or an unusable
+ * index refuses; no index means no servers. Each row's configs carry the id
+ * and enabled flag the list needs, so no server file is read.
+ */
+async function readDeviceIndex(): Promise<{
+  servers: Array<{
+    id: string;
+    configs: Array<{ id: string; enabled: boolean }>;
+  }>;
+}> {
+  return z
+    .object({
+      servers: z.array(
+        z.object({
+          id: z.string().regex(/^[a-f0-9-]+$/),
+          configs: z.array(z.object({ id: z.string(), enabled: z.boolean() })),
+        }),
+      ),
+    })
+    .parse(await readMcpServerIndexStrict());
 }
 
 async function records(
@@ -126,6 +136,11 @@ async function records(
    * because they resolve locally.
    */
   ownedPluginKeys?: Set<string>,
+  /**
+   * `plugins` stops after the plugin rows, so a lookup that needs only them
+   * isn't gated by the skill, collection or MCP reads (CAN-10371).
+   */
+  scope: 'all' | 'plugins' = 'all',
 ): Promise<InstalledItemRecord[]> {
   const cache = await catalog();
   canonicalMarketplaces = cache.marketplaces;
@@ -285,6 +300,7 @@ async function records(
       });
     }
   }
+  if (scope === 'plugins') return Array.from(result.values());
   const skills = loadSkills();
   if (!skills.success || !skills.data)
     throw new Error(skills.error ?? 'Installed skills are unavailable.');
@@ -312,15 +328,7 @@ async function records(
   const deviceIndex = await readDeviceIndex();
   deviceServerIds = deviceIndex.servers.map((server) => server.id);
   for (const server of deviceIndex.servers) {
-    const raw = await readFile(getMcpServerFilePath(server.id), 'utf8').catch(
-      (error: unknown) => {
-        if (isMissingFileError(error)) return null;
-        throw error;
-      },
-    );
-    if (raw === null) continue;
-    const file = normalizeMcpServerFile(JSON.parse(raw));
-    for (const config of file.server.configs) {
+    for (const config of server.configs) {
       const ref = {
         kind: 'mcp-config',
         serverId: server.id,
@@ -423,7 +431,7 @@ export async function listInstalledPluginRefs(): Promise<
   Extract<InstalledItemRef, { kind: 'plugin' }>[]
 > {
   const owned = new Set<string>();
-  const installed = await records(undefined, undefined, owned);
+  const installed = await records(undefined, undefined, owned, 'plugins');
   const pending =
     (await readPreferencesFile()).pendingInstalledItemUninstalls ?? [];
   return [
@@ -458,6 +466,9 @@ export const installedItemService = createInstalledItemStatusService({
   scopeSelections: scopePluginSelections,
   updatePreferences: updatePreferencesFile,
   list: records,
+  inventoryUnavailable: (error) =>
+    isMcpServerReadRefusal(error) ||
+    error instanceof McpServerIndexUnreadableError,
   deviceServerIds: () => deviceServerIds,
   canonical: (ref) =>
     Promise.resolve(canonicalInstalledItemRef(ref, canonicalMarketplaces)),

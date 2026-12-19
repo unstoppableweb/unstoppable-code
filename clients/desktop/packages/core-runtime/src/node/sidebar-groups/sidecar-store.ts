@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { readFile, rename, mkdir, writeFile, rm } from 'node:fs/promises';
+import { open, readFile, rename, mkdir, writeFile, rm } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { damagedCopiesOf, pruneDamagedCopies } from '../damaged-copies';
 import {
@@ -143,15 +143,154 @@ export function publishSidebarItemGroupsChanged(workspaceId: string): void {
 }
 
 export class SidebarItemGroupsVersionError extends Error {
+  readonly version: number;
+
   constructor(version: number) {
     super(`Unsupported sidebar item groups version: ${version}`);
     this.name = 'SidebarItemGroupsVersionError';
+    this.version = version;
+  }
+}
+
+/** Upper bound for daemon query sidecar reads before buffering/parsing. */
+export const MAX_SIDEBAR_GROUPS_FILE_BYTES = 16 * 1024 * 1024;
+
+/** Raised when a byte-capped sidecar query read encounters a file above its cap. */
+export class SidebarItemGroupsFileTooLargeError extends Error {
+  readonly maxBytes: number;
+
+  constructor(maxBytes: number) {
+    super(`Sidebar item groups file exceeds ${maxBytes} bytes.`);
+    this.name = 'SidebarItemGroupsFileTooLargeError';
+    this.maxBytes = maxBytes;
+  }
+}
+
+function createSidecarAbortError(signal: AbortSignal): Error {
+  if (signal.reason instanceof Error) return signal.reason;
+  const error = new Error('The operation was aborted.');
+  error.name = 'AbortError';
+  return error;
+}
+
+function awaitSidecarWithSignal<T>(
+  promise: Promise<T>,
+  signal?: AbortSignal,
+): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    void promise.catch(() => undefined);
+    return Promise.reject(createSidecarAbortError(signal));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = (): void => {
+      void promise.catch(() => undefined);
+      reject(createSidecarAbortError(signal));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(value);
+      },
+      (error: unknown) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(error instanceof Error ? error : new Error(String(error)));
+      },
+    );
+  });
+}
+
+function openSidecarWithSignal(
+  filePath: string,
+  signal?: AbortSignal,
+): Promise<Awaited<ReturnType<typeof open>>> {
+  signal?.throwIfAborted();
+  const openPromise = open(filePath, 'r');
+  if (!signal) return openPromise;
+  let settled = false;
+  return new Promise((resolve, reject) => {
+    const onAbort = (): void => {
+      if (settled) return;
+      settled = true;
+      // The `openPromise` fulfillment handler owns closing any late handle so
+      // `handle.close()` is invoked exactly once.
+      reject(createSidecarAbortError(signal));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    openPromise.then(
+      (handle) => {
+        signal.removeEventListener('abort', onAbort);
+        if (settled || signal.aborted) {
+          void handle.close().catch(() => undefined);
+          if (!settled) {
+            settled = true;
+            reject(createSidecarAbortError(signal));
+          }
+          return;
+        }
+        settled = true;
+        resolve(handle);
+      },
+      (error: unknown) => {
+        signal.removeEventListener('abort', onAbort);
+        if (settled) return;
+        settled = true;
+        reject(error instanceof Error ? error : new Error(String(error)));
+      },
+    );
+  });
+}
+
+async function readUtf8FileCapped(
+  filePath: string,
+  maxBytes: number,
+  signal?: AbortSignal,
+): Promise<string> {
+  signal?.throwIfAborted();
+  const handle = await openSidecarWithSignal(filePath, signal);
+  const chunkSize = 64 * 1024;
+  let pendingRead: Promise<unknown> | undefined;
+  try {
+    const chunks: Buffer[] = [];
+    let totalBytes = 0;
+    for (;;) {
+      signal?.throwIfAborted();
+      const remaining = maxBytes - totalBytes + 1;
+      const toRead = Math.min(chunkSize, remaining);
+      const buf = Buffer.allocUnsafe(toRead);
+      const readPromise = handle.read(buf, 0, toRead, null);
+      pendingRead = readPromise;
+      const { bytesRead } = await awaitSidecarWithSignal(readPromise, signal);
+      pendingRead = undefined;
+      if (bytesRead === 0) break;
+      totalBytes += bytesRead;
+      if (totalBytes > maxBytes) {
+        throw new SidebarItemGroupsFileTooLargeError(maxBytes);
+      }
+      chunks.push(bytesRead === toRead ? buf : buf.subarray(0, bytesRead));
+    }
+    signal?.throwIfAborted();
+    return Buffer.concat(chunks, totalBytes).toString('utf8');
+  } finally {
+    await handle.close().catch(() => {
+      if (pendingRead) {
+        void pendingRead.finally(() => handle.close().catch(() => undefined));
+      }
+    });
   }
 }
 
 /** `readOnly` skips quarantining an unreadable file; its owner does that. */
 export interface SidebarItemGroupsReadOptions {
   readOnly?: boolean;
+  /** Optional cancellation signal checked between I/O stages and passed to file reads. */
+  signal?: AbortSignal;
+  /**
+   * Optional byte cap enforced on the actual bytes read from a single open file
+   * handle (used by `core.sidebar.group.list`, never by writers).
+   */
+  maxBytes?: number;
   /**
    * Runs just before an unreadable file is set aside; throwing leaves it and
    * its recovery copies as they were (CAN-8380).
@@ -163,10 +302,17 @@ export async function readSidebarItemGroupsEnvelope(
   workspaceId: string,
   options?: SidebarItemGroupsReadOptions,
 ): Promise<unknown> {
+  options?.signal?.throwIfAborted();
   const path = getSidebarItemGroupsFilePath(workspaceId);
   let text: string;
   try {
-    text = await readFile(path, 'utf8');
+    text =
+      options?.maxBytes !== undefined
+        ? await readUtf8FileCapped(path, options.maxBytes, options.signal)
+        : await readFile(path, {
+            encoding: 'utf8',
+            ...(options?.signal ? { signal: options.signal } : {}),
+          });
   } catch (error) {
     if (isErrnoException(error) && error.code === 'ENOENT') {
       envelopes.delete(path);
@@ -175,6 +321,7 @@ export async function readSidebarItemGroupsEnvelope(
     }
     throw error;
   }
+  options?.signal?.throwIfAborted();
   if (!options?.readOnly) writerReads.set(path, text);
   const cached = envelopes.get(path);
   if (cached?.text === text) return cached.value;

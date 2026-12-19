@@ -506,11 +506,11 @@ export function createDesktopSkillCatalogHost(
       };
     },
 
-    async install({ source, skillNames }) {
+    async install({ source, skillNames }, abort) {
       const { service, refreshInventory, readLockSnapshot } = await deps();
       succeeded(
         await call('install', () =>
-          service.installSkills(source, [...skillNames]),
+          service.installSkills(source, [...skillNames], abort),
         ),
         'install',
       );

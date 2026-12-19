@@ -3,6 +3,7 @@ import { mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { BRAND } from '@canopy/brand/current';
 import {
+  CanopyCloudClientError,
   resolveCanopyCloudCredentialContext,
   type CanopyCloudCredentialContext,
 } from './client';
@@ -36,6 +37,17 @@ export async function assertCurrentCuratedCatalogCredentials(
       `Your ${BRAND.displayName} Cloud account changed. Refresh the catalog and try again.`,
     );
   }
+}
+
+/** A network failure or a server-side (5xx) failure, nothing else. */
+export function catalogOutage(error: unknown): boolean {
+  return (
+    error instanceof CanopyCloudClientError &&
+    (error.code === 'network-error' ||
+      (error.code === 'http-error' &&
+        error.status !== undefined &&
+        error.status >= 500))
+  );
 }
 
 function record(value: unknown): value is Record<string, unknown> {

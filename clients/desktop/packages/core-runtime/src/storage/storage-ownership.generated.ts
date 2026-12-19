@@ -45,27 +45,26 @@ export const STORAGE_OWNERSHIP = [
   },
   {
     "id": "app_advisor_watchers",
-    "transitionOwner": "legacy",
+    "transitionOwner": "daemon",
     "currentWriters": [
-      "electron_main"
+      "daemon"
     ],
     "schemaVersion": 1,
     "backupPolicy": "none",
     "admittedWriters": [
-      "main/app-advisor/watchers"
+      "packages/core-runtime/src/node/initiated-work/watcher-store.ts"
     ]
   },
   {
     "id": "app_advisor_watchers_canonical",
-    "transitionOwner": "legacy",
+    "transitionOwner": "daemon",
     "currentWriters": [
-      "electron_main"
+      "daemon"
     ],
     "schemaVersion": 1,
     "backupPolicy": "none",
     "admittedWriters": [
-      "main/app-advisor/watchers",
-      "main/app-advisor/chat-watcher-storage"
+      "packages/core-runtime/src/node/initiated-work/watcher-store.ts"
     ]
   },
   {
@@ -79,6 +78,16 @@ export const STORAGE_OWNERSHIP = [
     "admittedWriters": [
       "main/lib/app-managed-workspaces"
     ]
+  },
+  {
+    "id": "archived_containers",
+    "transitionOwner": "legacy",
+    "currentWriters": [
+      "daemon",
+      "electron_main"
+    ],
+    "schemaVersion": 1,
+    "backupPolicy": "none"
   },
   {
     "id": "automation_runs",
@@ -432,6 +441,19 @@ export const STORAGE_OWNERSHIP = [
     ]
   },
   {
+    "id": "daemon_workflow_vault_keys_conflict",
+    "transitionOwner": "daemon",
+    "currentWriters": [
+      "daemon"
+    ],
+    "schemaVersion": 1,
+    "backupPolicy": "none",
+    "workPackage": "W2",
+    "admittedWriters": [
+      "packages/core-runtime/src/node/vault/workflow-vault-keys.ts"
+    ]
+  },
+  {
     "id": "data_dir_adoption_marker",
     "transitionOwner": "legacy",
     "currentWriters": [
@@ -466,6 +488,15 @@ export const STORAGE_OWNERSHIP = [
     ]
   },
   {
+    "id": "detected_plans",
+    "transitionOwner": "daemon",
+    "currentWriters": [
+      "daemon"
+    ],
+    "schemaVersion": 1,
+    "backupPolicy": "none"
+  },
+  {
     "id": "entry_cost_live",
     "transitionOwner": "daemon",
     "currentWriters": [
@@ -482,6 +513,18 @@ export const STORAGE_OWNERSHIP = [
     ],
     "schemaVersion": 1,
     "backupPolicy": "none"
+  },
+  {
+    "id": "external_project_imports",
+    "transitionOwner": "daemon",
+    "currentWriters": [
+      "daemon"
+    ],
+    "schemaVersion": 1,
+    "backupPolicy": "none",
+    "admittedWriters": [
+      "packages/core-runtime/src/node/external-projects/ledger-store.ts"
+    ]
   },
   {
     "id": "file_annotations",
@@ -678,6 +721,15 @@ export const STORAGE_OWNERSHIP = [
     ]
   },
   {
+    "id": "model_harness_overrides",
+    "transitionOwner": "daemon",
+    "currentWriters": [
+      "daemon"
+    ],
+    "schemaVersion": 1,
+    "backupPolicy": "none"
+  },
+  {
     "id": "observability_app_events",
     "transitionOwner": "daemon",
     "currentWriters": [
@@ -722,6 +774,15 @@ export const STORAGE_OWNERSHIP = [
     "backupPolicy": "none"
   },
   {
+    "id": "panel_layout",
+    "transitionOwner": "daemon",
+    "currentWriters": [
+      "daemon"
+    ],
+    "schemaVersion": 1,
+    "backupPolicy": "none"
+  },
+  {
     "id": "panel_layout_mode_outbox",
     "transitionOwner": "interface-local",
     "currentWriters": [
@@ -731,6 +792,18 @@ export const STORAGE_OWNERSHIP = [
     "backupPolicy": "none",
     "admittedWriters": [
       "main/panels/layout-mode-persistence"
+    ]
+  },
+  {
+    "id": "personal_script_aliases",
+    "transitionOwner": "daemon",
+    "currentWriters": [
+      "daemon"
+    ],
+    "schemaVersion": 1,
+    "backupPolicy": "none",
+    "admittedWriters": [
+      "packages/core-runtime/src/node/script-actions/service.ts"
     ]
   },
   {
@@ -910,6 +983,18 @@ export const STORAGE_OWNERSHIP = [
     "backupPolicy": "none",
     "admittedWriters": [
       "packages/core-runtime/src/node/git/repo-shadow-acceptance.ts"
+    ]
+  },
+  {
+    "id": "script_action_preferences",
+    "transitionOwner": "daemon",
+    "currentWriters": [
+      "daemon"
+    ],
+    "schemaVersion": 1,
+    "backupPolicy": "none",
+    "admittedWriters": [
+      "packages/core-runtime/src/node/script-actions/service.ts"
     ]
   },
   {

@@ -20,7 +20,6 @@ import {
   hasDiscoveredAccountModelCatalog,
   initCursorModels,
   CODEX_MODELS,
-  buildModelHarnessAssignmentSnapshot,
   getAiGatewayModelEntries,
   getConfiguredSupportedThinkingLevels,
   getCurrentModelHarnessCatalog,
@@ -44,8 +43,6 @@ import {
   type OllamaModelEntry,
 } from '@canopy/desktop-shared/types';
 import { getModelFamilyMetadata } from '@canopy/desktop-shared/model-config';
-import { readModelHarnessOverridesWithoutWriting } from '@canopy/desktop-shared/node/model-harnesses';
-import { getModelHarnessOverridesFilePath } from '@canopy/execution-engine/canopy-paths';
 import type {
   CoreModelHarnessAssignmentsReadyState,
   CoreModelHarnessCatalogFacts,
@@ -58,6 +55,13 @@ import {
   ModelHarnessOverridesUnconfirmedError,
   publishModelHarnessCatalogOnDaemon,
 } from './daemon-model-harness-assignments-route';
+import {
+  markModelHarnessAssignmentsRead,
+  markModelHarnessAssignmentsUnread,
+  noteModelHarnessAssignmentsReadFailed,
+  resetModelHarnessReadStateForTests,
+  setModelHarnessAssignmentsReader,
+} from './model-harness-read-state';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 import type { AgentModelRegistryEntry } from '@canopy/execution-engine/types/agent-models';
 import { getOllamaService } from '../ollama';
@@ -77,30 +81,25 @@ let cachedSnapshot: ModelRegistrySnapshot = {
 };
 let assignmentRevision = 0;
 /**
- * The saved overrides as main last read them. The daemon is the file's one
- * writer (CAN-9905) and runs the assignment policy over main's published
- * catalog (CAN-5092): main takes the daemon's snapshot and overrides with
- * every read and change. Only while the daemon cannot answer does main read
- * the file itself, read-only, and run the policy in process, so every harness
- * lookup (and so every fresh chat's pin) sees the saved assignment.
- */
-let assignmentOverrides: Record<string, ModelHarness> = {};
-/** Whether main's copy came from the file: only then does main run the policy. */
-let assignmentsFromFile = false;
-/**
- * The first daemon read that succeeded, or the read in flight. A read that
- * fails, or that only reached the file, is forgotten, so the next load or
- * change reads through the daemon again; one that succeeded is kept.
+ * The first daemon read that succeeded, or the read in flight. The daemon is
+ * the overrides file's one writer and one reader (CAN-9905, CAN-4706): it
+ * runs the assignment policy over main's published catalog (CAN-5092), and
+ * main takes its snapshot with every read and change. Main never reads the
+ * file itself (q-69). A read that fails is forgotten, so the next load,
+ * change or retry reads again; one that succeeded is kept.
  */
 let assignmentInitialization: Promise<void> | undefined;
-/** Whether no daemon read succeeded since the last failure or fallback. */
+/** Whether no daemon read succeeded since the last failure. */
 let assignmentReadFailed = false;
 /**
- * Whether main has the saved overrides, from the daemon or the file. Until
- * then the registry snapshot leaves the assignments out, so no window takes
- * the defaults as the saved assignments.
+ * Whether main has the daemon's saved overrides. Until then the registry
+ * snapshot leaves the assignments out, so no window takes the defaults as
+ * the saved assignments, and a fresh AI Gateway or Ollama pin is refused
+ * (models/fresh-pin-harness).
  */
 let assignmentsRead = false;
+/** When the last read started: a requested read waits a backoff step. */
+let lastAssignmentReadStartedAt: number | undefined;
 /**
  * A confirmed or unconfirmed write invalidates any earlier read's copy.
  */
@@ -108,14 +107,16 @@ let assignmentChangeEpoch = 0;
 /** Set while a read's own registry update builds its snapshot. */
 let broadcastingAssignmentRead = false;
 /**
- * After a failed or fallback read main reads through the daemon again on
- * its own, backing off, until the daemon answers (CAN-9909).
+ * After a failed read main reads through the daemon again on its own,
+ * backing off, until the daemon answers (CAN-9909).
  */
 const ASSIGNMENT_READ_RETRY_FIRST_MS = 5_000;
 const ASSIGNMENT_READ_RETRY_MAX_MS = 60_000;
 let assignmentReadRetryFirstMs = ASSIGNMENT_READ_RETRY_FIRST_MS;
 let assignmentReadRetryDelayMs = ASSIGNMENT_READ_RETRY_FIRST_MS;
 let assignmentReadRetryTimer: ReturnType<typeof setTimeout> | undefined;
+/** A requested read waits this long after any read started: the first step. */
+let assignmentReadRequestMinMs = ASSIGNMENT_READ_RETRY_FIRST_MS;
 /**
  * Main's changes run one at a time, as the in-process store queued them, so
  * a change that finishes later never puts back overrides an earlier change
@@ -188,20 +189,17 @@ function applyDaemonResult(
     result.hostInstanceId !== hostInstanceId ||
     result.epoch < appliedEpoch ||
     (result.epoch === appliedEpoch &&
-      !assignmentsFromFile &&
       result.snapshot.revision < previous.revision)
   )
     return false;
   const changed =
-    !assignmentsRead ||
-    assignmentsFromFile ||
-    !assignmentsEqual(previous, result.snapshot);
+    !assignmentsRead || !assignmentsEqual(previous, result.snapshot);
   appliedEpoch = result.epoch;
-  assignmentOverrides = result.overrides;
   assignmentsRead = true;
-  assignmentsFromFile = false;
   assignmentRevision = Math.max(assignmentRevision, result.snapshot.revision);
   initModelHarnessAssignments(result.snapshot);
+  // After the snapshot is in place, so a pin admitted now sees it.
+  markModelHarnessAssignmentsRead();
   return changed;
 }
 
@@ -210,10 +208,6 @@ function applyDaemonResult(
  * the daemon lost it) and applies the answer. A failure reads again later.
  */
 function syncModelHarnessAssignments(force = false): Promise<void> {
-  if (assignmentsFromFile) {
-    refreshModelHarnessAssignments();
-    return Promise.resolve();
-  }
   if (catalogSync) return catalogSync;
   if (!force && JSON.stringify(hostCatalogFacts()) === publishedCatalog)
     return Promise.resolve();
@@ -231,64 +225,39 @@ function syncModelHarnessAssignments(force = false): Promise<void> {
   catalogSync = sync.finally(() => {
     catalogSync = undefined;
     // A catalog that changed while the publish ran is sent next.
-    if (assignmentsRead && !assignmentsFromFile)
-      void syncModelHarnessAssignments();
+    if (assignmentsRead) void syncModelHarnessAssignments();
   });
   return catalogSync;
 }
 
 /**
  * Every reconnect publishes main's catalog again, since a daemon that
- * restarted has none until main publishes it. After a failed or file read it
- * reads through the daemon at once instead of waiting out the retry backoff.
+ * restarted has none until main publishes it. After a failed read it reads
+ * through the daemon at once instead of waiting out the retry backoff.
  */
 function followAssignments(): void {
   stopFollowingAssignments ??= onElectronDaemonLeaseActive(() => {
-    // A read that started before this lease may still fall back or fail:
-    // read again once it settles. One that succeeded leaves nothing to retry.
+    // A read that started before this lease may still fail: read again once
+    // it settles. One that succeeded leaves nothing to retry.
     void assignmentInitialization?.then(
       retryFailedAssignmentsRead,
       retryFailedAssignmentsRead,
     );
     if (assignmentReadFailed) retryFailedAssignmentsRead();
-    else if (assignmentsRead && !assignmentsFromFile)
-      void syncModelHarnessAssignments(true);
+    else if (assignmentsRead) void syncModelHarnessAssignments(true);
   });
 }
 
-type SavedOverridesRead =
-  | { fromDaemon: true; result: CoreModelHarnessAssignmentsReadyState }
-  | { fromDaemon: false; overrides: Record<string, ModelHarness> };
-
 /**
- * Main's startup read, through the daemon (CAN-9909): publishing the catalog
- * answers the daemon's snapshot and the saved overrides (CAN-5092). A file
- * from a newer version reads as no overrides here, as it always did; a
- * change still refuses it. While the daemon cannot answer (unreachable,
- * latched, or past the read's deadline) main reads the file itself,
- * read-only, as it did before the daemon read it; the daemon's health
- * records the unreachable daemon and the next read goes to the daemon again.
- * A daemon that answered that it cannot read the file throws: main reading
- * around it would see the same file.
+ * Whether a failed read will keep failing until the daemon changes: it is
+ * latched, too old to offer the read, serves another data folder, or
+ * answered an error. The daemon owns any fallback (q-73).
  */
-async function readSavedOverrides(): Promise<SavedOverridesRead> {
-  try {
-    return { fromDaemon: true, result: await publishCatalog() };
-  } catch (error) {
-    if (!(error instanceof ModelHarnessOverridesDaemonUnavailableError))
-      throw error;
-    logMainProcessWarn(
-      'Model harness overrides read from the file: daemon unavailable',
-      { error: error.name },
-    );
-    return {
-      fromDaemon: false,
-      overrides: await readModelHarnessOverridesWithoutWriting(
-        getModelHarnessOverridesFilePath(),
-        getHostModelHarnessCatalog().modelAliases,
-      ),
-    };
-  }
+function isPersistentReadFailure(error: unknown): boolean {
+  return (
+    !(error instanceof ModelHarnessOverridesDaemonUnavailableError) ||
+    error.persistent
+  );
 }
 
 function assignmentsEqual(
@@ -303,40 +272,26 @@ function assignmentsEqual(
 
 /**
  * The assignments main's readers see. The daemon computes them (CAN-5092):
- * main only publishes a catalog that changed. Only while main's copy came
- * from the file does main run the policy itself.
+ * main only publishes a catalog that changed.
  */
-export function refreshModelHarnessAssignments(
-  overrides: Readonly<Record<string, ModelHarness>> = assignmentOverrides,
-): ReturnType<typeof getModelHarnessAssignmentSnapshot> {
-  if (!assignmentsFromFile) {
-    if (assignmentsRead) void syncModelHarnessAssignments();
-    return getModelHarnessAssignmentSnapshot();
-  }
-  const previous = getModelHarnessAssignmentSnapshot();
-  const candidate = buildModelHarnessAssignmentSnapshot({
-    catalog: getHostModelHarnessCatalog(),
-    overrides,
-    revision: assignmentRevision,
-  });
-  if (!assignmentsEqual(previous, candidate)) {
-    assignmentRevision += 1;
-    candidate.revision = assignmentRevision;
-  } else {
-    candidate.revision = previous.revision;
-  }
-  initModelHarnessAssignments(candidate);
-  return candidate;
+export function refreshModelHarnessAssignments(): ReturnType<
+  typeof getModelHarnessAssignmentSnapshot
+> {
+  if (assignmentsRead) void syncModelHarnessAssignments();
+  return getModelHarnessAssignmentSnapshot();
 }
 
 /**
  * Main's startup step, after all source catalogs are initialized. Startup
- * never fails on it and never waits past the read's deadline: when the
- * daemon cannot answer, main reads the file read-only, and reads through the
- * daemon again on its own, on reconnect, on the next model-registry:get, or
- * on the next load or change.
+ * never fails on it and never waits past the read's deadline. While the
+ * daemon cannot answer, main has no saved assignments (CAN-4706, q-69): a
+ * fresh AI Gateway or Ollama pin is refused, and main reads through the
+ * daemon again on its own, on reconnect, on its backoff, on a requested
+ * read, and on the next load or change.
  */
 export async function initializeModelHarnessRegistry(): Promise<void> {
+  if (!assignmentsRead) markModelHarnessAssignmentsUnread();
+  setModelHarnessAssignmentsReader(requestAssignmentsRead);
   followAssignments();
   try {
     await ensureAssignmentsRead();
@@ -348,32 +303,25 @@ export async function initializeModelHarnessRegistry(): Promise<void> {
 }
 
 /**
- * Reads the saved overrides; throws only when the daemon answered that it
- * cannot read them. A read that reached only the file resolves, and the
- * next load, change or retry reads through the daemon again.
+ * Reads the saved overrides through the daemon; throws while it cannot
+ * answer, and the next load, change or retry reads again.
  */
 function ensureAssignmentsRead(): Promise<void> {
   if (assignmentInitialization) return assignmentInitialization;
+  lastAssignmentReadStartedAt = Date.now();
   const attempt: Promise<void> = readSavedAssignments().then(
-    ({ fromDaemon, changed }) => {
+    (changed) => {
       // An unconfirmed write can forget this read during discovery. Only
       // the current attempt may settle recovery or cancel its retry.
       if (assignmentInitialization !== attempt) return;
       const hadFailed = assignmentReadFailed;
-      if (fromDaemon) {
-        clearTimeout(assignmentReadRetryTimer);
-        assignmentReadRetryTimer = undefined;
-        assignmentReadRetryDelayMs = assignmentReadRetryFirstMs;
-        assignmentReadFailed = false;
-      } else {
-        assignmentReadFailed = true;
-        assignmentInitialization = undefined;
-        scheduleAssignmentReadRetry();
-      }
+      clearTimeout(assignmentReadRetryTimer);
+      assignmentReadRetryTimer = undefined;
+      assignmentReadRetryDelayMs = assignmentReadRetryFirstMs;
+      assignmentReadFailed = false;
       // Windows may hold no or older assignments from before this read. Only
-      // a changed copy, or the daemon answering again, is sent, so a file
-      // read during an outage never sends (and so never reads) again.
-      if (!changed && !(fromDaemon && hadFailed)) return;
+      // a changed copy, or the daemon answering again, is sent.
+      if (!changed && !hadFailed) return;
       broadcastingAssignmentRead = true;
       try {
         broadcastModelRegistryUpdated();
@@ -389,6 +337,7 @@ function ensureAssignmentsRead(): Promise<void> {
       if (assignmentInitialization !== attempt) throw error;
       assignmentReadFailed = true;
       assignmentInitialization = undefined;
+      noteModelHarnessAssignmentsReadFailed(isPersistentReadFailure(error));
       scheduleAssignmentReadRetry();
       throw error;
     },
@@ -435,48 +384,47 @@ function retryFailedAssignmentsRead(): void {
 }
 
 /**
- * One read. A write that overtakes it invalidates its copy even if the
- * daemon never confirmed the write.
+ * A read a refused fresh pin asks for: at most one per first backoff step
+ * since any read started, so a burst of refusals never reads more often than
+ * main's own retries begin.
  */
-function readSavedAssignments(): Promise<{
-  fromDaemon: boolean;
-  changed: boolean;
-}> {
-  return (async (): Promise<{ fromDaemon: boolean; changed: boolean }> => {
+function requestAssignmentsRead(): void {
+  if (
+    lastAssignmentReadStartedAt !== undefined &&
+    Date.now() - lastAssignmentReadStartedAt < assignmentReadRequestMinMs
+  )
+    return;
+  retryFailedAssignmentsRead();
+}
+
+/**
+ * One read: publishing the catalog answers the daemon's snapshot and the
+ * saved overrides (CAN-5092). A file from a newer version reads as no
+ * overrides, as it always did; a change still refuses it. Returns whether
+ * the assignments windows hold may have changed. A write that overtakes it
+ * invalidates its copy even if the daemon never confirmed the write.
+ */
+function readSavedAssignments(): Promise<boolean> {
+  return (async (): Promise<boolean> => {
     const epoch = assignmentChangeEpoch;
     const sentCatalog = JSON.stringify(hostCatalogFacts());
-    let read = await readSavedOverrides();
-    if (
-      Object.values(
-        read.fromDaemon ? read.result.overrides : read.overrides,
-      ).includes('opencode')
-    ) {
+    let result = await publishCatalog();
+    if (Object.values(result.overrides).includes('opencode')) {
       const { isOpenCodeRuntimeAvailable } =
         await import('../opencode/runtime-availability');
       await isOpenCodeRuntimeAvailable();
       // The probe can list OpenCode gateway routes. Read over that catalog,
       // or a pin before the next publish lands takes the pre-probe default.
-      if (read.fromDaemon && JSON.stringify(hostCatalogFacts()) !== sentCatalog)
-        read = await readSavedOverrides();
+      if (JSON.stringify(hostCatalogFacts()) !== sentCatalog)
+        result = await publishCatalog();
     }
-    const { fromDaemon } = read;
-    const overrides = read.fromDaemon ? read.result.overrides : read.overrides;
+    const { overrides } = result;
     // Checked after the last await, so the copy is taken and applied in one
     // step and a change confirmed during the probe is never undone.
-    if (epoch !== assignmentChangeEpoch) return { fromDaemon, changed: false };
-    let changed: boolean;
-    if (read.fromDaemon) {
-      changed = applyDaemonResult(read.result);
-      followAssignments();
-    } else {
-      changed =
-        !assignmentsRead ||
-        JSON.stringify(overrides) !== JSON.stringify(assignmentOverrides);
-      assignmentOverrides = overrides;
-      assignmentsRead = true;
-      assignmentsFromFile = true;
-    }
-    // The probe may have changed the catalog: published (or applied) here.
+    if (epoch !== assignmentChangeEpoch) return false;
+    const changed = applyDaemonResult(result);
+    followAssignments();
+    // A catalog that changed during the read is published next.
     refreshModelHarnessAssignments();
     if (Object.values(overrides).includes('cursor')) {
       // Give saved defaults a short opportunity to hydrate before the window
@@ -506,7 +454,7 @@ function readSavedAssignments(): Promise<{
         clearTimeout(timeout);
       }
     }
-    return { fromDaemon, changed };
+    return changed;
   })();
 }
 
@@ -573,6 +521,11 @@ export const modelHarnessAssignmentController = {
   /** Refuses while the daemon cannot read the saved overrides; never the defaults. */
   async load(): Promise<ReturnType<typeof getModelHarnessAssignmentSnapshot>> {
     await ensureAssignmentsRead();
+    // A read an unconfirmed change superseded resolves without a copy.
+    if (!assignmentsRead)
+      throw new ModelHarnessOverridesDaemonUnavailableError(
+        'core.model.catalog.hostFacts.publish',
+      );
     return refreshModelHarnessAssignments();
   },
   async set(input: {
@@ -640,9 +593,13 @@ export function setModelHarnessReadRetryDelayForTests(
   assignmentReadRetryDelayMs = assignmentReadRetryFirstMs;
 }
 
+export function setModelHarnessReadRequestIntervalForTests(
+  intervalMs: number | undefined,
+): void {
+  assignmentReadRequestMinMs = intervalMs ?? ASSIGNMENT_READ_RETRY_FIRST_MS;
+}
+
 export function resetModelHarnessRegistryForTests(): void {
-  assignmentOverrides = {};
-  assignmentsFromFile = false;
   stopFollowingAssignments?.();
   stopFollowingAssignments = undefined;
   publishedCatalog = undefined;
@@ -651,6 +608,7 @@ export function resetModelHarnessRegistryForTests(): void {
   assignmentInitialization = undefined;
   assignmentReadFailed = false;
   assignmentsRead = false;
+  lastAssignmentReadStartedAt = undefined;
   assignmentChangeEpoch = 0;
   clearTimeout(assignmentReadRetryTimer);
   assignmentReadRetryTimer = undefined;
@@ -658,6 +616,8 @@ export function resetModelHarnessRegistryForTests(): void {
   assignmentMutationQueue = Promise.resolve();
   assignmentRevision = 0;
   initModelHarnessAssignments({ revision: 0, assignments: [] });
+  // As before startup's read: other main goldens resolve without one.
+  resetModelHarnessReadStateForTests();
 }
 
 function buildSnapshotFromOllamaModels(
@@ -721,11 +681,10 @@ function buildSnapshotFromOllamaModels(
   // Catalog refreshes and Ollama discovery update assignments from the
   // already-loaded in-memory override map; no execution path rereads disk.
   refreshModelHarnessAssignments();
-  // model-registry:get is how windows bootstrap: after a failed or fallback
-  // read it reads through the daemon again, and windows get any change by
-  // broadcast. While main has no saved overrides at all the snapshot leaves
-  // them out (older snapshots did too), so no window marks the defaults as
-  // the saved assignments.
+  // model-registry:get is how windows bootstrap: after a failed read it reads
+  // through the daemon again, and windows get any change by broadcast. While
+  // main has no saved overrides the snapshot leaves them out (older snapshots
+  // did too), so no window marks the defaults as the saved assignments.
   retryFailedAssignmentsRead();
   const aiGatewayCatalogStatus = getAiGatewayCatalogStatus();
 

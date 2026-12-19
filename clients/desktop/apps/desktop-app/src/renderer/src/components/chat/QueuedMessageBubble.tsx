@@ -1,4 +1,7 @@
-import { LiveShareQuoteReference } from '@canopy/ui-app/sharing';
+import {
+  LiveShareQuoteReference,
+  LiveShareRoomAttachedReference,
+} from '@canopy/ui-app/sharing';
 import { parseLiveShareQuoteMarker } from '@canopy/protocol/untrusted-quote';
 import { useLiveShareCommentActions } from '@/live-share/live-share-comments';
 import {
@@ -314,12 +317,19 @@ export const QueuedMessageBubble = memo(function QueuedMessageBubble({
         <SubagentReferenceAttachment title={attachedSubagentReference.title} />
       ) : null}
       {quote ? (
-        <div className="pb-1">
-          <LiveShareQuoteReference
-            authorName={
-              liveShareActions?.quotedAuthor?.(quote.commentId) ?? null
-            }
-          />
+        <div className="flex gap-1.5 pb-1">
+          {quote.quotedCommentId !== null && (
+            <LiveShareQuoteReference
+              authorName={
+                liveShareActions?.quotedAuthor?.(quote.quotedCommentId) ?? null
+              }
+            />
+          )}
+          {quote.roomCommentIds.length > 0 && (
+            <LiveShareRoomAttachedReference
+              count={quote.roomCommentIds.length}
+            />
+          )}
         </div>
       ) : null}
       {/*

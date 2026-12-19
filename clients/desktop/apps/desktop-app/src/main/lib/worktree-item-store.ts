@@ -1,3 +1,4 @@
+import type { RmOptions } from 'node:fs';
 import { join } from 'node:path';
 import {
   composeCoreItemStore,
@@ -9,6 +10,7 @@ import {
 } from '@canopy/core-runtime/node/worktree/item-store';
 import { worktreeStorageKey } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 import { removePersistedWorktreeDataDirectory } from '@canopy/desktop-shared/node/lib/worktree-data-cleanup';
+import { logMainProcessWarn } from './main-process-logging';
 import { getWorktreeDataRootDir } from './paths';
 import { removeTreeWithoutAsar } from './remove-tree-without-asar';
 import type {
@@ -20,6 +22,11 @@ import {
   removeWorkspaceDirectoryAfterRecordRemoval,
   removeWorkspaceNonW5Children,
 } from './w5-workspace-directory-removal';
+import {
+  confirmTrackedWorktreeDataHold,
+  hasConfirmedWorktreeDataHold,
+  queueWorktreeDataPurge,
+} from './worktree-data-purge-queue';
 import { withLinuxWorktreeRemovalVerification } from './worktree-process-cleanup';
 
 /*
@@ -119,6 +126,175 @@ function splitTarget(
   return target;
 }
 
+export interface WorktreePanelLayoutCleanupHold {
+  /** Whether daemon cleanup succeeded under a confirmed `dataCleanup` hold. */
+  readonly cleaned: boolean;
+  /**
+   * Whether `admit` refused the unlink under the confirmed hold: the layout
+   * is kept and no deferred purge is queued.
+   */
+  readonly refused: boolean;
+  /**
+   * Queues a deferred panel-layout purge when hold confirmation or daemon
+   * cleanup failed. Call after the target's registry row removal commits.
+   */
+  readonly queueDeferredPurge: () => Promise<void>;
+  /** Releases any locally acquired daemon `dataCleanup` hold idempotently. */
+  readonly release: () => void;
+}
+
+/**
+ * Acquires a confirmed daemon `dataCleanup` hold (or reuses an active one),
+ * cancels pending panel-layout writes, and delegates `panel-layout.json`
+ * removal to `core-daemon` while keeping the hold active until the caller
+ * invokes `release()` after canonical registry row removal commits (CAN-9905).
+ */
+export async function acquireWorktreePanelLayoutCleanupHold(
+  projectId: string,
+  worktreeId: string,
+  storageKey: string,
+  options?: {
+    readonly workspaceDeleted?: boolean;
+    /**
+     * Re-checks, under the confirmed hold and right before the unlink, that
+     * the caller may still remove this layout. False keeps it (`refused`).
+     */
+    readonly admit?: () => Promise<boolean>;
+  },
+): Promise<WorktreePanelLayoutCleanupHold> {
+  const { panelLayoutPersistenceStore } = await import('../panels/persistence');
+  panelLayoutPersistenceStore.cancelPendingWrite(projectId, worktreeId);
+  let cleaned = false;
+  let refused = false;
+  let localRelease: (() => void) | null = null;
+  try {
+    if (!hasConfirmedWorktreeDataHold(projectId, worktreeId)) {
+      localRelease = await confirmTrackedWorktreeDataHold(
+        projectId,
+        worktreeId,
+      );
+    }
+    if (options?.admit !== undefined && !(await options.admit())) {
+      refused = true;
+      throw new Error('Panel layout cleanup was not admitted.');
+    }
+    await panelLayoutPersistenceStore.cleanupWorktreeLayout(
+      projectId,
+      worktreeId,
+      storageKey,
+    );
+    cleaned = true;
+  } catch {
+    // Fence confirmation or daemon cleanup failed; preserve panel-layout.json
+    // on disk and let the caller queue a deferred purge post-commit.
+  }
+  let released = false;
+  let queued = false;
+  return {
+    cleaned,
+    refused,
+    queueDeferredPurge: async (): Promise<void> => {
+      if (cleaned || refused || queued) return;
+      queued = true;
+      await queueWorktreeDataPurge({
+        projectId,
+        worktreeId,
+        storageKey,
+        checkoutName: storageKey,
+        includePanelLayout: true,
+        ...(options?.workspaceDeleted === true
+          ? { workspaceDeleted: true }
+          : {}),
+      }).catch((queueError: unknown) => {
+        logMainProcessWarn(
+          'Failed to queue deferred panel-layout cleanup during worktree teardown.',
+          {
+            projectId,
+            worktreeId,
+            error:
+              queueError instanceof Error
+                ? queueError.message
+                : String(queueError),
+          },
+        );
+      });
+    },
+    release: (): void => {
+      if (released) return;
+      released = true;
+      localRelease?.();
+    },
+  };
+}
+
+/**
+ * Delegates daemon-owned `panel-layout.json` removal for one scope to
+ * `core-daemon` under a confirmed `dataCleanup` hold (or reuses an active
+ * confirmed hold from the caller). If hold confirmation or daemon cleanup
+ * fails, preserves the file on disk and records a deferred purge entry.
+ */
+export async function cleanupWorktreePanelLayoutWithConfirmedHold(
+  projectId: string,
+  worktreeId: string,
+  storageKey: string,
+  options?: { readonly workspaceDeleted?: boolean },
+): Promise<void> {
+  const hold = await acquireWorktreePanelLayoutCleanupHold(
+    projectId,
+    worktreeId,
+    storageKey,
+    options,
+  );
+  try {
+    await hold.queueDeferredPurge();
+  } finally {
+    hold.release();
+  }
+}
+
+/**
+ * Unconditionally excludes daemon-owned `panel-layout.json` from Electron
+ * main's worktree-data directory removal.
+ *
+ * - If W5 recovery adopted `directory` as a recreated empty root, delegates to
+ *   the root's empty-directory-only removal policy (which never unlinks files
+ *   and refuses with `ENOTEMPTY` if any file appeared).
+ * - Otherwise, for any real non-symlink directory, removes only sibling entries
+ *   and tidies `directory` with `rmdir` (succeeding only if daemon cleanup
+ *   already unlinked `panel-layout.json`, leaving it intact otherwise).
+ * - Falls back to `removePersistedWorktreeDataDirectory` only for non-directory
+ *   entries or symlinks at the target root itself.
+ */
+export async function removeWorktreeDataDirectoryPreservingPanelLayout(
+  workspaceId: string,
+  worktreeId: string,
+  options?: {
+    readonly worktreeDataRootDir?: string;
+    readonly worktreeDataTargetPath?: string;
+    readonly removeTree?: (path: string, options: RmOptions) => Promise<void>;
+    readonly useLifecycleRemoval?: boolean;
+  },
+): Promise<void> {
+  const root =
+    options?.worktreeDataRootDir ?? getWorktreeDataRootDir(workspaceId);
+  const directory =
+    options?.worktreeDataTargetPath ??
+    join(root, worktreeStorageKey(workspaceId, worktreeId));
+  const baseRemoveTree = options?.removeTree ?? removeTreeWithoutAsar;
+  const effectiveRemoveTree =
+    options?.useLifecycleRemoval === true
+      ? lifecycleTreeRemoval(directory, baseRemoveTree)
+      : baseRemoveTree;
+  await removePersistedWorktreeDataDirectory(workspaceId, worktreeId, {
+    worktreeDataRootDir: root,
+    worktreeDataTargetPath: directory,
+    removeTree: baseRemoveTree,
+    ...(effectiveRemoveTree !== baseRemoveTree
+      ? { removeAdoptedEmptyDirectory: effectiveRemoveTree }
+      : {}),
+  });
+}
+
 const electronItemStoreHost: CoreItemStoreHost<ElectronItemStorePlan> = {
   purge: async ({ target, keepStores }) => {
     // Every removal below takes whole folders; none can keep a store yet.
@@ -135,15 +311,17 @@ const electronItemStoreHost: CoreItemStoreHost<ElectronItemStorePlan> = {
         worktreeStorageKey(target.workspaceId, target.worktreeId),
       );
       // App-managed chat workspaces live under app-workspaces/, not
-      // workspaces/ — the resolved root keeps their metadata reclaimable.
+      // workspaces/ — the resolved root keeps their metadata reclaimable, and
+      // sibling-only removal stays inside Linux writer verification.
       await withLinuxWorktreeRemovalVerification(directory, () =>
-        removePersistedWorktreeDataDirectory(
+        removeWorktreeDataDirectoryPreservingPanelLayout(
           target.workspaceId,
           target.worktreeId,
           {
             worktreeDataRootDir: root,
             worktreeDataTargetPath: directory,
-            removeTree: lifecycleTreeRemoval(directory, removeTreeWithoutAsar),
+            removeTree: removeTreeWithoutAsar,
+            useLifecycleRemoval: true,
           },
         ),
       );
@@ -153,12 +331,22 @@ const electronItemStoreHost: CoreItemStoreHost<ElectronItemStorePlan> = {
       await removeWorkspaceNonW5Children(target.workspaceId);
       return;
     }
-    for (const worktreeId of target.worktreeIds)
-      await removePersistedWorktreeDataDirectory(
+    const root = getWorktreeDataRootDir(target.workspaceId);
+    for (const worktreeId of target.worktreeIds) {
+      const directory = join(
+        root,
+        worktreeStorageKey(target.workspaceId, worktreeId),
+      );
+      await removeWorktreeDataDirectoryPreservingPanelLayout(
         target.workspaceId,
         worktreeId,
-        { removeTree: removeTreeWithoutAsar },
+        {
+          worktreeDataRootDir: root,
+          worktreeDataTargetPath: directory,
+          removeTree: removeTreeWithoutAsar,
+        },
       );
+    }
     await removeWorkspaceDirectoryAfterRecordRemoval(target.workspaceId);
   },
   relocate: async ({ plan }) => {

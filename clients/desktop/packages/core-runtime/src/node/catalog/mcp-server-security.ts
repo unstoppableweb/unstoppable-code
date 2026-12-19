@@ -11,6 +11,22 @@ import { storedSecretRef } from '../execution-secrets/stored-secret-ref';
 
 export const SAFE_MCP_SERVER_ID_RE = /^[a-f0-9-]+$/;
 
+/**
+ * Whether a device index row is listed: a row whose id no server file can
+ * have always is, any other only while `server-<id>.json` is among
+ * `definitionNames` (the server directory's entries, lowercased). Shared by
+ * `index.list` and the plugin catalog so the two pickers agree (CAN-10371).
+ */
+export function mcpIndexRowHasDefinition(
+  id: string,
+  definitionNames: ReadonlySet<string>,
+): boolean {
+  return (
+    !/^[a-f0-9-]{1,256}$/.test(id) ||
+    definitionNames.has(`server-${id}.json`.toLowerCase())
+  );
+}
+
 export const MCP_DANGEROUS_FLAGS: ReadonlySet<string> = new Set([
   '--eval',
   '-e',
@@ -370,9 +386,12 @@ export function projectMcpServerDataView(
   const headers = mapRecord(definition.headers, (name, value) =>
     project(SECRET_SLOTS.header(name), value),
   );
+  // Names and descriptions are truncated to the save bounds, as the index list
+  // does, so a view saves back; every other value is served whole under the
+  // stored reply bounds (CAN-10371).
   const projectedDefinition: McpServerDefinitionView = {
     id: definition.id,
-    name: definition.name,
+    name: definition.name.slice(0, 512),
     description: definition.description.slice(0, 16_384),
     type: definition.type,
     ...(definition.command !== undefined
@@ -397,7 +416,7 @@ export function projectMcpServerDataView(
     definition: projectedDefinition,
     configs: server.configs.map((config) => ({
       id: config.id,
-      name: config.name,
+      name: config.name.slice(0, 512),
       description: config.description.slice(0, 16_384),
       enabled: config.enabled,
       envVars:
@@ -480,10 +499,20 @@ function collectStoredSlots(server: McpServerData): StoredSecretSlot[] {
   return result;
 }
 
-/** Every stored-secret slot the server holds, with its value, as main's `mcpServerStoredSecretSlots`. */
+/** One stored-secret slot, with the destination a saved reference is bound to. */
+export interface McpServerStoredSecretSlot {
+  readonly slot: string;
+  readonly value: string;
+  readonly destination: string;
+}
+
+/**
+ * Every stored-secret slot the server holds, with its value, as main's
+ * `mcpServerStoredSecretSlots`, and the destination the save resolver checks.
+ */
 export function mcpServerStoredSecretSlots(
   server: McpServerData,
-): readonly { readonly slot: string; readonly value: string }[] {
+): readonly McpServerStoredSecretSlot[] {
   return collectStoredSlots(server);
 }
 

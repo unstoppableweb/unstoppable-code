@@ -10,6 +10,8 @@ import {
 import {
   PLAN_GRANTS,
   type CanopyCallerDescriptor,
+  type DetectedPlanClearParamsSchema,
+  type DetectedPlanClearResultSchema,
   type DetectedPlanScanParamsSchema,
   type DetectedPlanScanResultSchema,
   type DetectedPlanUpdateParamsSchema,
@@ -47,7 +49,8 @@ export const DAEMON_PLAN_DETECTED_WRITE_PLATFORMS: Readonly<
 
 type DetectedPlanWrite =
   | 'core.plan.detected.scan'
-  | 'core.plan.detected.update';
+  | 'core.plan.detected.update'
+  | 'core.plan.detected.clear';
 /** Every plan write main sends on its plan write session (CAN-9910). */
 export type PlanWrite =
   | DetectedPlanWrite
@@ -403,5 +406,110 @@ export function updateDetectedPlanOnDaemon(
     callerDeadlineAt,
     (session, options) =>
       session.instruction('core.plan.detected.update', params, options),
+  );
+}
+
+type DetectedPlanClearParams = z.input<typeof DetectedPlanClearParamsSchema>;
+type DetectedPlanClearResult = z.output<typeof DetectedPlanClearResultSchema>;
+
+// A clear the daemon can't take is queued and sent again on the next owner
+// lease, so its refusals promise that instead of asking for a retry.
+const DETECTED_CLEAR_ROUTE: PlanWriteRoute = {
+  platforms: DAEMON_PLAN_DETECTED_WRITE_PLATFORMS,
+  unavailable: () =>
+    new CanopyOperationError({
+      kind: 'unavailable',
+      message:
+        "Couldn't remove these detected plans because the app's background service is unavailable. They'll be removed automatically once it's back.",
+      retry: { kind: 'never' },
+    }),
+  mayHaveCompleted: () =>
+    new CanopyOperationError({
+      kind: 'unavailable',
+      message:
+        "Couldn't confirm these detected plans were removed because the app's background service stopped answering. If they're still there, they'll be removed automatically once it's back.",
+      retry: { kind: 'same_idempotency_key' },
+    }),
+};
+
+/**
+ * Every plan write but the clear. A `true` per member keeps it exhaustive, so
+ * a write added to `PlanWrite` must be listed here too.
+ */
+const PLAN_WRITES_BESIDE_CLEAR: Readonly<
+  Record<Exclude<PlanWrite, 'core.plan.detected.clear'>, true>
+> = {
+  'core.plan.detected.scan': true,
+  'core.plan.detected.update': true,
+  'core.plan.create': true,
+  'core.plan.update': true,
+  'core.plan.delete': true,
+  'core.plan.record.write': true,
+  'core.plan.comments.save': true,
+  'core.plan.comments.refresh': true,
+};
+
+/**
+ * Whether the clear is refused before the shared send path sees main's plan
+ * write session. A daemon from before the clear serves other plan writes,
+ * which may be in flight on that session; the send path's reopen, meant for a
+ * session opened before ownership was reclaimed (one offering no plan write),
+ * would cut them short and still find no clear. A session whose client can't
+ * be read now, its lease recovering, is refused too, as the send path would
+ * refuse it, so a recovery that ends between the two lookups can't reach that
+ * reopen either.
+ */
+async function clearRefusedBeforeSend(): Promise<boolean> {
+  const platform = hostPlatform();
+  if (
+    platform === null ||
+    DAEMON_PLAN_DETECTED_WRITE_PLATFORMS[platform] !== true ||
+    getElectronDaemonHealth().isLatched()
+  )
+    return false;
+  let opened: ElectronDaemonSession<ElectronDaemonClient>;
+  try {
+    opened = reopening
+      ? await reopening
+      : await reachSession(DETECTED_CLEAR_ROUTE.unavailable);
+  } catch {
+    throw DETECTED_CLEAR_ROUTE.unavailable();
+  }
+  // Closed meanwhile: the send path looks up its replacement.
+  if (opened.signal.aborted) return false;
+  try {
+    const { manifest, signal } = opened.client;
+    return (
+      signal.aborted ||
+      (!manifest.has('operations', 'core.plan.detected.clear') &&
+        Object.keys(PLAN_WRITES_BESIDE_CLEAR).some((operation) =>
+          manifest.has('operations', operation),
+        ))
+    );
+  } catch {
+    return true;
+  }
+}
+
+/**
+ * A deleted worktree's whole detected-plans file, cleared on the daemon under
+ * desktop's dataCleanup hold (CAN-4494), named by the storage key captured
+ * while its row existed.
+ */
+export async function clearDetectedPlansOnDaemon(
+  params: DetectedPlanClearParams,
+): Promise<DetectedPlanClearResult> {
+  // Nothing is sent, and the caller queues the clear, which the purge sweep
+  // sends again after each owner lease.
+  if (await clearRefusedBeforeSend()) throw DETECTED_CLEAR_ROUTE.unavailable();
+  return sendPlanWriteOnDaemon(
+    DETECTED_CLEAR_ROUTE,
+    'core.plan.detected.clear',
+    { principalId: 'local-desktop-user' },
+    undefined,
+    undefined,
+    undefined,
+    (session, options) =>
+      session.instruction('core.plan.detected.clear', params, options),
   );
 }

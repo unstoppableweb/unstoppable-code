@@ -9,6 +9,7 @@ import { getWindow } from '@canopy/ui-shared/panels';
 import {
   BROWSER_NATIVE_VIEW_OVERLAY_ATTRIBUTE,
   NATIVE_PAGE_AREA_SELECTOR,
+  OVERLAY_LAYER_UNLIFTABLE_ATTRIBUTE,
   subscribeBrowserOverlayTopology,
 } from '@/lib/browserNativeOverlay';
 import { BROWSER_VIEW_BOUNDS_INVALIDATED_EVENT } from '@/lib/browserViewBounds';
@@ -142,6 +143,7 @@ export class OverlayLayerSlotController {
     this.content.remove();
     this.setPlaceholderHeight(null);
     this.placeholder.removeAttribute(BROWSER_NATIVE_VIEW_OVERLAY_ATTRIBUTE);
+    this.placeholder.removeAttribute(OVERLAY_LAYER_UNLIFTABLE_ATTRIBUTE);
   }
 
   private observeContent(): void {
@@ -302,24 +304,42 @@ export class OverlayLayerSlotController {
       return;
     }
 
-    if (!this.mainNonEmptyFramePassed || !isOverlayLayerAvailable(this.slot)) {
+    if (!this.mainNonEmptyFramePassed) {
       return;
     }
 
-    const layer = openOverlayLayer(this.slot);
+    const layer = isOverlayLayerAvailable(this.slot)
+      ? openOverlayLayer(this.slot)
+      : null;
     if (!layer) {
+      // The content stays here over a native page: say so, so a page that
+      // expected it lifted (the docked Bot page) counts it as covering.
+      // Set once: the attribute is observed, and a same-value write would
+      // queue a record that schedules this evaluation again every frame.
+      if (
+        this.placeholder.getAttribute(OVERLAY_LAYER_UNLIFTABLE_ATTRIBUTE) !==
+        'true'
+      ) {
+        this.placeholder.setAttribute(
+          OVERLAY_LAYER_UNLIFTABLE_ATTRIBUTE,
+          'true',
+        );
+      }
       return;
     }
 
+    this.placeholder.removeAttribute(OVERLAY_LAYER_UNLIFTABLE_ATTRIBUTE);
     this.beginLayering(layer);
   }
 
   /**
    * Whether the corner sits over a native page: a Browser page or the docked
    * Orchestrator page. Left in this document over the docked page, a toast
-   * counts as an overlay covering it, so the dock swaps the live page for a
-   * still frame until the toast leaves, and the chat takes no input. A toast's
-   * first frame is still in this document, as over a Browser page.
+   * would cover it, so the dock would swap the live page for a still frame
+   * until the toast left, and the chat would take no input. A toast's first
+   * frame is still in this document, as over a Browser page; the dock leaves
+   * the corner out while a layer can lift it (`liftsOverNativePages`), so
+   * that frame never hides the page or takes its composer's focus.
    */
   private intersectsNativePage(): boolean {
     const placeholderRect = this.placeholder.getBoundingClientRect();

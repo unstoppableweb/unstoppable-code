@@ -78,6 +78,10 @@ import type * as W1RemovalHandlers from '@canopy/core-runtime/node/catalog/mcp-r
 import type * as Cf10239TokenStore from '../mcp/oauth-token-store';
 import type * as Cf10239TokenClient from '../mcp/oauth-client';
 import type * as Cf10239Daemon from '@canopy/core-runtime/node/mcp-oauth';
+import type * as Fp10371ToolDiscovery from '../mcp/tool-discovery';
+import type * as Fp10371AccountRouting from '../mcp/account-routing';
+import type * as Fp10371McpConnections from '../canopy-cloud/mcp-connections';
+import type * as Fp10371Preferences from '../lib/preferences-store';
 import { spawn } from 'node:child_process';
 import * as s14Fs from 'node:fs';
 import * as s14FsPromises from 'node:fs/promises';
@@ -9035,6 +9039,218 @@ describe('MCP sign-in token custody matches Electron main (CAN-10239 slice 1)', 
       ).toBe('configuration_changed');
       expect(reads).toBe(2);
     }
+  });
+});
+
+/**
+ * CAN-10371: main's tools-cache fingerprint takes a server's index routing
+ * fields from the daemon's index.list read. A server that a presentation
+ * read carries only in its routing fields must get the fingerprint Electron
+ * and the daemon share for that stored row, so the daemon serves the tools
+ * Electron cached. With no row anywhere the binding is unknown: no tools are
+ * cached or served under a guessed binding.
+ */
+describe('MCP tools-cache fingerprint from a presentation index read matches the daemon (CAN-10371)', () => {
+  let toolDiscovery!: typeof Fp10371ToolDiscovery;
+  let accountRouting!: typeof Fp10371AccountRouting;
+  let mcpConnections!: typeof Fp10371McpConnections;
+  let preferences!: typeof Fp10371Preferences;
+  let paths!: typeof S14Paths;
+  let tempDir = '';
+  const spies: jest.SpyInstance[] = [];
+
+  beforeAll(async () => {
+    await jest.isolateModulesAsync(async () => {
+      paths = await import('../lib/paths');
+      preferences = await import('../lib/preferences-store');
+      mcpConnections = await import('../canopy-cloud/mcp-connections');
+      toolDiscovery = await import('../mcp/tool-discovery');
+      accountRouting = await import('../mcp/account-routing');
+    });
+  });
+
+  beforeEach(async () => {
+    tempDir = await mkdtemp(join(tmpdir(), 'canopy-10371-fp-'));
+    jest.mocked(preferences.readPreferencesFile).mockResolvedValue({
+      mcpHttpAuthDefaultHandler: 'account',
+    } as Awaited<ReturnType<typeof preferences.readPreferencesFile>>);
+    spies.push(
+      jest.spyOn(paths, 'getDataDir').mockReturnValue(tempDir),
+      jest
+        .spyOn(paths, 'getMcpServerToolsCacheFilePath')
+        .mockReturnValue(join(tempDir, 'mcp-servers', 'tools-cache.json')),
+      jest
+        .spyOn(paths, 'getMcpServersIndexFilePath')
+        .mockReturnValue(join(tempDir, 'mcp-servers', 'index.json')),
+    );
+  });
+
+  afterEach(async () => {
+    for (const spy of spies.splice(0)) spy.mockRestore();
+    await rm(tempDir, { recursive: true, force: true });
+  });
+
+  it('gives a server only the routing fields carry the fingerprint the daemon serves, and never caches an unknown binding', async () => {
+    const { McpServerDiskRepository, McpServerProbeService } =
+      await import('@canopy/core-runtime/node/catalog/mcp-servers');
+    const { createCloudAccountMcpConnectionReader } =
+      await import('@canopy/core-runtime/node/cloud-account/daemon');
+    const now = '2026-12-10T00:00:00.000Z';
+    const liveConnection = {
+      id: 'conn-gh-live',
+      serverKey: 'github',
+      configId: 'default',
+      displayName: 'GitHub',
+      status: 'CONNECTED' as const,
+      routeId: 'route-gh-live',
+      enabledTools: ['list_issues', 'search_code'],
+      kind: 'CURATED' as const,
+      enabled: true,
+      isDefault: true,
+    };
+    spies.push(
+      jest
+        .spyOn(mcpConnections, 'findAccountMcpConnection')
+        .mockResolvedValue(liveConnection),
+    );
+    const serverId = '22222222-3333-4444-8555-666666666666';
+    const definition = {
+      id: serverId,
+      name: 'GitHub Curated',
+      description: '',
+      type: 'http' as const,
+      url: 'https://api.githubcopilot.com/mcp/',
+      httpAuthHandler: 'account' as const,
+      curated: { key: 'github' },
+      createdAt: now,
+      updatedAt: now,
+    };
+    const config = {
+      id: '77777777-8888-4999-8aaa-bbbbbbbbbbbb',
+      name: 'Default',
+      description: '',
+      enabled: true,
+      envVars: {},
+      extraArgs: [],
+      extraHeaders: {},
+      createdAt: now,
+      updatedAt: now,
+    };
+    const repo = new McpServerDiskRepository(tempDir);
+    await repo.saveServer({ definition, configs: [config] });
+    const daemonConnections = createCloudAccountMcpConnectionReader({
+      enabled: true,
+      authority: {
+        read: () =>
+          Promise.resolve({
+            kind: 'ok' as const,
+            credentialGeneration: 1,
+            sessionExpired: false,
+            record: {
+              entry: { capabilities: ['mcp-connections-v1'] },
+              apiKey: 'csk-synthetic-parity',
+              authMode: 'oauth' as const,
+              credentialSource: 'oauth_desktop' as const,
+              serverApiKeyId: null,
+              accountId: 'acct-parity',
+              organizationAccessLossState: null,
+              personalOrganizationId: null,
+              organizationIds: [],
+              enforcedSettings: [],
+              modelPolicyEnforcementUnavailable: false,
+              modelGatewayEnforcementUnavailable: false,
+              orgBillingStates: [],
+              createdAt: now,
+              updatedAt: now,
+            },
+          }),
+      },
+      request: () =>
+        Promise.resolve({
+          status: 200,
+          body: { connections: [liveConnection] },
+        }),
+    });
+    const daemonProbe = new McpServerProbeService(repo, {
+      findAccountConnection: daemonConnections.find,
+    });
+
+    const stored = await repo.readAccountIndexEntry(serverId);
+    const presentation = accountRouting.lookupMcpAccountIndexEntry(
+      {
+        index: { version: 1, servers: [] },
+        state: 'presentation',
+        routing: [{ id: serverId, ...stored }],
+      },
+      serverId,
+    );
+    expect(presentation).toEqual({ kind: 'row', fields: stored ?? {} });
+    const electronFingerprint = await toolDiscovery.mcpToolsSourceFingerprint(
+      definition,
+      config,
+      'missing',
+      { lookup: presentation },
+    );
+    await expect(
+      toolDiscovery.mcpToolsSourceFingerprint(definition, config, 'missing', {
+        indexEntry: stored,
+      }),
+    ).resolves.toBe(electronFingerprint);
+    await toolDiscovery.writeMcpToolsCacheEntry(serverId, config.id, {
+      tools: ['list_issues', 'search_code'],
+      discoveredAt: now,
+      sourceFingerprint: electronFingerprint,
+    });
+    const daemonHit = await daemonProbe.getTools(
+      serverId,
+      config.id,
+      'missing',
+    );
+    expect(daemonHit?.tools).toEqual(['list_issues', 'search_code']);
+    expect(daemonHit?.sourceFingerprint).toBe(electronFingerprint);
+
+    const unknown = accountRouting.lookupMcpAccountIndexEntry(
+      {
+        index: { version: 1, servers: [] },
+        state: 'presentation',
+        routing: undefined,
+      },
+      serverId,
+    );
+    expect(unknown).toEqual({ kind: 'unknown' });
+    const unknownFingerprint = await toolDiscovery.mcpToolsSourceFingerprint(
+      definition,
+      config,
+      'missing',
+      { lookup: unknown },
+    );
+    expect(unknownFingerprint).not.toBe(electronFingerprint);
+    // Stable, so a probe's before-and-after check still holds, but never
+    // written to or served from the cache.
+    await expect(
+      toolDiscovery.mcpToolsSourceFingerprint(definition, config, 'missing', {
+        lookup: unknown,
+      }),
+    ).resolves.toBe(unknownFingerprint);
+    await toolDiscovery.writeMcpToolsCacheEntry(serverId, config.id, {
+      tools: ['guessed'],
+      discoveredAt: now,
+      sourceFingerprint: unknownFingerprint,
+    });
+    await expect(
+      toolDiscovery.getMcpToolsCacheEntry(
+        serverId,
+        config.id,
+        unknownFingerprint,
+      ),
+    ).resolves.toBeNull();
+    await expect(
+      toolDiscovery.getMcpToolsCacheEntry(
+        serverId,
+        config.id,
+        electronFingerprint,
+      ),
+    ).resolves.toMatchObject({ tools: ['list_issues', 'search_code'] });
   });
 });
 

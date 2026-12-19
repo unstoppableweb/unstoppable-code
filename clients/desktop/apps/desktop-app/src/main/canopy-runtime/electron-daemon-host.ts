@@ -94,6 +94,9 @@ import {
   CORE_WORKTREE_ACTIVITY_QUERY_DEFINITIONS,
   CORE_PANEL_LAYOUT_INSTRUCTION_DEFINITIONS,
   CORE_PANEL_LAYOUT_QUERY_DEFINITIONS,
+  CORE_SCRIPT_ACTIONS_INSTRUCTION_DEFINITIONS,
+  CORE_SCRIPT_ACTIONS_QUERY_DEFINITIONS,
+  CORE_SCRIPT_ACTIONS_STREAM_DEFINITIONS,
   CORE_CATALOG_MCP_SERVER_QUERY_DEFINITIONS,
   CORE_CATALOG_MCP_SERVER_INSTRUCTION_DEFINITIONS,
   CORE_APPROVAL_RULES_INSTRUCTION_DEFINITIONS,
@@ -174,6 +177,7 @@ export const ELECTRON_DAEMON_DEFINITIONS: {
     typeof ELECTRON_DAEMON_CHAT_READ_QUERIES &
     typeof CORE_WORKTREE_ACTIVITY_QUERY_DEFINITIONS &
     typeof CORE_PANEL_LAYOUT_QUERY_DEFINITIONS &
+    typeof CORE_SCRIPT_ACTIONS_QUERY_DEFINITIONS &
     typeof CORE_AGENT_SHARING_QUERY_DEFINITIONS &
     typeof CORE_AGENT_DEFERRED_TOOLS_QUERY_DEFINITIONS &
     typeof CORE_AGENT_PROCESS_PIDS_QUERY_DEFINITIONS &
@@ -206,13 +210,15 @@ export const ELECTRON_DAEMON_DEFINITIONS: {
     typeof CORE_SEARCH_INSTRUCTION_DEFINITIONS &
     typeof CORE_WORKSPACE_REPO_RULES_INSTRUCTIONS &
     typeof CORE_PANEL_LAYOUT_INSTRUCTION_DEFINITIONS &
+    typeof CORE_SCRIPT_ACTIONS_INSTRUCTION_DEFINITIONS &
     typeof LEDGER_E2E_INSTRUCTION_DEFINITIONS &
     typeof WORKER_AGENT_PROVIDER_USAGE_INSTRUCTION_DEFINITIONS;
   readonly streams: ElectronDaemonBaseStreams &
     typeof CORE_AGENT_SHARING_STREAM_DEFINITIONS &
     typeof CORE_AGENT_DEFERRED_TOOLS_HOST_STREAM_DEFINITIONS &
     ElectronDaemonMemoryToolsDefinitions['streams'] &
-    typeof ELECTRON_DAEMON_CHAT_EVENTS_STREAMS;
+    typeof ELECTRON_DAEMON_CHAT_EVENTS_STREAMS &
+    typeof CORE_SCRIPT_ACTIONS_STREAM_DEFINITIONS;
 } = {
   queries: {
     ...ELECTRON_DAEMON_BASE_DEFINITIONS.queries,
@@ -232,6 +238,8 @@ export const ELECTRON_DAEMON_DEFINITIONS: {
     ...CORE_WORKTREE_ACTIVITY_QUERY_DEFINITIONS,
     // Default panel layout templates and per-worktree layout mode reads (CAN-9905).
     ...CORE_PANEL_LAYOUT_QUERY_DEFINITIONS,
+    // Script actions sole writer & scanner reads (CAN-9910).
+    ...CORE_SCRIPT_ACTIONS_QUERY_DEFINITIONS,
     // Shared custom Agent queries on core-daemon (CAN-9909).
     ...CORE_AGENT_SHARING_QUERY_DEFINITIONS,
     // Deferred tools search query on core-daemon (CAN-9909).
@@ -280,6 +288,8 @@ export const ELECTRON_DAEMON_DEFINITIONS: {
     ...CORE_WORKSPACE_REPO_RULES_INSTRUCTIONS,
     // Default panel layout templates and per-worktree layout mode writes (CAN-9905).
     ...CORE_PANEL_LAYOUT_INSTRUCTION_DEFINITIONS,
+    // Script actions sole writer & scanner mutations and lifecycle (CAN-9910).
+    ...CORE_SCRIPT_ACTIONS_INSTRUCTION_DEFINITIONS,
     // The Ledger E2E seeder's hand-back (CAN-9905 LG-3b2); only an E2E
     // daemon serves it, and the protocol barrel does not carry it.
     ...LEDGER_E2E_INSTRUCTION_DEFINITIONS,
@@ -294,6 +304,8 @@ export const ELECTRON_DAEMON_DEFINITIONS: {
     ...CORE_AGENT_DEFERRED_TOOLS_HOST_STREAM_DEFINITIONS,
     ...ELECTRON_DAEMON_MEMORY_TOOLS_DEFINITIONS.streams,
     ...ELECTRON_DAEMON_CHAT_EVENTS_STREAMS,
+    // Script actions live change and add-discovery stream (CAN-9910).
+    ...CORE_SCRIPT_ACTIONS_STREAM_DEFINITIONS,
   },
 };
 type D = typeof ELECTRON_DAEMON_DEFINITIONS;
@@ -449,6 +461,17 @@ function e2eCloudAccountEnvironment(
     ...(process.env.CANOPY_LINEAR_API_BASE_URL
       ? {
           CANOPY_LINEAR_API_BASE_URL: process.env.CANOPY_LINEAR_API_BASE_URL,
+        }
+      : {}),
+    ...(process.env.CANOPY_E2E_SCRIPT_ALIAS_HOME &&
+    process.env.CANOPY_E2E_SCRIPT_ALIAS_HOME.length <= 4096 &&
+    !Array.from(process.env.CANOPY_E2E_SCRIPT_ALIAS_HOME).some((ch) => {
+      const code = ch.charCodeAt(0);
+      return code <= 0x1f || code === 0x7f;
+    })
+      ? {
+          CANOPY_E2E_SCRIPT_ALIAS_HOME:
+            process.env.CANOPY_E2E_SCRIPT_ALIAS_HOME,
         }
       : {}),
     ...(fixture &&

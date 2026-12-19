@@ -1,10 +1,18 @@
-import type { LiveShareHostShare } from '@canopy/protocol/canopy-core';
+import type {
+  LiveShareHostScope,
+  LiveShareHostShare,
+} from '@canopy/protocol/canopy-core';
+import type { LiveShareHelloPerson } from '@canopy/protocol/remote-control';
 import { listLiveShareHostSharesInDaemon } from '../canopy-runtime/daemon-live-share-route';
 import type { DeviceKeyPair } from '../remote-control/crypto/device-key';
 import { LiveShareHostTransport } from '../remote-control/live-share/host-transport';
 import type { RemoteLiveShareHosting } from '../remote-control/remote-control-service';
 import type { RemoteRelay } from '../remote-control/transport/relay-client';
 import { LIVE_SHARE_HOST_CORE } from './host-core';
+import {
+  createLiveShareTunnelOpen,
+  LiveShareShownDevServers,
+} from './dev-servers';
 import { secretSafeLiveShareValue } from './secret-safe';
 
 /*
@@ -34,10 +42,27 @@ export interface LiveShareHostingOptions {
   readonly onPresenceChange: () => void;
   /** After each list read that succeeded. */
   readonly onRefreshed?: () => void;
+  /** The shared entry's own name, for viewers that ask (CAN-10561). */
+  readonly entryName?: (
+    scope: LiveShareHostScope,
+  ) => Promise<string | undefined>;
+  /**
+   * The shared entry's folders (real paths) its scripts run in, for the
+   * dev-server tunnel (CAN-10565). Without it no tunnel is served.
+   */
+  readonly entryRoots?: (
+    scope: LiveShareHostScope,
+  ) => Promise<readonly string[]>;
+  /** The share's accepted people, for viewers that ask (CAN-10562). */
+  readonly people?: (
+    scope: LiveShareHostScope,
+  ) => Promise<readonly LiveShareHelloPerson[]>;
   readonly log?: (message: string, details?: unknown) => void;
 }
 
 export class LiveShareHosting implements RemoteLiveShareHosting {
+  /** The dev servers each shared entry's owner shows now (CAN-10565). */
+  readonly shownDevServers = new LiveShareShownDevServers();
   private shares: readonly LiveShareHostShare[] = [];
   private transport: LiveShareHostTransport | null = null;
   private retry: ReturnType<typeof setTimeout> | null = null;
@@ -51,7 +76,24 @@ export class LiveShareHosting implements RemoteLiveShareHosting {
     grants: ReadonlySet<string>;
   } | null = null;
 
-  constructor(private readonly options: LiveShareHostingOptions) {}
+  /** Dials viewers' streams to the shared entries' dev servers (CAN-10565). */
+  private readonly tunnelOpen:
+    | ReturnType<typeof createLiveShareTunnelOpen>
+    | undefined;
+
+  constructor(private readonly options: LiveShareHostingOptions) {
+    const { entryRoots, log } = options;
+    this.tunnelOpen =
+      entryRoots === undefined
+        ? undefined
+        : createLiveShareTunnelOpen({
+            admit: (viewer) => LIVE_SHARE_HOST_CORE.admit(viewer),
+            shown: this.shownDevServers,
+            entryRoots,
+            active: (grantId): boolean => this.hostedGrants().has(grantId),
+            ...(log && { log }),
+          });
+  }
 
   hosting(): boolean {
     return this.hostedGrants().size > 0;
@@ -96,6 +138,9 @@ export class LiveShareHosting implements RemoteLiveShareHosting {
       core: LIVE_SHARE_HOST_CORE,
       secretSafe: secretSafeLiveShareValue,
       onPresenceChange: this.options.onPresenceChange,
+      ...(this.options.entryName && { entryName: this.options.entryName }),
+      ...(this.tunnelOpen && { tunnelOpen: this.tunnelOpen }),
+      ...(this.options.people && { people: this.options.people }),
       ...(this.options.log && { log: this.options.log }),
     });
     this.transport = transport;
@@ -179,6 +224,28 @@ export class LiveShareHosting implements RemoteLiveShareHosting {
 
   viewingNow(shareId: string): readonly string[] {
     return this.transport?.viewingNow(shareId) ?? [];
+  }
+
+  /**
+   * The signed-in account's shared entries someone views now (CAN-10565):
+   * the ones whose layout the owner's window publishes.
+   */
+  layoutWanted(): { projectId: string; entryId: string }[] {
+    if (!this.options.flagEnabled()) return [];
+    const current = this.options.ownerAccountId();
+    if (current == null) return [];
+    return this.shares
+      .filter(
+        (share) =>
+          share.ownerAccountId === current &&
+          this.viewingNow(share.shareId).length > 0,
+      )
+      .map((share) => ({ projectId: share.projectId, entryId: share.entryId }));
+  }
+
+  /** Grants following the owner's view now (CAN-10565). */
+  followingNow(shareId: string): readonly string[] {
+    return this.transport?.followingNow(shareId) ?? [];
   }
 
   /**

@@ -4174,7 +4174,10 @@ import {
   createCoreMcpServerHandlers,
   McpServerDiskRepository,
 } from '@canopy/core-runtime/node/catalog/mcp-servers';
-import { CatalogMcpServerConfigSetEnabledParamsSchema } from '@canopy/protocol/canopy-core';
+import {
+  CatalogMcpServerConfigSetEnabledParamsSchema,
+  CORE_CATALOG_MCP_SERVER_SCHEMA_REVISIONS,
+} from '@canopy/protocol/canopy-core';
 import {
   readMcpServersIndexForPresentation,
   setInstalledMcpConfigEnabled,
@@ -4205,9 +4208,16 @@ describe('device MCP config toggle and index listing on the daemon (CAN-10242)',
   const CONFIG_IDS = ['c1', 'c2'];
   const created = '2026-12-07T00:00:00.000Z';
   const sent: { op: string; params: Record<string, unknown> }[] = [];
-  /** How the fake daemon's index listing fails. */
-  let daemonIndexList: 'invalidResult' | 'connectionLost' | 'declined' =
-    'invalidResult';
+  /**
+   * How the fake daemon's index listing fails, or `served` to answer it from
+   * this test's data root as the daemon does.
+   */
+  let daemonIndexList:
+    | 'invalidResult'
+    | 'connectionLost'
+    | 'declined'
+    | 'served' = 'invalidResult';
+  let daemonRepository: McpServerDiskRepository | null = null;
   let daemonReachable = true;
   /** Closes main's daemon session, as a disconnect does. */
   let sessionClosure = new AbortController();
@@ -4291,10 +4301,15 @@ describe('device MCP config toggle and index listing on the daemon (CAN-10242)',
   /** The daemon's index listing (failing) and toggle, on this test's data root. */
   const daemon = {
     query: jest.fn(
-      (op: string, params: Record<string, unknown>): Promise<never> => {
+      (op: string, params: Record<string, unknown>): Promise<unknown> => {
         sent.push({ op, params });
         if (op !== 'core.catalog.mcpServer.index.list')
           return Promise.reject(new Error(`unexpected ${op}`));
+        if (daemonIndexList === 'served') {
+          if (daemonRepository === null)
+            return Promise.reject(new Error('no daemon repository'));
+          return daemonRepository.loadIndexWithUrlBackfill();
+        }
         // A listing the dispatcher refused to send (a reply stricter than the
         // stored index), code-free as it answers, one whose reply is lost, or
         // one the daemon declines.
@@ -4354,12 +4369,14 @@ describe('device MCP config toggle and index listing on the daemon (CAN-10242)',
     daemon.instruction.mockClear();
     const dataRoot = paths.getDataDir();
     const repository = new McpServerDiskRepository(dataRoot);
+    daemonRepository = repository;
     daemonHandlers = createCoreMcpServerHandlers({
       listStatuses: jest.fn(),
       loadIndex: jest.fn(),
       loadServer: jest.fn(),
       saveServer: jest.fn(),
       deleteServer: jest.fn(),
+      planDelete: jest.fn(),
       setConfigEnabled: (serverId, configId, enabled, signal) =>
         repository.setConfigEnabled(serverId, configId, enabled, signal),
       checkHealth: jest.fn(),
@@ -4964,7 +4981,7 @@ describe('device MCP config toggle and index listing on the daemon (CAN-10242)',
               query: (
                 op: string,
                 params: Record<string, unknown>,
-              ): Promise<never> => daemon.query(op, params),
+              ): Promise<unknown> => daemon.query(op, params),
               connection: { transportClosed, signal: transport.signal },
               close: (): Promise<void> => {
                 hangUp();
@@ -5413,6 +5430,35 @@ describe('device MCP config toggle and index listing on the daemon (CAN-10242)',
       return whenIdle();
     });
     const target = { kind: 'mcp-config', serverId: SERVER_ID, configId: 'c1' };
+    // Installed Items lists the device index through the daemon (CAN-10371),
+    // and the pool opens a fresh session once the last one closed.
+    daemonIndexList = 'served';
+    acquire.mockImplementation(() => {
+      if (sessionClosure.signal.aborted) sessionClosure = new AbortController();
+      const closure = sessionClosure.signal;
+      return Promise.resolve({
+        client: {
+          get signal(): AbortSignal {
+            return closure;
+          },
+          // As the daemon advertises: the seam asks for index.list revision 2.
+          manifest: {
+            has: (): boolean => true,
+            schemaRevisions: new Map(
+              Object.entries(CORE_CATALOG_MCP_SERVER_SCHEMA_REVISIONS),
+            ),
+          },
+          query: daemon.query,
+          instruction: daemon.instruction,
+        },
+      } as unknown as Awaited<
+        ReturnType<
+          ReturnType<
+            typeof electronDaemonAccess.getElectronDaemonConnections
+          >['get']
+        >
+      >);
+    });
     try {
       for (const [sender, enabled] of [
         [1, { c1: true, c2: true }],

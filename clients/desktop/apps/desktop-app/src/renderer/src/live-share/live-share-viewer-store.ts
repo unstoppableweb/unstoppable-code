@@ -1,6 +1,10 @@
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import { create } from 'zustand';
+import { LiveShareCommentChangeSchema } from '@canopy/protocol/canopy-core';
+import { mentionsLiveSharePerson } from '@canopy/ui-app/sharing';
+import { z } from 'zod';
 import type {
+  LiveShareKeyedPerson,
   LiveShareSharedWithMeRow,
   LiveShareViewerEvent,
   LiveShareViewerStatus,
@@ -15,6 +19,11 @@ export interface LiveShareConnectionState {
   readonly status: LiveShareViewerStatus;
   readonly title?: string;
   readonly viewing?: number;
+  /**
+   * What the owner's computer serves this view (CAN-10565): `room` for room
+   * mode (CAN-10563) among them.
+   */
+  readonly serves?: readonly string[];
 }
 
 type FrameListener = (subscriptionId: string, frame: unknown) => void;
@@ -25,6 +34,18 @@ interface LiveShareViewerState {
   readonly connections: Readonly<Record<string, LiveShareConnectionState>>;
   /** Rows the person removed from the sidebar after losing access. */
   readonly dismissed: ReadonlySet<string>;
+  /**
+   * Each share's accepted people, by key, from its host's last hello that
+   * named them (CAN-10562): their registered names and avatars for its
+   * bubbles. Kept across reconnects; a host on an earlier version names none.
+   */
+  readonly people: Readonly<Record<string, readonly LiveShareKeyedPerson[]>>;
+  /**
+   * Shares whose room mentioned this person (`@Priya`) in a chat they
+   * didn't have open (CAN-10563): their "Shared with you" row is marked
+   * until they open that chat.
+   */
+  readonly mentioned: Readonly<Record<string, readonly string[]>>;
 }
 
 export const useLiveShareViewerStore = create<LiveShareViewerState>(() => ({
@@ -32,7 +53,65 @@ export const useLiveShareViewerStore = create<LiveShareViewerState>(() => ({
   openGrantId: null,
   connections: {},
   dismissed: new Set(),
+  people: {},
+  mentioned: {},
 }));
+
+/** The chats each share shows now, and the reader's name (CAN-10563). */
+const shownChats = new Map<string, Map<string, number>>();
+let readerName: string | null = null;
+
+/**
+ * A chat view shows this chat: a mention there is seen, and one that marked
+ * the row is cleared. Returns the function to call when it stops showing it.
+ */
+export function showLiveShareChat(
+  grantId: string,
+  chatId: string,
+  reader: string | null,
+): () => void {
+  readerName = reader;
+  const chats = shownChats.get(grantId) ?? new Map<string, number>();
+  chats.set(chatId, (chats.get(chatId) ?? 0) + 1);
+  shownChats.set(grantId, chats);
+  useLiveShareViewerStore.setState((state) => {
+    const marked = state.mentioned[grantId] ?? [];
+    if (!marked.includes(chatId)) return state;
+    const rest = marked.filter((id) => id !== chatId);
+    const mentioned = { ...state.mentioned };
+    if (rest.length === 0) delete mentioned[grantId];
+    else mentioned[grantId] = rest;
+    return { mentioned };
+  });
+  return (): void => {
+    const count = (chats.get(chatId) ?? 1) - 1;
+    if (count > 0) chats.set(chatId, count);
+    else chats.delete(chatId);
+  };
+}
+
+const CommentEventSchema = z.object({
+  kind: z.literal('item'),
+  item: z.object({ change: LiveShareCommentChangeSchema }),
+});
+
+/** Marks the row when the room mentions the reader in a chat not shown. */
+function noteMention(grantId: string, frame: unknown): void {
+  if (readerName === null) return;
+  const parsed = CommentEventSchema.safeParse(frame);
+  if (!parsed.success) return;
+  const { change } = parsed.data.item;
+  if (change.type !== 'comment.created' || change.comment.own) return;
+  const { chatId, body } = change.comment;
+  if (shownChats.get(grantId)?.has(chatId) === true) return;
+  if (!mentionsLiveSharePerson(body, readerName)) return;
+  useLiveShareViewerStore.setState((state) => {
+    const marked = state.mentioned[grantId] ?? [];
+    return marked.includes(chatId)
+      ? state
+      : { mentioned: { ...state.mentioned, [grantId]: [...marked, chatId] } };
+  });
+}
 
 const frameListeners = new Map<string, Set<FrameListener>>();
 
@@ -55,18 +134,28 @@ function apply(event: LiveShareViewerEvent): void {
       useLiveShareViewerStore.setState({ rows: event.shares });
       return;
     case 'status':
-      useLiveShareViewerStore.setState((state) => ({
-        connections: {
-          ...state.connections,
-          [event.grantId]: {
-            status: event.status,
-            ...(event.title !== undefined && { title: event.title }),
-            ...(event.viewing !== undefined && { viewing: event.viewing }),
+      useLiveShareViewerStore.setState((state) => {
+        // Kept across a reconnect's statuses until the next hello says.
+        const serves = event.serves ?? state.connections[event.grantId]?.serves;
+        return {
+          connections: {
+            ...state.connections,
+            [event.grantId]: {
+              status: event.status,
+              ...(event.title !== undefined && { title: event.title }),
+              ...(event.viewing !== undefined && { viewing: event.viewing }),
+              ...(serves !== undefined && { serves }),
+            },
           },
-        },
-      }));
+          ...(event.people !== undefined && {
+            people: { ...state.people, [event.grantId]: event.people },
+          }),
+        };
+      });
       return;
     case 'frame':
+      if (event.subscriptionId === 'comments')
+        noteMention(event.grantId, event.frame);
       for (const listener of Array.from(
         frameListeners.get(event.grantId) ?? [],
       ))
@@ -80,6 +169,8 @@ function apply(event: LiveShareViewerEvent): void {
         openGrantId: null,
         connections: {},
         dismissed: new Set(),
+        people: {},
+        mentioned: {},
       });
       return;
   }

@@ -1,6 +1,13 @@
 import type { ThinkingLevel } from '@canopy/protocol/thinking';
-import { LiveShareQuoteReference } from '@canopy/ui-app/sharing';
-import { liveShareQuoteMarker } from '@canopy/protocol/untrusted-quote';
+import {
+  LiveShareMentionMenu,
+  LiveShareQuoteReference,
+  LiveShareRoomAttachments,
+  LiveShareRoomStrip,
+} from '@canopy/ui-app/sharing';
+import { withLiveShareMarkers } from '@canopy/protocol/untrusted-quote';
+import { useLiveShareRoomComposerState } from '@/live-share/useLiveShareRoomComposerState';
+import { RoomRecipientControl } from '@/live-share/RoomRecipientControl';
 import { useLiveShareQuoteStore } from '@/live-share/live-share-comments';
 import { saveChatPluginSelections } from '@/lib/chatPluginSelectionSave';
 import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
@@ -728,6 +735,7 @@ import {
   buildPlanModeChip,
   buildQuestionReadyChip,
   ComposerSendButton,
+  ComposerSuggestionMenu,
   defaultChatPlaceholder,
   runningTurnPlaceholder,
   planCopyStateFromMarkdown,
@@ -1217,6 +1225,21 @@ function liveShareQuoteBlockedReason(
     return "A quoted message can't be scheduled. Remove it, or send now.";
   if (text.startsWith('/'))
     return "A quoted message can't go with a command. Remove it to run the command.";
+  return null;
+}
+
+/**
+ * Why room messages `@agent` attached can't go with this send (CAN-10563),
+ * as for a quote: a scheduled send or a command would drop them silently.
+ */
+function liveShareRoomBlockedReason(
+  scheduled: boolean,
+  text: string,
+): string | null {
+  if (scheduled)
+    return "Attached room messages can't be scheduled. Remove them, or send now.";
+  if (text.startsWith('/'))
+    return "Attached room messages can't go with a command. Remove them to run the command.";
   return null;
 }
 
@@ -4405,6 +4428,33 @@ function ChatInputContent({
     onSent: handleTerminalCommandSent,
   });
   const isTerminalMode = terminalMode.active;
+  // Live share room mode (CAN-10563): while someone else is in this chat,
+  // an empty composer's messages go to everyone and the agent acts only on
+  // `@agent`. Null where room mode doesn't apply; the composer is unchanged.
+  const roomComposer = useLiveShareRoomComposerState({
+    editor,
+    chatId: tabId,
+    draftText: serializedDraft.text,
+    enabled: !isEditingQueued && !isTerminalMode && !readOnly,
+    scheduled: tab?.scheduledSendDraft?.runAt !== undefined,
+    sync: () => setValue(structuredClone(editor.children)),
+  });
+  const roomMode = roomComposer?.mode === 'room';
+  // Why the last room message didn't go; its draft came back.
+  const [roomPostError, setRoomPostError] = useState<string | null>(null);
+  // Why the attached room messages can't go with this send.
+  const roomBlockedReason =
+    roomComposer !== null &&
+    roomComposer.recipient === 'agent' &&
+    roomComposer.attachments.length > 0
+      ? liveShareRoomBlockedReason(
+          tab?.scheduledSendDraft?.runAt !== undefined,
+          serializedDraft.text.trim(),
+        )
+      : null;
+  // A room message to everyone starts no turn: send goes grey.
+  const roomSendTone =
+    roomMode && roomComposer?.recipient === 'everyone' ? 'neutral' : 'accent';
   // Whether a send now asks to steer the running turn or waits in the queue
   // (CAN-7353). Only this composer's own native send carries the request.
   const runningTurnSendChoice = useRunningTurnSendChoice();
@@ -4447,6 +4497,8 @@ function ChatInputContent({
     // A text-only editor offers no `/`, `$` or `@` picker: each lists this
     // computer's skills, plugins or files (CAN-8586).
     enabled: !isTerminalMode && !readOnly && pickersEnabled,
+    // In room mode `@` mentions Agent or a person (CAN-10563).
+    at: !roomMode,
     dollar: isCodex,
     // The scope is the composer's target only. A harness or provider switch
     // commits in main after the picker already reads the new model, so a `/`
@@ -7400,6 +7452,8 @@ function ChatInputContent({
     nextSendWayRef.current = 'enter';
     if (!editingState && tab?.firstSendPreparing) return;
     if (cloudUploading || cloudChatDeleted) return;
+    // A new send replaces why the last room message didn't go.
+    setRoomPostError(null);
     // A paired computer's send carries the fence of this press, before the
     // submission waits behind earlier ones (CAN-8042).
     const pairedFence = mintFenceTokenFor(
@@ -7488,6 +7542,49 @@ function ChatInputContent({
       // surface the raw ResourceGuardError IPC text in the transcript.
       return;
     }
+    // Live share room mode (CAN-10563): without `@agent` the message goes
+    // to everyone in the chat and starts no turn. It's the owner's room
+    // message, kept beside viewers' and never sent to the agent.
+    // A scheduled send and a command are the agent's: they go on as usual.
+    if (
+      roomComposer !== null &&
+      roomComposer.mode === 'room' &&
+      roomComposer.recipient === 'everyone' &&
+      !editingState &&
+      !isTerminalMode &&
+      scheduledRunAt === undefined &&
+      !trimmed.startsWith('/')
+    ) {
+      // A room message is text only; files go to the agent.
+      if (submittedAttachments.length > 0) {
+        setRoomPostError(
+          'Files go to the agent. Add @agent to send them, or remove them.',
+        );
+        return;
+      }
+      const posted = structuredClone(editor.children);
+      resetEditor(editor);
+      setValue(createEmptyValue());
+      if (tabId) useChatStore.getState().clearTabDraft(tabId);
+      setRoomPostError(null);
+      void roomComposer.room.post(trimmed).then((result) => {
+        if (result.ok) return;
+        setRoomPostError(result.message);
+        restoreEditorContent(editor, posted);
+        setValue(structuredClone(editor.children));
+      });
+      return;
+    }
+    // Attached room messages ride an ordinary send only; the strip says why.
+    if (
+      !editingState &&
+      !isTerminalMode &&
+      roomComposer !== null &&
+      roomComposer.recipient === 'agent' &&
+      roomComposer.attachments.length > 0 &&
+      liveShareRoomBlockedReason(scheduledRunAt !== undefined, trimmed) !== null
+    )
+      return;
     if (billingSendBlocked && !editingState && !isTerminalMode) {
       // Keep the draft and open the No billing source notice's provider list
       // instead of sending a turn main would refuse.
@@ -7532,6 +7629,16 @@ function ChatInputContent({
       !editingState && !isTerminalMode && tabId !== undefined
         ? useLiveShareQuoteStore.getState().byChat[tabId]
         : undefined;
+    // The room messages `@agent` attaches (CAN-10563), as the chips show
+    // them at Send: a chip the owner removed is left out of the turn.
+    const stagedRoomIds =
+      !editingState &&
+      !isTerminalMode &&
+      !tab?.scheduledSendDraft?.runAt &&
+      roomComposer !== null &&
+      roomComposer.recipient === 'agent'
+        ? roomComposer.attachments.map((message) => message.commentId)
+        : [];
     // The target worktree's active plan, read at submit before anything
     // yields: a plan focused while this send waits belongs to the next one.
     const activePlan = captureActivePlanContext(
@@ -7579,6 +7686,7 @@ function ChatInputContent({
         if (tabId) chatStore.removePendingEditorSelection(tabId, selectionId);
       }
       if (tabId && stagedQuote) useLiveShareQuoteStore.getState().clear(tabId);
+      if (stagedRoomIds.length > 0) roomComposer?.sent();
     }
     if (reserveComposerInputs || draftSubmission) {
       const chatStore = useChatStore.getState();
@@ -7705,10 +7813,14 @@ function ChatInputContent({
           freshness: selectionFreshnessRef.current[selection.id] ?? 'checking',
         })),
       );
-      // The attached quote's reference leads the visible text; main resolves
-      // the comment itself from core's store at send (CAN-10119).
-      if (stagedQuote && reserveComposerInputs)
-        expanded.text = `${liveShareQuoteMarker(stagedQuote.commentId)}\n${expanded.text}`;
+      // The attached quote's reference leads the visible text, then the
+      // attached room messages'; main resolves each from core's store at
+      // send (CAN-10119, CAN-10563).
+      if (reserveComposerInputs)
+        expanded.text = withLiveShareMarkers(expanded.text, {
+          quotedCommentId: stagedQuote?.commentId ?? null,
+          roomCommentIds: stagedRoomIds,
+        });
 
       if (editingState) {
         const inputMode = dictationInputModeRef.current;
@@ -8104,6 +8216,7 @@ function ChatInputContent({
       () => submittingDraftRevisionsRef.current.delete(submittedDraftRevision),
     );
   }, [
+    roomComposer,
     showDraftPromotionProblem,
     noteSteeredSend,
     botsEnabled,
@@ -8995,7 +9108,12 @@ function ChatInputContent({
     hasDraftText: serializedDraft.text.length > 0,
     // Voice mode's row spans the box and its live words wrap; the shell
     // keeps it a pill on its own (`voiceOnly`).
-    allowed: composerHoldsOneRow && !voiceModeActive,
+    // Room mode's strip sits above the editor, so the box never folds to
+    // one row while it shows (CAN-10563).
+    allowed:
+      composerHoldsOneRow &&
+      !voiceModeActive &&
+      !(roomComposer !== null && (roomMode || roomComposer.notice !== null)),
     draftRevision: value,
     minTextWidth: composerHasSideChips
       ? CHAT_COMPOSER_MIN_TEXT_WIDTH_PX
@@ -9620,6 +9738,8 @@ function ChatInputContent({
   });
 
   const handleKeyDown = (e: KeyboardEvent<HTMLDivElement>): void => {
+    // The room's `@` menu (CAN-10563) takes its keys first while open.
+    if (roomComposer?.mention.onKeyDown(e)) return;
     // The `!` typeahead runs before send: Enter/Tab pick a script while it is
     // open, and an unmatched draft still sends raw.
     if (scriptTypeahead.handleKeyDown(e)) return;
@@ -10091,11 +10211,13 @@ function ChatInputContent({
                     ? 'Enter your plan adjustments here…'
                     : approvalPending
                       ? 'Answer the approval above first'
-                      : isStreaming
-                        ? runningTurnPlaceholder(runningTurnSendMode)
-                        : isAccountHarness
-                          ? 'Send a message'
-                          : (promptSuggestion ?? chatPlaceholder)
+                      : roomMode
+                        ? 'Message everyone, or type @agent'
+                        : isStreaming
+                          ? runningTurnPlaceholder(runningTurnSendMode)
+                          : isAccountHarness
+                            ? 'Send a message'
+                            : (promptSuggestion ?? chatPlaceholder)
       }
       placeholderSuffix={
         promptSuggestion !== null ? <PromptSuggestionKeyHint /> : undefined
@@ -10143,119 +10265,125 @@ function ChatInputContent({
         inline={composerInline || promptOpen}
         rowRef={bottomRowRef}
         leadingSlot={
-          <div
-            // The prompt shows no +, but + stays mounted out of view: its menu
-            // is the popup @, / and $ open over the box, there as here.
-            className={
-              promptOpen
-                ? 'sr-only'
-                : composerInline
-                  ? `relative shrink-0 ${ONE_LINE_COMPOSER_CLASS_NAMES.leading}`
-                  : 'relative shrink-0'
-            }
-            inert={promptOpen}
-            data-chat-cancel-shortcut-ignore={
-              composerMenu.open ? 'true' : undefined
-            }
-          >
-            {/* Non-interactive anchor for composer submenus. `Menu` attaches an
+          <>
+            <div
+              // The prompt shows no +, but + stays mounted out of view: its menu
+              // is the popup @, / and $ open over the box, there as here.
+              className={
+                promptOpen
+                  ? 'sr-only'
+                  : composerInline
+                    ? `relative shrink-0 ${ONE_LINE_COMPOSER_CLASS_NAMES.leading}`
+                    : 'relative shrink-0'
+              }
+              inert={promptOpen}
+              data-chat-cancel-shortcut-ignore={
+                composerMenu.open ? 'true' : undefined
+              }
+            >
+              {/* Non-interactive anchor for composer submenus. `Menu` attaches an
                   ArrowDown/ArrowUp open listener to its anchor, so anchoring the
                   popup on the wrapper that CONTAINS the `+` button gave ArrowDown a
                   second meaning: the button's keydown bubbled to the wrapper and
                   opened both surfaces. This span shares the wrapper's box (so
                   placement is unchanged) without containing the trigger. */}
-            <span
-              ref={composerPopupAnchorRef}
-              aria-hidden="true"
-              className="pointer-events-none absolute inset-0"
-            />
-            <ComposerPlusMenu
-              key={modelChangeKey}
-              {...(canAttachFiles
-                ? {
-                    onPickAttachment: (): void =>
-                      void handleImportAttachments(),
-                  }
-                : {})}
-              {...(scopeCapabilities.chatInterfaceModes === true &&
-              pickersEnabled
-                ? { onPickLinear: (): void => setLinearPickerOpen(true) }
-                : {})}
-              disabled={isTerminalMode || sandbox}
-              dataTestIdPrefix="chat-input"
-              // The pickers' spacing: clear of the composer, like the
-              // model and approval menus.
-              gap={PICKER_GAP}
-              triggerRef={plusTriggerRef}
-              capsuleTrigger
-              // A chat scope that serves no attachments, plugins, files or
-              // composer actions shows no `+`; each key a backend turns on
-              // brings its row, and the `+`, back.
-              hideTriggerWhenEmpty
-              controller={composerMenu}
-              {...(fileTypeaheadEnabled
-                ? {
-                    searchFiles: searchComposerFiles,
-                    onSelectFile: (
-                      file: Parameters<typeof composerMenu.insertFile>[0],
-                    ): void => composerMenu.insertFile(file, fileRepos.length),
-                  }
-                : {})}
-              multiRepo={fileRepos.length > 1}
-              commands={composerCommands}
-              pluginSelections={effectivePluginSelections}
-              providerScope={effectiveProviderType ?? 'mixed'}
-              // The inline pick lists this computer's marketplaces and writes
-              // the local core's selection: a cloud or paired chat picks from
-              // its own catalog.
-              {...(localPluginControls.inlinePick
-                ? {
-                    onSelectPlugin: (
-                      ref: { marketplaceId: string; pluginName: string },
-                      { label, enabled }: { label: string; enabled: boolean },
-                    ): void => {
-                      // The mention pill lands regardless of enablement state
-                      // so an already-enabled plugin can still be called out
-                      // inline.
-                      composerMenu.insertPlugin({ ...ref, label });
-                      syncEditorValue();
-                      if (!enabled) void enablePluginsForChat([ref]);
-                    },
-                  }
-                : {})}
-              onSelectCommand={handleCommandSelect}
-              isRefreshing={isRefreshing || fileIndexLoading}
-              additionalItems={buildChatComposerPlusItems({
-                ...(canChangePluginSelections
-                  ? { onOpenPlugins: (): void => void openPluginsModal() }
-                  : {}),
-                hasPluginSelections,
-                recommendedOff,
-                ...(canUsePlanMode
+              <span
+                ref={composerPopupAnchorRef}
+                aria-hidden="true"
+                className="pointer-events-none absolute inset-0"
+              />
+              <ComposerPlusMenu
+                key={modelChangeKey}
+                {...(canAttachFiles
                   ? {
-                      plan: {
-                        on: planMode,
-                        readOnly: workflowGates.planModeReadOnly,
-                        disabled:
-                          isTerminalMode || (isAccountHarness && isStreaming),
-                        onToggle: (): void => togglePlanMode(targetOverride),
+                      onPickAttachment: (): void =>
+                        void handleImportAttachments(),
+                    }
+                  : {})}
+                {...(scopeCapabilities.chatInterfaceModes === true &&
+                pickersEnabled
+                  ? { onPickLinear: (): void => setLinearPickerOpen(true) }
+                  : {})}
+                disabled={isTerminalMode || sandbox}
+                dataTestIdPrefix="chat-input"
+                // The pickers' spacing: clear of the composer, like the
+                // model and approval menus.
+                gap={PICKER_GAP}
+                triggerRef={plusTriggerRef}
+                capsuleTrigger
+                // A chat scope that serves no attachments, plugins, files or
+                // composer actions shows no `+`; each key a backend turns on
+                // brings its row, and the `+`, back.
+                hideTriggerWhenEmpty
+                controller={composerMenu}
+                {...(fileTypeaheadEnabled
+                  ? {
+                      searchFiles: searchComposerFiles,
+                      onSelectFile: (
+                        file: Parameters<typeof composerMenu.insertFile>[0],
+                      ): void =>
+                        composerMenu.insertFile(file, fileRepos.length),
+                    }
+                  : {})}
+                multiRepo={fileRepos.length > 1}
+                commands={composerCommands}
+                pluginSelections={effectivePluginSelections}
+                providerScope={effectiveProviderType ?? 'mixed'}
+                // The inline pick lists this computer's marketplaces and writes
+                // the local core's selection: a cloud or paired chat picks from
+                // its own catalog.
+                {...(localPluginControls.inlinePick
+                  ? {
+                      onSelectPlugin: (
+                        ref: { marketplaceId: string; pluginName: string },
+                        { label, enabled }: { label: string; enabled: boolean },
+                      ): void => {
+                        // The mention pill lands regardless of enablement state
+                        // so an already-enabled plugin can still be called out
+                        // inline.
+                        composerMenu.insertPlugin({ ...ref, label });
+                        syncEditorValue();
+                        if (!enabled) void enablePluginsForChat([ref]);
                       },
                     }
-                  : {}),
-                ...(showScheduleControls
-                  ? { onSchedule: (): void => setScheduleModalOpen(true) }
-                  : {}),
-                ...(interfaceModeOptions && interfaceModeControl
-                  ? {
-                      interfaceModes: {
-                        options: interfaceModeOptions,
-                        onSelect: interfaceModeControl.onChange,
-                      },
-                    }
-                  : {}),
-              })}
-            />
-          </div>
+                  : {})}
+                onSelectCommand={handleCommandSelect}
+                isRefreshing={isRefreshing || fileIndexLoading}
+                additionalItems={buildChatComposerPlusItems({
+                  ...(canChangePluginSelections
+                    ? { onOpenPlugins: (): void => void openPluginsModal() }
+                    : {}),
+                  hasPluginSelections,
+                  recommendedOff,
+                  ...(canUsePlanMode
+                    ? {
+                        plan: {
+                          on: planMode,
+                          readOnly: workflowGates.planModeReadOnly,
+                          disabled:
+                            isTerminalMode || (isAccountHarness && isStreaming),
+                          onToggle: (): void => togglePlanMode(targetOverride),
+                        },
+                      }
+                    : {}),
+                  ...(showScheduleControls
+                    ? { onSchedule: (): void => setScheduleModalOpen(true) }
+                    : {}),
+                  ...(interfaceModeOptions && interfaceModeControl
+                    ? {
+                        interfaceModes: {
+                          options: interfaceModeOptions,
+                          onSelect: interfaceModeControl.onChange,
+                        },
+                      }
+                    : {}),
+                })}
+              />
+            </div>
+            {roomMode && roomComposer !== null && !promptOpen && (
+              <RoomRecipientControl roomComposer={roomComposer} />
+            )}
+          </>
         }
         planMode={
           promptOpen
@@ -10407,6 +10535,7 @@ function ChatInputContent({
                     : cloudChatDeleted
                       ? { blockedReason: 'This chat was deleted' }
                       : {})}
+                tone={roomSendTone}
                 dataTestId="chat-running-turn-send"
               />
             </>
@@ -10429,6 +10558,8 @@ function ChatInputContent({
               />
             </>
           ) : voiceMode !== null &&
+            // In room mode the grey send keeps its slot (CAN-10563).
+            !roomMode &&
             !draftHasSendableContent &&
             pendingModelChange === undefined ? (
             // Nothing to send: voice mode is the primary action, in Send's
@@ -10455,6 +10586,10 @@ function ChatInputContent({
                   cloudChatDeleted
                 }
                 pending={pendingModelChange !== undefined}
+                tone={roomSendTone}
+                {...(roomSendTone === 'neutral' && {
+                  actionLabel: 'Send to everyone',
+                })}
                 {...(chatSendDisabled
                   ? {
                       blockedReason:
@@ -11535,6 +11670,55 @@ function ChatInputContent({
               />
             </div>
           )}
+        {roomComposer !== null &&
+          (roomMode || roomComposer.notice !== null) && (
+            <div className="flex min-w-0 flex-col px-2 pt-2">
+              <LiveShareRoomStrip
+                people={roomComposer.room.people}
+                entryName={roomComposer.room.entryName}
+                notice={roomComposer.notice}
+              />
+              <LiveShareRoomAttachments
+                messages={roomComposer.attachments}
+                onRemove={roomComposer.removeAttachment}
+              />
+              {roomBlockedReason !== null && (
+                <FieldError
+                  id="live-share-room-blocked"
+                  data-testid="live-share-room-blocked"
+                >
+                  {roomBlockedReason}
+                </FieldError>
+              )}
+              {roomPostError !== null && (
+                <FieldError
+                  id="live-share-room-post-error"
+                  data-testid="live-share-room-post-error"
+                >
+                  {roomPostError}
+                </FieldError>
+              )}
+            </div>
+          )}
+        {roomComposer !== null && (
+          <ComposerSuggestionMenu
+            open={roomComposer.mention.open}
+            onDismiss={roomComposer.mention.dismiss}
+            anchorRef={composerMenu.anchorRef}
+            boundaryRef={composerMenu.editorRef}
+            composerRef={dropContainerRef}
+            returnFocusRef={composerMenu.editorRef}
+            aria-label="Mention"
+            data-testid="live-share-mention-typeahead"
+          >
+            <LiveShareMentionMenu
+              people={roomComposer.mention.people}
+              activeIndex={roomComposer.mention.activeIndex}
+              onPickAgent={roomComposer.mention.pickAgent}
+              onPickPerson={roomComposer.mention.pickPerson}
+            />
+          </ComposerSuggestionMenu>
+        )}
         {attachedQuote !== undefined && tabId !== undefined && (
           <div className="flex min-w-0 px-2 pt-2">
             <LiveShareQuoteReference

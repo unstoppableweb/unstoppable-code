@@ -54,8 +54,9 @@ export class ChatChildDeleteFence {
       await new Promise<void>((resolve) => state.waiters.push(resolve));
     return state.generation;
   }
-  public restore(chatId: string): number {
-    const state = this.state(chatId);
+  public restoreIfDeleted(chatId: string): number | undefined {
+    const state = this.parents.get(chatId);
+    if (!state?.deleted) return undefined;
     state.generation += 1;
     state.deleted = false;
     return state.generation;

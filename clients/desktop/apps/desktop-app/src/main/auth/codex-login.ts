@@ -13,7 +13,10 @@ import { isProviderSignInLink } from '@canopy/desktop-shared/lib/provider-sign-i
 import type { CodexAuthenticationSession } from '@canopy/execution-engine/node/codex-runtime';
 import { getCodexRuntimeService } from '../codex/runtime-service';
 import { peekObservabilityService } from '../observability';
-import { beginCodexAccountTransition } from './codex-account-transition';
+import {
+  beginCodexAccountTransition,
+  nextCodexAccountCutoverGeneration,
+} from './codex-account-transition';
 import { agentSessionRuntime } from '@canopy/core-runtime/node/agent/session';
 import { getActivePipelineExecutionHandles } from '../pipelines/pipeline-execution-registry';
 import {
@@ -379,10 +382,16 @@ export class CodexLoginManager {
     this.browserLoginUrl = null;
     if (!this.settling) {
       // The dedicated worker can replace the account without notifying the
-      // shared connection. Fence before verification and grant recording.
-      if (outcome === 'success') {
-        this.endUsageTransition = beginCodexAccountTransition();
+      // shared connection. Fence before verification and grant recording, on
+      // every outcome: a cancel, failure or abandonment can race the worker
+      // saving the new account, so the previous account's usage must not be
+      // served meanwhile (CAN-9909). Verification or abandonment ends it.
+      this.endUsageTransition?.();
+      this.endUsageTransition = beginCodexAccountTransition();
+      try {
         peekObservabilityService()?.noteCodexAccountTransition();
+      } catch {
+        // A failing observability listener must not strand managed sign-in.
       }
       this.publish({
         phase: 'verifying',
@@ -449,6 +458,18 @@ export class CodexLoginManager {
     this.timeout = null;
     await session.close().catch(() => undefined);
     if (this.session === session) this.session = null;
+    // A cancel that raced this cleanup raised the usage fence and its
+    // verification then found no session; no login ran, so release the fence
+    // and read usage again (CAN-9909).
+    if (this.endUsageTransition) {
+      this.endUsageTransition();
+      this.endUsageTransition = null;
+      try {
+        peekObservabilityService()?.noteCodexAccountTransition();
+      } catch {
+        // A failing observability listener must not skip session release.
+      }
+    }
     this.releaseSessions?.();
     this.releaseSessions = null;
     this.publish({
@@ -466,6 +487,12 @@ export class CodexLoginManager {
     this.cancelled = true;
     if (this.timeout) clearTimeout(this.timeout);
     this.timeout = null;
+    const cutoverConfirmed = session
+      ? await session.ready.then(
+          () => true,
+          () => false,
+        )
+      : false;
     try {
       if (this.state.attemptId)
         await revokeCodexAuthenticationGrant(this.state.attemptId);
@@ -480,11 +507,18 @@ export class CodexLoginManager {
     }
     if (this.session === session) this.session = null;
     // Abandonment closes the lease without a commit. Start a fresh read
-    // here too, since the worker may already have changed the account.
+    // here only if the shared app-server cutover actually succeeded.
     if (this.endUsageTransition) {
       this.endUsageTransition();
       this.endUsageTransition = null;
-      peekObservabilityService()?.noteCodexAccountTransition();
+      try {
+        peekObservabilityService()?.noteCodexAccountTransition({
+          cutoverConfirmed,
+          cutoverGeneration: nextCodexAccountCutoverGeneration(),
+        });
+      } catch {
+        // A failing observability listener must not skip session release.
+      }
     }
     this.releaseSessions?.();
     this.releaseSessions = null;
@@ -525,6 +559,10 @@ export class CodexLoginManager {
         await recordCodexAuthenticationGrant(attemptId, recoveryFingerprint);
       }
       if (!isCurrent()) return;
+      const cutoverConfirmed = await session.ready.then(
+        () => true,
+        () => false,
+      );
       await session.close();
       if (!isCurrent()) return;
       // Cancellation can abandon verification until the verified account is
@@ -535,7 +573,9 @@ export class CodexLoginManager {
       // post-cutover usage read. A failed verification keeps the fence.
       this.endUsageTransition?.();
       this.endUsageTransition = null;
-      const committedAccount = await commitVerifiedCodexAccount(account);
+      const committedAccount = await commitVerifiedCodexAccount(account, {
+        cutoverConfirmed,
+      });
       this.committing = false;
       if (!isCurrent()) return;
       this.session = null;

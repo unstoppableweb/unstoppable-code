@@ -101,6 +101,12 @@ export { DelegationRegistryOperationError };
 // CAN-9199 S31a: the messaging module's retired-scope refusal reaches the
 // moved store only through this installer, like every daemon chat module.
 export { retiredChatScopeReason } from '@canopy/core-runtime/node/chat/storage/retired-chat-scope-guard';
+// CAN-9912 S27b: the scope module's archive capture writer claims the
+// desktop's reservation through this installer, never around it.
+export {
+  CHAT_SCOPE_WRITER_LOCKS_DIRECTORY,
+  withArchiveCaptureWriter,
+} from '@canopy/core-runtime/node/chat/storage/chat-delta-journal/writer-lock';
 // CAN-9909 8-C D2: the launch module's attempt ledger reaches the moved
 // store the same way.
 export {

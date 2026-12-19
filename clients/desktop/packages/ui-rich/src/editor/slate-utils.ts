@@ -281,6 +281,42 @@ export function insertTextAtCursor(editor: ChatEditor, text: string): void {
 }
 
 /**
+ * The draft's text from its start to a collapsed caret, for a typeahead
+ * that reads the word being typed (`@` mentions, CAN-10563); null while
+ * text is selected or the editor has no caret.
+ */
+export function textBeforeCursor(editor: ChatEditor): string | null {
+  const selection = editor.selection;
+  if (!selection || !Range.isCollapsed(selection)) return null;
+  try {
+    return Editor.string(editor, {
+      anchor: Editor.start(editor, []),
+      focus: selection.anchor,
+    });
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Replaces the `length` characters before the caret with `text`, as a
+ * typeahead does when the person picks a row.
+ */
+export function replaceTextBeforeCursor(
+  editor: ChatEditor,
+  length: number,
+  text: string,
+): void {
+  if (length > 0)
+    Transforms.delete(editor, {
+      distance: length,
+      unit: 'character',
+      reverse: true,
+    });
+  Transforms.insertText(editor, text);
+}
+
+/**
  * Append text at the end of the draft, after a blank line when the draft has
  * content, wherever the caret or selection is: an inserted request never
  * replaces or splits what the user typed (CAN-6801). Desktop's composer

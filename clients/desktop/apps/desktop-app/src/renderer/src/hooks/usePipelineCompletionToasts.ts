@@ -16,6 +16,13 @@ import {
 } from '@canopy/ui-shared/lib';
 import type { AppError } from '@canopy/protocol/app-errors';
 import type { ExecutionEvent } from '@canopy/execution-engine/types/pipeline';
+import { parseBotModeOrigins } from '@canopy/protocol/bots/bot-mode-origins';
+import { executionBotModeBlock } from '@canopy/execution-engine/pipelines/bot-mode-block';
+import {
+  addBotModeBlockToast,
+  botModeBlockToastKey,
+  botModeBlockToastPrefix,
+} from '@/lib/workflows/bot-mode-block-toast';
 
 /**
  * A workflow's visible failure. Only a run with a space has a stable identity,
@@ -27,6 +34,18 @@ function pipelineFailureToastKey({
   return state.project_id && state.worktree_id
     ? `pipeline:${state.project_id}/${state.worktree_id}/${state.pipeline_id}`
     : undefined;
+}
+
+/**
+ * Whether a run's success says the Bot whose mode stopped an earlier run no
+ * longer stops it: the run carried that Bot (or any Bot, when the stop named
+ * none). A person's run, or another Bot's, says nothing about it.
+ */
+function clearsStopOf(event: ExecutionEvent, botId: string | null): boolean {
+  const origins = parseBotModeOrigins(event.state.bot_mode_origins);
+  // A garbled set ran at the Read-only floor: its success says nothing either.
+  if (origins.kind !== 'set' || origins.origins.length === 0) return false;
+  return botId === null || origins.origins.some((origin) => origin === botId);
 }
 
 /** A failed execution is an app failure; a finished failed run is the person's. */
@@ -52,6 +71,18 @@ export function usePipelineCompletionToasts(): void {
     // The start of the newest failure on screen per workflow and space: a run
     // that started earlier can't speak for the one that failed after it.
     const failedStarts = new Map<string, string>();
+    // How often each Bot mode cause stopped a workflow since it first did.
+    const blockRepeats = new Map<
+      string,
+      {
+        readonly count: number;
+        readonly since: string;
+        /** The start of the newest stopped run, which a success must follow. */
+        readonly latest: string;
+        /** The Bot whose mode stopped it; null when none was named. */
+        readonly botId: string | null;
+      }
+    >();
     const unsubscribe = window.pipelines.onExecutionEvent((event) => {
       const toastType = getToastType(event);
       if (!toastType) {
@@ -101,6 +132,37 @@ export function usePipelineCompletionToasts(): void {
           : {}),
       };
       const key = pipelineFailureToastKey(event);
+      const block =
+        toastType === 'error' ? executionBotModeBlock(event.state) : undefined;
+      if (block !== undefined) {
+        // CAN-10162 R5: a Bot's mode stopped it. Nothing broke, so it is a
+        // warning that names the Bot and opens its mode, not an error.
+        // Repeats of one cause (a schedule firing again) update one toast.
+        const blockKey = botModeBlockToastKey(event, block);
+        const seen = blockRepeats.get(blockKey);
+        const count = (seen?.count ?? 0) + 1;
+        const since = seen?.since ?? event.state.started_at;
+        const latest =
+          seen !== undefined && seen.latest > event.state.started_at
+            ? seen.latest
+            : event.state.started_at;
+        blockRepeats.set(blockKey, {
+          count,
+          since,
+          latest,
+          botId: block.botId,
+        });
+        addBotModeBlockToast({
+          event,
+          block,
+          key: blockKey,
+          count,
+          since,
+          open: onClick,
+          meta,
+        });
+        return;
+      }
       if (toastType === 'error') {
         const failedStart =
           key === undefined ? undefined : failedStarts.get(key);
@@ -121,6 +183,19 @@ export function usePipelineCompletionToasts(): void {
           meta,
         });
         return;
+      }
+      if (toastType === 'success') {
+        // A run the same Bot started, begun after the newest stop, got
+        // through: the cause cleared, so its grouped warning leaves with it.
+        for (const [blockKey, seen] of Array.from(blockRepeats.entries()))
+          if (
+            blockKey.startsWith(botModeBlockToastPrefix(event)) &&
+            event.state.started_at >= seen.latest &&
+            clearsStopOf(event, seen.botId)
+          ) {
+            blockRepeats.delete(blockKey);
+            clearFailureToast(blockKey);
+          }
       }
       if (toastType === 'success' && key !== undefined) {
         const failedStart = failedStarts.get(key);

@@ -569,6 +569,24 @@ export type CoreScriptLocalChange =
   | { kind: 'remove'; name: string };
 
 /**
+ * Options controlling how {@link planLocalScriptChanges} plans updates and
+ * removals on a replan.
+ */
+export interface PlanLocalScriptChangesOptions {
+  /**
+   * When set, only script names present in this set may be removed.
+   */
+  readonly removableNames?: ReadonlySet<string>;
+  /**
+   * The target's own settings observed when this draft started. When provided,
+   * only scripts whose value changed relative to `base` are set or removed on
+   * replan, so concurrent additions, edits, and deletions by other clients on
+   * untouched scripts are preserved.
+   */
+  readonly base?: ScriptSourceMap | undefined;
+}
+
+/**
  * The per-script changes that turn a target's own settings into `desired`,
  * comparing both as the settings writer stores them. Unchanged scripts get no
  * change, so applying the plan never touches a script the caller kept.
@@ -576,14 +594,26 @@ export type CoreScriptLocalChange =
 export function planLocalScriptChanges(
   current: ScriptSourceMap | undefined,
   desired: ScriptInputMap | undefined,
+  options?: PlanLocalScriptChangesOptions,
 ): CoreScriptLocalChange[] {
   // Maps, so a name such as `constructor` is never mistaken for a setting.
   const stored = new Map(
     Object.entries(normalizeScriptInputMap(current) ?? {}),
   );
   const next = new Map(Object.entries(normalizeScriptInputMap(desired) ?? {}));
+  const base =
+    options?.base === undefined
+      ? undefined
+      : new Map(Object.entries(normalizeScriptInputMap(options.base) ?? {}));
   const changes: CoreScriptLocalChange[] = [];
   for (const [name, value] of next) {
+    if (
+      base !== undefined &&
+      base.has(name) &&
+      JSON.stringify(base.get(name)) === JSON.stringify(value)
+    ) {
+      continue;
+    }
     if (
       !stored.has(name) ||
       JSON.stringify(stored.get(name)) !== JSON.stringify(value)
@@ -591,8 +621,12 @@ export function planLocalScriptChanges(
       changes.push({ kind: 'set', name, value });
     }
   }
+  const removable = options?.removableNames;
   for (const name of stored.keys()) {
-    if (!next.has(name)) changes.push({ kind: 'remove', name });
+    if (next.has(name)) continue;
+    if (base !== undefined && !base.has(name)) continue;
+    if (removable !== undefined && !removable.has(name)) continue;
+    changes.push({ kind: 'remove', name });
   }
   return changes;
 }

@@ -26,7 +26,11 @@ import {
 } from '@canopy/protocol/pipelines';
 import {
   scanSharedSkillForSecrets,
+  sharedSkillCreateBody,
   sharedSkillSecretMessage,
+  sharedSkillUpdateBody,
+  type SharedSkillCreateBody,
+  type SharedSkillUpdateBody,
 } from '@canopy/protocol/skills';
 import {
   assertCanopyCloudCapability,
@@ -264,11 +268,15 @@ function assertInstalledSourceScope(
     throw new Error('A copy of an installed skill stays private.');
 }
 
-export async function createSharedSkill(
+/**
+ * Everything a share's create checks before its POST (CAN-10540): the scope,
+ * the selected context, the authorized SKILL.md bytes, the checked hash and
+ * the secret scan. Answers the body to send; it sends nothing.
+ */
+export async function prepareSharedSkillCreate(
   request: CreateSharedSkillRequest,
-  credentialContext?: CanopyCloudCredentialContext,
   options: SkillShareSourceOptions = {},
-): Promise<SharedSkillDetail> {
+): Promise<SharedSkillCreateBody> {
   assertShareScopeTarget(request, 'a skill');
   assertInstalledSourceScope(request.shareScope, options, true);
   let rawSkill = request.rawSkill;
@@ -298,31 +306,17 @@ export async function createSharedSkill(
   }
   assertCheckedSource(rawSkill, request.expectedSourceSha256);
   assertSkillHoldsNoSecret(rawSkill);
-  const body: {
-    rawSkill: string;
-    shareScope?: CreateSharedSkillRequest['shareScope'];
-    teamId?: string;
-    organizationId?: string;
-    capabilityPackage?: CreateSharedSkillRequest['capabilityPackage'];
-    committedPackageUploadId?: string;
-    expectedAudience?: CreateSharedSkillRequest['expectedAudience'];
-  } = { rawSkill };
-  if (request.shareScope !== undefined) body.shareScope = request.shareScope;
-  if (request.shareScope === 'team' && request.teamId)
-    body.teamId = request.teamId;
-  if (request.shareScope === 'organization' && request.organizationId) {
-    body.organizationId = request.organizationId;
-  }
   // The package ref rides beside the content, never inside it: the server
   // hashes `rawSkill` verbatim and the hash has to round-trip.
-  if (request.capabilityPackage) {
-    body.capabilityPackage = request.capabilityPackage;
-  }
-  if (request.committedPackageUploadId) {
-    body.committedPackageUploadId = request.committedPackageUploadId;
-  }
-  if (request.expectedAudience)
-    body.expectedAudience = request.expectedAudience;
+  return sharedSkillCreateBody({ ...request, rawSkill });
+}
+
+export async function createSharedSkill(
+  request: CreateSharedSkillRequest,
+  credentialContext?: CanopyCloudCredentialContext,
+  options: SkillShareSourceOptions = {},
+): Promise<SharedSkillDetail> {
+  const body = await prepareSharedSkillCreate(request, options);
   return requestCanopyCloudJson<SharedSkillDetail>(`${API_PREFIX}/skills`, {
     method: 'POST',
     body: JSON.stringify(body),
@@ -331,13 +325,17 @@ export async function createSharedSkill(
   });
 }
 
-export async function updateSharedSkill(
+/**
+ * Everything a share's update checks before its PUT (CAN-10540): under
+ * resource contexts it reads the share for its stored hash and owner and
+ * checks the transition, then the authorized bytes, the checked hash and the
+ * secret scan. Answers the body to send; it sends nothing.
+ */
+export async function prepareSharedSkillUpdate(
   request: UpdateSharedSkillRequest,
   credentialContext?: CanopyCloudCredentialContext,
-  /** Runs just before the PUT, after any reads; throwing sends nothing. */
-  beforeWrite?: () => void,
   options: SkillShareSourceOptions = {},
-): Promise<SharedSkillDetail> {
+): Promise<SharedSkillUpdateBody> {
   assertShareScopeTarget(request, 'a skill');
   assertInstalledSourceScope(request.shareScope, options, false);
   let rawSkill = request.rawSkill;
@@ -390,44 +388,28 @@ export async function updateSharedSkill(
     createHash('sha256').update(rawSkill).digest('hex') !== storedContentHash
   )
     assertSkillHoldsNoSecret(rawSkill);
+  return sharedSkillUpdateBody({ ...request, rawSkill });
+}
+
+export async function updateSharedSkill(
+  request: UpdateSharedSkillRequest,
+  credentialContext?: CanopyCloudCredentialContext,
+  /** Runs just before the PUT, after any reads; throwing sends nothing. */
+  beforeWrite?: () => void,
+  options: SkillShareSourceOptions = {},
+): Promise<SharedSkillDetail> {
+  const body = await prepareSharedSkillUpdate(
+    request,
+    credentialContext,
+    options,
+  );
   beforeWrite?.();
   return requestCanopyCloudJson<SharedSkillDetail>(
     `${API_PREFIX}/skills/${encodeURIComponent(request.skillId)}`,
     {
       method: 'PUT',
       ...(credentialContext ? { credentialContext } : {}),
-      body: JSON.stringify({
-        rawSkill,
-        ...(request.preservePackage ? { preservePackage: true } : {}),
-        ...(request.expectedContentHash
-          ? { expectedContentHash: request.expectedContentHash }
-          : {}),
-        ...(request.shareScope ? { shareScope: request.shareScope } : {}),
-        ...(request.shareScope === 'team' && request.teamId
-          ? { teamId: request.teamId }
-          : {}),
-        ...(request.shareScope === 'organization' && request.organizationId
-          ? { organizationId: request.organizationId }
-          : {}),
-        ...(request.capabilityPackage
-          ? { capabilityPackage: request.capabilityPackage }
-          : {}),
-        ...(request.committedPackageUploadId
-          ? { committedPackageUploadId: request.committedPackageUploadId }
-          : {}),
-        ...(request.revokePublicShare
-          ? { revokePublicShare: request.revokePublicShare }
-          : {}),
-        ...(request.expectedAudience
-          ? { expectedAudience: request.expectedAudience }
-          : {}),
-        ...(request.expectedCurrentPackageDigest === undefined
-          ? {}
-          : {
-              expectedCurrentPackageDigest:
-                request.expectedCurrentPackageDigest,
-            }),
-      }),
+      body: JSON.stringify(body),
       headers: PACKAGE_HEADERS,
     },
   );

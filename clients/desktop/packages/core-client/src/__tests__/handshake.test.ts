@@ -24,10 +24,15 @@ import {
   CORE_ERROR_REFERENCE_CAPABILITY,
   CORE_QUERY_DEFINITIONS,
   CORE_TRANSPORT_INSTRUCTION_DEFINITIONS,
+  CORE_WORKSPACE_ITEM_ROLLBACK_INSTRUCTIONS,
+  CORE_WORKSPACE_ITEM_ROLLBACK_PROMOTED_CANCEL,
+  type CoreWorkspaceItemRollbackPromotedParams,
+  type CoreWorkspaceItemRollbackPromotedResult,
   WORKER_GIT_BRANCH_LIST_SCHEMA_REVISION,
   WORKER_GIT_QUERY_DEFINITIONS,
 } from '@canopy/protocol/canopy-core';
 import { createCanopyClient } from '../index';
+import { CanopyOutcomeUnknownError } from '../outcome';
 import type { CanopyClient, CanopyServerIdentity } from '../types';
 import { FakeLeaseCore } from './fixtures/lease-core';
 
@@ -896,6 +901,142 @@ describe('CAN-9199 revision-2 transcript search cancellation', () => {
       expect(notifications.map(({ method }) => method)).toEqual([
         CORE_CHAT_TRANSCRIPT_SEARCH_CANCEL,
       ]);
+    } finally {
+      await client.close();
+    }
+  });
+});
+
+const ROLLBACK = 'core.workspace.item.rollbackPromoted';
+const rollbackParams: CoreWorkspaceItemRollbackPromotedParams = {
+  workspaceId: 'ws-1',
+  receipts: [],
+};
+const rollbackAnswer = { removed: [], kept: [] };
+
+/**
+ * CAN-9912: a core serving the Cowork rollback that holds each call, as a
+ * handler paused after capture, until the test answers or drops the socket.
+ */
+async function rollbackCore(): Promise<{
+  client: CanopyClient<
+    Record<never, never>,
+    typeof CORE_WORKSPACE_ITEM_ROLLBACK_INSTRUCTIONS
+  >;
+  cancels: unknown[];
+  held: Array<(result: unknown) => Promise<void>>;
+  drop: () => void;
+}> {
+  const { client: connection, server } = await createInMemoryFramedPair();
+  const cancels: unknown[] = [];
+  const held: Array<(result: unknown) => Promise<void>> = [];
+  void (async (): Promise<void> => {
+    for (;;) {
+      const message = await server.receive().catch(() => null);
+      if (!message) return;
+      if (!('method' in message)) continue;
+      if (!('id' in message)) {
+        if (message.method === CORE_WORKSPACE_ITEM_ROLLBACK_PROMOTED_CANCEL)
+          cancels.push(message.params);
+        continue;
+      }
+      const { id } = message;
+      if (message.method === 'core.runtime.initialize') {
+        await server.send({
+          jsonrpc: '2.0',
+          id,
+          result: canonicalInitializeResult({
+            capabilities: { operations: [ROLLBACK], events: [], streams: [] },
+          }),
+        });
+        continue;
+      }
+      held.push((result) => server.send({ jsonrpc: '2.0', id, result }));
+    }
+  })();
+  const client = await createCanopyClient({
+    connection,
+    clientName: 'rollback-drain-test',
+    clientVersion: '1.0.0',
+    definitions: {
+      queries: {},
+      instructions: CORE_WORKSPACE_ITEM_ROLLBACK_INSTRUCTIONS,
+      streams: {},
+    },
+  });
+  return { client, cancels, held, drop: () => server.close() };
+}
+
+describe('CAN-9912 rollbackPromoted cancel drain reports only what the core confirmed', () => {
+  async function abortedDrain(deadlineMs = 60_000): Promise<
+    Awaited<ReturnType<typeof rollbackCore>> & {
+      pending: Promise<CoreWorkspaceItemRollbackPromotedResult>;
+    }
+  > {
+    const core = await rollbackCore();
+    const controller = new AbortController();
+    const pending = core.client.instruction(ROLLBACK, rollbackParams, {
+      signal: controller.signal,
+      metadata: {
+        deadlineAt: new Date(Date.now() + deadlineMs).toISOString(),
+      },
+    });
+    const settled = settledFlag(pending);
+    while (core.held.length === 0) await later(5);
+    controller.abort();
+    while (core.cancels.length === 0) await later(5);
+    await later(20);
+    // The handler is paused after capture: the drain waits for its answer.
+    expect(settled()).toBe(false);
+    return { ...core, pending };
+  }
+
+  it('settles as cancelled once the core answers the drained id', async () => {
+    const { client, held, pending } = await abortedDrain();
+    try {
+      await held[0]?.(rollbackAnswer);
+      await expect(pending).rejects.toMatchObject({
+        payload: { kind: 'cancelled' },
+      });
+    } finally {
+      await client.close();
+    }
+  });
+
+  it('reports outcome unknown, never cancelled, when the socket drops during the drain', async () => {
+    const { client, pending, drop } = await abortedDrain();
+    try {
+      drop();
+      const error = await pending.then(
+        () => undefined,
+        (failure: unknown) => failure,
+      );
+      expect(error).toBeInstanceOf(CanopyOutcomeUnknownError);
+      expect(error).toMatchObject({
+        payload: { kind: 'unavailable', retry: { kind: 'never' } },
+      });
+    } finally {
+      await client.close();
+    }
+  });
+
+  it('reports outcome unknown, never cancelled, when the deadline ends the drain', async () => {
+    const { client, held, pending } = await abortedDrain(400);
+    try {
+      const error = await pending.then(
+        () => undefined,
+        (failure: unknown) => failure,
+      );
+      expect(error).toBeInstanceOf(CanopyOutcomeUnknownError);
+      expect(error).toMatchObject({
+        payload: { kind: 'unavailable', retry: { kind: 'never' } },
+      });
+      // The late answer is retired as abandoned and harms no sibling.
+      await held[0]?.(rollbackAnswer);
+      const sibling = client.instruction(ROLLBACK, rollbackParams);
+      while (held.length < 2) await later(5);
+      await held[1]?.(rollbackAnswer);
+      await expect(sibling).resolves.toEqual(rollbackAnswer);
     } finally {
       await client.close();
     }

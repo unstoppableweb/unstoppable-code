@@ -1988,6 +1988,10 @@ export function withScopeLoadAdmissionRejection(
     const fences = options.getFences();
     if (!repository || fences?.isFenced(scope)) return null;
     try {
+      // Absent storage has no leftover admissions and must stay uninitialized
+      // on a read-only snapshot query (returns null so the pass runs once
+      // storage actually exists).
+      if (await repository.scopeStorageMissing(scope)) return null;
       const run = (): Promise<number> =>
         rejectLeftoverRemoteAdmissions(repository, scope);
       return await (fences ? fences.runAdmitted(scope, run) : run());
@@ -2018,9 +2022,14 @@ export function withScopeLoadAdmissionRejection(
     let entry = loaded.get(key);
     if (!entry) {
       const created = { pass: load(scope), settled: false };
-      void created.pass.then(() => {
-        created.settled = true;
-      });
+      void created.pass.then(
+        () => {
+          created.settled = true;
+        },
+        () => {
+          created.settled = true;
+        },
+      );
       entry = created;
       loaded.set(key, entry);
     }

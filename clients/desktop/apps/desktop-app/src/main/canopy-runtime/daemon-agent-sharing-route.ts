@@ -49,7 +49,14 @@ import {
   type CoreAgentSharingShareDetailResult,
   type CoreAgentSharingUpdateParams,
 } from '@canopy/protocol/canopy-core';
+import { markIpcOperationPayload } from '@canopy/desktop-shared/ipc/operation-failure';
 import { getMainWindow } from '../lib/main-window-focus';
+import {
+  agentSharingHostRequestsRevision,
+  daemonReadsOperationHostErrors,
+  operationHostError,
+} from './daemon-agent-sharing-host-error';
+import { carryDaemonError } from './daemon-error-carrier';
 import {
   getElectronDaemonConnections,
   getElectronDaemonFilesContext,
@@ -243,17 +250,35 @@ function agentSharingRefusal(
 }
 
 /**
+ * A desktop host step's outage or missing service the daemon rebuilt
+ * (CAN-10577): IPC presents these by code, status, retry and effects.
+ */
+const AGENT_SHARING_HOST_SERVICE_CODES: ReadonlySet<string> = new Set([
+  'core.agentSharing.hostServiceUnavailable',
+  'core.agentSharing.hostServiceUnavailableNotRetried',
+  'core.agentSharing.hostServiceNotOffered',
+]);
+
+/**
  * Unwraps a daemon protocol error into a plain `Error` preserving the legacy
  * IPC error message contract expected by renderer and main callers. A cloud
- * refusal keeps its typed outcome (`AgentSharingRefusalError`); every other
- * daemon error stays an untyped message.
+ * refusal keeps its typed outcome (`AgentSharingRefusalError`); a host step's
+ * outage keeps its payload on the IPC marker, never as `code` or `payload`
+ * (CAN-10577); every other daemon error stays an untyped message.
  */
 export function unwrapAgentSharingError(error: unknown): never {
   if (error instanceof CanopyClientError) {
     const refusal = agentSharingRefusal(error.payload);
-    throw refusal === undefined
-      ? new Error(error.payload.message)
-      : new AgentSharingRefusalError(error.payload.message, refusal);
+    if (refusal !== undefined)
+      throw new AgentSharingRefusalError(error.payload.message, refusal);
+    const unwrapped = new Error(error.payload.message);
+    throw error.payload.code !== undefined &&
+      AGENT_SHARING_HOST_SERVICE_CODES.has(error.payload.code)
+      ? markIpcOperationPayload(
+          carryDaemonError(unwrapped, error),
+          error.payload,
+        )
+      : unwrapped;
   }
   throw error;
 }
@@ -312,6 +337,7 @@ export function createDaemonAgentSharingRoute(
     return executeAgentSharingHostRequest(payload, {
       getWindow,
       signal,
+      readsOperationErrors: daemonReadsOperationHostErrors(client.manifest),
       finalizePackagedImport: ({ importToken, installedSkillNames }) =>
         client.instruction(
           'core.agentSharing.package.finalizeImport',
@@ -382,9 +408,7 @@ export function createDaemonAgentSharingRoute(
         'core.agentSharing.hostRequests',
         // This host reads plugin pins (CAN-10044); say so only to a daemon
         // whose schema admits it (protocol rule 5).
-        (client.manifest?.schemaRevisions?.get(
-          'core.agentSharing.hostRequests',
-        ) ?? 1) >= 2
+        agentSharingHostRequestsRevision(client.manifest) >= 2
           ? { cursor: null, pinnedPluginRefs: true }
           : { cursor: null },
       );
@@ -431,7 +455,10 @@ export function createDaemonAgentSharingRoute(
           .catch(
             (error): CoreAgentSharingHostResponsePayload => ({
               ok: false,
-              error: {
+              // Compatibility debt (CAN-10577): an older daemon gets `plain`.
+              error: (daemonReadsOperationHostErrors(client.manifest)
+                ? operationHostError(error, false)
+                : undefined) ?? {
                 kind: 'plain',
                 message:
                   error instanceof Error

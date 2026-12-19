@@ -5,6 +5,7 @@ import type {
 } from '@canopy/protocol/canopy-core';
 import type { AutomationFailureReason } from '@canopy/protocol/agent-artifacts';
 import type { StoredBotModeOrigins } from '@canopy/protocol/bots/bot-mode-origins';
+import type { BotModeStepBlock } from '@canopy/protocol/bots/bot-mode-step-block';
 import type { PublicShareVersion } from '@canopy/protocol/sharing';
 // Definition types and semantic helpers have one environment-neutral implementation.
 import type {
@@ -1060,6 +1061,12 @@ export interface StepResult {
    */
   failure_origin?: ExecutionFailureOrigin;
   failure_code?: ExecutionFailureCode;
+  /**
+   * CAN-10162 R5: the step didn't run because the mode of a Bot that started
+   * the run doesn't let it run with no one to ask. Present only on such a
+   * failure; `error` keeps the gate's fixed text for older readers.
+   */
+  bot_mode_block?: BotModeStepBlock;
   log_file?: string;
   resolved_run?: string;
   log_format_hint?: LogFormatHint;
@@ -1663,6 +1670,11 @@ export interface ExecutionSummary {
   execution_context?: string;
   /** Mirrors {@link ExecutionState.initiator} for initiator-scoped access. */
   initiator?: PipelineExecutionInitiator;
+  /**
+   * CAN-10162 R5: the run failed only because a Bot's mode kept a step from
+   * running ({@link executionBotModeBlock}); absent for any other failure.
+   */
+  bot_mode_block?: BotModeStepBlock;
 }
 
 // ---------------------------------------------------------------------------

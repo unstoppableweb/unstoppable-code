@@ -24,6 +24,12 @@ export function applyCloudAccountHeader(headers: Headers, key: string): void {
 
 export interface CloudAccountHeaderAuthorization {
   readonly credentialVersion?: string;
+  /**
+   * Opaque per-request value the host attached to this credential; handed
+   * back to the route's dispatch gate so it can tell whether the credential
+   * this request holds was retired after it loaded.
+   */
+  readonly dispatchTag?: unknown;
   apply(headers: Headers): void;
   release(): void;
 }
@@ -31,7 +37,11 @@ export interface CloudAccountHeaderAuthorization {
 /** Compatibility input from Electron and third-party gateway hosts. */
 export type CloudAccountGatewayCredential =
   | string
-  | { readonly token: string; readonly credentialVersion?: string }
+  | {
+      readonly token: string;
+      readonly credentialVersion?: string;
+      readonly dispatchTag?: unknown;
+    }
   | CloudAccountHeaderAuthorization
   | null;
 
@@ -53,11 +63,14 @@ export async function resolveCloudAccountGatewayAuthorization(
     typeof credential === 'string' ? credential : credential.token;
   const credentialVersion =
     typeof credential === 'string' ? undefined : credential.credentialVersion;
+  const dispatchTag =
+    typeof credential === 'string' ? undefined : credential.dispatchTag;
   let applied: Headers | undefined;
   return {
     revalidateBeforeAttempt: false,
     authorization: {
       credentialVersion,
+      dispatchTag,
       apply: (headers: Headers): void => {
         if (key === null) {
           applied?.delete('authorization');

@@ -1,6 +1,8 @@
 import {
   CORE_GUARDED_SETTINGS_INSTRUCTION_DEFINITIONS,
   CORE_SIDEBAR_GROUP_INSTRUCTION_DEFINITIONS,
+  CORE_SIDEBAR_GROUP_QUERY_DEFINITIONS,
+  CORE_SIDEBAR_GROUP_READ_GRANT,
   CORE_WORK_ENTRY_INSTRUCTION_DEFINITIONS,
   CORE_WORK_ENTRY_QUERY_DEFINITIONS,
   CORE_WORKSPACE_COMMAND_INSTRUCTION_DEFINITIONS,
@@ -115,6 +117,7 @@ export const DAEMON_COWORK_SETTINGS_CALLER_GRANTS: Readonly<
  * `core.sidebar.write`.
  */
 export const W5_HOSTED_SIDEBAR_GROUP_OPERATIONS = [
+  'core.sidebar.group.list',
   'core.sidebar.group.create',
   'core.sidebar.group.assign',
   'core.sidebar.group.update',
@@ -124,9 +127,10 @@ export const W5_HOSTED_SIDEBAR_GROUP_OPERATIONS = [
 ] as const;
 export const DAEMON_SIDEBAR_GROUP_CALLER_GRANTS: Readonly<
   CanopyCallerDescriptor['grants']
-> = ['core.sidebar.write'];
+> = ['core.sidebar.write', CORE_SIDEBAR_GROUP_READ_GRANT];
 
 const UPDATE = 'core.worktree.update';
+const LIST_GROUP = 'core.sidebar.group.list';
 const ASSIGN_GROUP = 'core.sidebar.group.assign';
 const CREATE_GROUP = 'core.sidebar.group.create';
 const UPDATE_GROUP = 'core.sidebar.group.update';
@@ -421,7 +425,11 @@ export interface W5HostedWorktreeSettingsModuleOptions extends W5DaemonMetadataB
    */
   readonly guard?: RuntimeInstructionGuard;
   /** The sidebar group reconcile's host (CAN-9912); gates revision 3. */
-  readonly sidebarGroupHost?: W5WorktreeSidebarGroupHost;
+  readonly sidebarGroupHost?: W5WorktreeSidebarGroupHost & {
+    readonly readGroupChildBranchesWithBaseForList?: (
+      signal?: AbortSignal,
+    ) => Promise<boolean | undefined>;
+  };
   /**
    * The Work Entry reorder (CAN-9912 L6 W5) and the Cowork save's Auto
    * Delete baseline (CAN-10387), with the group host; gates
@@ -571,8 +579,16 @@ export function createW5HostedWorktreeSettingsModule(
     readGrouping &&
     createW5SidebarGroupLifecycleHost({
       ...readGrouping,
-      readManifest: (workspaceId) => binding.readManifest(workspaceId),
+      readManifest: (workspaceId, signal) =>
+        binding.readManifest(workspaceId, signal),
       worktreeList: binding.worktreeList,
+      ...(workEntryHost && {
+        readWorkEntries: (
+          workspaceId: string,
+          signal?: AbortSignal,
+        ): ReturnType<typeof workEntryHost.readEntries> =>
+          workEntryHost.readEntries(workspaceId, signal),
+      }),
       listPath: (workspaceId) =>
         w5RecordPathFor(binding.root, { kind: 'worktrees', workspaceId }),
       store: binding.store,
@@ -606,7 +622,10 @@ export function createW5HostedWorktreeSettingsModule(
     name: 'core.worktree.settings',
     plane: 'core',
     definitions: {
-      queries: CORE_WORK_ENTRY_QUERY_DEFINITIONS,
+      queries: {
+        ...CORE_WORK_ENTRY_QUERY_DEFINITIONS,
+        ...CORE_SIDEBAR_GROUP_QUERY_DEFINITIONS,
+      },
       instructions: {
         [UPDATE]: CORE_WORKSPACE_COMMAND_INSTRUCTION_DEFINITIONS[UPDATE],
         [REORDER]: CORE_GUARDED_SETTINGS_INSTRUCTION_DEFINITIONS[REORDER],
@@ -627,12 +646,14 @@ export function createW5HostedWorktreeSettingsModule(
       streams: {},
     },
     handlers: {
-      // A read: offered with the reconcile's host, without the write fence.
+      // Reads: offered with the reconcile's host, without the write fence.
       queries: {
         [WORK_ENTRY_LIST]: (params) => {
           const list = sidebar?.[WORK_ENTRY_LIST];
           return list ? list(params) : unserved();
         },
+        [LIST_GROUP]: (params, context) =>
+          groupHost ? groupHost.list(params, context.signal) : unserved(),
       },
       instructions: {
         [PLUGINS]: pluginsUpdate(guarded),

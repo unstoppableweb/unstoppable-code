@@ -6,9 +6,11 @@
 // demand, so the failures are deterministic and need no file permissions.
 //
 // CAN-9905: the daemon is the overrides file's one writer, so every change
-// above is the daemon's compare-and-swap write. Only while the daemon cannot
-// answer does main read the file itself, read-only (CAN-9909), so a fresh
-// chat never pins a default harness over a saved one. The raw
+// above is the daemon's compare-and-swap write. CAN-4706: it is also the one
+// reader. Main never reads the file itself (q-69): while no daemon read has
+// succeeded, main has no saved assignments, and a fresh AI Gateway or Ollama
+// pin is refused before anything is saved, so a fresh chat never pins a
+// default harness over a saved one. The raw
 // `core.model.harnessOverrides.{get,replace}` and
 // `core.model.harnessAssignments.get` operations had no client and are
 // retired (Ruling 20:38 UK Dec 14 Q4).
@@ -32,6 +34,7 @@ import { join } from 'node:path';
 import {
   IPC_CHANNELS,
   getExecutionHarnessForModel,
+  initClaudeModels,
   initOllamaModels,
 } from '@canopy/desktop-shared/types';
 import { resetResolvedCanopyDataDirCache } from '@canopy/execution-engine/canopy-paths';
@@ -337,8 +340,16 @@ import {
   initializeModelHarnessRegistry,
   modelHarnessAssignmentController,
   resetModelHarnessRegistryForTests,
+  setModelHarnessReadRequestIntervalForTests,
   setModelHarnessReadRetryDelayForTests,
 } from '../models/model-registry';
+import {
+  MODEL_HARNESS_ASSIGNMENTS_UNAVAILABLE_FOR_SEND,
+  MODEL_HARNESS_ASSIGNMENTS_UNAVAILABLE_REPAIR,
+  ModelHarnessAssignmentsRefusedBeforeSaveError,
+  resolveFreshPinHarness,
+} from '../models/fresh-pin-harness';
+import { hasReadModelHarnessAssignments } from '../models/model-harness-read-state';
 import { electronDaemonRefusal } from '../canopy-runtime/electron-daemon-connection';
 import {
   DAEMON_MODEL_HARNESS_ASSIGNMENTS_PLATFORMS,
@@ -390,6 +401,7 @@ import {
 // are configurable with no account, gateway or runtime.
 const SAVED = 'ollama-saved-model';
 const EDITED = 'ollama-edited-model';
+const NATIVE = 'claude-sonnet-4-6';
 const SAVED_FILE = `${JSON.stringify(
   { version: 1, overrides: { [SAVED]: 'claude' } },
   null,
@@ -582,6 +594,7 @@ afterEach(async () => {
   resetResolvedCanopyDataDirCache();
   resetModelHarnessRegistryForTests();
   setModelHarnessReadRetryDelayForTests(undefined);
+  setModelHarnessReadRequestIntervalForTests(undefined);
   setModelHarnessOverridesDeadlinesForTests(undefined);
   setModelHarnessAssignmentController(undefined);
   await rm(root, { recursive: true, force: true });
@@ -710,20 +723,24 @@ describe('model harness overrides on the daemon (CAN-9905)', () => {
     ]);
   });
 
-  // CAN-9909: while the daemon cannot answer, main reads the file itself,
-  // read-only, and says so; changes still go to the daemon only.
+  // CAN-4706: while the daemon cannot answer, main reads nothing itself
+  // (q-69): the load refuses rather than answer the defaults or the file,
+  // and changes still go to the daemon only.
   it.each(['refused', 'latched'] as const)(
-    'starts with the daemon %s on the saved overrides, and reads through the daemon once it answers',
+    'starts with the daemon %s refusing the load, reads no file, and reads through the daemon once it answers',
     async (setup) => {
       await writeFile(overridesPath(), SAVED_FILE);
       mockDaemon.setup = setup;
       const { wire, loaded } = await startDesktop();
       expect(wire).toEqual([]);
-      expect(harnessesOf(loaded, SAVED)).toEqual([[SAVED, 'claude']]);
+      expect(loaded).toBeInstanceOf(Error);
+      expect((loaded as Error).message).toMatch(
+        /MODEL_HARNESS_ASSIGNMENT_UNAVAILABLE.*Couldn't load your model harness settings/,
+      );
       // A latched daemon was recorded when it latched.
       if (setup === 'refused') {
         expect(mockFallbacks.length).toBeGreaterThan(0);
-        // A file read sends no update that reads again: no read loop.
+        // A failed read sends no update that reads again: no read loop.
         const attempts = mockFallbacks.length;
         await new Promise((resolve) => setTimeout(resolve, 200));
         expect(mockFallbacks).toHaveLength(attempts);
@@ -733,6 +750,7 @@ describe('model harness overrides on the daemon (CAN-9905)', () => {
           ({ consumer }) => consumer === 'model_harness_overrides',
         ),
       ).toBe(true);
+      expect(buildModelRegistrySnapshot().harnessAssignments).toBeUndefined();
       await expect(setHarness(EDITED, 'claude')).rejects.toThrow(
         /MODEL_HARNESS_ASSIGNMENT_UNAVAILABLE/,
       );
@@ -774,10 +792,10 @@ describe('model harness overrides on the daemon (CAN-9905)', () => {
     mockDaemon.setup = 'stall';
     const { loaded } = await startDesktop();
     // Startup and the window's load each gave up on their read and asked
-    // the daemon to drop it; both answered from the file, read-only.
+    // the daemon to drop it; the load refused, reading no file (CAN-4706).
     expect(mockDaemon.stalled).toHaveLength(2);
     expect(mockDaemon.stalled.every(({ aborted }) => aborted)).toBe(true);
-    expect(harnessesOf(loaded, SAVED)).toEqual([[SAVED, 'claude']]);
+    expect(loaded).toBeInstanceOf(Error);
     await expect(setHarness(EDITED, 'claude')).rejects.toThrow(
       /MODEL_HARNESS_ASSIGNMENT_UNAVAILABLE/,
     );
@@ -811,34 +829,101 @@ describe('model harness overrides on the daemon (CAN-9905)', () => {
     });
   });
 
-  // CAN-9909 review: a fresh chat pins its harness once, through
-  // getExecutionHarnessForModel, on every send path (Portal and worktree
-  // sends in chat-service.ts and worktree-chat-turn.ts, inline Cowork in
-  // ipc/chat.ts). With the daemon down at startup it must pin the saved
-  // harness, not the default: an Ollama model saved on Claude stays on Claude.
-  it.each(['refused', 'latched', 'stall', 'dropped'] as const)(
-    'pins a fresh chat to the saved harness while the daemon is %s at startup',
-    async (setup) => {
+  // CAN-4706: every fresh pin in main goes through resolveFreshPinHarness
+  // (CAN-10360). With the daemon down at startup main has no saved
+  // assignments, so an Ollama model's fresh pin is refused at once and asks
+  // for a read, never pinned to its default; a native model pins native
+  // (D1 = b); a turn already saved keeps develop's per-turn routing. Once a
+  // read lands, the same pin is the saved harness. A daemon that won't
+  // change on a retry (latched) adds the repair step.
+  it.each([
+    ['refused', false],
+    ['latched', true],
+    ['stall', false],
+    ['dropped', false],
+  ] as const)(
+    'refuses a fresh Ollama pin while the daemon is %s at startup, then pins the saved harness',
+    async (setup, persistent) => {
       await writeFile(overridesPath(), SAVED_FILE);
       setModelHarnessOverridesDeadlinesForTests({ readMs: 50, replaceMs: 50 });
+      // Main's own retry waits; only the refusal's request reads.
+      setModelHarnessReadRetryDelayForTests(60_000);
+      setModelHarnessReadRequestIntervalForTests(0);
+      // Before any read: a catalog changed during one is published again.
+      initClaudeModels([{ id: NATIVE, label: NATIVE }]);
       mockDaemon.setup = setup;
       resetModelHarnessRegistryForTests();
       await initializeModelHarnessRegistry();
-      // No window has loaded: the send paths ask the registry directly.
-      expect(getExecutionHarnessForModel(SAVED)).toBe('claude');
-      expect(getExecutionHarnessForModel(EDITED)).toBe('codex');
+      mockDaemon.wire = [];
+      mockDaemon.setup = 'answer';
+      // No window has loaded: the send paths ask the helper directly.
+      expect(() => resolveFreshPinHarness(SAVED, { intent: 'send' })).toThrow(
+        persistent
+          ? MODEL_HARNESS_ASSIGNMENTS_UNAVAILABLE_REPAIR
+          : MODEL_HARNESS_ASSIGNMENTS_UNAVAILABLE_FOR_SEND,
+      );
+      expect(() =>
+        resolveFreshPinHarness(SAVED, {
+          intent: 'send',
+          resolved: 'claude',
+        }),
+      ).toThrow(ModelHarnessAssignmentsRefusedBeforeSaveError);
+      // Leave-unpinned intents and a saved turn's routing never refuse.
+      expect(
+        resolveFreshPinHarness(SAVED, {
+          intent: 'auto-route',
+          resolved: 'codex',
+        }),
+      ).toBeUndefined();
+      expect(resolveFreshPinHarness(SAVED, { intent: 'turn-routing' })).toBe(
+        'codex',
+      );
+      expect(resolveFreshPinHarness(NATIVE, { intent: 'send' })).toBe('claude');
       // Read-only: the file is as it was and nothing was sent to write it.
       await expect(readFile(overridesPath(), 'utf8')).resolves.toBe(SAVED_FILE);
       expect(sent().filter((name) => name === SET || name === RESET)).toEqual(
         [],
       );
       expect(mockDaemon.store).not.toContain('replace');
+      // The daemon answers the read and the same pin is the saved harness.
+      await until(hasReadModelHarnessAssignments);
+      expect(resolveFreshPinHarness(SAVED, { intent: 'send' })).toBe('claude');
+      expect(resolveFreshPinHarness(EDITED, { intent: 'send' })).toBe('codex');
+      // The refusals asked for one read, not one each.
+      expect(sent()).toEqual([PUBLISH]);
     },
   );
 
+  // CAN-4706: a burst of refused sends reads at most once per first backoff
+  // step after any read started, so refusals never flood the daemon.
+  it('asks for at most one read per backoff step however many fresh pins it refuses', async () => {
+    await writeFile(overridesPath(), SAVED_FILE);
+    setModelHarnessReadRetryDelayForTests(60_000);
+    mockDaemon.setup = 'refused';
+    resetModelHarnessRegistryForTests();
+    await initializeModelHarnessRegistry();
+    mockDaemon.wire = [];
+    mockDaemon.setup = 'answer';
+    for (let send = 0; send < 20; send += 1)
+      expect(() => resolveFreshPinHarness(SAVED, { intent: 'send' })).toThrow(
+        MODEL_HARNESS_ASSIGNMENTS_UNAVAILABLE_FOR_SEND,
+      );
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    // Startup's read started moments ago: no refusal read yet.
+    expect(sent()).toEqual([]);
+    setModelHarnessReadRequestIntervalForTests(0);
+    expect(() => resolveFreshPinHarness(SAVED, { intent: 'send' })).toThrow(
+      ModelHarnessAssignmentsRefusedBeforeSaveError,
+    );
+    await until(() => sent().includes(PUBLISH));
+    expect(sent()).toEqual([PUBLISH]);
+  });
+
   // CAN-9909 review: a write the daemon did not confirm may still land. A
-  // re-read that cannot reach the daemon must not keep main's older copy.
-  it('pins the harness a write the daemon committed unconfirmed when the re-read cannot reach it', async () => {
+  // load whose re-read cannot reach the daemon refuses rather than answer
+  // main's older copy (CAN-4706: main reads no file around it); the next read
+  // that reaches the daemon pins the committed harness.
+  it('refuses the load after a write the daemon committed unconfirmed until a re-read reaches it', async () => {
     await writeFile(overridesPath(), SAVED_FILE);
     setModelHarnessOverridesDeadlinesForTests({ readMs: 1_000, replaceMs: 50 });
     await startDesktop();
@@ -860,7 +945,11 @@ describe('model harness overrides on the daemon (CAN-9905)', () => {
     )
       await new Promise((resolve) => setTimeout(resolve, 10));
     mockDaemon.setup = 'refused';
+    await expect(loadAssignments()).rejects.toThrow(
+      /MODEL_HARNESS_ASSIGNMENT_UNAVAILABLE/,
+    );
 
+    mockDaemon.setup = 'answer';
     expect(harnessesOf(await loadAssignments(), EDITED)).toEqual([
       [EDITED, 'claude'],
     ]);
@@ -869,22 +958,22 @@ describe('model harness overrides on the daemon (CAN-9905)', () => {
   });
 
   // CAN-9909 review: the renderer bootstraps from model-registry:get, which
-  // builds this snapshot; it is the path that must read again.
-  it('sends windows the saved assignments while the daemon is down, and reads through the daemon again from the snapshot', async () => {
+  // builds this snapshot; it is the path that must read again. CAN-4706:
+  // until then windows get no assignments, never the defaults or the file.
+  it('keeps the assignments out of the registry snapshot while the daemon is down, and reads through the daemon again from the snapshot', async () => {
     await writeFile(overridesPath(), SAVED_FILE);
     setModelHarnessReadRetryDelayForTests(60_000);
     mockDaemon.setup = 'refused';
     await startDesktop();
-    expect(
-      harnessesOf(buildModelRegistrySnapshot().harnessAssignments, SAVED),
-    ).toEqual([[SAVED, 'claude']]);
+    expect(buildModelRegistrySnapshot().harnessAssignments).toBeUndefined();
+    expect(hasReadModelHarnessAssignments()).toBe(false);
 
     mockDaemon.setup = 'answer';
     // model-registry:get reads again on its own, with no load asking.
     buildModelRegistrySnapshot();
-    const deadline = Date.now() + 5_000;
-    while (mockDaemon.wire.length === 0 && Date.now() < deadline)
-      await new Promise((resolve) => setTimeout(resolve, 10));
+    // Flips only once the read's snapshot is installed; polling the registry
+    // snapshot instead would start reads of its own.
+    await until(hasReadModelHarnessAssignments);
     expect(sent()).toEqual([PUBLISH]);
     expect(
       harnessesOf(buildModelRegistrySnapshot().harnessAssignments, SAVED),
@@ -921,7 +1010,7 @@ describe('model harness overrides on the daemon (CAN-9905)', () => {
   });
 
   it.each(['timer', 'snapshot'])(
-    'keeps the %s retry after a pre-edit read finishes discovery past an unconfirmed write',
+    'keeps the %s retry after an unconfirmed write while the read before it still discovers Cursor models',
     async (retry) => {
       await writeFile(
         overridesPath(),
@@ -932,26 +1021,27 @@ describe('model harness overrides on the daemon (CAN-9905)', () => {
         mockDaemon.setup = 'refused';
         await startDesktop();
         mockDaemon.setup = 'answer';
-        // The edit reads the file during recovery, then sends its replace.
-        mockDaemon.refuseNext = 1;
-        mockDaemon.beforeChange = async (): Promise<void> => {
-          // A window reads the pre-edit copy through the daemon. Hold its
-          // discovery until the daemon commits and loses the acknowledgement.
-          const discovering = Promise.withResolvers<void>();
-          mockListCursorModels.mockImplementationOnce(() => {
-            discovering.resolve();
-            return new Promise(() => {});
-          });
-          buildModelRegistrySnapshot();
-          await discovering.promise;
+        // The edit's own read takes the pre-edit copy through the daemon; its
+        // Cursor discovery outlives the read's grace and the edit.
+        const discovering = Promise.withResolvers<void>();
+        mockListCursorModels.mockImplementationOnce(() => {
+          discovering.resolve();
+          return new Promise(() => {});
+        });
+        mockDaemon.beforeChange = (): Promise<void> => {
+          // The daemon commits the write and loses the acknowledgement.
           mockDaemon.setup = 'dropped';
+          return Promise.resolve();
         };
-        await expect(setHarness(EDITED, 'claude')).rejects.toThrow(
-          /stopped before it confirmed/,
-        );
+        const change = setHarness(EDITED, 'claude');
+        // The read crosses real I/O before its grace timer starts.
+        await discovering.promise;
+        await jest.advanceTimersByTimeAsync(2_000);
+        await expect(change).rejects.toThrow(/stopped before it confirmed/);
         await expect(savedOverrides()).resolves.toMatchObject({
           [EDITED]: 'claude',
         });
+        mockDaemon.beforeChange = null;
         mockDaemon.setup = 'answer';
         mockDaemon.wire = [];
         await jest.advanceTimersByTimeAsync(2_000);
@@ -970,7 +1060,8 @@ describe('model harness overrides on the daemon (CAN-9905)', () => {
 
   // CAN-9909 review: a read that waits on the OpenCode probe after taking
   // the daemon's copy must not put that copy back over a change the daemon
-  // confirmed meanwhile.
+  // confirmed meanwhile. CAN-4706: with no file read, such a read starts
+  // during a change only after a failed catalog sync made main read again.
   it('never lets a read waiting on the OpenCode probe land over a confirmed change', async () => {
     const OPENCODE = 'ollama-opencode-model';
     await writeFile(
@@ -978,20 +1069,15 @@ describe('model harness overrides on the daemon (CAN-9905)', () => {
       cliFile({ [SAVED]: 'claude', [OPENCODE]: 'opencode' }),
     );
     setModelHarnessReadRetryDelayForTests(60_000);
-    mockDaemon.setup = 'refused';
     await startDesktop();
-    mockDaemon.setup = 'answer';
 
-    // The change's own read reaches only the file; its write is held.
-    mockDaemon.refuseNext = 1;
+    // The change is past its read; its send to the daemon is held.
     let confirm: () => void = () => undefined;
     let replaceSent: () => void = () => undefined;
     const replacing = new Promise<void>((resolve) => {
       replaceSent = resolve;
     });
     mockDaemon.beforeChange = (): Promise<void> => {
-      // Holds the change once; the daemon, which never had main's catalog,
-      // has it published and the change sent again.
       mockDaemon.beforeChange = null;
       replaceSent();
       return new Promise((resolve) => {
@@ -1001,18 +1087,21 @@ describe('model harness overrides on the daemon (CAN-9905)', () => {
     const change = setHarness(EDITED, 'claude');
     await replacing;
 
-    // A window's bootstrap reads again. It reaches only the file, still the
-    // copy main has, so it sends no update; it holds on the probe.
+    // A reconnect's catalog publish fails, so main reads again.
     mockDaemon.refuseNext = 1;
+    const fallbacksBefore = mockFallbacks.length;
+    for (const listener of mockDaemon.leaseActive) listener();
+    await until(() => mockFallbacks.length > fallbacksBefore);
+
+    // A window's bootstrap reads the pre-change copy through the daemon and
+    // holds on the probe.
     let openProbe: () => void = () => undefined;
     mockOpenCode.gate = new Promise((resolve) => {
       openProbe = resolve;
     });
     const probesBefore = mockOpenCode.probes;
     buildModelRegistrySnapshot();
-    const deadline = Date.now() + 5_000;
-    while (mockOpenCode.probes === probesBefore && Date.now() < deadline)
-      await new Promise((resolve) => setTimeout(resolve, 10));
+    await until(() => mockOpenCode.probes > probesBefore);
     expect(mockOpenCode.probes).toBeGreaterThan(probesBefore);
 
     // The daemon confirms the change, then the read finishes.

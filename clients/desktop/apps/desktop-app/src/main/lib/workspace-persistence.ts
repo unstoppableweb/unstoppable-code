@@ -30,7 +30,12 @@ import {
   createW5ImageReadCache,
   deferUntilW5ReadViewCloses,
 } from './w5-read-view';
-import { afterW5Apply, afterW5Commit, onW5Abort } from './w5-commit-scope';
+import {
+  afterW5Apply,
+  afterW5Commit,
+  currentW5CommitScope,
+  onW5Abort,
+} from './w5-commit-scope';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from '../canopy-runtime/desktop-runtime-identity';
 import {
   publishSidebarItemGroupsChanged,
@@ -336,6 +341,66 @@ const worktreeListRepository = withWorktreeDiscovery(
 // being filtered, while delayed renderer saves cannot resurrect archived rows.
 const recentlyRemovedWorktrees = new Set<string>();
 
+// Tombstones added outside a committed list removal: the matching incarnation
+// may still be present in the committed list, so daemon reads defer to main's
+// tombstone filter only while one of these markers is active (CAN-9905).
+const uncommittedRemovedWorktrees = new Set<string>();
+
+// Restores a W5 commit scope has staged but not yet applied. Their tombstones
+// stay until the decision applies, yet later writes in the same scope must
+// treat the rows as restored rather than drop them again (CAN-9905).
+const stagedRestoresByScope = new WeakMap<object, Set<string>>();
+
+function stagedRestores(): Set<string> | undefined {
+  let scope: object | undefined;
+  try {
+    scope = currentW5CommitScope();
+  } catch {
+    // A finished scope stages nothing more.
+    return undefined;
+  }
+  return scope ? stagedRestoresByScope.get(scope) : undefined;
+}
+
+/** Whether `key` is tombstoned for the current context's reads and writes. */
+function isRemovalTombstoned(key: string): boolean {
+  return recentlyRemovedWorktrees.has(key) && !stagedRestores()?.has(key);
+}
+
+/**
+ * Stages the restore of `keys` and returns the callback that lifts their
+ * tombstones. The writer runs it once its decision applies (right away when
+ * unscoped); a refused scope never runs it, so the rows stay removed. A later
+ * removal in the same scope cancels the lift for its row.
+ */
+function stageRestoredTombstoneLift(keys: readonly string[]): () => void {
+  let scope: object | undefined;
+  try {
+    scope = currentW5CommitScope();
+  } catch {
+    scope = undefined;
+  }
+  let staged: Set<string> | undefined;
+  if (scope) {
+    staged = stagedRestoresByScope.get(scope);
+    if (!staged) {
+      staged = new Set();
+      stagedRestoresByScope.set(scope, staged);
+    }
+    for (const key of keys) staged.add(key);
+  }
+  return () => {
+    for (const key of keys) {
+      if (staged) {
+        if (!staged.has(key)) continue;
+        staged.delete(key);
+      }
+      recentlyRemovedWorktrees.delete(key);
+      uncommittedRemovedWorktrees.delete(key);
+    }
+  };
+}
+
 export function parseWorktreesFileReconciliationSnapshot(
   content: string,
   workspaceId: string,
@@ -382,14 +447,45 @@ export function isWorkspaceWorktreeRecentlyRemoved(
   createdAt?: string,
 ): boolean {
   if (createdAt !== undefined) {
-    return recentlyRemovedWorktrees.has(
+    return isRemovalTombstoned(
       worktreeRemovalKey(workspaceId, worktreeId, createdAt),
     );
   }
   const prefix = worktreeRemovalKey(workspaceId, worktreeId, '');
-  return Array.from(recentlyRemovedWorktrees).some((key) =>
+  return Array.from(recentlyRemovedWorktrees).some(
+    (key) => key.startsWith(prefix) && isRemovalTombstoned(key),
+  );
+}
+
+/**
+ * Whether this process holds any uncommitted removal tombstones for
+ * `workspaceId` whose matching incarnation may still be present in the
+ * committed disk list. Ordinary committed removals stay in
+ * `recentlyRemovedWorktrees` for stale renderer saves without disabling daemon
+ * reads (CAN-9905).
+ */
+export function hasRecentlyRemovedWorktrees(workspaceId: string): boolean {
+  const prefix = `${workspaceId}/`;
+  return Array.from(uncommittedRemovedWorktrees).some((key) =>
     key.startsWith(prefix),
   );
+}
+
+function pruneUncommittedRemovedWorktrees(
+  workspaceId: string,
+  persistedWorktrees: readonly WorktreeData[],
+): void {
+  const prefix = `${workspaceId}/`;
+  const presentKeys = new Set(
+    persistedWorktrees.map((worktree) =>
+      worktreeRemovalKey(workspaceId, worktree.uuid, worktree.createdAt),
+    ),
+  );
+  for (const key of uncommittedRemovedWorktrees) {
+    if (key.startsWith(prefix) && !presentKeys.has(key)) {
+      uncommittedRemovedWorktrees.delete(key);
+    }
+  }
 }
 
 /** @internal - exposed for testing only */
@@ -403,12 +499,24 @@ function markWorktreeRecentlyRemovedAt(
   workspaceId: string,
   worktreeId: string,
   createdAt: string,
+  committedRemoval = false,
 ): void {
   const key = worktreeRemovalKey(workspaceId, worktreeId, createdAt);
-  if (recentlyRemovedWorktrees.has(key)) return;
-  recentlyRemovedWorktrees.add(key);
-  // A refused W5 decision keeps the row, so its tombstone must not outlive it.
-  onW5Abort(() => recentlyRemovedWorktrees.delete(key));
+  // A removal after a staged restore in the same scope keeps the tombstone.
+  stagedRestores()?.delete(key);
+  if (!recentlyRemovedWorktrees.has(key)) {
+    recentlyRemovedWorktrees.add(key);
+    // A refused W5 decision keeps the row, so its tombstone must not outlive it.
+    onW5Abort(() => recentlyRemovedWorktrees.delete(key));
+  }
+  if (committedRemoval) {
+    if (uncommittedRemovedWorktrees.delete(key)) {
+      onW5Abort(() => uncommittedRemovedWorktrees.add(key));
+    }
+  } else if (!uncommittedRemovedWorktrees.has(key)) {
+    uncommittedRemovedWorktrees.add(key);
+    onW5Abort(() => uncommittedRemovedWorktrees.delete(key));
+  }
 }
 
 function filterRecentlyRemovedWorktrees(
@@ -417,7 +525,7 @@ function filterRecentlyRemovedWorktrees(
 ): WorktreeData[] {
   let changed = false;
   const filtered = worktrees.filter((worktree) => {
-    const removed = recentlyRemovedWorktrees.has(
+    const removed = isRemovalTombstoned(
       worktreeRemovalKey(workspaceId, worktree.uuid, worktree.createdAt),
     );
     if (removed) {
@@ -674,6 +782,7 @@ async function writeAdmittedWorktreesFile(
   const reconcileAfterWrite = reconciliation?.afterWrite;
   await afterW5Apply(async (): Promise<void> => {
     options?.afterApply?.();
+    pruneUncommittedRemovedWorktrees(workspaceId, worktrees);
     if (!reconcileAfterWrite) return;
     try {
       await reconcileAfterWrite();
@@ -2068,12 +2177,14 @@ export async function restoreWorkspaceWorktrees(
 ): Promise<void> {
   const filePath = w5RecordReadPaths.worktrees(workspaceId);
   await withWorktreeFileLock(filePath, async () => {
-    for (const worktree of worktrees) {
-      recentlyRemovedWorktrees.delete(
-        worktreeRemovalKey(workspaceId, worktree.uuid, worktree.createdAt),
-      );
-    }
-    await writeWorkspaceWorktreesFile(workspaceId, worktrees);
+    const restoredKeys = worktrees.map((worktree) =>
+      worktreeRemovalKey(workspaceId, worktree.uuid, worktree.createdAt),
+    );
+    // Only a write the enclosing W5 decision applied may lift the tombstones;
+    // a refused restore keeps the rows removed (CAN-9905).
+    await writeWorkspaceWorktreesFile(workspaceId, worktrees, {
+      afterApply: stageRestoredTombstoneLift(restoredKeys),
+    });
   });
 }
 
@@ -2164,7 +2275,7 @@ export async function updateWorkspaceWorktrees(
                   identity.uuid === row.uuid &&
                   identity.createdAt === row.createdAt,
               ) ||
-              !recentlyRemovedWorktrees.has(
+              !isRemovalTombstoned(
                 worktreeRemovalKey(workspaceId, row.uuid, row.createdAt),
               ),
           )
@@ -2179,25 +2290,35 @@ export async function updateWorkspaceWorktrees(
         return currentWorktrees;
       }
 
-      const persisted = await writeWorkspaceWorktreesFile(
-        workspaceId,
-        nextWorktrees,
-        options,
-        detailed.read,
-      );
-      for (const row of persisted) {
-        if (
+      const restoredKeys = nextWorktrees
+        .filter((row) =>
           restorable.some(
             (identity) =>
               identity.uuid === row.uuid &&
               identity.createdAt === row.createdAt,
-          )
+          ),
         )
-          recentlyRemovedWorktrees.delete(
-            worktreeRemovalKey(workspaceId, row.uuid, row.createdAt),
-          );
-      }
-      return persisted;
+        .map((row) => worktreeRemovalKey(workspaceId, row.uuid, row.createdAt));
+      // An enclosing W5 commit can still refuse this restore; the writer lifts
+      // the tombstones only once its decision applies (CAN-9905).
+      const liftRestored =
+        restoredKeys.length > 0
+          ? stageRestoredTombstoneLift(restoredKeys)
+          : undefined;
+      return writeWorkspaceWorktreesFile(
+        workspaceId,
+        nextWorktrees,
+        liftRestored
+          ? {
+              ...options,
+              afterApply: (): void => {
+                options?.afterApply?.();
+                liftRestored();
+              },
+            }
+          : options,
+        detailed.read,
+      );
     },
     false,
     options?.onListLockHeld,
@@ -2339,6 +2460,7 @@ export async function removeWorkspaceWorktrees(
               workspaceId,
               worktree.uuid,
               worktree.createdAt,
+              true,
             );
         },
       },

@@ -16,6 +16,7 @@ export {
   createRemoteControlDeviceKeyMirrorFamily,
   type RemoteControlDeviceKeyMirrorEpoch,
 } from './remote-control-device-key-mirror';
+export * from './workflow-vault-keys';
 export * from './daemon-vault';
 export * from './families';
 export * from './paths';
@@ -29,6 +30,7 @@ export * from './family-seed-module';
 export * from './execution-secret-reader';
 export * from './user-environment-document';
 export * from './user-environment-copy';
+export * from './mcp-server-secrets-document';
 
 export * from './migration-windows-verifier';
 export * from './migration-linux-verifier';

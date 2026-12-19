@@ -236,6 +236,21 @@ export interface DaemonAgentHelperInput {
   readonly envOverride?: Readonly<Record<string, string>>;
   /** The Codex provider block of a Codex route (B2c); JSON only. */
   readonly codexConfig?: Readonly<Record<string, unknown>>;
+  /**
+   * A Claude or Ollama helper whose every attempt starts a new session and
+   * saves none (Workflow Advisor, CAN-9910): a retry resends the prompt.
+   */
+  readonly freshSession?: true;
+  /**
+   * A Codex helper's admitted speed (CAN-9910). Ultra fast is never sent:
+   * only a catalog check can admit it, and the daemon has none.
+   */
+  readonly codexSpeed?: 'standard' | 'fast';
+  /**
+   * A Codex helper asked again, on a new thread, when its answer does not
+   * parse or fails the output schema: three attempts in all (CAN-9910).
+   */
+  readonly retryMalformedOutput?: true;
 }
 
 export interface DaemonAgentHostHelperRunRequest {
@@ -495,6 +510,9 @@ const HELPER_INPUT_KEYS = [
   'workspaceId',
   'envOverride',
   'codexConfig',
+  'freshSession',
+  'codexSpeed',
+  'retryMalformedOutput',
 ] as const;
 
 /** A helper run's input as the host reads it; null when malformed. */
@@ -509,6 +527,10 @@ function parseHelperInput(value: unknown): DaemonAgentHelperInput | null {
     value.codexConfig === undefined
       ? undefined
       : parseCodexConfig(value.codexConfig);
+  const codexSpeed =
+    value.codexSpeed === 'standard' || value.codexSpeed === 'fast'
+      ? value.codexSpeed
+      : undefined;
   if (
     (value.provider !== 'claude' &&
       value.provider !== 'ollama' &&
@@ -531,7 +553,20 @@ function parseHelperInput(value: unknown): DaemonAgentHelperInput | null {
       isBoundedText(value.thinkingLevel, 64)
     ) ||
     !(value.workspaceId === undefined || isId(value.workspaceId)) ||
-    env === null
+    env === null ||
+    // A fresh session is a Claude launch option; a speed is a Codex one.
+    !(
+      value.freshSession === undefined ||
+      (value.freshSession === true && value.provider !== 'codex')
+    ) ||
+    !(
+      value.codexSpeed === undefined ||
+      (codexSpeed !== undefined && value.provider === 'codex')
+    ) ||
+    !(
+      value.retryMalformedOutput === undefined ||
+      (value.retryMalformedOutput === true && value.provider === 'codex')
+    )
   )
     return null;
   return {
@@ -549,6 +584,11 @@ function parseHelperInput(value: unknown): DaemonAgentHelperInput | null {
     ...(value.workspaceId !== undefined && { workspaceId: value.workspaceId }),
     ...(env !== undefined && { envOverride: env }),
     ...(codexConfig !== undefined && { codexConfig }),
+    ...(value.freshSession === true && { freshSession: true }),
+    ...(codexSpeed !== undefined && { codexSpeed }),
+    ...(value.retryMalformedOutput === true && {
+      retryMalformedOutput: true,
+    }),
   };
 }
 

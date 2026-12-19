@@ -8,6 +8,7 @@ import {
   MarkdownTableBlock,
   TRANSCRIPT_MARKDOWN_OPTIONS,
   TranscriptMarkdownAnchor,
+  TranscriptFileLink,
 } from '@canopy/ui-shared/components';
 import {
   SpecimenCell,
@@ -78,6 +79,26 @@ export function KeysAndMarkdownSpecimen(): JSX.Element {
             <TranscriptMarkdownAnchor href="https://example.com/docs">
               Read the docs
             </TranscriptMarkdownAnchor>
+          </SpecimenCell>
+          <SpecimenCell label="Workspace file">
+            <TranscriptFileLink
+              href="./docs/report.md"
+              location={null}
+              opening={false}
+              onClick={noop}
+            >
+              Verification report
+            </TranscriptFileLink>
+          </SpecimenCell>
+          <SpecimenCell label="Opening a source range">
+            <TranscriptFileLink
+              href="./src/example.ts:2-5"
+              location={{ line: 2, lineEnd: 5 }}
+              opening
+              onClick={noop}
+            >
+              example.ts
+            </TranscriptFileLink>
           </SpecimenCell>
           <SpecimenCell label="In-page fragment">
             <TranscriptMarkdownAnchor href="#details">

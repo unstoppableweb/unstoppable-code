@@ -4,6 +4,8 @@ import {
   useDesktopBotMode,
   useDesktopBotModesEnabled,
 } from '@/lib/bots/desktop-bot-mode';
+import { openBotModeImpactSchedule } from '@/lib/bots/bot-mode-schedule-impact';
+import { DesktopBotModeImpact } from './DesktopBotModeReviewHost';
 
 /**
  * A Bot's mode beside its name in the chat header (CAN-10158): the badge,
@@ -53,6 +55,17 @@ function DesktopBotModeControlBody({
           onRetry={state.retry}
           onChange={state.save}
           onClose={(): void => setOpen(false)}
+          context={
+            // CAN-10162 R5: what the chosen mode keeps from running alone.
+            <DesktopBotModeImpact
+              botId={botId}
+              mode={state.view?.effective.mode ?? null}
+              onOpenSchedule={(id): void => {
+                setOpen(false);
+                openBotModeImpactSchedule(id);
+              }}
+            />
+          }
         />
       ) : null}
     </>

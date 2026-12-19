@@ -99,6 +99,7 @@ import {
   type BotCreateDependencies,
 } from './ipc/bot-create';
 import { createBotTemplateRoutine } from './bots/bot-template-routines';
+import { resolveCuratedBotTemplate } from './bots/curated-bot-template-source';
 import { registerLegacyTaskMigrationHandler } from './ipc/bot-legacy-task-migration';
 import { registerBotSettingsHandlers } from './ipc/bot-settings';
 import { registerBotGmailStatusHandlers } from './ipc/bot-gmail-status';
@@ -266,6 +267,7 @@ import {
 import {
   createElectronOriginStorageBridge,
   registerElectronRendererSchemeHandler,
+  registerLiveShareMediaSchemeHandler,
   registerRendererSchemePrivileges,
 } from './renderer-origin/electron-renderer-origin';
 import { setRendererCodeCacheSchemeStatusSource } from './renderer-origin/renderer-code-cache-scheme-status';
@@ -2464,6 +2466,101 @@ async function drainLedgerLifecycle(): Promise<void> {
 let runtimeCleanupComplete = false;
 let startupRecoveryPromise: Promise<void> | null = null;
 
+const panelLayoutFlushedClosingWindows = new WeakSet<BrowserWindow>();
+/** Windows whose close waits on the panel-layout flush or its prompt. */
+const panelLayoutSettlingClosingWindows = new WeakSet<BrowserWindow>();
+let panelLayoutQuitCheckInFlight = false;
+
+/**
+ * Flushes every live renderer's dirty panel layouts to core-daemon. Resolves
+ * `committed` only when each renderer confirmed every save; a rejected save,
+ * a renderer that could not be asked, or a daemon that did not answer within
+ * `timeoutMs` is `uncommitted` (CAN-9905).
+ */
+async function flushRendererPanelLayouts(
+  windows: readonly (BrowserWindow | null)[],
+  timeoutMs = 2_000,
+): Promise<'committed' | 'uncommitted'> {
+  const liveWindows = windows.filter(
+    (win): win is BrowserWindow =>
+      win !== null && !win.isDestroyed() && !win.webContents.isDestroyed(),
+  );
+  if (liveWindows.length === 0) return 'committed';
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<'uncommitted'>((resolve) => {
+    timer = setTimeout(() => resolve('uncommitted'), timeoutMs);
+  });
+  const flushed = Promise.all(
+    liveWindows.map(async (win): Promise<boolean> => {
+      try {
+        const outcome: unknown = await win.webContents.executeJavaScript(
+          'typeof window.__canopyFlushPanelLayoutsBeforeQuit === "function" ? window.__canopyFlushPanelLayoutsBeforeQuit() : undefined',
+        );
+        // A renderer without the bridge holds no layout to lose.
+        return (
+          outcome === undefined ||
+          (typeof outcome === 'object' &&
+            outcome !== null &&
+            'committed' in outcome &&
+            outcome.committed === true)
+        );
+      } catch {
+        return false;
+      }
+    }),
+  ).then((committed) =>
+    committed.every(Boolean) ? 'committed' : ('uncommitted' as const),
+  );
+  try {
+    return await Promise.race([flushed, timeout]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+/**
+ * Before a window close or a quit: flushes the renderers' panel layouts and,
+ * while core-daemon has not confirmed the last change, keeps the window and
+ * asks the user to try again or leave without it, so a stalled daemon never
+ * drops the last layout edit silently (CAN-9905). Resolves once the layouts
+ * are saved or the user chose to leave.
+ */
+async function settlePanelLayoutsBeforeLeaving(
+  windows: readonly (BrowserWindow | null)[],
+  reason: 'close' | 'quit',
+): Promise<void> {
+  for (;;) {
+    if ((await flushRendererPanelLayouts(windows)) === 'committed') return;
+    const parent = windows.find(
+      (win): win is BrowserWindow =>
+        win !== null && !win.isDestroyed() && win.isVisible(),
+    );
+    const options: Electron.MessageBoxOptions = {
+      type: 'warning',
+      buttons: [
+        'Try Again',
+        reason === 'quit' ? 'Quit Anyway' : 'Close Anyway',
+      ],
+      defaultId: 0,
+      cancelId: 0,
+      noLink: true,
+      message: 'Your latest panel layout change has not been saved yet.',
+      detail:
+        'The background service has not confirmed it. Try again, or leave now and lose that change.',
+    };
+    const { response } = parent
+      ? await dialog.showMessageBox(parent, options)
+      : await dialog.showMessageBox(options);
+    if (response !== 0) {
+      logMainProcessWarn(
+        "Leaving with an unsaved panel layout change at the user's request.",
+        { reason },
+      );
+      return;
+    }
+  }
+}
+
 async function cleanupRuntimeResources(
   reason: 'app-quit' | 'fatal-exit',
 ): Promise<void> {
@@ -2802,8 +2899,14 @@ async function cleanupRuntimeResources(
     terminalPersistenceStore.markAllLiveTerminalsExited(
       reason === 'app-quit' ? 'app-quit' : 'fatal-exit',
     );
-    // Flush any debounce-pending panel-layout writes before quit so the last
-    // grid mutation survives the restart.
+    // Flush any renderer-debounced panel-layout snapshots before teardown so
+    // the last grid mutation reaches main and core-daemon before windows unload
+    // and daemon sessions close (CAN-9905).
+    if (reason === 'app-quit') {
+      await stages.bestEffort('panel-layout-renderer-flush', () =>
+        flushRendererPanelLayouts([mainWindow, appAdvisorWindow]),
+      );
+    }
     panelLayoutPersistenceStore.flushAllSync();
     workerTerminal.killAll({ reason });
     // D4: daemon terminals end before this app's daemon session closes.
@@ -2877,6 +2980,10 @@ async function cleanupRuntimeResources(
     await stages.bestEffort(
       'daemon-hook-settings',
       settleDaemonHookSettingsSaves,
+    );
+    // CAN-9905: drain accepted panel-layout saves before daemon sessions close.
+    await stages.bestEffort('daemon-panel-layout-saves', () =>
+      panelLayoutPersistenceStore.drainPendingSaves(),
     );
     // The Agent Ledger store and journals live on the daemon (CAN-9905
     // LG-2a), so the Ledger stops before its daemon session closes below.
@@ -4747,7 +4854,30 @@ function createWindowWithState(preferences: PreferencesData): void {
       return;
     }
     if (mainWindow) void cancelDebouncedSaveAndFlush(mainWindow);
-    if (!closesToTray) return;
+    if (!closesToTray) {
+      if (
+        closingWindow &&
+        !closingWindow.isDestroyed() &&
+        !closingWindow.webContents.isDestroyed() &&
+        !panelLayoutFlushedClosingWindows.has(closingWindow)
+      ) {
+        event.preventDefault();
+        // A second close while the flush or its prompt is pending waits for
+        // the same answer instead of slipping past it.
+        if (panelLayoutSettlingClosingWindows.has(closingWindow)) return;
+        panelLayoutSettlingClosingWindows.add(closingWindow);
+        void settlePanelLayoutsBeforeLeaving([closingWindow], 'close')
+          .catch((): void => undefined)
+          .finally(() => {
+            panelLayoutSettlingClosingWindows.delete(closingWindow);
+            panelLayoutFlushedClosingWindows.add(closingWindow);
+            if (!closingWindow.isDestroyed()) {
+              closingWindow.close();
+            }
+          });
+      }
+      return;
+    }
     event.preventDefault();
     mainWindow?.hide();
     maybeDiscloseCloseToTray();
@@ -5422,6 +5552,8 @@ async function terminalScopeExists(
 
 void app.whenReady().then(async (): Promise<void> => {
   if (!hasSingleInstanceLock) return;
+  // Before any window loads, so its frames know the scheme (CAN-10565).
+  registerLiveShareMediaSchemeHandler();
   try {
     await installDesktopAgentSessionRuntime();
   } catch (error) {
@@ -6232,6 +6364,7 @@ void app.whenReady().then(async (): Promise<void> => {
     isEnabled: isBotsExperimentEnabled,
     runtime: getDesktopCanopyRuntime,
     createTemplateRoutine: createBotTemplateRoutine,
+    resolveTemplate: resolveCuratedBotTemplate,
   });
   // CAN-10030: Fix flagged Bot instruction lines before a share.
   registerBotShareFixHandler({
@@ -6737,14 +6870,23 @@ if (hasSingleInstanceLock) {
       return;
     }
 
-    getObservabilityService().recordAppDiagnostic({
-      version: 1,
-      timestamp: new Date().toISOString(),
-      kind: 'before_quit',
-    });
-
     event.preventDefault();
-    void cleanupRuntimeResources('app-quit')
+    // Before cleanup's one-way gates: a layout change core-daemon has not
+    // confirmed keeps the app open until it saves or the user quits anyway
+    // (CAN-9905). A repeated quit while asking waits for that answer.
+    if (panelLayoutQuitCheckInFlight) return;
+    panelLayoutQuitCheckInFlight = true;
+    void settlePanelLayoutsBeforeLeaving([mainWindow, appAdvisorWindow], 'quit')
+      .catch((): void => undefined)
+      .then((): Promise<void> => {
+        panelLayoutQuitCheckInFlight = false;
+        getObservabilityService().recordAppDiagnostic({
+          version: 1,
+          timestamp: new Date().toISOString(),
+          kind: 'before_quit',
+        });
+        return cleanupRuntimeResources('app-quit');
+      })
       .then((): void => {
         app.quit();
       })

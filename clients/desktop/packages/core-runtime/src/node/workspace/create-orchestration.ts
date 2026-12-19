@@ -1172,8 +1172,11 @@ export interface ExternalProjectChatDestinationPort<
   /** A new, empty Work Entry in the Cowork project; returns its id. */
   createWorkEntry(workspaceId: string): Promise<string>;
   workEntryIds(workspaceId: string): Promise<string[]>;
-  /** Removes an empty Work Entry with its data. */
-  removeWorkEntry(workspaceId: string, worktreeId: string): Promise<void>;
+  /**
+   * Removes an empty Work Entry with its data, unless the user changed it
+   * (renamed, pinned, marked done). Returns whether it is proven gone.
+   */
+  removeWorkEntry(workspaceId: string, worktreeId: string): Promise<boolean>;
   /**
    * A new worktree in the single-repo project, named clear of
    * `existingWorktreeNames`; returns its id.
@@ -1279,7 +1282,9 @@ export async function reusableExternalChatDestination<
 /**
  * Undoes an empty chat destination this import created. Best effort: an
  * orphaned empty destination is recoverable by hand and must not turn a
- * reported chat failure into an import failure.
+ * reported chat failure into an import failure. Returns whether the
+ * destination is proven gone, so a caller never reports a kept one as
+ * undone.
  */
 export async function rollbackExternalChatDestination<
   Item extends ExternalProjectItem,
@@ -1287,15 +1292,20 @@ export async function rollbackExternalChatDestination<
   port: ExternalProjectChatDestinationPort<Item>,
   destination: ExternalProjectDestination<Item>,
   worktreeId: string,
-): Promise<void> {
-  try {
-    if (destination.type === 'cowork') {
-      await port.removeWorkEntry(destination.id, worktreeId);
-      return;
+): Promise<boolean> {
+  if (destination.type === 'cowork') {
+    try {
+      return await port.removeWorkEntry(destination.id, worktreeId);
+    } catch {
+      // The port proves absence itself; an unexplained failure keeps it.
+      return false;
     }
+  }
+  try {
     await port.removeWorktree(destination.id, worktreeId);
+    return true;
   } catch {
-    // Best effort; see above.
+    return false;
   }
 }
 

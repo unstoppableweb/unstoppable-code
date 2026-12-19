@@ -1461,7 +1461,7 @@ export class BrowserProfileRepository {
     ownerCreatedAt: string,
     operationId: string,
     legacyPartition?: string,
-  ): Promise<BrowserProfileRetirement> {
+  ): Promise<BrowserProfileRetirement & { readonly slotExisted: boolean }> {
     if (
       !isProfileId(operationId) ||
       operationId.length > 128 ||
@@ -1484,6 +1484,10 @@ export class BrowserProfileRepository {
       ['prepareRetirement', scope, ownerCreatedAt, legacyPartition],
       scope,
       (catalog, task) => {
+        // Decided in the same writer turn that marks the slot pending: a
+        // browser open admitted before it has created the slot, and one after
+        // it is refused, so the answer cannot go stale (CAN-9912).
+        const slotExisted = task.slot !== null;
         task.slot ??= this.newSlot(task.scope ?? scope, ownerCreatedAt);
         if (
           task.slot.ownerCreatedAt !== ownerCreatedAt ||
@@ -1508,7 +1512,7 @@ export class BrowserProfileRepository {
             : {}),
         };
         catalog.retirements[operationId] = retirement;
-        return retirement;
+        return { ...retirement, slotExisted };
       },
     );
   }

@@ -11,7 +11,11 @@ import {
 import type { SharedArtifactSource } from '@canopy/protocol/shared-artifacts';
 import { SharedArtifactHostedError } from '../shared-artifacts/hosted-client';
 import type * as PrepareModule from '../shared-artifacts/prepare';
-import type * as PrepareSiteModule from '../shared-artifacts/prepare-site';
+import {
+  prepareSharedArtifactSourceInDaemon,
+  readSharedArtifactPageTitleInDaemon,
+  resolveSharedArtifactSourceInDaemon,
+} from './daemon-shared-artifact-source-route';
 import type { DesktopDomainAdapter } from './desktop-runtime';
 import { requireDesktopScope } from './worker-filesystem-adapter';
 
@@ -21,10 +25,8 @@ type WorkspaceSource = Extract<
 >;
 
 /**
- * The shared artifact source reads (`apps/desktop-app/src/main/shared-artifacts/
- * prepare.ts` and `prepare-site.ts`); tests inject one. Each resolves the
- * source's root through the desktop file services, the host projection of a
- * root-relative locator onto a local path.
+ * Test seam for `worker.sharedArtifact.source.*`. In production the adapter
+ * routes fail-closed to `core-daemon` (`daemon-shared-artifact-source-route.ts`).
  */
 export interface WorkerSharedArtifactSourceHost {
   readonly resolve: (
@@ -41,25 +43,6 @@ export interface WorkerSharedArtifactSourceHost {
   ) => ReturnType<typeof PrepareModule.prepareSharedArtifactSource>;
   readonly pageTitle: (source: WorkspaceSource) => Promise<string | null>;
 }
-
-const prepareModule = (): Promise<typeof PrepareModule> =>
-  import('../shared-artifacts/prepare');
-const prepareSiteModule = (): Promise<typeof PrepareSiteModule> =>
-  import('../shared-artifacts/prepare-site');
-
-// The preparation code loads only when something is shared.
-const desktopSourceHost: WorkerSharedArtifactSourceHost = {
-  resolve: async (source) =>
-    (await prepareModule()).resolveSharedArtifactSource(source),
-  confirmFile: async (source) =>
-    (await prepareModule()).confirmWorkspaceFileSource(source),
-  confirmFolder: async (source) =>
-    (await prepareSiteModule()).confirmWorkspaceFolderSource(source),
-  prepare: async (source) =>
-    (await prepareModule()).prepareSharedArtifactSource(source),
-  pageTitle: async (source) =>
-    (await prepareModule()).readSharedArtifactPageTitle(source),
-};
 
 /** The locator preparation reads, with the scope's workspace and worktree. */
 function locator(
@@ -124,16 +107,56 @@ async function translated<T>(read: () => Promise<T>): Promise<T> {
 }
 
 /**
- * `worker.sharedArtifact.source.*` on the desktop dispatcher (CAN-8223): the
- * shared artifact source reads, served in process. A site folder's page
- * title and its published pages are read by the same preparation code under
- * one confinement rule, the folder's realpath inside its root; a file stays
- * inside the worktree's authorized roots. The daemon does not serve these
- * operations.
+ * Validates the local desktop authority/target contract (`requireDesktopScope`)
+ * before forwarding a query to `core-daemon`, and strips the desktop-only
+ * `authorityId` (`LOCAL_DESKTOP_AUTHORITY_ID`) that does not match the
+ * daemon's own authority id.
+ */
+function validatedDaemonScope(
+  scope: CanopyWorkspaceScope,
+): CanopyWorkspaceScope {
+  const { projectId, worktreeId } = requireDesktopScope(scope);
+  return {
+    workspaceId: projectId,
+    worktreeId,
+    ...(scope.organizationId === undefined
+      ? {}
+      : { organizationId: scope.organizationId }),
+  };
+}
+
+/**
+ * `worker.sharedArtifact.source.*` on the desktop dispatcher (CAN-9907):
+ * validates the local desktop authority/target contract and routes fail-closed
+ * to `core-daemon` on macOS, Linux, and Windows when no test host is injected.
  */
 export function createWorkerSharedArtifactAdapter(
-  host: WorkerSharedArtifactSourceHost = desktopSourceHost,
+  host?: WorkerSharedArtifactSourceHost,
 ): DesktopDomainAdapter {
+  if (host === undefined) {
+    return {
+      queries: {
+        'worker.sharedArtifact.source.resolve': async (
+          params,
+        ): Promise<WorkerSharedArtifactSourceResolveResult> => {
+          const scope = validatedDaemonScope(params.scope);
+          return resolveSharedArtifactSourceInDaemon({ ...params, scope });
+        },
+        'worker.sharedArtifact.source.prepare': async (
+          params,
+        ): Promise<WorkerSharedArtifactSourcePrepareResult> => {
+          const scope = validatedDaemonScope(params.scope);
+          return prepareSharedArtifactSourceInDaemon({ ...params, scope });
+        },
+        'worker.sharedArtifact.source.pageTitle': async (
+          params,
+        ): Promise<WorkerSharedArtifactSourcePageTitleResult> => {
+          const scope = validatedDaemonScope(params.scope);
+          return readSharedArtifactPageTitleInDaemon({ ...params, scope });
+        },
+      },
+    };
+  }
   return {
     queries: {
       'worker.sharedArtifact.source.resolve': (

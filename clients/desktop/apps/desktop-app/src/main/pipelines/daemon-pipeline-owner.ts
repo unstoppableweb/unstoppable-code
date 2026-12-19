@@ -14,7 +14,9 @@ import {
   type WorkerPipelineRecoverySweepParams,
   type WorkerPipelineRecoverySweepResult,
   type WorkerPipelineRecoveryCheckpointResult,
+  type WorkerPipelineAdvisorRunResult,
 } from '@canopy/protocol/canopy-core';
+import type { WorkOwner } from '@canopy/protocol/llm-gateway';
 import {
   applyPortableHostRequest,
   type PortableHostRunContext,
@@ -23,7 +25,9 @@ import type { PipelineHostActions } from '@canopy/execution-engine/node/pipeline
 import { portableOwner } from '@canopy/execution-engine/node/pipelines/host-request-portable';
 import {
   disposeDaemonPipelineOwner,
+  ensureDaemonAgentOwnerSettlement,
   getDaemonPipelineOwnerClient,
+  isDaemonOwnerUnavailable,
   type ElectronDaemonOwnerClient,
 } from '../canopy-runtime/electron-daemon-owner';
 import { daemonUnreachableReason } from '../canopy-runtime/electron-daemon-connection';
@@ -67,6 +71,57 @@ export async function sweepInDaemon(
   return client.instruction('worker.pipeline.recovery.sweep', params, {
     metadata: { idempotencyKey: params.requestId },
   });
+}
+
+/** Why a Workflow Advisor turn did or did not reach the daemon. */
+export type DaemonPipelineAdvisorRunOutcome =
+  | { readonly served: true; readonly data: WorkerPipelineAdvisorRunResult }
+  | { readonly served: false };
+
+/**
+ * Asks core-daemon, the advisor snapshot's writer, for one Workflow Advisor
+ * turn over main's owner session (CAN-9910 run-advisor S1). Only the proven
+ * owner holds `worker.pipeline.host`, so only main names the run's work
+ * owner. Not served when this process is not the daemon's owner, the daemon
+ * is unreachable, or it serves no `worker.pipeline.advisor.run`. A reached
+ * daemon's refusal is the answer. Never resent: a resend after the turn
+ * ended would start another one.
+ */
+export async function runPipelineAdvisorInDaemon(
+  executionId: string,
+  workOwner: WorkOwner,
+): Promise<DaemonPipelineAdvisorRunOutcome> {
+  let client: ElectronDaemonOwnerClient;
+  try {
+    client = await getDaemonPipelineOwnerClient();
+  } catch (error) {
+    if (isDaemonOwnerUnavailable(error) || daemonUnreachableReason(error))
+      return { served: false };
+    throw error;
+  }
+  if (!client.manifest.has('operations', 'worker.pipeline.advisor.run'))
+    return { served: false };
+  // The turn's helper asks this owner for its model policy and route on the
+  // agent owner subscription; open it first, as every daemon helper request
+  // does, so the first turn is not refused for want of an owner.
+  try {
+    await ensureDaemonAgentOwnerSettlement(() => true);
+  } catch (error) {
+    if (isDaemonOwnerUnavailable(error) || daemonUnreachableReason(error))
+      return { served: false };
+    throw toCanopyClientError(error);
+  }
+  try {
+    return {
+      served: true,
+      data: await client.instruction('worker.pipeline.advisor.run', {
+        executionId,
+        workOwner,
+      }),
+    };
+  } catch (error) {
+    throw toCanopyClientError(error);
+  }
 }
 
 /**

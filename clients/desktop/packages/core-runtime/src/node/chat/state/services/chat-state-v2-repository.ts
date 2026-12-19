@@ -85,7 +85,11 @@ import type {
   PersistedVisualReference,
 } from '@canopy/agent-transcript/types';
 import type { TranscriptPage } from '@canopy/agent-transcript/transcript-storage';
-import { ChatStorageV2 } from '../../storage/chat-storage-v2';
+import {
+  ChatStorageV2,
+  hasUnsettledArchiveRuntime,
+  hasUnsettledCaptureRuntime,
+} from '../../storage/chat-storage-v2';
 import {
   type CodeReviewNamespaceEffect,
   ensureCodeReviewNamespaceQualification,
@@ -154,6 +158,7 @@ import type { ActiveTurnDelta } from '../../storage/chat-delta-journal/active-tu
 import { registerChatStorageScope } from '../../chat-storage-activity';
 import { ArtifactMaintenanceCapacityError } from '../lib/chat-artifact-maintenance';
 import {
+  emptyChatMigrationSource,
   migrateLegacyChatScope,
   type LegacyChatScopePaths,
 } from '../lib/legacy-chat-migration';
@@ -423,6 +428,8 @@ export interface ChatStateV2RepositoryOptions extends Omit<
   /** Ownership rows used to admit writes under `writerPrincipal`; defaults to compiled rows. */
   ownershipRows?: readonly StorageOwnershipRow[];
   enableFormat4?: boolean;
+  /** A published retirement may outlive both its service fence and its client. */
+  isRetiringWorkEntry?: (scope: ChatScopeKey) => Promise<boolean>;
   /**
    * Whether a writable format 3 scope may promote to format 4 now, asked at
    * each promotion attempt. Absent means yes. Never demotes a format 4 scope.
@@ -589,6 +596,47 @@ export function mutationCanDropArtifactReference(
 }
 
 type DelegationStreamTarget = Extract<TranscriptTarget, { kind: 'delegation' }>;
+
+export class ChatArchiveAppendPublishedError extends Error {
+  public readonly published: boolean;
+  public readonly durable: boolean;
+  public readonly underlying: unknown;
+  public readonly counts?: {
+    readonly chatCount: number;
+    readonly archivedChatCount: number;
+  };
+  public constructor(
+    underlying: unknown,
+    counts?: {
+      readonly chatCount: number;
+      readonly archivedChatCount: number;
+    },
+    durable = true,
+  ) {
+    super(
+      durable
+        ? 'The archived chat append journal was durably published before finalization completed.'
+        : 'The archived chat append journal reached the rename boundary before directory sync failed.',
+    );
+    this.name = 'ChatArchiveAppendPublishedError';
+    this.published = durable;
+    this.durable = durable;
+    this.underlying = underlying;
+    if (counts) this.counts = counts;
+  }
+}
+
+interface ArchiveCaptureGuard {
+  /** Refuses once the caller's fence no longer holds. */
+  readonly check: () => void;
+  /** The same check, synchronously before a rename that selects a write. */
+  readonly beforePublish: () => void;
+  /** Synchronous notification once the pending journal rename succeeds. */
+  readonly onPublished?: () => void;
+  /** Synchronous notification once the pending journal directory sync succeeds. */
+  readonly onJournalDurable?: () => void;
+  checkCount(count: number): void;
+}
 
 interface ScopeEntry {
   scope: ChatScopeKey;
@@ -865,6 +913,11 @@ export interface TranscriptPreviewOptions {
 
 export class ChatStateV2Repository {
   private readonly scopes = new Map<string, ScopeEntry>();
+  /**
+   * Storage directories a deletion fence found without selected storage. While
+   * one is held, no read initializes that scope (CAN-9912 S27b).
+   */
+  private readonly missingStorageHolds = new Map<string, number>();
   private readonly childTargetTails = new Map<string, Promise<void>>();
   private readonly delegationTails = new Map<string, Promise<void>>();
   private accepting = true;
@@ -2553,6 +2606,12 @@ export class ChatStateV2Repository {
     if (entry.pendingPublications === 0) this.restartIdleUnloadTimer(entry);
   }
   private async canInitialize(entry: ScopeEntry): Promise<boolean> {
+    // A fenced retirement found no storage: keep it that way until it ends.
+    if (
+      this.missingStorageHolds.has(entry.store.directory) &&
+      (await this.storageMissingOnDisk(entry))
+    )
+      return false;
     const type = getWorkspaceType(entry.scope.projectId);
     if (
       this.writer.writerPrincipal !== 'daemon' &&
@@ -2560,8 +2619,17 @@ export class ChatStateV2Repository {
       type !== 'multi-repo'
     )
       return true;
-    if (await anyPathExists([entry.store.manifestPath, entry.store.directory]))
-      return true;
+    if (await anyPathExists([entry.store.manifestPath])) return true;
+    // With no storage left, the durable archive closes admission through
+    // disconnect, restart and failed row removal. An unselected directory a
+    // wipe could not finish removing is not storage. Legacy data still is.
+    if (
+      this.options.isRetiringWorkEntry &&
+      (await this.storageMissingOnDisk(entry)) &&
+      (await this.options.isRetiringWorkEntry(entry.scope))
+    )
+      return false;
+    if (await anyPathExists([entry.store.directory])) return true;
     const { projectId, worktreeId } = entry.scope;
     // A removal deletes the scope's storage before it removes the row, so a
     // read in between must not recreate the store. Legacy files are still
@@ -2647,6 +2715,21 @@ export class ChatStateV2Repository {
       throw new Error('Chat scope is being deleted');
   }
 
+  /**
+   * Enforces write admission including durable Work Entry retirement markers
+   * (`.retiring.json`) even while the live manifest still exists on disk.
+   * Only fenced deletion/wipe transactions (`allowDuringScopeDeletion`) pass.
+   */
+  private async assertWritableAdmitted(
+    entry: ScopeEntry,
+    allowDuringScopeDeletion = false,
+  ): Promise<void> {
+    this.assertWritable(entry, allowDuringScopeDeletion);
+    if (allowDuringScopeDeletion || !this.options.isRetiringWorkEntry) return;
+    if (await this.options.isRetiringWorkEntry(entry.scope))
+      throw new Error('Chat scope is being deleted');
+  }
+
   /** After load(): a scope whose worktree row is gone stays read-only. */
   private assertPresent(entry: ScopeEntry): void {
     if (entry.absent) throw new Error('Chat scope is being deleted');
@@ -2663,9 +2746,23 @@ export class ChatStateV2Repository {
   public async getState(
     scope: ChatScopeKey,
     selection: ChatReadSelection = {},
+    options: { readonly initializeIfMissing?: boolean } = {},
   ): Promise<CanonicalChatState> {
     const entry = this.entry(scope);
     return this.serialized(entry, async () => {
+      if (
+        options.initializeIfMissing === false &&
+        entry.lifecycle === 'unloaded' &&
+        !entry.loadError
+      ) {
+        if (this.botScopeNeedsGuard(scope, entry))
+          await this.guardBotScope(scope, entry);
+        if (await this.storageMissingOnDisk(entry))
+          return new ChatStateV2Backend(entry.store, {
+            ...this.writer,
+            readOnlyEmpty: true,
+          }).state(selection);
+      }
       await this.load(scope, entry);
       return entry.backend.state(selection);
     });
@@ -2710,11 +2807,78 @@ export class ChatStateV2Repository {
   public isAbsentScope(scope: ChatScopeKey): boolean {
     return this.entry(scope, false).absent === true;
   }
+  /**
+   * Whether the scope has no selected storage and no legacy files. A storage
+   * directory left without its manifest (a wipe interrupted after it removed
+   * authority, or an initialization that never selected one) holds nothing
+   * a load would read: the next initialization replaces it.
+   */
+  private async storageMissingOnDisk(entry: ScopeEntry): Promise<boolean> {
+    const paths = [entry.paths.tabs, entry.paths.archives, entry.paths.journal];
+    for (const path of [
+      entry.store.manifestPath,
+      ...paths.flatMap((name) => [
+        name,
+        name + '.bak',
+        name + '.previous',
+        name + '.interrupted',
+      ]),
+    ]) {
+      try {
+        await lstat(path);
+        return false;
+      } catch (error) {
+        if (!isErrnoException(error) || error.code !== 'ENOENT') throw error;
+      }
+    }
+    return true;
+  }
+
+  /** A deletion fence must not create chat storage for a row-only Work Entry. */
+  public async scopeStorageMissing(scope: ChatScopeKey): Promise<boolean> {
+    const entry = this.entry(scope);
+    if (entry.lifecycle !== 'unloaded' || entry.loadError) return false;
+    return this.storageMissingOnDisk(entry);
+  }
+
   public async getRevision(scope: ChatScopeKey): Promise<number> {
     const entry = this.entry(scope);
     return this.serialized(entry, async () => {
       await this.load(scope, entry);
       return entry.backend.revision();
+    });
+  }
+
+  /**
+   * A deletion fence's revision. A scope without selected storage answers 0
+   * and stays uninitialized until the returned release: an ordinary read in
+   * between must not create storage the retirement then has to refuse.
+   */
+  public async holdFencedRevision(
+    scope: ChatScopeKey,
+  ): Promise<{ revision: number; release?: () => void }> {
+    const entry = this.entry(scope);
+    return this.serialized(entry, async () => {
+      if (await this.scopeStorageMissing(scope)) {
+        const key = entry.store.directory;
+        this.missingStorageHolds.set(
+          key,
+          (this.missingStorageHolds.get(key) ?? 0) + 1,
+        );
+        let released = false;
+        return {
+          revision: 0,
+          release: (): void => {
+            if (released) return;
+            released = true;
+            const remaining = (this.missingStorageHolds.get(key) ?? 1) - 1;
+            if (remaining > 0) this.missingStorageHolds.set(key, remaining);
+            else this.missingStorageHolds.delete(key);
+          },
+        };
+      }
+      await this.load(scope, entry);
+      return { revision: await entry.backend.revision() };
     });
   }
   /**
@@ -2753,7 +2917,7 @@ export class ChatStateV2Repository {
   ): Promise<number> {
     const entry = this.entry(scope);
     return this.serialized(entry, async () => {
-      this.assertWritable(entry);
+      await this.assertWritableAdmitted(entry);
       await this.load(scope, entry);
       this.assertPresent(entry);
       const actual = (await entry.backend.load()).live.revision;
@@ -2824,7 +2988,7 @@ export class ChatStateV2Repository {
     const entry = this.entry(scope);
     this.assertWritable(entry);
     return this.serialized(entry, async () => {
-      this.assertWritable(entry);
+      await this.assertWritableAdmitted(entry);
       await this.load(scope, entry);
       this.assertPresent(entry);
       const staging = entry.visualStaging;
@@ -2868,7 +3032,7 @@ export class ChatStateV2Repository {
   ): Promise<() => void> {
     const entry = this.entry(scope);
     return this.serialized(entry, async () => {
-      this.assertWritable(entry);
+      await this.assertWritableAdmitted(entry);
       await this.load(scope, entry);
       this.assertPresent(entry);
       guard(await entry.backend.state(), []);
@@ -3047,7 +3211,10 @@ export class ChatStateV2Repository {
       promotedVisuals?: PromotedVisual[];
       deletedChatIds: string[];
     }> => {
-      this.assertWritable(entry, options.allowDuringScopeDeletion);
+      await this.assertWritableAdmitted(
+        entry,
+        options.allowDuringScopeDeletion,
+      );
       await this.load(scope, entry);
       this.assertPresent(entry);
       const indexes = await entry.backend.load();
@@ -3150,7 +3317,10 @@ export class ChatStateV2Repository {
     // written alone, after every commit admitted before it is durable.
     const admitted = this.leaseTurn(
       entry,
-      !requireDurableState && !options.beforePublish && !options.preparePublish,
+      !requireDurableState &&
+        !options.beforePublish &&
+        !options.preparePublish &&
+        !options.onPublished,
       turn,
     );
     // Its turn of the lease is queued: a caller may now submit the commit
@@ -3481,11 +3651,11 @@ export class ChatStateV2Repository {
       this.withChildStreamTarget(scope, target, () =>
         this.childSearchWrite(scope, target, async (noteBase) => {
           const entry = this.entry(scope);
-          this.assertWritable(entry);
+          await this.assertWritableAdmitted(entry);
           await this.load(scope, entry);
           this.assertPresent(entry);
           await noteBase();
-          this.assertWritable(entry);
+          await this.assertWritableAdmitted(entry);
           return entry.backend.registerGeneration(...args);
         }),
       ),
@@ -3533,11 +3703,11 @@ export class ChatStateV2Repository {
   > {
     const entry = this.entry(scope);
     const admitted = await this.serialized(entry, async () => {
-      this.assertWritable(entry);
+      await this.assertWritableAdmitted(entry);
       // Replay must remain read-only even when no journal exists.
       await this.loadChildReadScope(scope, entry);
       this.assertPresent(entry);
-      this.assertWritable(entry);
+      await this.assertWritableAdmitted(entry);
       const baseRevision = await entry.backend.revision();
       const result = await entry.backend.appendDelegationReceipt(...args);
       const advance = await this.reserveStreamAdvance(
@@ -3560,7 +3730,7 @@ export class ChatStateV2Repository {
   ): ReturnType<DelegationRegistryOperations['settleDelegationResult']> {
     const entry = this.entry(scope);
     return this.withCardStatePublication(scope, input.target, async () => {
-      this.assertWritable(entry);
+      await this.assertWritableAdmitted(entry);
       if (await this.checkpointOnlyChildScope(entry)) {
         const replay =
           await entry.backend.readDelegationSettlementReplay(input);
@@ -3569,7 +3739,7 @@ export class ChatStateV2Repository {
       // Only a genuinely new settlement takes the existing load/promotion path.
       await this.load(scope, entry);
       this.assertPresent(entry);
-      this.assertWritable(entry);
+      await this.assertWritableAdmitted(entry);
       const revision = await entry.backend.revision();
       const result = await entry.backend.settleDelegationResult(input);
       if ((await entry.backend.revision()) !== revision) {
@@ -3588,7 +3758,7 @@ export class ChatStateV2Repository {
   ): Promise<T> {
     const entry = this.entry(scope);
     const admitted = await this.serialized(entry, async () => {
-      this.assertWritable(entry);
+      await this.assertWritableAdmitted(entry);
       await this.loadChildReadScope(scope, entry);
       this.assertPresent(entry);
       const baseRevision = await entry.backend.revision();
@@ -3643,10 +3813,10 @@ export class ChatStateV2Repository {
   ): Promise<T> {
     const entry = this.entry(scope);
     return this.serialized(entry, async () => {
-      if (writable) this.assertWritable(entry);
+      if (writable) await this.assertWritableAdmitted(entry);
       if (!writable) await this.loadChildReadScope(scope, entry);
       else await this.load(scope, entry);
-      if (writable) this.assertWritable(entry);
+      if (writable) await this.assertWritableAdmitted(entry);
       return operation(entry.backend, {
         projectId: scope.projectId,
         worktreeId: scope.worktreeId,
@@ -3733,7 +3903,7 @@ export class ChatStateV2Repository {
     return this.withChildStreamTarget(scope, validated, async () => {
       const entry = this.entry(scope);
       return this.childSearchWrite(scope, validated, async (noteBase) => {
-        this.assertWritable(entry);
+        await this.assertWritableAdmitted(entry);
         if (await this.checkpointOnlyChildScope(entry)) {
           const existing = await entry.backend.childStreamDescriptor(validated);
           if (existing !== undefined) return existing;
@@ -3741,10 +3911,10 @@ export class ChatStateV2Repository {
         await this.load(scope, entry);
         this.assertPresent(entry);
         await noteBase();
-        this.assertWritable(entry);
+        await this.assertWritableAdmitted(entry);
         const current = await entry.backend.childStreamDescriptor(validated);
         if (current !== undefined) return current;
-        this.assertWritable(entry);
+        await this.assertWritableAdmitted(entry);
         await entry.backend.registerTranscriptStream(validated);
         const registered = await entry.backend.childStreamDescriptor(validated);
         if (registered === undefined)
@@ -3942,7 +4112,7 @@ export class ChatStateV2Repository {
       scope,
       validated,
       async (noteBase, noteDurable): Promise<PreparedChildStreamCommit> => {
-        this.assertWritable(entry);
+        await this.assertWritableAdmitted(entry);
         // Preparation reads as a reader does, so a write that commits
         // nothing, such as a replay, leaves a checkpoint-only scope as it is.
         await this.loadChildReadScope(scope, entry);
@@ -3956,13 +4126,13 @@ export class ChatStateV2Repository {
         );
         if (rows.length === 0 && !commitWhenEmpty)
           return { committed: false, prepared };
-        this.assertWritable(entry);
+        await this.assertWritableAdmitted(entry);
         await this.load(scope, entry);
         this.assertPresent(entry);
         await noteBase();
-        this.assertWritable(entry);
+        await this.assertWritableAdmitted(entry);
         await entry.backend.childStreamDescriptor(validated);
-        this.assertWritable(entry);
+        await this.assertWritableAdmitted(entry);
         const { durable, ...result } = await entry.backend.admitChildStream(
           validated,
           mutationId,
@@ -4174,7 +4344,7 @@ export class ChatStateV2Repository {
   ): Promise<boolean> {
     const entry = this.entry(scope);
     const listed = await this.serialized(entry, async () => {
-      this.assertWritable(entry);
+      await this.assertWritableAdmitted(entry);
       await this.load(scope, entry);
       this.assertPresent(entry);
       const exists = await entry.backend.listsDelegationChat(chatId);
@@ -4464,6 +4634,108 @@ export class ChatStateV2Repository {
     });
   }
 
+  /** The desktop publishes the container only after this guarded payload is durable. */
+  public async captureArchivedScope(
+    scope: ChatScopeKey,
+    workspaceRoot: string,
+    append: boolean,
+    missing: boolean,
+    guard: ArchiveCaptureGuard,
+  ): Promise<Pick<CanonicalChatState, 'tabsFile' | 'archivesFile'>> {
+    const store = this.stagedStorage(workspaceRoot, scope.worktreeId);
+    if (((await store.authority()) === 'v2') !== append)
+      throw new Error('The archived capture changed before publication');
+    guard.check();
+    let appendPublished = false;
+    let appendDurable = false;
+    const captureGuard: ArchiveCaptureGuard = {
+      check: guard.check,
+      beforePublish: guard.beforePublish,
+      checkCount: (count) => guard.checkCount(count),
+      onPublished: () => {
+        appendPublished = true;
+        guard.onPublished?.();
+      },
+      onJournalDurable: () => {
+        appendDurable = true;
+        guard.onJournalDurable?.();
+      },
+    };
+    let saved:
+      | Pick<CanonicalChatState, 'tabsFile' | 'archivesFile'>
+      | undefined;
+    try {
+      if (missing) {
+        const verifyEmpty = async (): Promise<void> => {
+          if (!(await this.scopeStorageMissing(scope)))
+            throw new Error('The live chat scope changed');
+          captureGuard.check();
+        };
+        await verifyEmpty();
+        if (append) {
+          // Self-copy validates the published transcript closure without replacing it.
+          await store.copyTo(store);
+        } else {
+          try {
+            await store.migrate(
+              () =>
+                Promise.resolve({
+                  ...emptyChatMigrationSource(),
+                  assertUnchanged: verifyEmpty,
+                  beforePublish: captureGuard.beforePublish,
+                }),
+              undefined,
+              this.writer,
+            );
+          } finally {
+            await releaseChatScopeWriterLock(store.directory);
+          }
+        }
+      } else {
+        await this.captureScope(
+          scope,
+          store,
+          true,
+          (source, destination) =>
+            source.copyTo(
+              destination,
+              undefined,
+              undefined,
+              captureGuard.beforePublish,
+              captureGuard.check,
+              { omitSettledQueuedSends: true },
+            ),
+          append,
+          captureGuard,
+        );
+      }
+      saved = await this.readStagedScope(workspaceRoot, scope.worktreeId);
+    } catch (error) {
+      if (append && appendPublished) {
+        let counts:
+          | { readonly chatCount: number; readonly archivedChatCount: number }
+          | undefined;
+        if (appendDurable) {
+          try {
+            counts = await new ChatStateV2Backend(
+              store,
+              this.writer,
+            ).committedManifestCounts();
+          } catch {
+            // Best-effort projected count lookup; durable=true still holds.
+          }
+        }
+        throw new ChatArchiveAppendPublishedError(error, counts, appendDurable);
+      }
+      throw error;
+    }
+    if (!saved) throw new Error('The chat capture is missing');
+    captureGuard.checkCount(
+      saved.tabsFile.tabs.length + saved.archivesFile.archived.length,
+    );
+    return saved;
+  }
+
   public async captureScope(
     scope: ChatScopeKey,
     destination: ChatStorageV2,
@@ -4473,6 +4745,7 @@ export class ChatStateV2Repository {
       destination: ChatStorageV2,
     ) => Promise<void> = (source, target) => source.copyTo(target),
     appendToPublishedCapture = false,
+    guard?: ArchiveCaptureGuard,
   ): Promise<void> {
     // Capture never re-admits a deleted scope: a retry must observe disposal.
     const entry = this.entry(scope, false);
@@ -4493,7 +4766,7 @@ export class ChatStateV2Repository {
           await captureExecutor(destination, destination);
           return;
         }
-        this.assertWritable(entry, allowDuringScopeDeletion);
+        await this.assertWritableAdmitted(entry, allowDuringScopeDeletion);
         await this.load(scope, entry, true);
         await entry.backend.flush();
         const current = await entry.backend.load();
@@ -4502,11 +4775,20 @@ export class ChatStateV2Repository {
           !current.live.tabs.length &&
           !current.archive.archived.length
         ) {
+          if (guard && hasUnsettledArchiveRuntime(current)) {
+            throw new Error('Chat capture requires all active turns to settle');
+          }
           await captureExecutor(destination, destination);
           return;
         }
         if (capture) {
-          await appendToCapture(capture, entry.store, entry.backend, current);
+          await appendToCapture(
+            capture,
+            entry.store,
+            entry.backend,
+            current,
+            guard,
+          );
           // Validate the capture's closure, as a reused capture is validated.
           await captureExecutor(destination, destination);
           return;
@@ -4610,7 +4892,7 @@ export class ChatStateV2Repository {
   ): Promise<void> {
     const entry = this.entry(scope);
     const { commit, published } = await this.serialized(entry, async () => {
-      this.assertWritable(entry);
+      await this.assertWritableAdmitted(entry);
       await this.load(scope, entry);
       this.assertPresent(entry);
       const journaled = entry.backend.isDeltaJournal();
@@ -4769,8 +5051,8 @@ export class ChatStateV2Repository {
     );
     const { commit, published } = await this.serialized(ordered[0], () =>
       this.serialized(ordered[1], async () => {
-        this.assertWritable(destination);
-        this.assertWritable(source);
+        await this.assertWritableAdmitted(destination);
+        await this.assertWritableAdmitted(source);
         await this.load(sourceScope, source);
         await this.load(destinationScope, destination);
         const sourceIndexes = await source.backend.load();
@@ -5126,7 +5408,10 @@ export class ChatStateV2Repository {
   ): Promise<void> {
     const entry = this.entry(scope);
     await this.serialized(entry, async () => {
-      this.assertWritable(entry, options.allowDuringScopeDeletion);
+      await this.assertWritableAdmitted(
+        entry,
+        options.allowDuringScopeDeletion,
+      );
       await this.load(scope, entry);
       // An absent scope has nothing to flush; creating storage is not a flush.
       if (entry.absent) return;
@@ -5167,7 +5452,15 @@ export class ChatStateV2Repository {
       this.restartIdleUnloadTimer(entry);
     }
   }
-  public async deleteEmptyScope(scope: ChatScopeKey): Promise<void> {
+  /**
+   * `onAuthorityRemoved` runs once the live manifest is unlinked: a failure
+   * before it leaves the scope intact, while one after it may leave only an
+   * unselected orphan.
+   */
+  public async deleteEmptyScope(
+    scope: ChatScopeKey,
+    options?: { onAuthorityRemoved?: () => void },
+  ): Promise<void> {
     noteReviewNamespaceEffect(scope, 'cleanup');
     const entry = this.entry(scope);
     this.clearIdleUnloadTimer(entry);
@@ -5195,18 +5488,43 @@ export class ChatStateV2Repository {
       await this.closePreviewReaders(entry);
       await entry.backend.disposeArtifactMaintenance();
       entry.lifecycle = 'draining';
-      // Empty metadata is already durable. Removing authority first ensures a
-      // crash can leave only an unselected orphan, never a missing live log.
-      await rm(entry.store.manifestPath, { force: true });
-      await syncDeletionParent(entry.store.manifestPath);
-      await rm(entry.store.directory, { recursive: true, force: true });
-      await syncDeletionParent(entry.store.directory);
-      // The scope is gone; its cross-process writer lock and lock file go
-      // with it, so a deleted scope leaves no file behind.
-      await removeChatScopeWriterLock(entry.store.directory);
+      try {
+        // Empty metadata is already durable. Removing authority first ensures a
+        // crash can leave only an unselected orphan, never a missing live log.
+        await rm(entry.store.manifestPath, { force: true });
+        options?.onAuthorityRemoved?.();
+        await syncDeletionParent(entry.store.manifestPath);
+        await rm(entry.store.directory, { recursive: true, force: true });
+        await syncDeletionParent(entry.store.directory);
+        // The scope is gone; its cross-process writer lock and lock file go
+        // with it, so a deleted scope leaves no file behind.
+        await removeChatScopeWriterLock(entry.store.directory);
+      } catch (error) {
+        // A removal that stopped part way (a Windows sharing violation on
+        // the directory) leaves at most an unselected orphan. Read the scope
+        // from disk again, so a retry under the same fence resumes the
+        // removal instead of meeting a draining scope (CAN-9912 S27b).
+        this.resetInterruptedDeletion(entry);
+        throw error;
+      }
       entry.visualStaging = undefined;
       entry.lifecycle = 'disposed';
     });
+  }
+
+  private resetInterruptedDeletion(entry: ScopeEntry): void {
+    entry.backend = this.createBackend(entry.store, entry.scope);
+    entry.backendResident = false;
+    entry.visualStaging = undefined;
+    entry.absent = undefined;
+    entry.maintenanceChats.clear();
+    entry.maintenanceDirtyChats.clear();
+    entry.maintenanceDeferred.clear();
+    entry.maintenanceCapacityChats.clear();
+    entry.maintenanceFailure = undefined;
+    entry.maintenanceFailedChatId = undefined;
+    entry.previewCloseFailure = false;
+    entry.lifecycle = 'unloaded';
   }
   public async evictScope(scope: ChatScopeKey): Promise<boolean> {
     const entry = this.entry(scope);
@@ -5577,7 +5895,7 @@ function sameStoredTranscript(
  * refuses an existing id. A live chat captured with the same stored content
  * is skipped. One whose content differs is kept beside the captured version
  * under an id derived from its stored version, so both survive. Each chat is
- * one import keyed by its live stored version; the key is recorded in the
+ * keyed by its live stored version. The key is recorded in the
  * capture, so a retry skips a version it already appended.
  */
 async function appendToCapture(
@@ -5585,7 +5903,18 @@ async function appendToCapture(
   liveStore: ChatStorageV2,
   live: ChatStateV2Backend,
   liveIndexes: CaptureIndexes,
+  guard?: ArchiveCaptureGuard,
 ): Promise<void> {
+  // Always validate the live source runtime before deduplication so a retry
+  // whose transcripts already match cannot skip checking persisted active turns
+  // or admitting/dispatching queued sends.
+  if (
+    guard
+      ? hasUnsettledArchiveRuntime(liveIndexes)
+      : hasUnsettledCaptureRuntime(liveIndexes)
+  ) {
+    throw new Error('Chat capture requires all active turns to settle');
+  }
   const capturedIndexes = await capture.load();
   const captured = new Map(
     [
@@ -5605,13 +5934,22 @@ async function appendToCapture(
   const { tabsFile, archivesFile } = await capture.state();
   const fileFields = { ...tabsFile };
   Reflect.deleteProperty(fileFields, 'pendingQuestions');
-  const append = async (
+  // Plan the same deduplication and re-keying used for import before the
+  // first write, so an oversized retry cannot partly append to an archive.
+  const planned: Array<{
+    tabs: PersistedChatTab[];
+    archived: typeof archivesFile.archived;
+    id: string;
+    sourceId: string;
+    mutationId: string;
+  }> = [];
+  const append = (
     tab: PersistedChatTab,
     place: (appended: PersistedChatTab) => {
       tabs: PersistedChatTab[];
       archived: typeof archivesFile.archived;
     },
-  ): Promise<void> => {
+  ): void => {
     const descriptor = liveEntries.get(tab.id)?.transcript;
     if (!descriptor) throw new Error('Chat capture source index is missing');
     const key = createHash('sha256')
@@ -5632,24 +5970,61 @@ async function appendToCapture(
     // restored session, so neither resumes the other's.
     const appended: PersistedChatTab = { ...tab, id };
     const { tabs, archived } = place(appended);
-    await capture.importScope(
-      liveStore,
-      {
-        tabsFile: { ...fileFields, tabs },
-        archivesFile: { ...archivesFile, archived },
-      },
-      { merge: true, sourceChatIds: { [id]: tab.id }, mutationId },
-    );
+    planned.push({ tabs, archived, id, sourceId: tab.id, mutationId });
     captured.set(id, { ...appended, transcript: descriptor });
   };
   const liveState = await live.state();
   for (const tab of liveState.tabsFile.tabs)
-    await append(tab, (appended) => ({ tabs: [appended], archived: [] }));
+    append(tab, (appended) => ({ tabs: [appended], archived: [] }));
   for (const entry of liveState.archivesFile.archived)
-    await append(entry.tab, (appended) => ({
+    append(entry.tab, (appended) => ({
       tabs: [],
       archived: [{ ...entry, tab: appended }],
     }));
+  guard?.checkCount(captured.size);
+  if (guard && planned.length) {
+    // All retry payloads are staged under one row journal. Its selecting
+    // rename checks the lease synchronously after the last temporary write.
+    // No earlier chat can become visible if staging a later one fails.
+    guard.check();
+    await capture.importScope(
+      liveStore,
+      {
+        tabsFile: { ...fileFields, tabs: planned.flatMap((item) => item.tabs) },
+        archivesFile: {
+          ...archivesFile,
+          archived: planned.flatMap((item) => item.archived),
+        },
+      },
+      {
+        merge: true,
+        readOnlyArchive: true,
+        sourceChatIds: Object.fromEntries(
+          planned.map((item) => [item.id, item.sourceId]),
+        ),
+        captureMutationIds: planned.map((item) => item.mutationId),
+        beforePublish: guard.beforePublish,
+        ...(guard.onPublished ? { onPublished: guard.onPublished } : {}),
+        ...(guard.onJournalDurable
+          ? { onJournalDurable: guard.onJournalDurable }
+          : {}),
+      },
+    );
+    return;
+  }
+  for (const item of planned)
+    await capture.importScope(
+      liveStore,
+      {
+        tabsFile: { ...fileFields, tabs: item.tabs },
+        archivesFile: { ...archivesFile, archived: item.archived },
+      },
+      {
+        merge: true,
+        sourceChatIds: { [item.id]: item.sourceId },
+        mutationId: item.mutationId,
+      },
+    );
 }
 
 /**
@@ -5731,14 +6106,43 @@ export async function readCommittedChatStateOfDirectory(
     ownershipRows,
   });
   if (selection) return backend.committedState(selection);
-  const { live, archive } = await store.indexes();
+  const counts = await backend.committedManifestCounts();
   return backend.committedState({
-    chatIds: [
-      ...live.tabs.map((tab) => tab.id),
-      ...archive.archived.map((entry) => entry.tab.id),
-    ],
+    chatIds: [...counts.chatIds, ...counts.archiveIds],
     fullTranscript: true,
   });
+}
+
+/**
+ * Read-only committed chat/archive counts of one storage directory (including
+ * an unapplied `metadata-journal.jsonl` transaction), taking no writer lock.
+ * Undefined when the directory is not V2-authoritative.
+ */
+export async function readCommittedChatCountsOfDirectory(
+  directory: string,
+  scopeId: string,
+  legacy: LegacyChatScopePaths,
+  ownershipRows: readonly StorageOwnershipRow[],
+): Promise<
+  | {
+      readonly chatCount: number;
+      readonly archivedChatCount: number;
+      readonly chatIds: readonly string[];
+      readonly archiveIds: readonly string[];
+    }
+  | undefined
+> {
+  const store = new ChatStorageV2(directory, scopeId, [
+    legacy.tabs,
+    legacy.archives,
+    legacy.journal,
+  ]);
+  if ((await store.authority()) !== 'v2') return undefined;
+  const backend = new ChatStateV2Backend(store, {
+    writerPrincipal: 'daemon',
+    ownershipRows,
+  });
+  return backend.committedManifestCounts();
 }
 
 /**

@@ -3,13 +3,11 @@ import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import {
   IPC_CHANNELS,
-  PLAN_EXPLORE_CHAT_PROJECT_ID,
   type TrackedPlanData,
 } from '@canopy/desktop-shared/types';
 import { isMissingFileError } from './fs-utils';
 import { logMainProcessError } from './main-process-logging';
 import { getPlanExplorePlanFilePath, getPlanExploreScopeDir } from './paths';
-import { getPlanExploreTargetSync } from './plan-explore-registry';
 import { getTrackedPlan, updateTrackedPlan } from './plan-persistence';
 import { hasTrackedPlanStorage } from './tracked-plan-scope';
 import { sendToWindow, type SendableBrowserWindow } from './window-send';
@@ -112,23 +110,14 @@ export function planChatTurnKey(
 }
 
 /**
- * Real scope whose plan files a chat turn exposes: the chat's own worktree,
- * or for the plan-explore sentinel (`worktreeId` = plan id) the registered
- * target worktree, read synchronously through the legacy sentinel adapter.
+ * Real scope whose plan files a chat turn exposes: the chat's own worktree.
  * Null for scopes without tracked plans (Cowork, assistant and app-managed
- * sentinels, the shared-container viewer) and unregistered takeovers.
+ * sentinels, legacy plan chats, the shared-container viewer).
  */
 export function resolvePlanTurnScope(
   projectId: string,
   worktreeId: string,
 ): PlanFileScope | null {
-  if (projectId === PLAN_EXPLORE_CHAT_PROJECT_ID) {
-    const target = getPlanExploreTargetSync(worktreeId);
-    if (!target || !hasTrackedPlanStorage(target.projectId)) {
-      return null;
-    }
-    return { projectId: target.projectId, worktreeId: target.worktreeId };
-  }
   return hasTrackedPlanStorage(projectId) ? { projectId, worktreeId } : null;
 }
 
@@ -236,8 +225,7 @@ function describePlanFile(
  * the renderer hears about it through `trackedPlansUpdated`.
  *
  * Everything is keyed by the owning `(projectId, worktreeId, planId)`; no path
- * here reads the plan-explore registry (only {@link resolvePlanTurnScope}
- * maps the sentinel for callers).
+ * here reads the plan-explore registry.
  *
  * - Turn exposure is per scope: while any {@link PlanTurnLease} in a scope is
  *   live, checks and flushes for its plans park (no timer is armed), and the

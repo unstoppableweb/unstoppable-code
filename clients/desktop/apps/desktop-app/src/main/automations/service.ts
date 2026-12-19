@@ -1,3 +1,4 @@
+import { withBotModeRunFacts } from './bot-mode-run-facts';
 import type {
   ArchiveScheduleImpact,
   ArchiveScheduleTarget,
@@ -4702,11 +4703,13 @@ export class AutomationsService {
   }
 
   /**
-   * CAN-7409: the windows' list with each schedule's `addedBy`, read from the
-   * loaded records' history. Only the windows' list and its push use it.
+   * The windows' list and its push only: who added each schedule, read from
+   * the loaded records' history (CAN-7409), and what the Bot mode gate will
+   * meet when it runs (CAN-10162 R5).
    */
   withAddedBy(snapshot: AutomationsListResponse): AutomationsListResponse {
-    return withScheduleAddedBy(snapshot, this.file?.activities ?? []);
+    const stored = this.file?.activities ?? [];
+    return withBotModeRunFacts(withScheduleAddedBy(snapshot, stored), stored);
   }
 
   /** Read activity visibility using a trusted caller's owner context. */

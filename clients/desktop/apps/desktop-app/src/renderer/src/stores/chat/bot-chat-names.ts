@@ -6,7 +6,10 @@
 // here so non-React alert code can read it. Display data only: the Bot
 // window's write admission stays in bot-write-admission.ts.
 import { botTargetName } from '@canopy/protocol';
-import { botIdForProjectId } from '@canopy/protocol/chat-targets';
+import {
+  APP_ADVISOR_BOT_ID,
+  botIdForProjectId,
+} from '@canopy/protocol/chat-targets';
 import type { BotIdentityDirectory } from '@canopy/ui-shared';
 import { botsExperimentOn } from './bot-write-admission';
 
@@ -29,4 +32,17 @@ export function botChatName(projectId: string): string {
   return botTargetName(botIdForProjectId(projectId), (botId) =>
     botsExperimentOn() ? windowBotDirectory?.get(botId)?.name : undefined,
   );
+}
+
+/**
+ * The name of a Bot a workflow's run or schedule names (CAN-10162 R5): the
+ * Orchestrator's, a custom Bot's own, or null when this window can't name
+ * it, so the words say "this Bot" instead of guessing.
+ */
+export function botNameForId(botId: string): string | null {
+  if (botId === APP_ADVISOR_BOT_ID)
+    return botTargetName(botId, (id) => windowBotDirectory?.get(id)?.name);
+  return botsExperimentOn()
+    ? (windowBotDirectory?.get(botId)?.name ?? null)
+    : null;
 }

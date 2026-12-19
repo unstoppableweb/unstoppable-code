@@ -1,6 +1,10 @@
 import { isNativeError } from 'node:util/types';
 import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import { W5RecordOverloadedError } from '@canopy/core-runtime/node/w5/file-store';
+import {
+  RetiredChatScopeError,
+  retiredChatScopeCopy,
+} from '../lib/retired-chat-scope-guard';
 import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
 import { readCoworkFolderMissing } from '@canopy/protocol/canopy-core';
 import { OrchestratorInstructionsConflictError } from '@canopy/protocol/remote-control/shell';
@@ -135,6 +139,29 @@ export const APP_ADVISOR_UNCERTAIN_WRITE = {
     description: 'Reload to check before you save again.',
   },
 } as const;
+
+/**
+ * A retired chat scope's fixed copy, when its own classification presents
+ * the rejection: the catalog's input copy would ask the person to check what
+ * they entered, and nothing they enter brings the scope back.
+ */
+function retiredScopeCopy(
+  thrown: unknown,
+  code: AppErrorCode,
+): AppError['copy'] | undefined {
+  if (code !== 'input.not_accepted') return undefined;
+  const retired = findInIpcErrorChain(
+    thrown,
+    (value): value is RetiredChatScopeError =>
+      value instanceof RetiredChatScopeError,
+  );
+  if (
+    retired === undefined ||
+    readErrorClassification(thrown) !== readErrorClassification(retired)
+  )
+    return undefined;
+  return retiredChatScopeCopy(retired);
+}
 
 function legacyCopyText(copy: AppError['copy']): string {
   return `Error: ${copy.title}${copy.description ? ` ${copy.description}` : ''}`;
@@ -505,10 +532,11 @@ export function toIpcRejection(
     } catch {
       /* Recording is best effort. */
     }
-    // These expected refusals carry fixed recovery copy. Stable keeps the
-    // cause and all caller-supplied copy subject to the usual redaction. An
-    // MCP account write lost after its send may have completed: refresh
-    // first (CAN-9913 7.11ap).
+    // These expected refusals carry fixed recovery copy, as does a retired
+    // chat scope's permanent refusal. Stable keeps the cause and all
+    // caller-supplied copy subject to the usual redaction. An Orchestrator
+    // (App Advisor) save or an MCP account write lost after its send may
+    // have completed: reload or refresh first (CAN-9910, CAN-9913 7.11ap).
     const stableCopy =
       channel === IPC_CHANNELS.appAdvisorSaveClaudeMd &&
       thrown instanceof OrchestratorInstructionsConflictError
@@ -522,7 +550,8 @@ export function toIpcRejection(
           ? APP_ADVISOR_UNCERTAIN_WRITE.copy
           : operationFailure?.code === MCP_ACCOUNT_UNCERTAIN_WRITE.code
             ? MCP_ACCOUNT_UNCERTAIN_WRITE.copy
-            : getAppErrorDefinition(error.code).copy;
+            : (retiredScopeCopy(thrown, error.code) ??
+              getAppErrorDefinition(error.code).copy);
     return new IpcAppErrorRejection(
       raw || preservesLegacyErrorText(channel, legacy)
         ? legacy

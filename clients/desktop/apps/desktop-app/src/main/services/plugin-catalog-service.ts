@@ -37,7 +37,6 @@ import {
   resultByteLength,
   truncateBodyToBytes,
 } from '../remote-projection/result-budget';
-import { readFile } from 'node:fs/promises';
 import type {
   RemoteControlCatalogMarkdownContent,
   RemoteControlCollectionsListResult,
@@ -61,6 +60,7 @@ import type {
   RemoteControlSkillsListResult,
 } from '@canopy/desktop-shared/types';
 import {
+  DEFAULT_MCP_HTTP_AUTH_HANDLER,
   REMOTE_CONTROL_CATALOG_CONTENT_MAX_BYTES,
   REMOTE_CONTROL_CATALOG_RESULT_MAX_BYTES,
 } from '@canopy/desktop-shared/types';
@@ -72,7 +72,6 @@ import type {
 } from '@canopy/execution-engine/types/plugins';
 import type {
   RemoteControlMarketplaceMutationResult,
-  RemoteControlMcpSetConfigEnabledResult,
   RemoteControlPluginMutationResult,
 } from '@canopy/desktop-shared/types';
 import type { IPCResult } from '@canopy/execution-engine/types/pipeline';
@@ -81,11 +80,14 @@ import { parseGitHubRepo } from '@canopy/desktop-shared/lib/github-repo';
 import { assertSafeExternalPluginCloneUrl } from '../plugins/external-plugin-url';
 import type {
   AccountMcpConnection,
-  McpServerConfigSummary,
+  McpHttpAuthHandler,
+  McpServerConfigView,
   McpServerCuratedMetadata,
-  McpServerFile,
-  McpServerIndexEntry,
+  McpServerDefinitionView,
+  McpServerFileView,
   McpServerStatusEntry,
+  McpServerToolsCacheEntry,
+  McpServersIndexFile,
 } from '@canopy/execution-engine/types/mcp-servers';
 import { isCustomAccountMcpServerKey } from '@canopy/desktop-shared/lib/effective-plugin-selections';
 import {
@@ -97,9 +99,24 @@ import {
 import { loadSkills } from '../skills/skill-service';
 import { normalizeInstalledAt } from '@canopy/protocol/installed-items';
 import { loadMarketplaces } from '../plugins/plugin-service';
-import { getMcpServersIndexFilePath } from '../lib/paths';
-import type { McpServerCallOptions } from '../lib/daemon-mcp-server-route';
-import { isErrnoException } from '../lib/type-guards';
+import {
+  readMcpServerIndexFromDaemon,
+  readMcpServerIndexStrict,
+  readMcpServerToolsFromDaemon,
+  readMcpServerViewFromDaemon,
+  type McpServerCallOptions,
+} from '../lib/daemon-mcp-server-route';
+import {
+  lookupMcpAccountIndexEntry,
+  mcpAccountRoutingFields,
+  type McpAccountIndexLookup,
+} from '../mcp/account-routing';
+import { readPreferencesFile } from '../lib/preferences-store';
+import { getMcpHttpAuthDefault } from '@canopy/execution-engine/lib/mcp-http-auth';
+import {
+  isStoredSecretValue,
+  type SecretValueInput,
+} from '@canopy/execution-engine/types/stored-secrets';
 import {
   offeredPluginHarnesses,
   pluginInfoHarnessRows,
@@ -113,14 +130,16 @@ import { getAntigravityModelEntries } from '@canopy/execution-engine/model-catal
  * browser-safe {@link RemoteControlPluginCatalog} the portal plugins selector renders
  * (CAN-1219). Mirrors `listEditorSlashCommands`: it only reads already-persisted
  * inventory (`readCollectionIndex` / `loadSkills` / cached `loadMarketplaces` /
- * the MCP index file) and never triggers a marketplace network refresh, so it is
+ * the daemon's MCP index) and never triggers a marketplace network refresh, so it is
  * cheap enough to answer a `portal.chat.list_plugin_catalog` request on demand.
  *
- * Skills, plugins and MCP servers are best-effort: a failure in one of those
- * readers yields an empty list for it, so a partial inventory still lets the
- * browser render the sections that did load. A Collection index that can't be
- * read rejects the whole catalog instead, so the picker shows its load error
- * rather than a list that silently lacks collections (CAN-7473).
+ * Skills and plugins are best-effort: a failure in one of those readers
+ * yields an empty list for it, so a partial inventory still lets the browser
+ * render the sections that did load. A Collection index that can't be read
+ * rejects the whole catalog instead, so the picker shows its load error
+ * rather than a list that silently lacks collections (CAN-7473). So does a
+ * device MCP index the daemon can't read (CAN-10371): it fails, never lists
+ * empty.
  */
 export async function buildPluginCatalog(): Promise<RemoteControlPluginCatalog> {
   const [collections, plugins, mcpServers] = await Promise.all([
@@ -363,31 +382,6 @@ export async function readCatalogMainSnapshotRows(
       connections,
     ).slice(device.rows.length),
   };
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function isConfigSummary(value: unknown): value is McpServerConfigSummary {
-  return (
-    isRecord(value) &&
-    typeof value.id === 'string' &&
-    typeof value.name === 'string' &&
-    typeof value.enabled === 'boolean'
-  );
-}
-
-function isServerEntry(value: unknown): value is McpServerIndexEntry {
-  return (
-    isRecord(value) &&
-    typeof value.id === 'string' &&
-    typeof value.name === 'string' &&
-    typeof value.description === 'string' &&
-    (value.type === 'command' || value.type === 'http') &&
-    Array.isArray(value.configs) &&
-    value.configs.every(isConfigSummary)
-  );
 }
 
 // ---------------------------------------------------------------------------
@@ -1057,11 +1051,20 @@ export async function readRemoteControlSkill(
   });
 }
 
-/** Cache-derived service read once per response; failures leave health unavailable. */
-async function readRemoteControlMcpStatuses(): Promise<McpServerStatusEntry[]> {
+/**
+ * Cache-derived service read once per response, of every row or of one
+ * server's; failures leave health unavailable.
+ */
+async function readRemoteControlMcpStatuses(scope: {
+  readonly index?: McpServersIndexFile;
+  readonly serverId?: string;
+}): Promise<McpServerStatusEntry[]> {
   try {
     const { listMcpServerStatuses } = await import('../mcp/connection-status');
-    return await listMcpServerStatuses();
+    return await listMcpServerStatuses({
+      ...(scope.index !== undefined ? { index: scope.index } : {}),
+      ...(scope.serverId !== undefined ? { serverId: scope.serverId } : {}),
+    });
   } catch {
     return [];
   }
@@ -1119,31 +1122,15 @@ function storedCreatedAt(value: unknown): { createdAt?: string } {
  * (it must not collapse to an empty list): the web client renders a genuinely
  * empty result as "no servers", so only a successful read may report one. A
  * missing index file (ENOENT) means no device servers; account-only rows can
- * still be present.
+ * still be present. The index is read through the daemon (CAN-10371): an
+ * outage or an unusable index fails the command; an index that parses but
+ * can't be classified lists the rows that classify on their own, and rows
+ * whose server file is gone are not listed.
  */
 export async function listRemoteControlMcpServers(): Promise<RemoteControlMcpListServersResult> {
-  let raw: string;
-  try {
-    raw = await readFile(getMcpServersIndexFilePath(), 'utf8');
-  } catch (error) {
-    if (isErrnoException(error) && error.code === 'ENOENT') {
-      raw = JSON.stringify({ servers: [] });
-    } else {
-      throw error;
-    }
-  }
-  // Malformed JSON throws → the adapter fails the command (execution_failed).
-  const parsed: unknown = JSON.parse(raw);
-  if (!isRecord(parsed) || !Array.isArray(parsed.servers)) {
-    // Mirrors the collections index reader: an index that parses but has an
-    // unexpected shape is treated as empty rather than failing the command.
-    return { servers: [] };
-  }
+  const index = await readMcpServerIndexStrict();
   const servers: RemoteControlMcpServerRow[] = [];
-  for (const server of parsed.servers) {
-    if (!isServerEntry(server)) {
-      continue;
-    }
+  for (const server of index.servers) {
     const logoUrl = sanitizeRemoteControlUrl(
       typeof server.logoUrl === 'string' ? server.logoUrl : undefined,
     );
@@ -1230,7 +1217,9 @@ export async function listRemoteControlMcpServers(): Promise<RemoteControlMcpLis
   // its CLI health checks. Only completed link facts cross the boundary;
   // CLI diagnostics, install URLs and host paths stay local.
   const providerConnectors = await readRemoteControlProviderConnectors();
-  const statuses = servers.length ? await readRemoteControlMcpStatuses() : [];
+  const statuses = servers.length
+    ? await readRemoteControlMcpStatuses({ index })
+    : [];
   const shareResolver = servers.some(
     (server) => server.curatedKey !== undefined,
   )
@@ -1644,27 +1633,32 @@ function sanitizeRemoteControlSourceRef(raw: string): string {
  * live discovery. Capped for the Portal's result budget.
  */
 async function cachedRemoteControlMcpToolNames(
-  definition: McpServerFile['server']['definition'],
-  configs: McpServerFile['server']['configs'],
+  definition: McpServerDefinitionView,
+  configs: readonly McpServerConfigView[],
+  handler: McpHttpAuthHandler | undefined,
+  lookup: McpAccountIndexLookup,
 ): Promise<string[] | undefined | 'unavailable'> {
   const config = configs.find((entry) => entry.enabled) ?? configs[0];
   if (!config) return undefined;
   try {
-    const [{ getMcpToolsCacheEntry, mcpToolsSourceFingerprint }, oauth] =
-      await Promise.all([
-        import('../mcp/tool-discovery'),
-        import('../mcp/oauth-token-store'),
-      ]);
-    const entry = await getMcpToolsCacheEntry(
+    const oauth = await import('../mcp/oauth-token-store');
+    const oauthRevision = await oauth.getMcpOAuthTokenRevision(
       definition.id,
       config.id,
-      await mcpToolsSourceFingerprint(
-        definition,
-        config,
-        await oauth.getMcpOAuthTokenRevision(definition.id, config.id),
-      ),
-      { strict: true },
     );
+    const entry =
+      handler === 'account'
+        ? await readAccountHandlerToolsCacheEntry(
+            definition.id,
+            config.id,
+            oauthRevision,
+            lookup,
+          )
+        : await readMcpServerToolsFromDaemon(
+            definition.id,
+            config.id,
+            oauthRevision,
+          );
     if (!entry) return undefined;
     return [...new Set(entry.tools)]
       .filter(
@@ -1675,11 +1669,52 @@ async function cachedRemoteControlMcpToolNames(
       )
       .slice(0, REMOTE_CONTROL_MCP_TOOL_NAMES_MAX);
   } catch {
-    // A read that fails (the cache file, the source fingerprint, its OAuth
+    // A read that fails (the cache, the source fingerprint, its OAuth
     // revision) is a failure the page says. A malformed cache file reads as
     // an empty cache, as it does for the desktop's own Tools table.
     return 'unavailable';
   }
+}
+
+/**
+ * An account-handled server's cached tools, matched against a fingerprint
+ * of its plaintext definition. That needs the raw server file, which stays
+ * in main as GET_TOOLS reads it (CAN-10371 debt, until the fingerprint moves
+ * with the account route).
+ */
+async function readAccountHandlerToolsCacheEntry(
+  serverId: string,
+  configId: string,
+  oauthRevision: string,
+  lookup: McpAccountIndexLookup,
+): Promise<McpServerToolsCacheEntry | null> {
+  const [{ readServer }, { getMcpToolsCacheEntry, mcpToolsSourceFingerprint }] =
+    await Promise.all([
+      import('../ipc/mcp-servers'),
+      import('../mcp/tool-discovery'),
+    ]);
+  const file = await readServer(serverId);
+  const config = file.server.configs.find((entry) => entry.id === configId);
+  if (!config) return null;
+  return getMcpToolsCacheEntry(
+    serverId,
+    configId,
+    await mcpToolsSourceFingerprint(
+      file.server.definition,
+      config,
+      oauthRevision,
+      { lookup },
+    ),
+    { strict: true },
+  );
+}
+
+/** Whether a secret field holds a value: a stored-secret ref or non-empty text. */
+function hasSecretValue(value: SecretValueInput | undefined): boolean {
+  return (
+    isStoredSecretValue(value) ||
+    (typeof value === 'string' && value.length > 0)
+  );
 }
 
 export async function getRemoteControlMcpServer(
@@ -1687,15 +1722,13 @@ export async function getRemoteControlMcpServer(
 ): Promise<RemoteControlMcpGetServerResult> {
   requireRemoteControlMcpServerId(serverId);
   // A device file wins, matching plugin resolution. Account custom keys never
-  // name a device file, so they never reach a file path.
-  let file: McpServerFile | undefined;
+  // name a device file, so they never reach the daemon. Read through the
+  // daemon (CAN-10371): a missing or malformed file falls through to the
+  // account rows, and an outage fails the command.
+  let file: McpServerFileView | undefined;
   if (!isCustomAccountMcpServerKey(serverId)) {
-    const { readServer } = await import('../ipc/mcp-servers');
-    try {
-      file = await readServer(serverId);
-    } catch {
-      file = undefined;
-    }
+    const read = await readMcpServerViewFromDaemon(serverId);
+    if (read.kind === 'found') file = read.file;
   }
   if (!file) {
     const account = toRemoteControlAccountMcpServer(
@@ -1710,7 +1743,7 @@ export async function getRemoteControlMcpServer(
         : createMarketplaceShareResolver([])
     ).mcp(account.curated?.key);
     const cachedStatus = selectRemoteControlMcpStatus(
-      await readRemoteControlMcpStatuses(),
+      await readRemoteControlMcpStatuses({ serverId }),
       serverId,
       account.configs.map((config) => config.id),
       true,
@@ -1735,8 +1768,7 @@ export async function getRemoteControlMcpServer(
         ? config.extraArgs.length
         : 0,
       extraHeaderNames: Object.keys(config.extraHeaders ?? {}),
-      hasAuthToken:
-        typeof config.authToken === 'string' && config.authToken.length > 0,
+      hasAuthToken: hasSecretValue(config.authToken),
       createdAt: config.createdAt,
       updatedAt: config.updatedAt,
     }),
@@ -1755,18 +1787,34 @@ export async function getRemoteControlMcpServer(
       ? await cachedMarketplaceShareResolver()
       : createMarketplaceShareResolver([])
   ).mcp(definition.curated?.key);
-  const { resolveStandaloneHttpHandler } = await import('../ipc/mcp-servers');
+  // One index read serves the handler, the statuses and the tool names. An
+  // unusable index reads as no routing fields, as the file read did; an
+  // outage fails the command.
+  const read = await readMcpServerIndexFromDaemon();
+  const { index } = read;
+  const lookup = lookupMcpAccountIndexEntry(read, serverId);
+  const indexEntry = mcpAccountRoutingFields(lookup, serverId);
   const effectiveHandler =
     definition.type === 'http'
-      ? await resolveStandaloneHttpHandler(definition)
+      ? getMcpHttpAuthDefault(
+          definition,
+          indexEntry,
+          (await readPreferencesFile()).mcpHttpAuthDefaultHandler ??
+            DEFAULT_MCP_HTTP_AUTH_HANDLER,
+        )
       : undefined;
   const status = selectRemoteControlMcpStatus(
-    await readRemoteControlMcpStatuses(),
+    await readRemoteControlMcpStatuses({ serverId, index }),
     serverId,
     configs.map((config) => config.id),
     effectiveHandler === 'account',
   );
-  const toolNames = await cachedRemoteControlMcpToolNames(definition, configs);
+  const toolNames = await cachedRemoteControlMcpToolNames(
+    definition,
+    configs,
+    effectiveHandler,
+    lookup,
+  );
   const toolsFact: Pick<
     RemoteControlMcpServerDetail,
     'toolNames' | 'toolsUnavailable'
@@ -1816,9 +1864,7 @@ export async function getRemoteControlMcpServer(
             hasClientId:
               typeof definition.oauth.clientId === 'string' &&
               definition.oauth.clientId.length > 0,
-            hasClientSecret:
-              typeof definition.oauth.clientSecret === 'string' &&
-              definition.oauth.clientSecret.length > 0,
+            hasClientSecret: hasSecretValue(definition.oauth.clientSecret),
             ...(sanitizedAuthorizationUrl !== undefined
               ? { authorizationUrl: sanitizedAuthorizationUrl }
               : {}),
@@ -1985,44 +2031,37 @@ async function readCatalogMcpServers(): Promise<
   return await withCatalogAccountMcpServers(device.rows, device.serverIds);
 }
 
-/** The device's enabled MCP configs, and every server it lists. */
+/**
+ * The device's enabled MCP configs, and every server it lists. Read through
+ * the daemon and strict (CAN-10371): an outage or an unusable index fails,
+ * never lists empty, where it used to read as no device servers.
+ */
 async function readCatalogDeviceMcpServers(): Promise<{
   rows: RemoteControlPluginCatalogMcpServer[];
   serverIds: string[];
 }> {
   const rows: RemoteControlPluginCatalogMcpServer[] = [];
   const serverIds: string[] = [];
-  try {
-    const raw = await readFile(getMcpServersIndexFilePath(), 'utf8');
-    const parsed: unknown = JSON.parse(raw);
-    if (!isRecord(parsed) || !Array.isArray(parsed.servers)) {
-      return { rows, serverIds };
-    }
-    for (const server of parsed.servers) {
-      if (!isServerEntry(server)) {
+  const index = await readMcpServerIndexStrict();
+  for (const server of index.servers) {
+    serverIds.push(server.id);
+    const transport: 'command' | 'http' =
+      server.type === 'command' ? 'command' : 'http';
+    for (const config of server.configs) {
+      if (!config.enabled) {
         continue;
       }
-      serverIds.push(server.id);
-      const transport: 'command' | 'http' =
-        server.type === 'command' ? 'command' : 'http';
-      for (const config of server.configs) {
-        if (!config.enabled) {
-          continue;
-        }
-        rows.push({
-          serverId: server.id,
-          configId: config.id,
-          serverName: server.name,
-          configName: config.name,
-          description: server.description,
-          transport,
-        });
-      }
+      rows.push({
+        serverId: server.id,
+        configId: config.id,
+        serverName: server.name,
+        configName: config.name,
+        description: server.description,
+        transport,
+      });
     }
-    return { rows, serverIds };
-  } catch {
-    return { rows: [], serverIds: [] };
   }
+  return { rows, serverIds };
 }
 
 /**
@@ -2405,9 +2444,11 @@ export async function addRemoteControlMarketplace(
 }
 
 /**
- * Flip the `enabled` flag on one config of a standalone MCP server and
- * return the saved server through the same REDACTED projection as
- * `portal.mcp.get_server`.
+ * Flip the `enabled` flag on one config of a standalone MCP server.
+ *
+ * Resolves once the write commits, with no follow-up read (CAN-10371): the
+ * caller's bookkeeping follows the committed write, so a background-service
+ * outage after the save can't make it look failed.
  *
  * Deliberately NARROW: the browser names ids and a boolean only. The desktop
  * re-reads its own stored `McpServerData` inside the queued
@@ -2423,7 +2464,7 @@ export async function setRemoteControlMcpConfigEnabled(
   enabled: boolean,
   validateCurrent?: () => Promise<void>,
   options?: McpServerCallOptions,
-): Promise<RemoteControlMcpSetConfigEnabledResult> {
+): Promise<void> {
   requireRemoteControlMcpServerId(serverId);
   requirePlainId(configId, 'MCP config id');
   // Account connections live in the cloud; there is no device config to flip.
@@ -2463,9 +2504,4 @@ export async function setRemoteControlMcpConfigEnabled(
       throw codedError('execution_failed', error.message);
     throw error;
   }
-  const detail = await getRemoteControlMcpServer(serverId);
-  return {
-    server: detail.server,
-    ...(detail.truncated ? { truncated: true } : {}),
-  };
 }

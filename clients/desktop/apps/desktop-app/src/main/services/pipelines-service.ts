@@ -1,4 +1,9 @@
-import { WorkerPipelineSurvivalAssessmentSchema } from '@canopy/protocol/canopy-core';
+import {
+  WorkerPipelineSurvivalAssessmentSchema,
+  type CorePipelineExecutionState,
+  type CorePipelineWorktreeListItem,
+  type CorePipelineWorktreeListResult,
+} from '@canopy/protocol/canopy-core';
 import { withSharedProjectDiscovery } from '../pipelines/shared-project-discovery';
 import { windowAgentInterfacePort } from '../agent-host-adapters/window-agent-interface-port';
 import {
@@ -43,7 +48,7 @@ import type {
   RemoteControlPipelinePauseCheckpoint,
   RemoteControlPipelineSummary,
 } from '@canopy/desktop-shared/types';
-import { access, open, readFile } from 'node:fs/promises';
+import { access, open, readFile, realpath } from 'node:fs/promises';
 import {
   exceedsSerializedBudget,
   measureSerializedBytes,
@@ -58,6 +63,7 @@ import { pipelineDocumentRevision } from '../pipelines/pipeline-file-revision';
 import { normalizePipeline } from '@canopy/execution-engine/pipelines/normalize-pipeline';
 import { getDefaultShellTypeForCurrentProcess } from '@canopy/execution-engine/node/pipelines/default-shell';
 import { join, resolve } from 'node:path';
+import { COWORK_WORKSPACE_FILE_ROOT_ID } from '@canopy/protocol/ui-labels';
 import {
   validateId,
   validatePipelineDefinitionLocator,
@@ -71,6 +77,7 @@ import { worktreeIdForSavedReference } from '@canopy/core-runtime/node/w5/worktr
 import { RemoteControlServiceError } from './remote-control-service-error';
 import { buildPipelineFailureDebugPrompt } from '@canopy/desktop-shared/lib/pipelineFailureDebugPrompt';
 import { isPathInside } from '../lib/path-safety';
+import { getFileBrowserRoots } from '../lib/file-browser-roots';
 import {
   getDataDir,
   getWorktreeDir,
@@ -84,6 +91,8 @@ import {
   type DiscoverProjectPipelinesLimits,
   loadProjectPipelineFromDisk,
   loadProjectPipelineWithinBounds,
+  readProjectPipelinesWithinBounds,
+  validateProjectCheckoutRoot,
 } from '../pipelines/project-pipeline-discovery';
 import {
   getStoredPipeline,
@@ -95,6 +104,7 @@ import {
   isPathInsideExecutionsDir,
   listExecutionSummaries,
   loadExecutionState,
+  parseExecutionStateText,
 } from '@canopy/execution-engine/node/pipelines/executor/execution-state';
 import { startPipelineExecutionFromMain } from '../pipelines/pipeline-handlers';
 import {
@@ -143,6 +153,7 @@ import {
   projectRemoteControlPipelineMetadata,
   worktreeScopedParentLocalId,
   type RemoteControlPipelineChatFollowUpPreparePayload,
+  type RemoteControlPipelineListResult,
 } from '@canopy/protocol/remote-control/shell';
 import {
   getPipelineRunChatLinks,
@@ -575,7 +586,7 @@ export function pipelineListTargetFor(
   return { workspaceLocalId, worktreeLocalId, cwd };
 }
 
-async function resolvePipelineListTarget(
+export async function resolvePipelineListTarget(
   request: RemoteControlPipelineListPayload,
 ): Promise<PipelineListTarget | null> {
   const workspaceLocalId = resolveWorkspaceId(request);
@@ -1178,6 +1189,394 @@ export async function listPipelines(
     ...(await listSharedPipelineSummaries(
       target,
       publishedLocalPipelines(infos, summaries),
+      {
+        deadlineMs: LIVE_SHARED_PIPELINE_DEADLINE_MS,
+      },
+    )),
+  ];
+}
+
+function isPortableCheckoutRelativePath(value: string): boolean {
+  if (!value || value.includes('\\') || value.startsWith('/')) return false;
+  if (/^[a-zA-Z]:/.test(value)) return false;
+  return value
+    .split('/')
+    .every(
+      (segment) => segment.length > 0 && segment !== '.' && segment !== '..',
+    );
+}
+
+async function resolveConfinedCheckoutFilePath(
+  cwd: string,
+  realCwd: string | null,
+  checkoutRelativePath: string | undefined,
+): Promise<string | undefined> {
+  if (
+    !checkoutRelativePath ||
+    !isPortableCheckoutRelativePath(checkoutRelativePath)
+  ) {
+    return undefined;
+  }
+  const candidatePath = resolve(cwd, checkoutRelativePath);
+  if (!isPathInside(cwd, candidatePath)) return undefined;
+  if (realCwd === null) return undefined;
+  let realFile: string;
+  try {
+    realFile = await realpath(candidatePath);
+  } catch {
+    return undefined;
+  }
+  if (!isPathInside(realCwd, realFile)) return undefined;
+  return candidatePath;
+}
+
+function isValidPipelineJobs(value: unknown): boolean {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return false;
+  }
+  return Object.values(value).every((job: unknown) => {
+    if (typeof job !== 'object' || job === null || Array.isArray(job)) {
+      return false;
+    }
+    return Array.isArray(Reflect.get(job, 'steps'));
+  });
+}
+
+function safeParseDaemonPipelineDocument(
+  document: string,
+): { pipeline: Pipeline; document: string } | null {
+  try {
+    const pipeline = parsePipelineText(document);
+    if (!isValidPipelineJobs(pipeline.jobs)) return null;
+    if (
+      measureSerializedBytes(
+        pipeline,
+        UNATTENDED_PROJECT_DISCOVERY_LIMITS.maxSerializedBytes,
+      ).exceeded
+    ) {
+      return null;
+    }
+    return { pipeline, document };
+  } catch {
+    return null;
+  }
+}
+
+function toLocalPipelineInfo(
+  item: CorePipelineWorktreeListItem,
+  filePath: string,
+): PipelineInfo {
+  return {
+    id: item.pipelineId,
+    name: item.name,
+    description: item.description,
+    icon: item.icon,
+    filename: item.filename,
+    source: item.source,
+    readonly: item.readonly,
+    createdAt: item.createdAt,
+    updatedAt: item.updatedAt,
+    filePath,
+    ...(item.triggerTypes ? { triggerTypes: item.triggerTypes } : {}),
+    ...(item.stepCount !== undefined ? { stepCount: item.stepCount } : {}),
+    ...(item.scopes ? { scopes: item.scopes } : {}),
+    ...(item.remote
+      ? {
+          remote: {
+            remoteId: item.remote.remoteId,
+            shareScope: item.remote.shareScope,
+            ...(item.remote.accountId
+              ? { accountId: item.remote.accountId }
+              : {}),
+            contentHash: '',
+            sharedAt: '',
+          },
+        }
+      : {}),
+  };
+}
+
+/**
+ * Wall-clock budget for the compatibility reader's checkout scan. Past it the
+ * scan stops and the list is reported as truncated.
+ */
+export const WORKTREE_COMPAT_PROJECT_DISCOVERY_BUDGET_MS = 5_000;
+
+/**
+ * The checkout the compatibility reader may scan, selected and validated the
+ * way the daemon's `core.pipeline.worktree.list` does: the worktree's
+ * workspace root (or cowork workspace, or its only non-attachment root),
+ * which must be the list target's checkout, a real directory reached without
+ * symlink redirection, and scanned with its descendant roots (a multi-repo
+ * workspace's child repos) excluded. `null` refuses the scan.
+ */
+async function resolveCompatProjectCheckout(
+  target: PipelineListTarget,
+): Promise<{ readonly excludedDescendantRoots: readonly string[] } | null> {
+  try {
+    const { roots } = await getFileBrowserRoots(
+      target.workspaceLocalId,
+      target.worktreeLocalId,
+    );
+    const nonAttachment = roots.filter(
+      (root) => root.rootKind !== 'attachments',
+    );
+    const root =
+      nonAttachment.find((entry) => entry.rootKind === 'workspace-root') ??
+      nonAttachment.find(
+        (entry) =>
+          entry.rootKind === 'standalone' &&
+          entry.repoId === COWORK_WORKSPACE_FILE_ROOT_ID,
+      ) ??
+      (nonAttachment.length === 1 ? nonAttachment[0] : undefined);
+    if (!root || resolve(root.absolutePath) !== resolve(target.cwd)) {
+      return null;
+    }
+    const validated = await validateProjectCheckoutRoot(
+      root.absolutePath,
+      getDataDir(),
+    );
+    if (!validated.valid) return null;
+    return { excludedDescendantRoots: root.excludedDescendantRoots };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Side-effect-free compatibility reader for `pipelines:list-for-worktree` when
+ * the daemon route is unserved or reports a partial/legacy catalog. Unlike
+ * `listPipelines`, this never invokes write-granted
+ * `core.pipeline.project.discover` and never mutates the share-link registry.
+ */
+export async function listPipelinesForWorktreeReadOnlyFallback(
+  target: PipelineListTarget,
+  options: { readonly budgetMs?: number } = {},
+): Promise<RemoteControlPipelineListResult> {
+  const checkout = await resolveCompatProjectCheckout(target);
+  const signal = AbortSignal.timeout(
+    options.budgetMs ?? WORKTREE_COMPAT_PROJECT_DISCOVERY_BUDGET_MS,
+  );
+  const [storedInfos, boundedProject] = await Promise.all([
+    listStoredPipelineInfos({
+      strict: false,
+      projectId: target.workspaceLocalId,
+    }),
+    checkout
+      ? readProjectPipelinesWithinBounds(
+          target.cwd,
+          UNATTENDED_PROJECT_DISCOVERY_LIMITS,
+          'full',
+          {
+            excludedDescendantRoots: checkout.excludedDescendantRoots,
+            signal,
+          },
+          // A failed or timed-out scan lists no project rows, so the list is
+          // reported as cut rather than as a complete inventory.
+        ).catch(() => ({ pipelines: [], truncated: true }))
+      : // A checkout that fails the daemon's root checks is never scanned.
+        Promise.resolve({ pipelines: [], truncated: true }),
+  ]);
+
+  const allowedProject = await filterProjectPipelineContexts(
+    boundedProject.pipelines,
+    target.cwd,
+    target.workspaceLocalId,
+  );
+  const infos = mergeRemoteControlPipelineInfos(storedInfos, allowedProject);
+  const summaries = await summarizePipelines(target, infos, {
+    loadDefinition: async (pipeline) => {
+      if (!pipeline.filePath) return null;
+      if (pipeline.source === 'project') {
+        try {
+          if (!checkout) return null;
+          const loaded = await loadProjectPipelineWithinBounds(
+            target.cwd,
+            pipeline.filePath,
+            undefined,
+            {
+              excludedDescendantRoots: checkout.excludedDescendantRoots,
+              signal,
+            },
+          );
+          return { pipeline: loaded };
+        } catch {
+          return null;
+        }
+      }
+      try {
+        const raw = await readFile(pipeline.filePath, 'utf8');
+        return safeParseDaemonPipelineDocument(raw);
+      } catch {
+        return null;
+      }
+    },
+  });
+  return {
+    pipelines: [
+      ...summaries.filter((summary) => summary !== null),
+      ...(await listSharedPipelineSummaries(
+        target,
+        publishedLocalPipelines(infos, summaries),
+        {
+          deadlineMs: LIVE_SHARED_PIPELINE_DEADLINE_MS,
+        },
+      )),
+    ],
+    // A budget spent before every reread finished left rows out.
+    ...(boundedProject.truncated || signal.aborted ? { truncated: true } : {}),
+  };
+}
+
+/**
+ * Projects daemon `core.pipeline.worktree.list` items into the Portal list
+ * shape, enforcing strict checkout path + realpath containment, resource-
+ * context authorization BEFORE project-over-stored shadowing, `summarizePipelines`
+ * + `rereadMatchesDiscovery` parity, automation ownership (`ownedByAutomation`),
+ * and deadline-bounded shared cloud rows.
+ */
+export async function projectWorktreePipelineList(
+  target: PipelineListTarget,
+  daemonResult: Pick<
+    CorePipelineWorktreeListResult,
+    'pipelines' | 'shadowedStoredPipelines' | 'localOnlyProjectPipelines'
+  >,
+): Promise<RemoteControlPipelineSummary[]> {
+  const realCwd = await realpath(target.cwd).catch(() => null);
+
+  const storedCandidates: Array<{
+    readonly order: number;
+    readonly id: string;
+    readonly item: CorePipelineWorktreeListItem;
+    readonly parsed: { pipeline: Pipeline; document: string };
+  }> = [];
+
+  const allStoredItems = [
+    ...daemonResult.pipelines.filter((item) => item.source !== 'project'),
+    ...(daemonResult.shadowedStoredPipelines ?? []).filter(
+      (item) => item.source !== 'project',
+    ),
+  ];
+  const seenStoredIds = new Set<string>();
+  for (const item of allStoredItems) {
+    if (seenStoredIds.has(item.pipelineId)) continue;
+    const parsed = safeParseDaemonPipelineDocument(item.document);
+    if (!parsed) continue;
+    seenStoredIds.add(item.pipelineId);
+    storedCandidates.push({
+      order: storedCandidates.length,
+      id: item.pipelineId,
+      item,
+      parsed,
+    });
+  }
+
+  const visibleProjectItems = daemonResult.pipelines.filter(
+    (item) => item.source === 'project',
+  );
+  const projectCandidates: Array<{
+    readonly order: number;
+    readonly id: string;
+    readonly filePath: string;
+    readonly kind: 'visible' | 'local-only';
+    readonly item?: CorePipelineWorktreeListItem;
+    readonly parsed?: { pipeline: Pipeline; document: string };
+  }> = [];
+
+  const seenProjectIds = new Set<string>();
+  for (const item of visibleProjectItems) {
+    if (seenProjectIds.has(item.pipelineId)) continue;
+    const parsed = safeParseDaemonPipelineDocument(item.document);
+    if (!parsed) continue;
+    const safeFilePath = await resolveConfinedCheckoutFilePath(
+      target.cwd,
+      realCwd,
+      item.checkoutRelativePath,
+    );
+    // Drop project rows with invalid or escaped paths BEFORE context filtering,
+    // regardless of whether resource contexts are enabled.
+    if (!safeFilePath) continue;
+    seenProjectIds.add(item.pipelineId);
+    projectCandidates.push({
+      order: projectCandidates.length,
+      id: item.pipelineId,
+      filePath: safeFilePath,
+      kind: 'visible',
+      item,
+      parsed,
+    });
+  }
+
+  for (const localOnly of daemonResult.localOnlyProjectPipelines ?? []) {
+    if (seenProjectIds.has(localOnly.pipelineId)) continue;
+    const safeFilePath = await resolveConfinedCheckoutFilePath(
+      target.cwd,
+      realCwd,
+      localOnly.checkoutRelativePath,
+    );
+    if (!safeFilePath) continue;
+    seenProjectIds.add(localOnly.pipelineId);
+    projectCandidates.push({
+      order: projectCandidates.length,
+      id: localOnly.pipelineId,
+      filePath: safeFilePath,
+      kind: 'local-only',
+    });
+  }
+
+  const [allowedStored, allowedProject] = await Promise.all([
+    filterStoredPipelineContexts(storedCandidates, target.workspaceLocalId),
+    filterProjectPipelineContexts(
+      projectCandidates,
+      target.cwd,
+      target.workspaceLocalId,
+    ),
+  ]);
+
+  // Apply project-over-stored shadowing AFTER visibility authorization so a
+  // rejected project row keeps the eligible stored row, while an authorized
+  // local-only (`workflow`) project row still shadows a stored row with the
+  // same ID before being hidden from Portal.
+  const authorizedProjectIds = new Set(allowedProject.map((entry) => entry.id));
+  const survivingStored = allowedStored
+    .filter((entry) => !authorizedProjectIds.has(entry.id))
+    .sort((left, right) => left.order - right.order);
+  const authorizedVisibleProject = allowedProject
+    .filter(
+      (
+        entry,
+      ): entry is typeof entry & {
+        readonly item: CorePipelineWorktreeListItem;
+        readonly parsed: { pipeline: Pipeline; document: string };
+      } => entry.kind === 'visible' && Boolean(entry.item && entry.parsed),
+    )
+    .sort((left, right) => left.order - right.order);
+
+  const parsedByPipelineId = new Map<
+    string,
+    { pipeline: Pipeline; document: string }
+  >();
+  const mergedInfos: PipelineInfo[] = [];
+
+  for (const entry of survivingStored) {
+    parsedByPipelineId.set(entry.id, entry.parsed);
+    mergedInfos.push(toLocalPipelineInfo(entry.item, entry.item.filename));
+  }
+  for (const entry of authorizedVisibleProject) {
+    parsedByPipelineId.set(entry.id, entry.parsed);
+    mergedInfos.push(toLocalPipelineInfo(entry.item, entry.filePath));
+  }
+
+  const summaries = await summarizePipelines(target, mergedInfos, {
+    loadDefinition: (pipeline) =>
+      Promise.resolve(parsedByPipelineId.get(pipeline.id) ?? null),
+  });
+
+  return [
+    ...summaries.filter((summary) => summary !== null),
+    ...(await listSharedPipelineSummaries(
+      target,
+      publishedLocalPipelines(mergedInfos, summaries),
       {
         deadlineMs: LIVE_SHARED_PIPELINE_DEADLINE_MS,
       },
@@ -2546,16 +2945,84 @@ export async function listPipelineExecutions(
   };
 }
 
+function parseDaemonExecutionState(
+  state: CorePipelineExecutionState | null,
+  expectedExecutionId: string,
+): ExecutionState | null {
+  if (!state) return null;
+  try {
+    return parseExecutionStateText(
+      JSON.stringify(state),
+      expectedExecutionId,
+      getPipelineExecutionsDir(),
+    );
+  } catch {
+    return null;
+  }
+}
+
+export async function projectWorktreePipelineExecutions(
+  request: RemoteControlPipelineExecutionListPayload,
+  daemon: {
+    readonly executions: readonly CorePipelineExecutionState[];
+    readonly totalMatches: number;
+  },
+): Promise<RemoteControlPipelineExecutionListResult> {
+  validatePipelineExecutionScope(request);
+  if (!request.projectId || !request.worktreeId) {
+    throw new RemoteControlServiceError(
+      'invalid_target',
+      'projectId and worktreeId are required.',
+    );
+  }
+  const runs = (
+    await Promise.all(
+      daemon.executions.map(async (rawState) => {
+        const state = parseDaemonExecutionState(rawState, rawState.id);
+        if (!state) return null;
+        assertExecutionMatchesScope(state, request);
+        return stateToRemoteControlRun(state);
+      }),
+    )
+  ).flatMap((run) => (run ? [run] : []));
+  return {
+    runs,
+    ...(daemon.totalMatches > runs.length ? { truncated: true } : {}),
+  };
+}
+
+export type DaemonExecutionStateLoader = () => Promise<
+  | {
+      readonly served: true;
+      readonly state: CorePipelineExecutionState | null;
+    }
+  | { readonly served: false }
+>;
+
 async function getPipelineExecutionUnlocked(
   request: RemoteControlPipelineExecutionGetPayload & PipelineExecutionScope,
-  options: { portalCommandId?: string } = {},
+  options: {
+    portalCommandId?: string;
+    loadFromDaemon?: DaemonExecutionStateLoader;
+  } = {},
 ): Promise<RemoteControlPipelineRun | null> {
   validateId(request.executionId, 'executionId');
   validatePipelineExecutionScope(request);
-  const state = await loadExecutionState(
-    request.executionId,
-    getPipelineExecutionsDir(),
-  );
+  let state: ExecutionState | null;
+  if (options.loadFromDaemon) {
+    const daemon = await options.loadFromDaemon();
+    state = daemon.served
+      ? parseDaemonExecutionState(daemon.state, request.executionId)
+      : await loadExecutionState(
+          request.executionId,
+          getPipelineExecutionsDir(),
+        );
+  } else {
+    state = await loadExecutionState(
+      request.executionId,
+      getPipelineExecutionsDir(),
+    );
+  }
   assertExecutionMatchesScope(state, request);
   const run = state ? await stateToRemoteControlRun(state) : null;
   if (run) notifyPipelineRunUpdate(run, options);
@@ -2564,7 +3031,10 @@ async function getPipelineExecutionUnlocked(
 
 export function getPipelineExecution(
   request: RemoteControlPipelineExecutionGetPayload & PipelineExecutionScope,
-  options: { portalCommandId?: string } = {},
+  options: {
+    portalCommandId?: string;
+    loadFromDaemon?: DaemonExecutionStateLoader;
+  } = {},
 ): Promise<RemoteControlPipelineRun | null> {
   return serializeKeyedOperation(
     remoteControlPipelineProjectionQueues,

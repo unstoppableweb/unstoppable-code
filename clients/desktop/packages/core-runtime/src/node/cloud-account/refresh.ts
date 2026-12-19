@@ -34,10 +34,28 @@ export interface CloudAccountRefreshResult {
   readonly outcome: CloudAccountRefreshOutcome;
   /** Whether per-org billing state came from this response (see settings.ts). */
   readonly billingStatesRefreshed: boolean;
+  /**
+   * Whether an applied probe confirmed an explicit `capabilities` array from
+   * Cloud (`/.well-known/*` or `/account`); false when discovery was
+   * inconclusive.
+   */
+  readonly capabilitiesConfirmed?: boolean;
   readonly failure?: Extract<
     CloudAccountAuthorityFailure,
     { kind: 'unavailable' }
   >;
+}
+
+/**
+ * Optional custody fence and cancellation for {@link CloudAccountRefresher.refresh}.
+ * When `expectedAccountId` or `expectedCredentialGeneration` is set, admission
+ * refuses with `stale-probe` (no probe, no persisted snapshot or refusal, and
+ * never joining another custody's pending probe) if current custody differs.
+ */
+export interface CloudAccountRefreshOptions {
+  readonly signal?: AbortSignal;
+  readonly expectedAccountId?: string;
+  readonly expectedCredentialGeneration?: number;
 }
 
 /**
@@ -49,6 +67,7 @@ export interface CloudAccountRefreshResult {
 export type CloudAccountSnapshotBuilder = (input: {
   readonly current: CloudAccountRecord;
   readonly capabilities: readonly string[];
+  readonly capabilitiesConfirmed?: boolean;
   readonly payload: unknown;
   readonly updatedAt: string;
 }) => {
@@ -63,7 +82,9 @@ export interface CloudAccountRefresher {
    * after it, since the running probe may predate the change the caller is
    * reacting to; further calls before that probe starts join it.
    */
-  refresh(signal?: AbortSignal): Promise<CloudAccountRefreshResult>;
+  refresh(
+    signalOrOptions?: AbortSignal | CloudAccountRefreshOptions,
+  ): Promise<CloudAccountRefreshResult>;
   /** Periodic refresh; the returned function stops it. */
   start(intervalMs: number): () => void;
   /** Aborts requests and waits for all account writes before vault teardown. */
@@ -94,6 +115,7 @@ export function createCloudAccountRefresher(options: {
     {
       promise: Promise<CloudAccountRefreshResult>;
       waiting: boolean;
+      accountId: string | null;
       credentialGeneration: number;
       probeGeneration: number;
     }
@@ -101,6 +123,7 @@ export function createCloudAccountRefresher(options: {
 
   async function run(
     expected: CloudAccountRecord,
+    expectedCredentialGeneration: number,
     sessionProbe: ReturnType<CloudAccountAuthority['beginProbe']>,
     signal: AbortSignal | undefined,
   ): Promise<CloudAccountRefreshResult> {
@@ -114,6 +137,8 @@ export function createCloudAccountRefresher(options: {
     const entry = read.record;
     if (
       !entry ||
+      read.credentialGeneration !== expectedCredentialGeneration ||
+      authority.isProbeSuperseded(sessionProbe) ||
       entry.apiKey !== expected.apiKey ||
       hasCloudAccountIdentityChanged(expected, entry)
     )
@@ -134,9 +159,11 @@ export function createCloudAccountRefresher(options: {
     }
     if (probe.kind === 'rejected') return result('unauthenticated');
     if (probe.kind === 'forbidden') return result('forbidden');
+    const capabilitiesConfirmed = probe.capabilitiesConfirmed !== false;
     const built = options.buildSnapshot({
       current: entry,
       capabilities: probe.capabilities,
+      capabilitiesConfirmed,
       payload: probe.payload,
       updatedAt: now().toISOString(),
     });
@@ -160,7 +187,10 @@ export function createCloudAccountRefresher(options: {
     });
     switch (saved.kind) {
       case 'saved':
-        return result('applied', built.billingStatesRefreshed);
+        return {
+          ...result('applied', built.billingStatesRefreshed),
+          capabilitiesConfirmed,
+        };
       case 'superseded':
         return result('superseded');
       case 'invalid':
@@ -174,6 +204,10 @@ export function createCloudAccountRefresher(options: {
 
   async function refreshOnce(
     signal?: AbortSignal,
+    fence: {
+      readonly expectedAccountId?: string;
+      readonly expectedCredentialGeneration?: number;
+    } = {},
   ): Promise<CloudAccountRefreshResult> {
     // Capture before any read or wait: clear and same-key replacement
     // invalidate it.
@@ -182,11 +216,20 @@ export function createCloudAccountRefresher(options: {
     if (signal?.aborted) return result('unavailable');
     if (read.kind === 'inactive') return result('inactive');
     if (read.kind !== 'ok') return { ...result('unavailable'), failure: read };
+    if (
+      (fence.expectedCredentialGeneration !== undefined &&
+        read.credentialGeneration !== fence.expectedCredentialGeneration) ||
+      (fence.expectedAccountId !== undefined &&
+        read.record?.accountId !== fence.expectedAccountId) ||
+      options.authority.isProbeSuperseded(sessionProbe)
+    )
+      return result('stale-probe');
     const expected = read.record;
     if (!hasCloudAccountCredential(expected)) return result('no-key');
     const held = pending.get(expected.apiKey);
     const previous =
-      held?.credentialGeneration === read.credentialGeneration &&
+      held?.accountId === expected.accountId &&
+      held.credentialGeneration === read.credentialGeneration &&
       held.probeGeneration === sessionProbe.generation
         ? held
         : undefined;
@@ -195,12 +238,13 @@ export function createCloudAccountRefresher(options: {
     const entry = {
       promise: Promise.resolve(result('stale-probe')),
       waiting: previous !== undefined,
+      accountId: expected.accountId,
       credentialGeneration: read.credentialGeneration,
       probeGeneration: sessionProbe.generation,
     };
     const start = (): Promise<CloudAccountRefreshResult> => {
       entry.waiting = false;
-      return run(expected, sessionProbe, signal);
+      return run(expected, read.credentialGeneration, sessionProbe, signal);
     };
     entry.promise = (
       previous ? previous.promise.catch(() => undefined).then(start) : start()
@@ -222,11 +266,25 @@ export function createCloudAccountRefresher(options: {
     return entry.promise;
   }
 
-  function refresh(signal?: AbortSignal): Promise<CloudAccountRefreshResult> {
+  function refresh(
+    signalOrOptions?: AbortSignal | CloudAccountRefreshOptions,
+  ): Promise<CloudAccountRefreshResult> {
+    const opts: CloudAccountRefreshOptions =
+      signalOrOptions === undefined
+        ? {}
+        : signalOrOptions instanceof AbortSignal
+          ? { signal: signalOrOptions }
+          : signalOrOptions;
+    const { signal, expectedAccountId, expectedCredentialGeneration } = opts;
     if (lifetime.signal.aborted || signal?.aborted)
       return Promise.resolve(result('unavailable'));
     // Shared work belongs to the service; request cancellation ends only its wait.
-    const request = refreshOnce(lifetime.signal);
+    const request = refreshOnce(lifetime.signal, {
+      ...(expectedAccountId !== undefined ? { expectedAccountId } : {}),
+      ...(expectedCredentialGeneration !== undefined
+        ? { expectedCredentialGeneration }
+        : {}),
+    });
     active.add(request);
     void request.finally(() => active.delete(request)).catch(() => undefined);
     if (!signal) return request;

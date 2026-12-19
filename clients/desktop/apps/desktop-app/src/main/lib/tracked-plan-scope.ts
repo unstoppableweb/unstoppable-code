@@ -10,9 +10,8 @@ import { isCoworkWorkspace } from './workspace-registry';
 
 /**
  * Sentinel project ids whose chats have no tracked-plan storage of their own.
- * The plan-explore and Code Review sentinels are listed for completeness:
- * callers resolve them to the real scope they act on before asking, so those
- * chats still reach that scope's plans.
+ * The Code Review sentinel is listed for completeness: callers resolve it to
+ * the real scope it acts on before asking. Legacy plan chats reach no plans.
  */
 const PROJECT_IDS_WITHOUT_TRACKED_PLANS: ReadonlySet<string> = new Set([
   PIPELINE_EDITOR_PROJECT_ID,

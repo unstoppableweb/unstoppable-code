@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { realpath, stat } from 'node:fs/promises';
-import { basename, join, relative, resolve } from 'node:path';
+import { join, relative, resolve } from 'node:path';
 import picomatch from 'picomatch';
 import {
   matchSearchGlob,
@@ -18,8 +18,9 @@ import {
 } from '../../runtime/errors';
 import {
   isDefaultIgnoredPath,
-  readDirectoryEntries,
+  listDirectoryEntries,
   sortDirectoryEntries,
+  type DirectoryEntryListing,
   type FileSystemReadBoundary,
 } from './directory-reader';
 import type { FileGlobMatcher, FileIndexingMatchPolicy } from './file-indexing';
@@ -65,13 +66,44 @@ export interface FileIndexWalk {
   next(limit: number, options?: FileIndexPageOptions): Promise<FileIndexPage>;
 }
 
-type WalkEntry = Awaited<ReturnType<typeof readDirectoryEntries>>[number] & {
+type WalkEntry = DirectoryEntryListing['entries'][number] & {
   name: string;
 };
 
-interface WalkFrame {
+/** What the walk does at a directory entry, decided once per entry. */
+type DirectoryStep = 'skip' | 'defer' | 'enter';
+
+/** A directory listing and the steps decided for its entries so far. */
+interface ListedDirectory {
   readonly entries: readonly WalkEntry[];
+  readonly steps: Array<DirectoryStep | undefined>;
+}
+
+interface WalkFrame extends ListedDirectory {
   index: number;
+}
+
+/** A listing read ahead, tied to the directory it was read from. */
+interface ReadAheadListing {
+  /** The real path the guard approved before and after the listing. */
+  readonly realDirectory: string;
+  /** The directory's version when it was listed; see `directoryVersion`. */
+  readonly version: string;
+  readonly entries: readonly WalkEntry[];
+}
+
+/** A directory read ahead of the walk, consumed when the walk reaches it. */
+interface DirectoryRead {
+  /** Undefined when the walk must list the directory in order instead. */
+  readonly listing: Promise<ReadAheadListing | undefined>;
+  /** The listing once read, so the lookahead can read below it too. */
+  listed: ListedDirectory | undefined;
+  /** Whether the read has settled. */
+  done: boolean;
+  /** Entries this read holds against the page's read-ahead budget. */
+  held: number;
+  /** Set once the walk takes the read to enter its directory. */
+  readonly claim: { claimed: boolean };
 }
 
 function isMissingError(error: unknown): boolean {
@@ -82,13 +114,45 @@ function isMissingError(error: unknown): boolean {
   );
 }
 
+function isNotDirectoryError(error: unknown): boolean {
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    Reflect.get(error, 'code') === 'ENOTDIR'
+  );
+}
+
+function ignoreRejection(): void {}
+
 /** The longest a walk works without giving the event loop a turn. */
 const WALK_SLICE_MS = 25;
+/**
+ * Directory reads a walk keeps in flight ahead of itself; the walk's own
+ * in-order read, when it has to make one, comes on top.
+ */
+const WALK_READ_CONCURRENCY = 4;
+/**
+ * Directory entries one lookahead pass considers, in walk order: it bounds
+ * both the pass's work and how many listings wait ahead of the walk.
+ */
+const WALK_LOOKAHEAD_ENTRIES = 64;
+/** Reads a page keeps ahead of the walk, in flight or listed but not entered. */
+const WALK_READS_AHEAD = 64;
+/** Entries a page's read-ahead listings may hold at once, waiting for entry. */
+const WALK_READ_AHEAD_ENTRY_BUDGET = 20_000;
+/** A listing larger than this is never held; the walk lists it in order. */
+const WALK_READ_AHEAD_MAX_LISTING = 5_000;
+
+/** One running page: its reads ahead start, and list, only while it is open. */
+interface WalkPage {
+  open: boolean;
+  readonly signal: AbortSignal | undefined;
+}
 
 /**
  * The file index walk the desktop composed in `lib/file-system-listing.ts`,
- * as an explicit stack so a page can stop and resume. Each directory is read
- * once, when the walk reaches it: entries sort directories first, then by
+ * as an explicit stack so a page can stop and resume. The walk enters each
+ * directory once, in order: entries sort directories first, then by
  * `localeCompare`. Excluded directories and symlinked directories are never
  * entered, a directory whose real path was already visited is skipped, and
  * so is one whose real path is no longer inside the root's (swapped for a
@@ -97,6 +161,16 @@ const WALK_SLICE_MS = 25;
  * order they were found. A page is full at `limit` files, and it reports a
  * remainder whenever any entry or deferred directory is left unvisited, even
  * one that yields no file.
+ * While a page runs, a bounded lookahead resolves and lists the next
+ * directories the walk will enter, below ones it has already read too; the
+ * walk still consumes them in order, and redoes a failed one when it gets
+ * there, so only a failure the in-order read also hits surfaces. A page's
+ * reads end with it: once it returns or is cancelled they start no listing,
+ * and the next page reads every directory again, so its real-path check runs
+ * after the pause. A page does not wait for reads it no longer needs; they
+ * still count against the walk's reads in flight until they settle, so a walk
+ * never has more than that many reads ahead outstanding, across pages too,
+ * plus its own in-order read.
  */
 export function createFileIndexWalk(
   root: Pick<FilesystemRoot, 'absolutePath' | 'excludedDescendantRoots'>,
@@ -111,110 +185,376 @@ export function createFileIndexWalk(
   let started = false;
   let deferredPhase = false;
   let deferredIndex = 0;
+  // The running page's reads ahead, by directory path; none between pages.
+  const reads = new Map<string, DirectoryRead>();
+  let readsInFlight = 0;
+  let heldEntries = 0;
+  let page: WalkPage | undefined;
 
-  async function enter(directory: string, signal?: AbortSignal): Promise<void> {
-    signal?.throwIfAborted();
-    let realDirectory: string;
+  async function resolveDirectory(
+    directory: string,
+  ): Promise<string | undefined> {
     try {
       if (readBoundary) {
         await readBoundary.assertDirectory(rootPath, directory);
-        realDirectory = resolve(directory);
-      } else {
-        realDirectory = await realpath(directory);
-        // The walk's first directory is its root.
-        realRoot ??= realDirectory;
-        // A directory resolving anywhere but the path it was queued under has
-        // a link at some level below the root, swapped in while the walk was
-        // paused, or is a symlinked directory: skip it.
-        // shortcut: it can still be swapped between this check and its readdir; names stay inside the authorized root, so upgrade to an openat walk if exclusions ever become an authority boundary.
-        if (realDirectory !== join(realRoot, relative(rootPath, directory)))
-          return;
+        return resolve(directory);
       }
+      const realDirectory = await realpath(directory);
+      // The walk's first directory is its root.
+      realRoot ??= realDirectory;
+      // A directory resolving anywhere but the path it was queued under has
+      // a link at some level below the root, swapped in while the walk was
+      // paused, or is a symlinked directory: skip it.
+      // shortcut: it can still be swapped between this check and its readdir; names stay inside the authorized root, so upgrade to an openat walk if exclusions ever become an authority boundary.
+      if (realDirectory !== join(realRoot, relative(rootPath, directory)))
+        return undefined;
+      return realDirectory;
     } catch (error) {
-      if (isMissingError(error)) return;
+      if (isMissingError(error)) return undefined;
       throw error instanceof Error ? error : new Error(String(error));
     }
-    signal?.throwIfAborted();
-    if (visited.has(realDirectory)) return;
-    visited.add(realDirectory);
-    const entries = await readDirectoryEntries(
+  }
+
+  /** A directory's entries, unsorted, and whether any followed a link. */
+  async function readListing(
+    directory: string,
+    signal: AbortSignal | undefined,
+  ): Promise<{ entries: WalkEntry[]; followedLinks: boolean }> {
+    const listed = await listDirectoryEntries(
       rootPath,
       directory,
       root.excludedDescendantRoots,
       readBoundary,
       signal,
     );
-    frames.push({
-      entries: sortDirectoryEntries(
-        entries.map((entry) => ({ ...entry, name: entry.entry.name })),
-      ),
-      index: 0,
+    return {
+      entries: listed.entries.map((entry) => ({
+        ...entry,
+        name: entry.entry.name,
+      })),
+      followedLinks: listed.followedLinks,
+    };
+  }
+
+  async function listDirectory(
+    directory: string,
+    signal: AbortSignal | undefined,
+  ): Promise<readonly WalkEntry[]> {
+    return sortDirectoryEntries((await readListing(directory, signal)).entries);
+  }
+
+  function directoryStep(
+    listed: ListedDirectory,
+    index: number,
+    entry: WalkEntry,
+  ): DirectoryStep {
+    const known = listed.steps[index];
+    if (known !== undefined) return known;
+    // A listing is read and walked within one phase, so its steps hold.
+    const step: DirectoryStep =
+      entry.isSymlink ||
+      matcher.isIndexExcluded(entry.relativePath, 'directory')
+        ? 'skip'
+        : !deferredPhase &&
+            matcher.isTraversalDeferred?.(entry.relativePath) === true
+          ? 'defer'
+          : 'enter';
+    listed.steps[index] = step;
+    return step;
+  }
+
+  function readAhead(owner: WalkPage, directory: string): DirectoryRead {
+    readsInFlight += 1;
+    const claim = { claimed: false };
+    const listing = (async (): Promise<ReadAheadListing | undefined> => {
+      const realDirectory = await resolveDirectory(directory);
+      if (realDirectory === undefined) return undefined;
+      const version = await directoryVersion(directory);
+      // A page that ended or was cancelled meanwhile lists nothing more; the
+      // walk lists this directory in order if it still gets here.
+      if (!owner.open || owner.signal?.aborted === true || !version)
+        return undefined;
+      const listed = await readListing(directory, owner.signal);
+      // A listing too large to hold for later is dropped before it is sorted,
+      // unless the walk already took this read to enter the directory now.
+      // A listing taken through a link swapped in meanwhile is never kept,
+      // nor one that followed links of its own, listed or dropped: a link's
+      // target can change without changing the directory, so those are
+      // classified again in order.
+      if (
+        listed.entries.length === 0 ||
+        (listed.entries.length > WALK_READ_AHEAD_MAX_LISTING &&
+          !claim.claimed) ||
+        listed.followedLinks ||
+        (await resolveDirectory(directory)) !== realDirectory
+      )
+        return undefined;
+      return {
+        realDirectory,
+        version,
+        entries: sortDirectoryEntries(listed.entries),
+      };
+    })();
+    const read: DirectoryRead = {
+      listing,
+      listed: undefined,
+      done: false,
+      held: 0,
+      claim,
+    };
+    // The walk awaits it when it gets there; a page that ends first drops
+    // it, so its failure must not surface on its own.
+    const settled = listing.then((value) => {
+      // A read left over from an ended page holds nothing against the next.
+      if (value && reads.get(directory) === read) {
+        read.listed = { entries: value.entries, steps: [] };
+        read.held = value.entries.length;
+        heldEntries += read.held;
+      }
+    }, ignoreRejection);
+    void settled.then(() => {
+      read.done = true;
+      readsInFlight -= 1;
+      lookAhead();
     });
+    reads.set(directory, read);
+    return read;
+  }
+
+  /**
+   * Starts reads for the directories the walk enters next, in the order it
+   * enters them: the rest of each frame, top first, descending into any
+   * listing already read ahead, then (once deferring is over) the deferred
+   * directories.
+   */
+  function lookAhead(): void {
+    const owner = page;
+    if (
+      !owner?.open ||
+      owner.signal?.aborted === true ||
+      readsInFlight >= WALK_READ_CONCURRENCY
+    )
+      return;
+    let budget = WALK_LOOKAHEAD_ENTRIES;
+    const visit = (directory: string): boolean => {
+      budget -= 1;
+      const known = reads.get(directory);
+      if (
+        !known &&
+        (reads.size >= WALK_READS_AHEAD ||
+          heldEntries >= WALK_READ_AHEAD_ENTRY_BUDGET)
+      )
+        return false;
+      const read = known ?? readAhead(owner, directory);
+      return (
+        read.listed === undefined ||
+        (budget > 0 && visitListing(read.listed, 0))
+      );
+    };
+    // Whether the pass may go on past this listing.
+    const visitListing = (listed: ListedDirectory, from: number): boolean => {
+      for (let index = from; index < listed.entries.length; index += 1) {
+        if (budget <= 0 || readsInFlight >= WALK_READ_CONCURRENCY) return false;
+        const entry = listed.entries[index];
+        // Directories sort first.
+        if (entry === undefined || entry.kind !== 'directory') return true;
+        if (directoryStep(listed, index, entry) !== 'enter') {
+          budget -= 1;
+          continue;
+        }
+        if (!visit(entry.absolutePath)) return false;
+      }
+      return true;
+    };
+    for (let depth = frames.length - 1; depth >= 0; depth -= 1) {
+      const frame = frames[depth];
+      if (frame && !visitListing(frame, frame.index)) return;
+    }
+    if (!deferredPhase) return;
+    for (let index = deferredIndex; index < deferred.length; index += 1) {
+      const directory = deferred[index];
+      if (budget <= 0 || readsInFlight >= WALK_READ_CONCURRENCY) return;
+      if (directory !== undefined && !visit(directory)) return;
+    }
+  }
+
+  async function enter(directory: string, signal?: AbortSignal): Promise<void> {
+    signal?.throwIfAborted();
+    const read = reads.get(directory);
+    reads.delete(directory);
+    if (read) {
+      heldEntries -= read.held;
+      read.claim.claimed = true;
+    }
+    // Whether the read ahead was still in flight when this entry began.
+    const pending = read !== undefined && !read.done;
+    // The real-path guard runs here, in walk order, for every directory, at
+    // once: a directory that is gone is skipped without waiting for a read
+    // ahead of it still in flight. That read's listing is used only if it
+    // came from the directory the guard approves, unchanged since: the same
+    // real path and version.
+    const [realDirectory, version] = await Promise.all([
+      resolveDirectory(directory),
+      read ? directoryVersion(directory) : undefined,
+    ]);
+    if (realDirectory === undefined) return;
+    signal?.throwIfAborted();
+    if (visited.has(realDirectory)) return;
+    visited.add(realDirectory);
+    const ahead = read && (await settledRead(read));
+    signal?.throwIfAborted();
+    // A read that was still in flight may have finished after that version
+    // was taken, so a change landing in between is caught by taking it again.
+    const settledVersion =
+      ahead && pending ? await directoryVersion(directory) : version;
+    const reused =
+      ahead?.realDirectory === realDirectory &&
+      ahead.version === version &&
+      ahead.version === settledVersion
+        ? ahead
+        : undefined;
+    // A read ahead that is not reused may have settled after the guard ran,
+    // for one, after a link was swapped in, so the guard runs again before
+    // the walk lists the directory itself.
+    if (!reused && read && (await resolveDirectory(directory)) === undefined)
+      return;
+    // A page cancelled while that guard ran starts no listing.
+    signal?.throwIfAborted();
+    let entries: readonly WalkEntry[];
+    if (reused) {
+      entries = reused.entries;
+    } else {
+      try {
+        entries = await listDirectory(directory, signal);
+      } catch (error) {
+        // A directory replaced by a file since its parent was listed: the
+        // walk skips it, as it skips one that is gone.
+        if (isNotDirectoryError(error)) return;
+        throw error;
+      }
+    }
+    frames.push({
+      entries,
+      index: 0,
+      steps: (reused && read?.listed?.steps) ?? [],
+    });
+    lookAhead();
+  }
+
+  /**
+   * A read ahead's listing, or undefined when the walk must list in order: the
+   * read failed, found no directory inside the root, listed nothing (a
+   * readdir that hits a briefly missing directory lists nothing too), held a
+   * link, or saw the directory resolve elsewhere after listing it.
+   */
+  async function settledRead(
+    read: DirectoryRead,
+  ): Promise<ReadAheadListing | undefined> {
+    try {
+      return await read.listing;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * A directory's dev, inode, mode and modification and change times, or
+   * undefined when it cannot be read. Adding, removing or renaming an entry
+   * changes its modification time, and a permission change its change time
+   * and mode, so an unchanged version means the same listing would be read.
+   * A read boundary's sealed tree never changes and is never followed through
+   * a link, so its version is constant.
+   */
+  async function directoryVersion(
+    directory: string,
+  ): Promise<string | undefined> {
+    if (readBoundary) return 'sealed';
+    try {
+      const found = await stat(directory, { bigint: true });
+      return found.isDirectory()
+        ? `${found.dev}:${found.ino}:${found.mode}:${found.mtimeNs}:${found.ctimeNs}`
+        : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  async function nextPage(
+    limit: number,
+    pageOptions: FileIndexPageOptions,
+  ): Promise<FileIndexPage> {
+    const { accept, fits, signal } = pageOptions;
+    const files: IndexedFile[] = [];
+    if (!started) {
+      started = true;
+      await enter(rootPath, signal);
+    }
+    lookAhead();
+    let sliceStarted = performance.now();
+    for (;;) {
+      // Matching a directory's files runs synchronously: without a turn,
+      // a large one would hold the event loop past the request's deadline
+      // and abort (CAN-8946).
+      if (performance.now() - sliceStarted > WALK_SLICE_MS) {
+        await new Promise<void>((resume) => setImmediate(resume));
+        signal?.throwIfAborted();
+        sliceStarted = performance.now();
+      }
+      const frame = frames[frames.length - 1];
+      if (frame) {
+        const entry = frame.entries[frame.index];
+        if (entry === undefined) {
+          frames.pop();
+          continue;
+        }
+        if (files.length >= limit) return { files, exhausted: false };
+        frame.index += 1;
+        if (entry.kind === 'directory') {
+          const step = directoryStep(frame, frame.index - 1, entry);
+          if (step === 'skip') continue;
+          if (step === 'defer') {
+            deferred.push(entry.absolutePath);
+            continue;
+          }
+          await enter(entry.absolutePath, signal);
+          continue;
+        }
+        if (matcher.isIndexExcluded(entry.relativePath, 'file')) continue;
+        const file: IndexedFile = {
+          relativePath: entry.relativePath,
+          filename: entry.name,
+          absolutePath: entry.absolutePath,
+        };
+        if (accept && !accept(file)) continue;
+        if (fits && !fits(file) && files.length > 0) {
+          frame.index -= 1;
+          return { files, exhausted: false };
+        }
+        files.push(file);
+        continue;
+      }
+      deferredPhase = true;
+      const directory = deferred[deferredIndex];
+      if (directory === undefined) return { files, exhausted: true };
+      if (files.length >= limit) return { files, exhausted: false };
+      deferredIndex += 1;
+      await enter(directory, signal);
+    }
   }
 
   return {
     async next(limit, pageOptions = {}): Promise<FileIndexPage> {
-      const { accept, fits, signal } = pageOptions;
-      const files: IndexedFile[] = [];
-      if (!started) {
-        started = true;
-        await enter(rootPath, signal);
-      }
-      let sliceStarted = performance.now();
-      for (;;) {
-        // Matching a directory's files runs synchronously: without a turn,
-        // a large one would hold the event loop past the request's deadline
-        // and abort (CAN-8946).
-        if (performance.now() - sliceStarted > WALK_SLICE_MS) {
-          await new Promise<void>((resume) => setImmediate(resume));
-          signal?.throwIfAborted();
-          sliceStarted = performance.now();
-        }
-        const frame = frames[frames.length - 1];
-        if (frame) {
-          const entry = frame.entries[frame.index];
-          if (entry === undefined) {
-            frames.pop();
-            continue;
-          }
-          if (files.length >= limit) return { files, exhausted: false };
-          frame.index += 1;
-          if (entry.kind === 'directory') {
-            if (
-              entry.isSymlink ||
-              matcher.isIndexExcluded(entry.relativePath, 'directory')
-            )
-              continue;
-            if (
-              !deferredPhase &&
-              matcher.isTraversalDeferred?.(entry.relativePath) === true
-            ) {
-              deferred.push(entry.absolutePath);
-              continue;
-            }
-            await enter(entry.absolutePath, signal);
-            continue;
-          }
-          if (matcher.isIndexExcluded(entry.relativePath, 'file')) continue;
-          const file: IndexedFile = {
-            relativePath: entry.relativePath,
-            filename: basename(entry.absolutePath),
-            absolutePath: entry.absolutePath,
-          };
-          if (accept && !accept(file)) continue;
-          if (fits && !fits(file) && files.length > 0) {
-            frame.index -= 1;
-            return { files, exhausted: false };
-          }
-          files.push(file);
-          continue;
-        }
-        deferredPhase = true;
-        const directory = deferred[deferredIndex];
-        if (directory === undefined) return { files, exhausted: true };
-        if (files.length >= limit) return { files, exhausted: false };
-        deferredIndex += 1;
-        await enter(directory, signal);
+      const current: WalkPage = { open: true, signal: pageOptions.signal };
+      page = current;
+      try {
+        return await nextPage(limit, pageOptions);
+      } finally {
+        // Reads left over predate the pause; the next page reads those
+        // directories again, so their real paths are checked after it.
+        current.open = false;
+        page = undefined;
+        reads.clear();
+        heldEntries = 0;
       }
     },
   };

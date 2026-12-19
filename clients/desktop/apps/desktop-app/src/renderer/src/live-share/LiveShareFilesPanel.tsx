@@ -15,13 +15,20 @@ import {
   EmptyStateRow,
   FileTreeRow,
   Inline,
+  Notice,
   Stack,
   Surface,
 } from '@canopy/ui-shared/components';
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import { POSTHOG_REPLAY_BLOCK_CLASS } from '@canopy/desktop-instrumentation/posthog-replay-privacy';
 import { z } from 'zod';
-import { onLiveShareFrames } from './live-share-viewer-store';
+import { liveShareRangeFileKind } from '@canopy/protocol/live-share';
+import { LIVE_SHARE_HELLO_FEATURES } from '@canopy/protocol/remote-control';
+import { LiveShareRichFile } from './LiveShareRichFile';
+import {
+  onLiveShareFrames,
+  useLiveShareViewerStore,
+} from './live-share-viewer-store';
 
 /*
  * A viewer's file tree side panel and preview (CAN-10120, D7, D16): roots,
@@ -62,6 +69,42 @@ const PREVIEW_IMAGE_TYPES: ReadonlySet<string> = new Set([
   'image/gif',
   'image/webp',
 ]);
+
+/** Open change-notice streams per share and root, with their users. */
+const rootWatches = new Map<string, number>();
+
+/**
+ * Change notices for one root, one stream per share and root however many
+ * file views read it: a layout with many file tabs stays within the
+ * session's 16 streams. Returns the release.
+ */
+function watchLiveShareRoot(grantId: string, fileRootId: string): () => void {
+  const subscriptionId = `files:${fileRootId}`.slice(0, 64);
+  const key = `${grantId}/${subscriptionId}`;
+  const users = rootWatches.get(key) ?? 0;
+  rootWatches.set(key, users + 1);
+  if (users === 0)
+    void window.api.liveShare.viewer({
+      type: 'subscribe',
+      grantId,
+      subscriptionId,
+      operation: 'core.liveShareHost.files.watch',
+      params: { fileRootId },
+    });
+  return (): void => {
+    const left = (rootWatches.get(key) ?? 1) - 1;
+    if (left > 0) {
+      rootWatches.set(key, left);
+      return;
+    }
+    rootWatches.delete(key);
+    void window.api.liveShare.viewer({
+      type: 'unsubscribe',
+      grantId,
+      subscriptionId,
+    });
+  };
+}
 
 /** One viewer read on the owner's computer; rejects with the host's message. */
 async function liveShareViewerCall(
@@ -170,7 +213,60 @@ function FolderRows({
   );
 }
 
-function Preview({ file }: { readonly file: OpenFile }): JSX.Element {
+/**
+ * A relative image of an HTML page, resolved against the page's folder in
+ * the same root, or null when it leaves the root (CAN-10565). The owner's
+ * computer checks the path again, as for any read.
+ */
+function liveShareRelativeAsset(
+  pagePath: string,
+  source: string,
+): string | null {
+  // Authored paths only: a percent-encoded name isn't decoded, so it
+  // doesn't resolve.
+  const bare = source.split(/[?#]/)[0] ?? '';
+  const parts = pagePath.split('/').slice(0, -1);
+  for (const segment of bare.split('/')) {
+    if (segment === '' || segment === '.') continue;
+    if (segment === '..') {
+      if (parts.length === 0) return null;
+      parts.pop();
+    } else parts.push(segment);
+  }
+  return parts.length === 0 ? null : parts.join('/');
+}
+
+function Preview({
+  file,
+  grantId,
+}: {
+  readonly file: OpenFile;
+  readonly grantId: string;
+}): JSX.Element {
+  // A page's relative images, read as any file is, as data URLs.
+  const resolveAssetSrc = useCallback(
+    async (source: string): Promise<string | null> => {
+      const relativePath = liveShareRelativeAsset(file.relativePath, source);
+      if (relativePath === null) return null;
+      const value = await liveShareViewerCall(
+        grantId,
+        'core.liveShareHost.files.read',
+        { fileRootId: file.fileRootId, relativePath },
+      ).catch((error: unknown) => {
+        // A missing or withheld image is left out of the page.
+        reportClientAppError(error, { source: 'live-share-files' });
+        return null;
+      });
+      const read = WorkerFilesystemFileReadResultSchema.safeParse(value);
+      return read.success &&
+        read.data.encoding === 'base64' &&
+        read.data.mediaType !== undefined &&
+        PREVIEW_IMAGE_TYPES.has(read.data.mediaType)
+        ? `data:${read.data.mediaType};base64,${read.data.content}`
+        : null;
+    },
+    [file.fileRootId, file.relativePath, grantId],
+  );
   if (file.state === 'deleted')
     return (
       <div className="flex flex-1 items-center justify-center p-6 text-center">
@@ -206,7 +302,11 @@ function Preview({ file }: { readonly file: OpenFile }): JSX.Element {
     return (
       <div className={`flex min-h-0 flex-1 ${POSTHOG_REPLAY_BLOCK_CLASS}`}>
         {/* No search provider: the frame stays script-free (D13). */}
-        <FileHtmlPreview content={result.content} title={result.name} />
+        <FileHtmlPreview
+          content={result.content}
+          title={result.name}
+          resolveAssetSrc={resolveAssetSrc}
+        />
       </div>
     );
   if (result.encoding === 'utf8')
@@ -226,21 +326,21 @@ function Preview({ file }: { readonly file: OpenFile }): JSX.Element {
   return <EmptyStateRow title="This file can't be previewed." />;
 }
 
-export function LiveShareFilesPanel({
+/** The shared roots and their folders, as the owner's computer serves them. */
+export function LiveShareFileTree({
   grantId,
   live,
+  openPath,
+  onOpenFile,
 }: {
   readonly grantId: string;
-  /** The connection is up: reads and change notices may flow. */
+  /** The connection is up: reads may flow. */
   readonly live: boolean;
+  /** The open file's relative path, shown selected. */
+  readonly openPath: string | null;
+  readonly onOpenFile: (fileRootId: string, relativePath: string) => void;
 }): JSX.Element {
   const [roots, setRoots] = useState<readonly Root[] | null>(null);
-  const [openFile, setOpenFile] = useState<OpenFile | null>(null);
-  const openRef = useRef<OpenFile | null>(null);
-  /** The owner's computer stopped sending change notices for the open root. */
-  const [watchEnded, setWatchEnded] = useState(false);
-  openRef.current = openFile;
-
   useEffect(() => {
     if (!live) return undefined;
     let cancelled = false;
@@ -256,36 +356,97 @@ export function LiveShareFilesPanel({
       cancelled = true;
     };
   }, [grantId, live]);
+  return (
+    <div
+      className="flex min-h-0 flex-1 flex-col overflow-auto py-1"
+      data-testid="live-share-file-tree"
+    >
+      <p className="px-3 pb-1 text-xs font-medium fg-tertiary">Files</p>
+      {roots === null && <CenteredLoadingSpinner spacing="section" />}
+      {roots !== null && roots.length === 0 && (
+        <EmptyStateRow title="No files shared." />
+      )}
+      {roots?.map((root) => (
+        <div key={root.fileRootId}>
+          <p className="px-3 pt-2 text-xs fg-tertiary">{root.name}</p>
+          <FolderRows
+            grantId={grantId}
+            fileRootId={root.fileRootId}
+            relativePath=""
+            depth={0}
+            openPath={openPath}
+            onOpenFile={onOpenFile}
+          />
+        </div>
+      ))}
+    </div>
+  );
+}
+
+/**
+ * One saved file as the owner's computer serves it, refreshed when the owner
+ * saves and marked when it is deleted or moved. With `unsavedBy`, says the
+ * owner has edits that aren't saved: a viewer only ever sees the saved file.
+ */
+export function LiveShareFileView({
+  grantId,
+  live,
+  fileRootId,
+  relativePath,
+  unsavedBy,
+}: {
+  readonly grantId: string;
+  readonly live: boolean;
+  readonly fileRootId: string;
+  readonly relativePath: string;
+  /** The owner's name while their tab has unsaved changes (CAN-10565). */
+  readonly unsavedBy?: string;
+}): JSX.Element {
+  const [file, setFile] = useState<OpenFile>({
+    fileRootId,
+    relativePath,
+    result: null,
+    state: 'loading',
+  });
+  const [watchEnded, setWatchEnded] = useState(false);
+  const [revision, setRevision] = useState(0);
+  // PDF, Office files and video are read in ranges when the owner's
+  // computer serves that (CAN-10565); anything else is read whole.
+  const servesRanges = useLiveShareViewerStore(
+    (state) =>
+      state.connections[grantId]?.serves?.includes(
+        LIVE_SHARE_HELLO_FEATURES.byteRange,
+      ) === true,
+  );
+  const rangeKind = servesRanges
+    ? (liveShareRangeFileKind(relativePath)?.kind ?? null)
+    : null;
+  const current = useRef({ fileRootId, relativePath });
+  current.current = { fileRootId, relativePath };
 
   const read = useCallback(
-    async (
-      fileRootId: string,
-      relativePath: string,
-      state: OpenFile['state'],
-    ): Promise<void> => {
-      // Another file may have been opened while this one was read.
-      const current = (): boolean =>
-        openRef.current?.fileRootId === fileRootId &&
-        openRef.current.relativePath === relativePath;
+    async (state: OpenFile['state']): Promise<void> => {
+      const asked = { fileRootId, relativePath };
+      const stillOpen = (): boolean =>
+        current.current.fileRootId === asked.fileRootId &&
+        current.current.relativePath === asked.relativePath;
       try {
         const value = await liveShareViewerCall(
           grantId,
           'core.liveShareHost.files.read',
-          { fileRootId, relativePath },
+          asked,
         );
-        if (!current()) return;
-        setOpenFile({
-          fileRootId,
-          relativePath,
+        if (!stillOpen()) return;
+        setFile({
+          ...asked,
           result: WorkerFilesystemFileReadResultSchema.parse(value),
           state,
         });
       } catch (error) {
         reportClientAppError(error, { source: 'live-share-files' });
-        if (!current()) return;
-        setOpenFile({
-          fileRootId,
-          relativePath,
+        if (!stillOpen()) return;
+        setFile({
+          ...asked,
           result: null,
           state:
             error instanceof LiveShareCallError && error.code === WITHHELD_CODE
@@ -294,15 +455,20 @@ export function LiveShareFilesPanel({
         });
       }
     },
-    [grantId],
+    [fileRootId, grantId, relativePath],
   );
 
-  // Change notices for the open file's root: refresh on save, say so on a
-  // delete or rename (D7, P4).
-  const watchedRoot = openFile?.fileRootId ?? null;
   useEffect(() => {
-    if (!live || watchedRoot === null) return undefined;
-    const subscriptionId = `files:${watchedRoot}`;
+    if (!live || rangeKind !== null) return;
+    setFile({ fileRootId, relativePath, result: null, state: 'loading' });
+    void read('ready');
+  }, [fileRootId, live, rangeKind, read, relativePath]);
+
+  // Change notices for the file's root: refresh on save, say so on a delete
+  // or rename (D7, P4).
+  useEffect(() => {
+    if (!live) return undefined;
+    const subscriptionId = `files:${fileRootId}`.slice(0, 64);
     setWatchEnded(false);
     const stop = onLiveShareFrames(grantId, (id, frame) => {
       if (id !== subscriptionId) return;
@@ -311,39 +477,93 @@ export function LiveShareFilesPanel({
         setWatchEnded(true);
         return;
       }
-      const current = openRef.current;
-      if (!parsed.success || parsed.data.kind !== 'item' || !current) return;
+      if (!parsed.success || parsed.data.kind !== 'item') return;
       const item = parsed.data.item;
       if (
-        (item.kind === 'deleted' &&
-          item.relativePath === current.relativePath) ||
-        (item.kind === 'renamed' &&
-          item.previousRelativePath === current.relativePath)
+        (item.kind === 'deleted' && item.relativePath === relativePath) ||
+        (item.kind === 'renamed' && item.previousRelativePath === relativePath)
       )
-        setOpenFile({ ...current, state: 'deleted' });
+        setFile((open) => ({ ...open, state: 'deleted' }));
       else if (
         (item.kind === 'modified' || item.kind === 'created') &&
-        item.relativePath === current.relativePath
-      )
-        void read(current.fileRootId, current.relativePath, 'updated');
+        item.relativePath === relativePath
+      ) {
+        if (rangeKind === null) void read('updated');
+        else {
+          setRevision((value) => value + 1);
+          setFile((open) => ({ ...open, state: 'updated' }));
+        }
+      }
     });
-    void window.api.liveShare.viewer({
-      type: 'subscribe',
-      grantId,
-      subscriptionId,
-      operation: 'core.liveShareHost.files.watch',
-      params: { fileRootId: watchedRoot },
-    });
+    const release = watchLiveShareRoot(grantId, fileRootId);
     return (): void => {
       stop();
-      void window.api.liveShare.viewer({
-        type: 'unsubscribe',
-        grantId,
-        subscriptionId,
-      });
+      release();
     };
-  }, [grantId, live, read, watchedRoot]);
+  }, [fileRootId, grantId, live, rangeKind, read, relativePath]);
 
+  return (
+    <div
+      className="flex min-h-0 min-w-0 flex-1 flex-col"
+      data-testid="live-share-file-view"
+    >
+      <Surface variant="section" boundary="bottom" padding="compact">
+        <Inline gap="item">
+          <span
+            className={`truncate text-s fg-primary ${POSTHOG_REPLAY_BLOCK_CLASS}`}
+          >
+            {relativePath}
+          </span>
+          <Badge>Read-only</Badge>
+          {watchEnded && (
+            <Badge data-testid="live-share-file-not-updating">
+              Not updating
+            </Badge>
+          )}
+          {file.state === 'updated' && (
+            <Badge tone="success" data-testid="live-share-file-updated">
+              Updated just now
+            </Badge>
+          )}
+        </Inline>
+      </Surface>
+      {unsavedBy !== undefined && (
+        <Notice
+          intent="attention"
+          data-testid="live-share-file-unsaved"
+          title={`${unsavedBy} has unsaved changes`}
+        >
+          You see the saved file.
+        </Notice>
+      )}
+      {file.state === 'deleted' || rangeKind === null || !live ? (
+        <Preview file={file} grantId={grantId} />
+      ) : (
+        <LiveShareRichFile
+          grantId={grantId}
+          fileRootId={fileRootId}
+          relativePath={relativePath}
+          kind={rangeKind}
+          revision={revision}
+        />
+      )}
+    </div>
+  );
+}
+
+/** The legacy view's files panel: the tree beside one open file. */
+export function LiveShareFilesPanel({
+  grantId,
+  live,
+}: {
+  readonly grantId: string;
+  /** The connection is up: reads and change notices may flow. */
+  readonly live: boolean;
+}): JSX.Element {
+  const [open, setOpen] = useState<{
+    fileRootId: string;
+    relativePath: string;
+  } | null>(null);
   return (
     <div className="flex min-h-0 min-w-0 flex-1" data-testid="live-share-files">
       <Surface
@@ -352,57 +572,23 @@ export function LiveShareFilesPanel({
         padding="tight"
         className="flex w-64 shrink-0 flex-col overflow-auto"
       >
-        <p className="px-3 pb-1 text-xs font-medium fg-tertiary">Files</p>
-        {roots === null && <CenteredLoadingSpinner spacing="section" />}
-        {roots !== null && roots.length === 0 && (
-          <EmptyStateRow title="No files shared." />
-        )}
-        {roots?.map((root) => (
-          <div key={root.fileRootId}>
-            <p className="px-3 pt-2 text-xs fg-tertiary">{root.name}</p>
-            <FolderRows
-              grantId={grantId}
-              fileRootId={root.fileRootId}
-              relativePath=""
-              depth={0}
-              openPath={openFile?.relativePath ?? null}
-              onOpenFile={(fileRootId, relativePath): void => {
-                setOpenFile({
-                  fileRootId,
-                  relativePath,
-                  result: null,
-                  state: 'loading',
-                });
-                void read(fileRootId, relativePath, 'ready');
-              }}
-            />
-          </div>
-        ))}
+        <LiveShareFileTree
+          grantId={grantId}
+          live={live}
+          openPath={open?.relativePath ?? null}
+          onOpenFile={(fileRootId, relativePath): void =>
+            setOpen({ fileRootId, relativePath })
+          }
+        />
       </Surface>
-      {openFile !== null && (
-        <div className="flex min-w-0 flex-1 flex-col">
-          <Surface variant="section" boundary="bottom" padding="compact">
-            <Inline gap="item">
-              <span
-                className={`truncate text-s fg-primary ${POSTHOG_REPLAY_BLOCK_CLASS}`}
-              >
-                {openFile.relativePath}
-              </span>
-              <Badge>Read-only</Badge>
-              {watchEnded && (
-                <Badge data-testid="live-share-file-not-updating">
-                  Not updating
-                </Badge>
-              )}
-              {openFile.state === 'updated' && (
-                <Badge tone="success" data-testid="live-share-file-updated">
-                  Updated just now
-                </Badge>
-              )}
-            </Inline>
-          </Surface>
-          <Preview file={openFile} />
-        </div>
+      {open !== null && (
+        <LiveShareFileView
+          key={`${open.fileRootId}/${open.relativePath}`}
+          grantId={grantId}
+          live={live}
+          fileRootId={open.fileRootId}
+          relativePath={open.relativePath}
+        />
       )}
     </div>
   );

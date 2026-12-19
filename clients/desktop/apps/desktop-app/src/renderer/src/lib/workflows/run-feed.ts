@@ -13,6 +13,8 @@ import {
   type WorkerPipelineExecutionView,
 } from '@canopy/protocol/canopy-core';
 import { compactPipelineStatusReasonLabel } from '@canopy/ui-shared/lib';
+import { parseBotModeStepBlock } from '@canopy/protocol/bots/bot-mode-step-block';
+import { botModeBlockCanReview, botModeLabel } from '@canopy/ui-app/bots';
 import {
   NO_PROJECT_LABEL,
   cloudWorkflowRunRow,
@@ -431,7 +433,59 @@ function automationRunDetail(
   return parts.join(' · ');
 }
 
-function executionDetail(execution: ExecutionSummary): string | undefined {
+/**
+ * CAN-10162 R5: a run a Bot's mode stopped waits on the person: it names
+ * the Bot and its mode instead of reading as an error. Any other failure
+ * in the run keeps it an error (`executionBotModeBlock`).
+ */
+function botModeAttention(
+  execution: ExecutionSummary | undefined,
+): WorkflowRunRow['attention'] | undefined {
+  const block = parseBotModeStepBlock(execution?.bot_mode_block);
+  return block === undefined
+    ? undefined
+    : {
+        kind: 'bot-mode',
+        botId: block.botId,
+        needsApproval: block.reason === 'needs_approval',
+      };
+}
+
+function botModeDetail(
+  execution: ExecutionSummary,
+  names: RunFeedNames,
+): string | undefined {
+  const block = parseBotModeStepBlock(execution.bot_mode_block);
+  if (block === undefined) return undefined;
+  const bot =
+    block.botId === null
+      ? null
+      : block.botId === APP_ADVISOR_BOT_ID
+        ? ORCHESTRATOR_LABEL
+        : (names.bot(block.botId) ?? null);
+  if (block.reason === 'mode_unavailable')
+    return 'Stopped: a Bot’s mode couldn’t be read';
+  const mode = block.mode === null ? null : botModeLabel(block.mode);
+  return block.reason === 'needs_approval'
+    ? `Needs your approval: ${bot ?? 'its Bot'} is on ${mode ?? 'a mode'} that asks first, and this run couldn’t ask`
+    : `Stopped: ${bot ?? 'its Bot'}’s mode doesn’t allow one of its steps`;
+}
+
+function botModeActions(
+  execution: ExecutionSummary | undefined,
+): readonly WorkflowRunAction[] {
+  const block = parseBotModeStepBlock(execution?.bot_mode_block);
+  return block !== undefined && botModeBlockCanReview(block)
+    ? ['review-bot-mode']
+    : [];
+}
+
+function executionDetail(
+  execution: ExecutionSummary,
+  names: RunFeedNames,
+): string | undefined {
+  const blocked = botModeDetail(execution, names);
+  if (blocked !== undefined) return blocked;
   if (execution.status === 'paused') {
     const label = compactPipelineStatusReasonLabel(execution.status_reasons);
     return label === 'Paused' ? 'Waiting for you' : label;
@@ -527,11 +581,19 @@ function buildAutomationRow(
     endedAt: execution
       ? parseTime(execution.completed_at)
       : automationRunEndedAt(run),
-    detail: automationRunDetail(run, activity, status, input.names, outputGone),
+    detail:
+      (execution === undefined
+        ? undefined
+        : botModeDetail(execution, input.names)) ??
+      automationRunDetail(run, activity, status, input.names, outputGone),
+    ...(botModeAttention(execution) === undefined
+      ? {}
+      : { attention: botModeAttention(execution) }),
     ...(status === 'skipped' && run.ifCommandOutput
       ? { output: run.ifCommandOutput }
       : {}),
     actions: mergeActions(
+      botModeActions(execution),
       // Hide is the execution's own flag; this row is the automation's run.
       execution
         ? input
@@ -586,8 +648,14 @@ function buildPipelineRow(
     where: joinWhere(project, worktree),
     startedAt: parseTime(execution.started_at),
     endedAt: parseTime(execution.completed_at),
-    detail: executionDetail(execution),
-    actions: input.executionActions(execution),
+    detail: executionDetail(execution, input.names),
+    actions: mergeActions(
+      botModeActions(execution),
+      input.executionActions(execution),
+    ),
+    ...(botModeAttention(execution) === undefined
+      ? {}
+      : { attention: botModeAttention(execution) }),
     result: { available: true },
     summary: execution,
   };

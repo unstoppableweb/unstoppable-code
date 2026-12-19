@@ -321,7 +321,11 @@ export function BotsSidebarSection({
     // sticks inside its parent box, so a wrapper ending with the Bots rows
     // carried the header away as soon as the last row passed. As a flat
     // sibling it stays seated until the next section's header covers it.
-    <div className="contents" data-testid="sidebar-bots-section">
+    <div
+      className="contents"
+      data-testid="sidebar-bots-section"
+      data-sidebar-flow-section=""
+    >
       <RailSectionHeader
         kind="projects"
         label={BOTS_COPY.sectionLabel}

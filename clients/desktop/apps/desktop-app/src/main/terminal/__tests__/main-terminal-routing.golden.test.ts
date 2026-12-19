@@ -2,6 +2,7 @@ import { EventEmitter } from 'node:events';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { registerDaemonEnvironmentConfigRouteGolden } from '../../canopy-runtime/__tests__/daemon-environment-config-route-suite';
+import { registerDaemonScriptActionsRouteGolden } from '../../canopy-runtime/__tests__/daemon-script-actions-route-suite';
 import type { TerminalClient } from '@canopy/app-core';
 import type {
   TerminalAttachResponse,
@@ -4270,3 +4271,4 @@ describe('TerminalTab keeps refused settings edits out of later saves (CAN-9913 
 });
 
 registerDaemonEnvironmentConfigRouteGolden();
+registerDaemonScriptActionsRouteGolden();

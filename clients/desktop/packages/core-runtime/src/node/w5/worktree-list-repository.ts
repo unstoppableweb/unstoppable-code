@@ -85,7 +85,10 @@ export type WorktreeListRead<
 export interface WorktreeListRepository<
   Row extends W5WorktreeListRow = W5WorktreeListRow,
 > {
-  read(workspaceId: string): Promise<WorktreeListRead<Row>>;
+  read(
+    workspaceId: string,
+    signal?: AbortSignal,
+  ): Promise<WorktreeListRead<Row>>;
   remove(workspaceId: string): Promise<void>;
   /**
    * Replaces the list with `worktrees`, given the read made under the same
@@ -218,8 +221,11 @@ export function createWorktreeListRepository<Row extends W5WorktreeListRow>(
         { join: true },
       );
     },
-    async read(workspaceId: string): Promise<WorktreeListRead<Row>> {
-      const read = await deps.store.read(deps.filePath(workspaceId));
+    async read(
+      workspaceId: string,
+      signal?: AbortSignal,
+    ): Promise<WorktreeListRead<Row>> {
+      const read = await deps.store.read(deps.filePath(workspaceId), signal);
       if (read.state === 'present')
         return parseWorktreeList(read.raw, workspaceId, deps.readRow);
       return read.state === 'unreadable'

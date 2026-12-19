@@ -258,9 +258,13 @@ async function deliverWithinScope(
   const persistedHarness =
     persistedOptions.executionHarness ?? tab.executionHarness;
   const persistedProvider = persistedOptions.providerType ?? tab.providerType;
+  // A per-turn echo: the chat already has its model, so the funnel's turn
+  // routing re-derives it after the prompt is saved and never pins it.
   const executionHarness =
     persistedHarness ??
-    (model ? resolveFreshPinHarness(model, { intent: 'send' }) : undefined) ??
+    (model
+      ? resolveFreshPinHarness(model, { intent: 'turn-routing' })
+      : undefined) ??
     (persistedProvider === 'codex' ||
     persistedProvider === 'cursor' ||
     persistedProvider === 'copilot'

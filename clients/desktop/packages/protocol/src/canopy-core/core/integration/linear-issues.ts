@@ -61,6 +61,49 @@ export const CORE_INTEGRATION_LINEAR_ISSUES_SEARCH_ERROR_CODES = [
   'core.integration.linear.unreachable',
 ] as const;
 
+/*
+ * CAN-10582: the verdict on the saved Linear token, checked on core-daemon
+ * over the same mirror, grant, endpoint and egress guards as issue search, so
+ * the renderer never holds the token. Candidate tokens keep
+ * `core.integration.credential.validate`.
+ */
+export const CoreIntegrationLinearCredentialCheckParamsSchema = z.strictObject({
+  expectedEndpoint: z.string().url().max(2_048).optional(),
+  requireGuardedEgress: z.boolean().optional(),
+});
+
+/**
+ * The Linear arm of `CoreIntegrationCredentialValidateResultSchema`, plus
+ * `errorKind: 'absent'` when no key is saved, so "nothing saved" never reads
+ * as an invalid key. Kept here: `operations.ts` re-exports this module, so
+ * importing that schema would cycle.
+ */
+export const CoreIntegrationLinearCredentialCheckResultSchema =
+  z.discriminatedUnion('valid', [
+    z.strictObject({
+      valid: z.literal(true),
+      displayName: z.string().min(1).max(512).optional(),
+    }),
+    z.strictObject({
+      valid: z.literal(false),
+      errorKind: z.enum(['unauthorized', 'unreachable', 'invalid', 'absent']),
+    }),
+  ]);
+
+/** Stale is an error, not a result, so the desktop seeds and retries. */
+export const CORE_INTEGRATION_LINEAR_CREDENTIAL_CHECK_ERROR_CODES = [
+  'core.integration.linear.credentialStale',
+] as const;
+
+export type CoreIntegrationLinearCredentialCheckParams = z.output<
+  typeof CoreIntegrationLinearCredentialCheckParamsSchema
+>;
+export type CoreIntegrationLinearCredentialCheckResult = z.output<
+  typeof CoreIntegrationLinearCredentialCheckResultSchema
+>;
+export type CoreIntegrationLinearCredentialCheckErrorCode =
+  (typeof CORE_INTEGRATION_LINEAR_CREDENTIAL_CHECK_ERROR_CODES)[number];
+
 export type CoreIntegrationLinearIssueAttachment = z.output<
   typeof CoreIntegrationLinearIssueAttachmentSchema
 >;
@@ -89,6 +132,20 @@ export const CORE_INTEGRATION_LINEAR_ISSUES_QUERY_DEFINITIONS =
         CORE_INTEGRATION_LINEAR_ISSUES_SEARCH_ERROR_CODES,
       ),
       idempotency: 'inherent',
+      requiredGrants: [CORE_INTEGRATION_LINEAR_ISSUES_SEARCH_GRANT],
+    }),
+    'core.integration.linear.credential.check': defineCanopyQuery({
+      plane: 'core',
+      domain: 'integration',
+      version: 1,
+      placement: 'core-only',
+      params: CoreIntegrationLinearCredentialCheckParamsSchema,
+      result: CoreIntegrationLinearCredentialCheckResultSchema,
+      error: inherentOperationErrorSchema(
+        CORE_INTEGRATION_LINEAR_CREDENTIAL_CHECK_ERROR_CODES,
+      ),
+      idempotency: 'inherent',
+      // The issue-search grant: the same launching-desktop peer, same token use.
       requiredGrants: [CORE_INTEGRATION_LINEAR_ISSUES_SEARCH_GRANT],
     }),
   });

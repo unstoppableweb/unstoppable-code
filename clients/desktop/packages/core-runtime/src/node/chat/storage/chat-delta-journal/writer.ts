@@ -494,6 +494,8 @@ export interface DeltaJournalCommitInput {
   preparePublish?: () => Promise<void>;
   /** Synchronous authorization check immediately before the record is written. */
   beforePublish?: () => void;
+  /** Synchronous notification once the record write starts (uncertain boundary). */
+  onPublished?: () => void;
   /**
    * Group commit's counterpart of `beforePublish`: a synchronous check as the
    * prepared record is queued; throwing discards it unqueued. It holds for
@@ -2085,6 +2087,11 @@ export class ChatDeltaJournalWriter {
     } finally {
       writer.materializing = false;
     }
+    if (writer.state)
+      writer.restoreRecoveredCreatedFences(
+        writer.state.records,
+        writer.state.indexes,
+      );
     if (writer.quarantinedEchoes.length > 0) {
       // Fold the reconciled state into the files, so no reader replays the
       // record that held the quarantined rows again (CAN-6902).
@@ -2485,7 +2492,11 @@ export class ChatDeltaJournalWriter {
     assertJournalCovers(journal, checkpoint);
     const resumedCheckpoint = checkpoint.marker !== undefined;
     if (checkpoint.marker) {
-      await this.resumeCheckpoint(journal, checkpoint, checkpoint.marker);
+      const resumedPublishingRecords = await this.resumeCheckpoint(
+        journal,
+        checkpoint,
+        checkpoint.marker,
+      );
       journal = await readDeltaJournal(
         this.directory,
         this.scopeId,
@@ -2497,6 +2508,11 @@ export class ChatDeltaJournalWriter {
         assertChatStorageIndexes,
       );
       assertJournalCovers(journal, checkpoint);
+      if (resumedPublishingRecords.length > 0)
+        this.restoreRecoveredCreatedFences(
+          resumedPublishingRecords,
+          checkpoint.indexes,
+        );
     }
     if (!checkpoint.marker) {
       await rm(join(this.directory, DELTA_CHECKPOINT_WORK_DIRECTORY), {
@@ -4093,6 +4109,7 @@ export class ChatDeltaJournalWriter {
           await input.preparePublish?.();
           input.beforePublish?.();
           wrote = true;
+          input.onPublished?.();
           await writeAt(handle, frame, state.journalBytes);
           recordChatStorageFileWrite(this.journalPath, frame.length, true);
           await this.boundary('record-written');
@@ -4104,6 +4121,7 @@ export class ChatDeltaJournalWriter {
         }
         this.state = this.advanced(state, prepared);
         await this.appendRegistryEffects(prepared.record);
+        this.restoreCreatedChatFences(prepared.record, created);
         return {
           applied: true,
           revision: prepared.indexes.live.revision,
@@ -4144,7 +4162,7 @@ export class ChatDeltaJournalWriter {
   public async admit(
     input: DeltaJournalCommitInput,
   ): Promise<DeltaJournalAdmission> {
-    if (input.preparePublish || input.beforePublish)
+    if (input.preparePublish || input.beforePublish || input.onPublished)
       throw new Error('A commit with publish hooks is not group committed');
     return this.serial(async () => {
       const created = input.created ?? new CreatedArtifacts();
@@ -4213,6 +4231,7 @@ export class ChatDeltaJournalWriter {
                 error instanceof Error ? error : new Error(String(error));
               throw error;
             }
+            this.restoreCreatedChatFences(prepared.record, created);
           });
         // As the queue's own promise: a dropped one must not turn a failed
         // batch into an unhandled rejection.
@@ -5154,6 +5173,7 @@ export class ChatDeltaJournalWriter {
       streamMetadata,
       referencedSegmentIds(nextLiveIndexTracking),
     );
+    this.restoreRecoveredCreatedFences(records, indexes);
     recordChatStorageDeltaJournalCheckpoint();
     await rm(workDirectory, { recursive: true, force: true });
     return {
@@ -5163,6 +5183,39 @@ export class ChatDeltaJournalWriter {
         ? { liveIndexTracking: nextLiveIndexTracking }
         : {}),
     };
+  }
+
+  private restoreCreatedChatFences(
+    record: JournalCommit,
+    created?: CreatedArtifacts,
+  ): void {
+    const deleted = new Set<string>();
+    for (const effect of primaryEffects(record)) {
+      if (effect.kind === 'delete') {
+        deleted.add(effect.chatId);
+        continue;
+      }
+      if (effect.kind !== 'patch' && effect.create)
+        this.log.childDeleteFence.restoreIfDeleted(effect.chatId);
+    }
+    created?.applyPublishedFenceRestores(deleted);
+  }
+
+  private restoreRecoveredCreatedFences(
+    records: readonly JournalCommit[],
+    indexes: ChatStorageIndexes,
+  ): void {
+    if (records.length === 0) return;
+    const present = chatIds(indexes);
+    for (const record of records)
+      for (const effect of primaryEffects(record))
+        if (
+          effect.kind !== 'delete' &&
+          effect.kind !== 'patch' &&
+          effect.create &&
+          present.has(effect.chatId)
+        )
+          this.log.childDeleteFence.restoreIfDeleted(effect.chatId);
   }
 
   private async checkpointRegistryRecords(
@@ -5339,7 +5392,7 @@ export class ChatDeltaJournalWriter {
     journal: DeltaJournalContents,
     checkpoint: DeltaCheckpointState,
     marker: DeltaCheckpointMarker,
-  ): Promise<void> {
+  ): Promise<readonly JournalCommit[]> {
     if (marker.targetRevision !== journal.lastRevision)
       throw new ChatDeltaJournalIntegrityError(
         'Interrupted checkpoint does not cover the whole journal',
@@ -5348,6 +5401,9 @@ export class ChatDeltaJournalWriter {
       const rotated =
         journal.segment.baseRevision === marker.targetRevision &&
         journal.records.length === 0;
+      const publishingRecords = rotated
+        ? []
+        : recordsAfter(journal, checkpoint.revision);
       await this.finishPublication(
         marker.targetRevision,
         journal.lastDigest,
@@ -5359,7 +5415,7 @@ export class ChatDeltaJournalWriter {
         recursive: true,
         force: true,
       });
-      return;
+      return publishingRecords;
     }
     const records = await this.withoutQuarantinedEchoes(
       recordsAfter(journal, checkpoint.revision),
@@ -5376,6 +5432,7 @@ export class ChatDeltaJournalWriter {
       true,
       checkpoint.liveIndexTracking,
     );
+    return [];
   }
 }
 

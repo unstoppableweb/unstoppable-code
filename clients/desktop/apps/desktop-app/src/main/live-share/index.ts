@@ -1,6 +1,8 @@
 import { app, type BrowserWindow } from 'electron';
 import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
+import type { LiveShareHostScope } from '@canopy/protocol/canopy-core';
 import type { LiveShareViewerEvent } from '@canopy/protocol/live-share';
+import type { LiveShareHelloPerson } from '@canopy/protocol/remote-control';
 import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
 import { isGuestAccount } from '@canopy/desktop-shared/lib/guest-account';
 import { CanopyCloudClientError } from '../canopy-cloud/client';
@@ -21,11 +23,23 @@ import { RelayClient } from '../remote-control/transport/relay-client';
 import { setLiveShareEntryRemovalHandler } from './entry-removal';
 import { LiveShareHosting } from './hosting';
 import { LiveShareOwnerService } from './owner-service';
+import type { LiveShareOwnerLayoutOptions } from './owner-layout';
 import {
   LiveShareViewerService,
   type LiveShareViewerServiceOptions,
 } from './viewer-service';
 import { LIVE_SHARE_WEB_CORE } from './web-core-calls';
+import { LiveShareMediaSource, setLiveShareMediaSource } from './media-source';
+import {
+  LiveShareFollowedBrowsers,
+  setLiveShareFollowedBrowsers,
+  type FollowedPartition,
+  type FollowedProxy,
+} from './followed-browser';
+import { getBrowserService } from '../browser/browser-service-registry';
+import { readProjectWorktree } from '../project-discovery/sources';
+import { resolveWorktreeRepoPath } from '../lib/worktree-repo-path';
+import { realpath } from 'node:fs/promises';
 
 /*
  * Live share on this desktop (CAN-10120): the host side Remote Control's
@@ -54,6 +68,37 @@ function signedIn(): boolean {
   );
 }
 
+/**
+ * A shared worktree's own name ("tarsier") for the viewer's "Shared with
+ * you" row (CAN-10561). A Cowork work entry has none beside its title.
+ */
+async function liveShareEntryName(
+  scope: LiveShareHostScope,
+): Promise<string | undefined> {
+  if (scope.kind !== 'worktree') return undefined;
+  const worktree = await readProjectWorktree(scope.projectId, scope.entryId);
+  return worktree?.displayName || undefined;
+}
+
+/**
+ * The folder a shared worktree's scripts run in, for the dev-server tunnel
+ * (CAN-10565). A Cowork work entry has none: its dev servers aren't
+ * followed in v1.
+ */
+async function liveShareEntryRoots(
+  scope: LiveShareHostScope,
+): Promise<readonly string[]> {
+  if (scope.kind !== 'worktree') return [];
+  return [
+    await realpath(
+      resolveWorktreeRepoPath({
+        projectId: scope.projectId,
+        worktreeId: scope.entryId,
+      }),
+    ),
+  ];
+}
+
 /** The signed-in account's id, or null while signed out. */
 function ownerAccountId(): string | null {
   return signedIn() ? (peekCanopyCloudAccountId() ?? null) : null;
@@ -76,6 +121,18 @@ export function getLiveShare(): LiveShare | null {
   return instance;
 }
 
+/** What the owner's layout publish needs (CAN-10565). */
+export function liveShareOwnerLayoutOptions(
+  liveShare: LiveShare,
+): LiveShareOwnerLayoutOptions {
+  return {
+    flagEnabled,
+    signedIn,
+    shown: liveShare.hosting.shownDevServers,
+    log,
+  };
+}
+
 /** Composes live share; call before Remote Control so its relay can carry it. */
 export function initializeLiveShare(options: {
   getMainWindow: () => BrowserWindow | null;
@@ -96,6 +153,11 @@ export function initializeLiveShare(options: {
     onRefreshed: (): void => {
       if (owner && signedIn()) void owner.retryEndedSharesAfterRefresh();
     },
+    entryName: liveShareEntryName,
+    entryRoots: liveShareEntryRoots,
+    // Who the share's people are, from the owner's last read of the web.
+    people: (scope): Promise<readonly LiveShareHelloPerson[]> =>
+      owner?.people(scope) ?? Promise.resolve([]),
     log,
   });
   owner = new LiveShareOwnerService({
@@ -110,6 +172,16 @@ export function initializeLiveShare(options: {
     },
     log,
   });
+  let followed: LiveShareFollowedBrowsers | null = null;
+  // The view's PDFs, Office files and videos, read in ranges (CAN-10565).
+  const media = new LiveShareMediaSource({
+    readRange: (
+      grantId,
+      request,
+    ): ReturnType<LiveShareViewerService['readRange']> =>
+      viewer.readRange(grantId, request),
+  });
+  setLiveShareMediaSource(media);
   const viewer = new LiveShareViewerService({
     web: LIVE_SHARE_WEB_CORE,
     identity: async (): ReturnType<
@@ -139,7 +211,55 @@ export function initializeLiveShare(options: {
     },
     signedIn,
     log,
+    onTunnelsChange: (grantId): void => followed?.tunnelsChanged(grantId),
+    onViewClosed: (grantId): void => {
+      void followed?.close(grantId);
+      media.releaseGrant(grantId);
+    },
+    media,
   });
+  // The owner's browser page, followed in a cookie-free partition of the
+  // view's own (CAN-10565).
+  followed = new LiveShareFollowedBrowsers({
+    tunnels: (grantId): ReturnType<LiveShareViewerService['tunnels']> =>
+      viewer.tunnels(grantId),
+    isOpen: (grantId): boolean => viewer.isOpen(grantId),
+    ownerName: (grantId): string => viewer.ownerName(grantId) ?? 'The owner',
+    startProxy: async (hostName): Promise<FollowedProxy> => {
+      const [{ RemotePreviewProxy }, { previewDestinationDeps }] =
+        await Promise.all([
+          import('../remote-control/client/web-preview/preview-proxy'),
+          import('../remote-control/client/web-preview/destination'),
+        ]);
+      return RemotePreviewProxy.start({
+        hostName,
+        destinations: previewDestinationDeps(),
+      });
+    },
+    preparePartition: async (name, proxy): Promise<FollowedPartition> => {
+      const { PreviewPartition } =
+        await import('../remote-control/client/web-preview/preview-session');
+      const partition = await PreviewPartition.prepare(
+        name,
+        proxy,
+        { generation: 1, trusted: [] },
+        { name },
+      );
+      return {
+        name: partition.name,
+        close: async (): Promise<void> => {
+          await partition.close();
+          // Nothing a followed page set outlives its view.
+          await partition.session.clearStorageData();
+          await partition.session.clearCache();
+        },
+      };
+    },
+    closeTabs: async (key): Promise<void> => {
+      await getBrowserService()?.closeRemotePreview(key);
+    },
+  });
+  setLiveShareFollowedBrowsers(followed);
   instance = { hosting, owner, viewer };
   const ownerService = owner;
   setLiveShareEntryRemovalHandler((params) => {

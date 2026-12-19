@@ -349,7 +349,6 @@ export class ChatDelegationLogs {
     if (items.length === 0) return;
     destination.assertUnsealed();
     const target = destination.path(targetChatId, run);
-    destination.deleteFence.restore(targetChatId);
     await destination.serial(target, async () => {
       const made = await destination.makeDirectory(targetChatId);
       const existed = await stat(target).then(
@@ -360,6 +359,7 @@ export class ChatDelegationLogs {
       destination.stats.delete(target);
       await destination.syncNewEntries(targetChatId, made);
       if (!existed) created?.add(target);
+      created?.deferFenceRestore(destination.deleteFence, targetChatId);
     });
   }
 

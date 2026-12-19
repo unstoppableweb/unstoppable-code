@@ -131,8 +131,9 @@ import {
 } from '@canopy/protocol/sharing';
 import {
   logSkillLinkMove,
-  skillLinkGeneration,
+  skillLinkCursor,
   walkSkillLinkMoves,
+  type SkillLinkCursor,
 } from './skill-link-log';
 
 type SkillUpdateProgressReporter = (progress: SkillUpdateProgress) => void;
@@ -357,7 +358,7 @@ function replacesOtherLink(
 export function writeSkillRemoteMetadata(
   localId: string,
   remote: ShareRemoteMetadata,
-  since = skillLinkGeneration(),
+  since: number | SkillLinkCursor = skillLinkCursor(),
   options: { replaceOnly?: boolean } & SkillUpdateAbort = {},
 ): Promise<void> {
   return runSkillMutation(async () => {
@@ -1183,8 +1184,9 @@ export async function fetchAvailable(
 export async function installSkills(
   source: string,
   skillNames: string[],
+  abort?: SkillUpdateAbort,
 ): Promise<IPCResultWithAppError<void>> {
-  const result = await installSkillsReporting(source, skillNames);
+  const result = await installSkillsReporting(source, skillNames, abort);
   return { ...result, data: undefined };
 }
 
@@ -1210,9 +1212,21 @@ export interface SkillInstallOutcome {
 export async function installSkillsReporting(
   source: string,
   skillNames: readonly string[],
-  options: { readonly keepExisting?: boolean } = {},
+  options: { readonly keepExisting?: boolean } & SkillUpdateAbort = {},
 ): Promise<IPCResultWithAppError<SkillInstallOutcome[]>> {
   const outcomes: SkillInstallOutcome[] = [];
+  const { signal, beforeCommit } = options;
+  let commitFenceError: unknown;
+  let hasCommitFenceError = false;
+  const fence = (): void => {
+    try {
+      beforeCommit?.();
+    } catch (error) {
+      commitFenceError = error;
+      hasCommitFenceError = true;
+      throw error;
+    }
+  };
   try {
     const parsed = parseGitHubSource(source);
     if (!parsed) {
@@ -1220,12 +1234,15 @@ export async function installSkillsReporting(
     }
 
     const { owner, repo, branch, subPath } = parsed;
+    signal?.throwIfAborted();
     const token = await getGitHubToken();
+    signal?.throwIfAborted();
     const { tree, resolvedBranch } = await fetchGitHubTree(
       owner,
       repo,
       token,
       branch,
+      signal,
     );
 
     // Discover skills to get their sourcePaths
@@ -1234,25 +1251,31 @@ export async function installSkillsReporting(
       repo,
       resolvedBranch,
       subPath,
+      signal,
     );
 
     const normalizedSource = `${owner}/${repo}`;
     const sourceId = deriveSourceId('github', normalizedSource);
+    const sourceDir = getSourceDir(sourceId);
 
-    // Refuse, or finish a v1 migration, before any skill folder is published.
+    // Refuse, or finish a v1 migration, before inspecting or writing metadata.
+    signal?.throwIfAborted();
     assertLockWritable();
 
-    // Ensure source directory exists and write source.json
-    const sourceDir = getSourceDir(sourceId);
-    fs.mkdirSync(sourceDir, { recursive: true });
-
-    // Rule K1: keep-existing leaves a source's own metadata as it is.
+    // Rule K1: keep-existing leaves a source's own metadata as it is (including
+    // metadata a v1 migration just created). Re-check abort and commit fence
+    // synchronously after this await so expiry never writes source.json (CAN-9911 S6).
     const keepMetadata =
       options.keepExisting === true &&
       (await fsp.access(getSourceMetadataPath(sourceId)).then(
         () => true,
         () => false,
       ));
+    signal?.throwIfAborted();
+    fence();
+
+    // Ensure source directory exists and write source.json
+    fs.mkdirSync(sourceDir, { recursive: true });
     if (!keepMetadata)
       writeSourceMetadata(sourceId, {
         type: 'github',
@@ -1278,6 +1301,7 @@ export async function installSkillsReporting(
         repo,
         skill.sourcePath,
         resolvedBranch,
+        signal,
       );
       const sanitized = sanitizeName(skill.name);
       const published = await installSkill(
@@ -1288,7 +1312,13 @@ export async function installSkillsReporting(
         tree,
         sourceDir,
         token,
-        options,
+        {
+          ...(options.keepExisting !== undefined && {
+            keepExisting: options.keepExisting,
+          }),
+          ...(signal && { signal }),
+          ...(beforeCommit && { beforeCommit: fence }),
+        },
       );
       if (published === 'kept') {
         // A folder the catalog doesn't list (no lock entry) isn't a skill
@@ -1319,6 +1349,19 @@ export async function installSkillsReporting(
 
     return { success: true, data: outcomes };
   } catch (error) {
+    if (
+      outcomes.length === 0 &&
+      hasCommitFenceError &&
+      error === commitFenceError
+    )
+      throw error;
+    if (outcomes.length === 0 && signal?.aborted) {
+      return {
+        success: false,
+        error: 'The skill install was cancelled.',
+        data: outcomes,
+      };
+    }
     const message = error instanceof Error ? error.message : String(error);
     const peer = skillStorePeer();
     return {

@@ -12,6 +12,8 @@ configureSidebarGroupSidecarStore({
 });
 
 export {
+  MAX_SIDEBAR_GROUPS_FILE_BYTES,
+  SidebarItemGroupsFileTooLargeError,
   restoreSidebarItemGroupsEnvelope,
   onSidebarItemGroupsChanged,
   publishSidebarItemGroupsChanged,

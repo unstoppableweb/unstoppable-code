@@ -395,11 +395,6 @@ export function getAiGatewayModelCatalogCacheFilePath(): string {
   return path.join(getCanopyCacheDir(), 'model-catalog', 'ai-gateway-v1.json');
 }
 
-/** Shared, brand-scoped desktop/SEA CLI model-to-harness override file. */
-export function getModelHarnessOverridesFilePath(): string {
-  return path.join(getCanopyDataDir(), 'model-harness-overrides.json');
-}
-
 /**
  * Legacy on-disk file storing user-configured environment variables that
  * `getEnhancedEnv()` injects into spawned subprocesses. Lives next to

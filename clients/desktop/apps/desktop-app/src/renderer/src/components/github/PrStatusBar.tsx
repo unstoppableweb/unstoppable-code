@@ -100,7 +100,6 @@ import {
   InfoIcon,
   PencilIcon,
 } from '@canopy/ui-shared/icons/AppIcons';
-import { OpenDropdown } from '@/components/worktree/OpenDropdown';
 import { mergeQueueBadgeFields } from '@/components/worktree/worktreePrBadge';
 import { MergeQueueStatusControl } from './MergeQueueStatusControl';
 import type { QueuedPullRequest } from './mergeQueueStatusModel';
@@ -2306,7 +2305,7 @@ export const PrStatusBar = memo(function PrStatusBar({
           Merge / Commit & Push / Fix) sit on 4px — they read as one run of
           status, so tighter spacing groups them. The solid action cluster
           then stands off by the outer row's 8px gap, which
-          is what Create PR keeps from `Open in` inside the cluster, so the gap
+          is what Create PR keeps from its neighbors, so the gap
           before the buttons is ONE value in every state regardless of which
           controls that state happens to show. */}
       <div className="flex min-h-6.5 items-center gap-2 text-xs">
@@ -2764,14 +2763,15 @@ export const PrStatusBar = memo(function PrStatusBar({
           />
         </div>
         {/* ---- Right-aligned actions ---- */}
-        {/* Create PR sits with `Open in` rather than in the status flow: both
-            are header-level actions on this worktree, and the shared cluster
-            keeps them on one 8px rhythm. */}
+        {/* Create PR sits in this cluster rather than in the status flow: it
+            is a header-level action on this worktree. `Open in` follows in
+            the top bar's own cluster, after Share and before Launch
+            (CAN-10561). */}
         {/* `shrink-0` is load-bearing: every control inside is itself rigid
             (`shrink-0`), so a shrinkable cluster would be squeezed narrower
-            than its contents and they would SPILL out of it — the `Open in`
-            pill measured 912px inside an 882px wrapper and painted over the
-            Launch button. Keeping the cluster rigid puts all the pressure on
+            than its contents and they would SPILL out of it — an `Open in`
+            pill here once measured 912px inside an 882px wrapper and painted
+            over the Launch button. Keeping the cluster rigid puts all the pressure on
             the breadcrumb, which truncates, and then on the priority tiers,
             which drop controls outright. */}
         <div className="flex shrink-0 items-center gap-2 electron-no-drag">
@@ -2796,9 +2796,6 @@ export const PrStatusBar = memo(function PrStatusBar({
             onCancel={handleCancelGitAction}
             renderProgress={renderHeaderProgress}
           />
-          <div className={HEADER_PRIORITY.openIn}>
-            <OpenDropdown projectId={projectId} worktreeId={worktreeId} />
-          </div>
         </div>
       </div>
 

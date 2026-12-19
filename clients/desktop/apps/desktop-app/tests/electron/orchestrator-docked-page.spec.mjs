@@ -128,7 +128,7 @@ test('the Orchestrator opens as a page docked in the main window', async () => {
       });
     await expect(advisor.getByTestId('app-advisor-nav')).toHaveCount(0);
 
-    // Go back closes the docked page, even from the first history entry.
+    // Opening the page was a history step: Go back closes it.
     const back = page.getByTestId('nav-history-back');
     await expect(back).toBeEnabled();
     await back.click();
@@ -137,8 +137,12 @@ test('the Orchestrator opens as a page docked in the main window', async () => {
       (await page.evaluate(() => window.api.appAdvisor.getWindowState())).open,
     ).toBe(false);
 
-    await page.getByTestId('sidebar-bot-app_advisor').click();
+    // The page is a history step: Go forward opens it again.
+    const forward = page.getByTestId('nav-history-forward');
+    await expect(forward).toBeEnabled();
+    await forward.click();
     await expect(slot).toBeVisible({ timeout: 30_000 });
+    await expect(forward).toBeDisabled();
 
     // Another destination leaves the page.
     await page

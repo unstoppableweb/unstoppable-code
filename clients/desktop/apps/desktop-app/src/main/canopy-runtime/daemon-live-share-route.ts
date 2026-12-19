@@ -10,6 +10,10 @@ import {
   type LiveShareHostShare,
   type LiveShareHostShareEndParams,
   type LiveShareHostSharePutParams,
+  type LiveShareLayoutWatchItem,
+  type LiveShareOwnerLayout,
+  type LiveShareRangeReadParams,
+  type LiveShareRangeReadResult,
   type LiveShareViewerIdentity,
 } from '@canopy/protocol/canopy-core';
 import { markUnreachable } from './electron-daemon-connection';
@@ -196,6 +200,19 @@ export function removeLiveShareHostViewerInDaemon(
   );
 }
 
+/** The owner's window layout for a shared entry (CAN-10565). */
+export function publishLiveShareLayoutInDaemon(params: {
+  projectId: string;
+  entryId: string;
+  layout: LiveShareOwnerLayout;
+}): Promise<boolean> {
+  return onLiveShareSession(
+    async (s) =>
+      (await s.instruction('core.liveShareHost.layout.publish', params))
+        .published,
+  );
+}
+
 export function admitLiveShareViewerInDaemon(
   viewer: LiveShareViewerIdentity,
 ): Promise<LiveShareHostScope> {
@@ -216,6 +233,19 @@ export type LiveShareViewerFileQuery =
       fileRootId: string;
       relativePath: string;
     };
+
+/**
+ * One chunk of a PDF, Office file or video a viewer renders (CAN-10565),
+ * under the relay's attestation only.
+ */
+export function readLiveShareViewerRangeInDaemon(
+  viewer: LiveShareViewerIdentity,
+  request: Omit<LiveShareRangeReadParams, 'viewer'>,
+): Promise<LiveShareRangeReadResult> {
+  return onLiveShareSession((s) =>
+    s.query('core.liveShareHost.files.readRange', { viewer, ...request }),
+  );
+}
 
 /** One viewer file read, under the relay's attestation only. */
 export function queryLiveShareViewerFilesInDaemon(
@@ -242,6 +272,17 @@ export function queryLiveShareViewerFilesInDaemon(
   });
 }
 
+type ViewerStreamHandle<Item> = {
+  onFrame(
+    listener: (
+      frame:
+        | { kind: 'item'; item: Item }
+        | { kind: 'end'; error?: { code?: string } | null },
+    ) => void,
+  ): () => void;
+  close(): void;
+};
+
 /** A viewer's change notices for one root; returns the close function. */
 export function openLiveShareViewerFileWatchInDaemon(params: {
   viewer: LiveShareViewerIdentity;
@@ -256,34 +297,60 @@ export function openLiveShareViewerFileWatchInDaemon(params: {
       fileRootId: params.fileRootId,
       cursor: null,
     });
-    let closed = false;
-    const ended = (failure: { code?: string } | null): void => {
-      if (closed) return;
-      closed = true;
-      params.onEnd(failure);
-    };
-    const unsubscribe = handle.onFrame((frame) => {
-      if (frame.kind === 'item') params.onItem(frame.item);
-      else
-        // An error end keeps its code when it has one; a clean end is null.
-        ended(
-          frame.error
-            ? {
-                ...(frame.error.code !== undefined && {
-                  code: frame.error.code,
-                }),
-              }
-            : null,
-        );
-    });
-    // The daemon session dropped: a failure, so the viewer reconnects.
-    const aborted = (): void => ended({});
-    s.signal.addEventListener('abort', aborted, { once: true });
-    return (): void => {
-      closed = true;
-      s.signal.removeEventListener('abort', aborted);
-      unsubscribe();
-      handle.close();
-    };
+    return relayViewerStream(s, handle, params);
   }, 'electron-main:live-share-watch');
+}
+
+/** The shared entry's layout to follow (CAN-10565); returns the close function. */
+export function openLiveShareViewerLayoutWatchInDaemon(params: {
+  viewer: LiveShareViewerIdentity;
+  onItem: (item: LiveShareLayoutWatchItem) => void;
+  onEnd: (failure: { code?: string } | null) => void;
+}): Promise<() => void> {
+  return onLiveShareSession(async (s) => {
+    const handle = await s.openStream('core.liveShareHost.layout.watch', {
+      viewer: params.viewer,
+      cursor: null,
+    });
+    return relayViewerStream(s, handle, params);
+  }, 'electron-main:live-share-watch');
+}
+
+function relayViewerStream<Item>(
+  s: ElectronDaemonClient,
+  handle: ViewerStreamHandle<Item>,
+  params: {
+    onItem: (item: Item) => void;
+    onEnd: (failure: { code?: string } | null) => void;
+  },
+): () => void {
+  let closed = false;
+  const ended = (failure: { code?: string } | null): void => {
+    if (closed) return;
+    closed = true;
+    params.onEnd(failure);
+  };
+  const unsubscribe = handle.onFrame((frame) => {
+    if (frame.kind === 'item') params.onItem(frame.item);
+    else
+      // An error end keeps its code when it has one; a clean end is null.
+      ended(
+        frame.error
+          ? {
+              ...(frame.error.code !== undefined && {
+                code: frame.error.code,
+              }),
+            }
+          : null,
+      );
+  });
+  // The daemon session dropped: a failure, so the viewer reconnects.
+  const aborted = (): void => ended({});
+  s.signal.addEventListener('abort', aborted, { once: true });
+  return (): void => {
+    closed = true;
+    s.signal.removeEventListener('abort', aborted);
+    unsubscribe();
+    handle.close();
+  };
 }

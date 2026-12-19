@@ -9,6 +9,7 @@ import { createPortal } from 'react-dom';
 import type { OverlayLayerSlot as OverlayLayerSlotType } from '@canopy/desktop-shared/types';
 import type { InAppNotificationPlacement } from '@canopy/ui-shared';
 import { OverlayLayerSlotController } from './overlayLayerSlotController';
+import { OVERLAY_LAYER_SLOT_ATTRIBUTE } from './overlayLayerLift';
 
 export interface OverlayLayerSlotProps {
   slot: OverlayLayerSlotType;
@@ -63,7 +64,7 @@ export function OverlayLayerSlot({
       <div
         ref={placeholderRef}
         data-testid="overlay-layer-placeholder"
-        data-overlay-layer-slot={slot}
+        {...{ [OVERLAY_LAYER_SLOT_ATTRIBUTE]: slot }}
       />
       {createPortal(children, content)}
     </>

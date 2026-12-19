@@ -478,7 +478,15 @@ export class FeedbackBundleBuilder {
     this.manifest = manifest;
   }
 
-  addGeneratedJson(zipPath: string, value: unknown): void {
+  /**
+   * `maxBytes` skips a value whose JSON is larger as `too-large`, as
+   * {@link addFileIfSafe} skips a file over {@link MAX_FILE_BYTES}.
+   */
+  addGeneratedJson(
+    zipPath: string,
+    value: unknown,
+    options?: { readonly maxBytes?: number },
+  ): void {
     this.assertCollecting();
     const normalizedZipPath = normalizeZipPath(zipPath);
     if (normalizedZipPath === null) {
@@ -494,7 +502,13 @@ export class FeedbackBundleBuilder {
     }
     this.assertReservationLimit();
     const json = `${JSON.stringify(value, null, 2)}\n`;
-    this.reserveBytes(Buffer.byteLength(json, 'utf8'), false);
+    const size = Buffer.byteLength(json, 'utf8');
+    if (options?.maxBytes !== undefined && size > options.maxBytes) {
+      this.releasePath(normalizedZipPath);
+      this.recordSkipped(normalizedZipPath, 'too-large');
+      return;
+    }
+    this.reserveBytes(size, false);
     this.entries.push({
       kind: 'buffer',
       path: normalizedZipPath,
@@ -941,6 +955,41 @@ async function feedbackSourceHasSymlink(
     if ((await lstat(path)).isSymbolicLink()) return true;
   }
   return false;
+}
+
+/**
+ * Checks where a source the bundle doesn't copy itself sits (CAN-10371), with
+ * lstat and realpath only, never a read: `regular-file` inside the root with
+ * no symlink at any component (the root included), `too-large` for such a
+ * file over {@link MAX_FILE_BYTES}, `absent` when a component is missing, and
+ * `unsafe` otherwise, including when the check fails.
+ */
+export async function checkFeedbackSourceFile(
+  source: string,
+  sourceRoot: string,
+): Promise<'regular-file' | 'too-large' | 'absent' | 'unsafe'> {
+  if (!isPathWithinRoot(source, sourceRoot)) return 'unsafe';
+  try {
+    let path = resolve(sourceRoot);
+    const parts = relative(path, resolve(source)).split(sep);
+    let tooLarge = false;
+    for (const part of ['', ...parts]) {
+      if (part !== '') path = join(path, part);
+      const stat = await safeLstat(path);
+      if (stat.status === 'missing') return 'absent';
+      if (stat.status !== 'ok' || stat.stats.isSymbolicLink()) return 'unsafe';
+      if (path === resolve(source)) {
+        if (!stat.stats.isFile()) return 'unsafe';
+        tooLarge = stat.stats.size > MAX_FILE_BYTES;
+      }
+    }
+    if (!isPathWithinRoot(await realpath(source), await realpath(sourceRoot))) {
+      return 'unsafe';
+    }
+    return tooLarge ? 'too-large' : 'regular-file';
+  } catch {
+    return 'unsafe';
+  }
 }
 
 export function normalizeZipPath(zipPath: string): string | null {

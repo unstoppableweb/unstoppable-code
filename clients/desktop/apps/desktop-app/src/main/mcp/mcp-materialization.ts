@@ -45,18 +45,35 @@ export class AccountMcpConnectionsUnavailableError extends Error {
   }
 }
 
-/** The descriptor's revision: 'sha256:' + hex(sha256(stableStringify({ version: 1, binding, index, server }))). */
+/**
+ * The descriptor's revision: 'sha256:' + hex(sha256(stableStringify({ version: 1, binding, index, server[, connection] }))).
+ * Must match core-daemon's (`apps/core-daemon/src/catalog-materialization.ts`).
+ */
 export function mcpServerConfigRevision(input: {
   binding: 'device' | 'account';
   index: Readonly<Record<string, unknown>>;
   server: Readonly<Record<string, unknown>> | null;
+  /** A saved account row's connection id, route and tool allowlist (CAN-9911). */
+  connection?: Readonly<Record<string, unknown>>;
 }): string {
   return catalogSha256({
     version: 1,
     binding: input.binding,
     index: input.index,
     server: input.server,
+    ...(input.connection !== undefined ? { connection: input.connection } : {}),
   });
+}
+
+/** What a saved account row's revision pins of its cloud connection. */
+function savedAccountConnectionRevision(
+  connection: Pick<AccountMcpConnection, 'id' | 'routeId' | 'enabledTools'>,
+): Readonly<Record<string, unknown>> {
+  return {
+    id: connection.id,
+    routeId: connection.routeId,
+    enabledTools: connection.enabledTools,
+  };
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -188,6 +205,26 @@ export async function describeMcpServerForMaterialization(
   const index = { ...entry, configs: [summary] };
   let server: Readonly<Record<string, unknown>> | null = null;
   let type = entry.type;
+  // A saved account row is pinned to its cloud connection: by the saved
+  // connection id when present (a promoted server keeps its local config id
+  // while the cloud's is `default`), and its route and tool allowlist are
+  // part of the revision (CAN-9911).
+  let connectionRevision: Readonly<Record<string, unknown>> | undefined;
+  if (binding === 'account') {
+    const connections = await loadAccountConnections();
+    if (connections === null) throw new AccountMcpConnectionsUnavailableError();
+    const savedConnectionId =
+      typeof entry.accountConnectionId === 'string' &&
+      entry.accountConnectionId.length > 0
+        ? entry.accountConnectionId
+        : undefined;
+    const connection =
+      savedConnectionId !== undefined
+        ? connections.find((candidate) => candidate.id === savedConnectionId)
+        : accountMcpConnectionForRef(ref, connections);
+    if (connection === undefined) return null;
+    connectionRevision = savedAccountConnectionRevision(connection);
+  }
   if (binding === 'device') {
     const serverDocument = requireMutableState(
       'server',
@@ -217,7 +254,14 @@ export async function describeMcpServerForMaterialization(
       configId: ref.configId,
       transport: type === 'command' ? 'stdio' : 'http',
       binding,
-      configRevision: mcpServerConfigRevision({ binding, index, server }),
+      configRevision: mcpServerConfigRevision({
+        binding,
+        index,
+        server,
+        ...(connectionRevision !== undefined
+          ? { connection: connectionRevision }
+          : {}),
+      }),
       secretRefs: [...secretRefs].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)),
     },
     displayName: entry.name,

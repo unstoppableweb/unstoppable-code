@@ -1,349 +1,337 @@
-import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
-import { dirname } from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { CanopyClientError, toCanopyClientError } from '@canopy/core-client';
+import { isCanopyAnswer } from '@canopy/core-client/outcome';
+import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
+import type { PlatformOperatingSystem } from '@canopy/core-runtime';
+import type { ExternalProjectProvider } from '@canopy/desktop-shared/types';
 import {
-  EXTERNAL_PROJECT_PROVIDERS,
-  type ExternalProjectProvider,
-} from '@canopy/desktop-shared/types';
-import { getExternalProjectImportsFilePath } from '../lib/paths';
-import { isRecord } from '../lib/type-guards';
-
-/**
- * Canopy-owned import ledger for the bulk Claude/Codex project import
- * (CAN-2439). Provider stores are discovery inputs only; this file is what
- * makes repeat scans idempotent: a root that already became a project is
- * reported as imported instead of duplicated, and a provider session that
- * already became a chat is not offered again.
- *
- * Versioned (`version: 1`), normalized on read, and written atomically.
- * Missing or corrupt files fall back to an empty ledger — losing the ledger
- * only weakens de-duplication (the workspace registry still catches exact
- * path matches); it never fabricates imports.
- */
+  CORE_WORKSPACE_EXTERNAL_PROJECT_LEDGER_GRANTS,
+  type CanopyCallerDescriptor,
+  type CoreWorkspaceExternalProjectImportedSession as Ses,
+  type CoreWorkspaceExternalProjectLedger as Ledger,
+  type CoreWorkspaceExternalProjectLedgerAction as Action,
+  type CoreWorkspaceExternalProjectLedgerEntry as Entry,
+  type CoreWorkspaceExternalProjectLedgerMutateResult as MutRes,
+  type CoreWorkspaceExternalProjectLedgerReadCursor as Cursor,
+  type CoreWorkspaceExternalProjectLedgerReadResult as ReadRes,
+  type CoreWorkspaceExternalProjectSessionImport as SesIn,
+} from '@canopy/protocol/canopy-core';
+import {
+  getElectronDaemonConnections,
+  getElectronDaemonFilesContext,
+} from '../canopy-runtime/electron-daemon-access';
+import { isElectronDaemonPreForwardRefusal } from '../canopy-runtime/electron-daemon-connection';
+import { getElectronDaemonHealth } from '../canopy-runtime/electron-daemon-health';
+import { getDataDir, isSameDataRoot } from '../lib/paths';
 
 export const EXTERNAL_PROJECT_IMPORTS_FILE_VERSION = 1;
+export type ExternalProjectImportedSession = Ses;
+export type ExternalProjectImportLedgerEntry = Entry;
+export type ExternalProjectImportLedger = Ledger;
+export type ExternalProjectSessionImport = SesIn;
+export const DAEMON_EXTERNAL_PROJECT_LEDGER_PLATFORMS: Readonly<
+  Record<PlatformOperatingSystem, boolean>
+> = { darwin: true, linux: true, win32: true };
+export const DAEMON_EXTERNAL_PROJECT_LEDGER_CALL_TIMEOUT_MS = 10_000;
 
-type ExternalProjectBackingProvider = 'claude' | 'codex' | 'opencode';
+const READ_OP = 'core.workspace.externalProjectLedger.read';
+const MUTATE_OP = 'core.workspace.externalProjectLedger.mutate';
+const UNKNOWN = 'core.workspace.externalProjectLedger.outcomeUnknown';
+const owner = new AbortController();
+type Kind = CanopyClientError['payload']['kind'];
+const refuse = (
+  kind: Kind,
+  message: string,
+  unknown = false,
+): CanopyClientError =>
+  new CanopyClientError({
+    kind,
+    message,
+    ...(unknown && { code: UNKNOWN, details: { outcomeUnknown: true } }),
+    retry: { kind: 'never' },
+  });
 
-export interface ExternalProjectImportedSession {
-  chatId: string;
-  worktreeId: string;
-  importedAt: string;
-  backingProvider?: ExternalProjectBackingProvider;
-  archived?: boolean;
-  /** Other source ids that resolve to this chat (same session, other store). */
-  aliasIds?: string[];
+/** A ledger write whose reply was lost or cut short: it may have been applied. */
+export function isExternalProjectLedgerOutcomeUnknown(e: unknown): boolean {
+  return e instanceof CanopyClientError && e.payload.code === UNKNOWN;
 }
 
-export interface ExternalProjectImportLedgerEntry {
-  workspaceId: string;
-  rootPath: string;
-  providers: ExternalProjectProvider[];
-  importedAt: string;
-  /**
-   * Worktree or Work Entry the newest chat import for this project went to.
-   * Recorded as soon as the destination exists, independently of the
-   * per-session records, so a retry still finds it when a session write
-   * failed after the tabs were persisted.
-   */
-  chatWorktreeId?: string;
-  sessions: Record<string, ExternalProjectImportedSession>;
+export function selectDaemonExternalProjectLedger(
+  platform: PlatformOperatingSystem | null = hostOperatingSystem(),
+): boolean {
+  return (
+    platform !== null &&
+    DAEMON_EXTERNAL_PROJECT_LEDGER_PLATFORMS[platform] &&
+    !getElectronDaemonHealth().isLatched()
+  );
 }
 
-export interface ExternalProjectImportLedger {
-  imports: Record<string, ExternalProjectImportLedgerEntry>;
-  lastScanAt: string | null;
-  inviteShownAt: string | null;
-}
-
-interface ExternalProjectImportLedgerFile extends ExternalProjectImportLedger {
-  version: number;
-  updatedAt: string;
-}
-
-let cache: ExternalProjectImportLedger | null = null;
-let writeChain: Promise<void> = Promise.resolve();
-
-function emptyLedger(): ExternalProjectImportLedger {
-  return { imports: {}, lastScanAt: null, inviteShownAt: null };
-}
-
-const PROVIDER_NAMES: readonly string[] = EXTERNAL_PROJECT_PROVIDERS;
-
-function isProvider(value: unknown): value is ExternalProjectProvider {
-  return typeof value === 'string' && PROVIDER_NAMES.includes(value);
-}
-
-const BACKING_PROVIDERS: readonly string[] = ['claude', 'codex', 'opencode'];
-
-function isBackingProvider(
-  value: unknown,
-): value is ExternalProjectBackingProvider {
-  return typeof value === 'string' && BACKING_PROVIDERS.includes(value);
-}
-
-function optionalIso(value: unknown): string | null {
-  return typeof value === 'string' && Number.isFinite(Date.parse(value))
-    ? value
-    : null;
-}
-
-function normalizeSessions(
-  value: unknown,
-): Record<string, ExternalProjectImportedSession> {
-  if (!isRecord(value)) return {};
-  const sessions: Record<string, ExternalProjectImportedSession> = {};
-  for (const [sessionId, raw] of Object.entries(value)) {
-    if (!isRecord(raw)) continue;
-    if (
-      typeof raw.chatId !== 'string' ||
-      typeof raw.worktreeId !== 'string' ||
-      typeof raw.importedAt !== 'string'
-    ) {
-      continue;
-    }
-    const aliasIds = Array.isArray(raw.aliasIds)
-      ? Array.from(new Set(raw.aliasIds.filter((id) => typeof id === 'string')))
-      : [];
-    sessions[sessionId] = {
-      chatId: raw.chatId,
-      worktreeId: raw.worktreeId,
-      importedAt: raw.importedAt,
-      ...(isBackingProvider(raw.backingProvider)
-        ? { backingProvider: raw.backingProvider }
-        : {}),
-      ...(typeof raw.archived === 'boolean' ? { archived: raw.archived } : {}),
-      ...(aliasIds.length > 0 ? { aliasIds } : {}),
-    };
+/**
+ * A write the session proxy stopped before forwarding, and an error reply
+ * core-daemon sent (the client's reply-origin marker), pass through. A daemon
+ * deadline or cancellation reply does not: the dispatcher sends it on its
+ * own, possibly while the store's replacement is under way, so the write may
+ * have been applied. Any other failure after dispatch, a typed transport
+ * close included, may have committed.
+ */
+function outcomeOf(e: unknown): unknown {
+  if (isElectronDaemonPreForwardRefusal(e)) return e;
+  if (isCanopyAnswer(e)) {
+    const { kind } = toCanopyClientError(e).payload;
+    if (kind !== 'deadline_exceeded' && kind !== 'cancelled') return e;
+    return refuse(
+      kind,
+      'core-daemon stopped the ledger write before answering; it may have been applied.',
+      true,
+    );
   }
-  return sessions;
+  return refuse(
+    'unavailable',
+    'core-daemon stopped answering the ledger write; it may have been applied.',
+    true,
+  );
 }
 
-export function normalizeExternalProjectImportLedger(
-  raw: unknown,
-): ExternalProjectImportLedger {
-  if (!isRecord(raw)) return emptyLedger();
-  const imports: Record<string, ExternalProjectImportLedgerEntry> = {};
-  if (isRecord(raw.imports)) {
-    for (const [candidateId, entry] of Object.entries(raw.imports)) {
-      if (!isRecord(entry)) continue;
-      if (
-        typeof entry.workspaceId !== 'string' ||
-        typeof entry.rootPath !== 'string' ||
-        typeof entry.importedAt !== 'string'
-      ) {
-        continue;
+/**
+ * A failure while preparing the call (the daemon's files context, the data
+ * root check, the connection) can name local paths, and its message reaches
+ * import results a Remote Control controller sees. Typed refusals pass
+ * through; anything else becomes fixed text, with the cause kept in main.
+ */
+function preparationFailure(e: unknown): unknown {
+  if (e instanceof CanopyClientError || isElectronDaemonPreForwardRefusal(e))
+    return e;
+  return Object.assign(
+    new CanopyClientError({
+      kind: 'unavailable',
+      message: 'core-daemon could not be reached for the ledger call.',
+      retry: { kind: 'same_request' },
+    }),
+    { cause: e },
+  );
+}
+
+type Client = Awaited<
+  ReturnType<ReturnType<typeof getElectronDaemonConnections>['get']>
+>['client'];
+
+async function onDaemon<T>(
+  op: typeof READ_OP | typeof MUTATE_OP,
+  run: (c: Client, signal: AbortSignal, deadlineAt: string) => Promise<T>,
+): Promise<T> {
+  if (!selectDaemonExternalProjectLedger())
+    throw refuse('unavailable', 'Ledger is not routed to core-daemon.');
+  const deadlineAt = new Date(
+    Date.now() + DAEMON_EXTERNAL_PROJECT_LEDGER_CALL_TIMEOUT_MS,
+  ).toISOString();
+  const timeout = new AbortController();
+  // A grace period lets the client's typed deadline_exceeded win the race.
+  const timer = setTimeout(
+    () => timeout.abort(),
+    DAEMON_EXTERNAL_PROJECT_LEDGER_CALL_TIMEOUT_MS + 2_000,
+  );
+  timer.unref?.();
+  const signal = AbortSignal.any([owner.signal, timeout.signal]);
+  let sent = false;
+  const abortErr = (): CanopyClientError =>
+    refuse(
+      owner.signal.aborted ? 'cancelled' : 'deadline_exceeded',
+      `core-daemon did not answer the ledger ${sent && op === MUTATE_OP ? 'write; it may have been applied' : 'call'}.`,
+      sent && op === MUTATE_OP,
+    );
+  const check = (): void => {
+    if (signal.aborted) throw abortErr();
+  };
+  try {
+    return await Promise.race([
+      (async (): Promise<T> => {
+        check();
+        let client: Client;
+        try {
+          const ctx = await getElectronDaemonFilesContext();
+          check();
+          if (!(await isSameDataRoot(ctx.canonicalDataRoot, getDataDir())))
+            throw refuse(
+              'failed_precondition',
+              'Daemon serves another data root.',
+            );
+          check();
+          const caller: CanopyCallerDescriptor = {
+            principalId: 'local-desktop-user',
+            clientInstanceId: 'electron-main:external-project-ledger',
+            authorityId: ctx.authorityId,
+            interfaceKind: 'desktop',
+            grants: [CORE_WORKSPACE_EXTERNAL_PROJECT_LEDGER_GRANTS.host],
+          };
+          ({ client } = await getElectronDaemonConnections().get(
+            caller,
+            owner.signal,
+          ));
+        } catch (e) {
+          throw preparationFailure(e);
+        }
+        check();
+        if (!client.manifest.has('operations', op))
+          throw refuse('capability_unavailable', `Daemon lacks ${op}.`);
+        sent = true;
+        try {
+          return await run(client, signal, deadlineAt);
+        } catch (e) {
+          throw op === MUTATE_OP ? outcomeOf(e) : e;
+        }
+      })(),
+      new Promise<never>((_, rej) => {
+        if (signal.aborted) rej(abortErr());
+        else
+          signal.addEventListener('abort', () => rej(abortErr()), {
+            once: true,
+          });
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// A mutation between pages makes the cursor stale; restart from page one.
+const isStale = (e: unknown): boolean =>
+  toCanopyClientError(e).payload.code ===
+  'core.workspace.externalProjectLedger.staleCursor';
+
+export function readExternalProjectImportLedger(): Promise<Ledger> {
+  return onDaemon(READ_OP, async (client, signal, deadlineAt) => {
+    for (let attempt = 0; ; attempt++) {
+      const imports: Record<string, Entry> = {};
+      let cursor: Cursor | null = null;
+      try {
+        for (let page = 0; page < 200; page++) {
+          const res: ReadRes = await client.query(
+            READ_OP,
+            cursor ? { cursor } : {},
+            { signal, metadata: { deadlineAt } },
+          );
+          for (const [k, e] of Object.entries(res.ledger.imports)) {
+            const p = Object.prototype.hasOwnProperty.call(imports, k)
+              ? imports[k]
+              : undefined;
+            imports[k] = p
+              ? { ...e, sessions: { ...p.sessions, ...e.sessions } }
+              : e;
+          }
+          if (!res.nextCursor) {
+            const { lastScanAt, inviteShownAt } = res.ledger;
+            return { imports, lastScanAt, inviteShownAt };
+          }
+          cursor = res.nextCursor;
+        }
+      } catch (e) {
+        if (attempt < 3 && isStale(e)) continue;
+        throw e;
       }
-      const providers = Array.isArray(entry.providers)
-        ? entry.providers.filter(isProvider)
-        : [];
-      imports[candidateId] = {
-        workspaceId: entry.workspaceId,
-        rootPath: entry.rootPath,
-        providers,
-        importedAt: entry.importedAt,
-        ...(typeof entry.chatWorktreeId === 'string' && entry.chatWorktreeId
-          ? { chatWorktreeId: entry.chatWorktreeId }
-          : {}),
-        sessions: normalizeSessions(entry.sessions),
-      };
+      throw new Error('External project imports ledger exceeded page limit.');
     }
-  }
-  return {
-    imports,
-    lastScanAt: optionalIso(raw.lastScanAt),
-    inviteShownAt: optionalIso(raw.inviteShownAt),
-  };
-}
-
-async function loadLedgerFromDisk(): Promise<ExternalProjectImportLedger> {
-  try {
-    const raw = await readFile(getExternalProjectImportsFilePath(), 'utf8');
-    const parsed: unknown = JSON.parse(raw);
-    return normalizeExternalProjectImportLedger(parsed);
-  } catch {
-    return emptyLedger();
-  }
-}
-
-function cloneLedger(
-  ledger: ExternalProjectImportLedger,
-): ExternalProjectImportLedger {
-  return {
-    imports: Object.fromEntries(
-      Object.entries(ledger.imports).map(([id, entry]) => [
-        id,
-        {
-          ...entry,
-          providers: [...entry.providers],
-          sessions: { ...entry.sessions },
-        },
-      ]),
-    ),
-    lastScanAt: ledger.lastScanAt,
-    inviteShownAt: ledger.inviteShownAt,
-  };
-}
-
-export async function readExternalProjectImportLedger(): Promise<ExternalProjectImportLedger> {
-  cache ??= await loadLedgerFromDisk();
-  return cloneLedger(cache);
-}
-
-async function persist(ledger: ExternalProjectImportLedger): Promise<void> {
-  const filePath = getExternalProjectImportsFilePath();
-  const file: ExternalProjectImportLedgerFile = {
-    version: EXTERNAL_PROJECT_IMPORTS_FILE_VERSION,
-    updatedAt: new Date().toISOString(),
-    ...ledger,
-  };
-  await mkdir(dirname(filePath), { recursive: true });
-  const temporary = `${filePath}.${randomUUID()}.tmp`;
-  await writeFile(temporary, JSON.stringify(file, null, 2), 'utf8');
-  try {
-    await rename(temporary, filePath);
-  } catch (error) {
-    // The random suffix means no later run would reclaim a leaked temp file.
-    await unlink(temporary).catch(() => undefined);
-    throw error;
-  }
-}
-
-async function mutateLedger(
-  mutate: (ledger: ExternalProjectImportLedger) => void,
-): Promise<ExternalProjectImportLedger> {
-  const run = writeChain.then(async () => {
-    const current = cloneLedger(cache ?? (await loadLedgerFromDisk()));
-    mutate(current);
-    await persist(current);
-    cache = current;
   });
-  writeChain = run.catch(() => undefined);
-  await run;
-  return readExternalProjectImportLedger();
 }
 
-export function recordExternalProjectImport(args: {
+/**
+ * Ledger writes from this process run one commit at a time. The import's
+ * receipt dry run checks room but reserves none, so the import holds one
+ * commit from its dry run through its chat save to its receipt record
+ * ({@link withExternalProjectLedgerCommit}); any other write (another
+ * project's record, a scan mark, an invite acknowledgement) waits for it
+ * instead of taking the room the dry run found. This process is the ledger's
+ * only writer.
+ */
+let commitQueue: Promise<unknown> = Promise.resolve();
+const commitScope = new AsyncLocalStorage<symbol>();
+let heldCommit: symbol | null = null;
+
+export function withExternalProjectLedgerCommit<T>(
+  run: () => Promise<T>,
+): Promise<T> {
+  // A write inside the held commit is part of it.
+  const current = commitScope.getStore();
+  if (current !== undefined && current === heldCommit) return run();
+  const token = Symbol('external-project-ledger-commit');
+  const step = async (): Promise<T> => {
+    heldCommit = token;
+    try {
+      return await commitScope.run(token, run);
+    } finally {
+      heldCommit = null;
+    }
+  };
+  const next = commitQueue.then(step, step);
+  commitQueue = next.catch(() => undefined);
+  return next;
+}
+
+const mutate = (action: Action): Promise<MutRes> =>
+  withExternalProjectLedgerCommit(() =>
+    onDaemon(MUTATE_OP, (c, signal, deadlineAt) =>
+      c.instruction(
+        MUTATE_OP,
+        { action },
+        { signal, metadata: { deadlineAt } },
+      ),
+    ),
+  );
+
+export const recordExternalProjectImport = (a: {
   candidateId: string;
   workspaceId: string;
-  rootPath: string;
+  rootPath?: string;
   providers: ExternalProjectProvider[];
   importedAt?: string;
-}): Promise<ExternalProjectImportLedger> {
-  return mutateLedger((ledger) => {
-    const existing = ledger.imports[args.candidateId];
-    ledger.imports[args.candidateId] = {
-      workspaceId: args.workspaceId,
-      rootPath: args.rootPath,
-      providers: Array.from(
-        new Set([...(existing?.providers ?? []), ...args.providers]),
-      ),
-      importedAt:
-        existing?.importedAt ?? args.importedAt ?? new Date().toISOString(),
-      ...(existing?.chatWorktreeId
-        ? { chatWorktreeId: existing.chatWorktreeId }
-        : {}),
-      sessions: existing?.sessions ?? {},
-    };
+}): Promise<MutRes> =>
+  mutate({
+    kind: 'recordImport',
+    candidateId: a.candidateId,
+    workspaceId: a.workspaceId,
+    providers: a.providers,
+    ...(a.importedAt ? { importedAt: a.importedAt } : {}),
   });
-}
-
-/**
- * Drops a project's ledger entry when it still records no chats. Used when
- * an already-tracked project was ledgered provisionally so its chat
- * destination could be recorded, and then no chat landed; leaving the entry
- * would hide the candidate as imported. An entry that has since gained
- * session records (another run got there first) is kept.
- */
-export function removeExternalProjectImport(
+export const removeExternalProjectImport = (
   candidateId: string,
-): Promise<ExternalProjectImportLedger> {
-  return mutateLedger((ledger) => {
-    const entry = ledger.imports[candidateId];
-    if (!entry || Object.keys(entry.sessions).length > 0) return;
-    delete ledger.imports[candidateId];
-  });
-}
-
-/** Names the destination a chat import is about to fill, before any chat lands. */
-export function recordExternalProjectChatDestination(args: {
+): Promise<MutRes> => mutate({ kind: 'removeImport', candidateId });
+export const recordExternalProjectChatDestination = (a: {
   candidateId: string;
   worktreeId: string;
-}): Promise<ExternalProjectImportLedger> {
-  return mutateLedger((ledger) => {
-    const entry = ledger.imports[args.candidateId];
-    if (!entry) return;
-    entry.chatWorktreeId = args.worktreeId;
-  });
-}
-
-/** What the import records for one chat: the ledger key plus its session record. */
-export interface ExternalProjectSessionImport extends Omit<
-  ExternalProjectImportedSession,
-  'importedAt'
-> {
-  sessionId: string;
-}
-
-/** One ledger write for every chat an import run produced for a candidate. */
-export function recordExternalProjectSessionImports(args: {
+}): Promise<MutRes> =>
+  mutate({ kind: 'recordChatDestination', ...a, at: new Date().toISOString() });
+export const recordExternalProjectSessionImports = (a: {
   candidateId: string;
-  sessions: ReadonlyArray<ExternalProjectSessionImport>;
+  sessions: ReadonlyArray<SesIn>;
   importedAt?: string;
-}): Promise<ExternalProjectImportLedger> {
-  return mutateLedger((ledger) => {
-    const entry = ledger.imports[args.candidateId];
-    if (!entry) return;
-    const importedAt = args.importedAt ?? new Date().toISOString();
-    for (const { sessionId, ...record } of args.sessions) {
-      entry.sessions[sessionId] = { ...record, importedAt };
-    }
+  /** Only checks the batch against the ledger's limits; writes nothing. */
+  dryRun?: true;
+}): Promise<MutRes> =>
+  mutate({
+    kind: 'recordSessionImports',
+    candidateId: a.candidateId,
+    sessions: [...a.sessions],
+    ...(a.importedAt ? { importedAt: a.importedAt } : {}),
+    ...(a.dryRun ? { dryRun: true } : {}),
   });
-}
+export const markExternalProjectScan = (at?: string): Promise<MutRes> =>
+  mutate({ kind: 'markScan', ...(at ? { at } : {}) });
+export const markExternalProjectInviteShown = (at?: string): Promise<MutRes> =>
+  mutate({ kind: 'acknowledgeInvite', ...(at ? { at } : {}) });
 
-/**
- * The ledger record a discovered session already became, if any. A session is
- * recorded under its store id (T3 `thread_id`, OpenCode `session_v2.id`) or
- * its own id, and a T3 thread also names its native session as an alias, so
- * a rescan finds the import whether the conversation now shows up as the T3
- * thread or as the Codex, Claude, or OpenCode session behind it. The session's
- * own aliases are looked up as keys too: a chat imported through the agent's
- * record is keyed by the native id, which a T3 thread still carries after
- * that record is gone.
- */
 export function findImportedSession(
-  sessions: Readonly<Record<string, ExternalProjectImportedSession>>,
+  sessions: Readonly<Record<string, Ses>>,
   session: { id: string; storeId?: string; aliasIds?: readonly string[] },
-): ExternalProjectImportedSession | undefined {
+): Ses | undefined {
   const ids = [session.storeId, session.id, ...(session.aliasIds ?? [])].filter(
     (id): id is string => id !== undefined,
   );
-  for (const id of ids) {
+  for (const id of ids)
     if (Object.prototype.hasOwnProperty.call(sessions, id)) return sessions[id];
-  }
-  return Object.values(sessions).find((record) =>
-    record.aliasIds?.some((alias) => ids.includes(alias)),
+  return Object.values(sessions).find((r) =>
+    r.aliasIds?.some((a) => ids.includes(a)),
   );
 }
 
-export function markExternalProjectScan(
-  at: string = new Date().toISOString(),
-): Promise<ExternalProjectImportLedger> {
-  return mutateLedger((ledger) => {
-    ledger.lastScanAt = at;
-  });
-}
-
-export function markExternalProjectInviteShown(
-  at: string = new Date().toISOString(),
-): Promise<ExternalProjectImportLedger> {
-  return mutateLedger((ledger) => {
-    ledger.inviteShownAt = at;
-  });
-}
-
-/** Test-only: forget the in-memory copy so the next read hits disk. */
 export function resetExternalProjectImportLedgerForTests(): void {
-  cache = null;
-  writeChain = Promise.resolve();
+  // No-op: core-daemon owns the ledger state.
 }

@@ -1,4 +1,6 @@
 import type { WorkerPipelineBotModeStep } from '@canopy/protocol/canopy-core';
+import { executionBotModeBlock } from '../../../pipelines/bot-mode-block';
+import { botModeStepOfAction, effectiveRunsUsing } from './bot-mode-step-kinds';
 import {
   authorBotModeOrigins,
   parseBotModeOrigins,
@@ -86,12 +88,7 @@ import {
   getRtkManagedEnv,
 } from '@canopy/execution-engine/node/pipelines/config-paths';
 import { resolveChildPipeline } from './child-pipeline-resolver';
-import {
-  hostActionIdOf,
-  hostArtifactsDir,
-  hostPortTakesAction,
-  runHostAction,
-} from './host-action-runner';
+import { hostArtifactsDir, runHostAction } from './host-action-runner';
 import { buildPipelineHostIdempotencyKey } from '@canopy/execution-engine/pipelines/host-actions';
 import {
   ACCOUNT_PROXY_ROUTED_OUTPUT_KEY,
@@ -108,7 +105,6 @@ import {
   resolvePipelineTarget,
 } from './pipeline-target-resolver';
 import type {
-  ActionRuns,
   Pipeline,
   PipelineExecutionScope,
   PipelineModelAlias,
@@ -197,6 +193,7 @@ import type {
   PipelineAgentModelAliasResolution,
   PipelineAiCreditsRoutingContext,
   PipelineAiCreditsRoutingOverride,
+  PipelineBotModeStepAdmission,
   DelegatedChildPipelineRequest,
   PipelineHostActionResult,
   PipelineLedgerAttempt,
@@ -1969,6 +1966,8 @@ async function runNestedPipelineAction(
           : childState.status === 'cancelled'
             ? 'Child workflow cancelled'
             : undefined,
+      // A child that failed only on a Bot's mode makes its parent's step so.
+      bot_mode_block: executionBotModeBlock(childState),
     });
   } finally {
     options.signal.removeEventListener('abort', cancelChild);
@@ -3284,6 +3283,9 @@ function createStepResult(
     error: partial.error,
     failure_origin: partial.failure_origin,
     failure_code: partial.failure_code,
+    ...(partial.bot_mode_block === undefined
+      ? {}
+      : { bot_mode_block: partial.bot_mode_block }),
     log_file: partial.log_file,
     resolved_run: partial.resolved_run,
     log_format_hint: partial.log_format_hint,
@@ -6941,6 +6943,8 @@ async function runCompositeAction(
         error: nestedResult.error,
         failure_origin: nestedResult.failure_origin,
         failure_code: nestedResult.failure_code,
+        // A composite's own step the gate refused is the composite's reason.
+        bot_mode_block: nestedResult.bot_mode_block,
         log_file: options.logFile,
       });
     }
@@ -7217,27 +7221,6 @@ async function openDisplacedAgentActionTools(
 }
 
 /**
- * The runtime a step's action actually uses. A bundled host action with a
- * Node fallback runs as `node` when the runtime's host port doesn't take it:
- * there is no port, or the port doesn't declare the action (CAN-6082). With
- * a port that takes it, or without a fallback, it stays `host`.
- */
-function effectiveRunsUsing(
-  action: ResolvedActionRuntime,
-  runtime: Pick<ExecutionRuntime, 'pipelineHostActions' | 'bundledActionsDir'>,
-): ActionRuns['using'] {
-  const runs = action.definition.runs;
-  if (
-    runs.using === 'host' &&
-    runs.fallback !== undefined &&
-    !hostPortTakesAction(action, runtime)
-  ) {
-    return runs.fallback.using;
-  }
-  return runs.using;
-}
-
-/**
  * CAN-10162 R5, the one step port: a step of a run Bots started runs only if
  * the run's owner admits its kind now, under the lowest current mode of the
  * Bots in the step's set, read again for every step and attempt. A run no
@@ -7269,11 +7252,13 @@ async function botModeStepRefusal(
       },
       options.signal,
     )
-    .catch(() => ({
-      allowed: false as const,
-      message:
-        "This work's Bot mode couldn't be checked, so the step didn't run.",
-    }));
+    .catch(
+      (): PipelineBotModeStepAdmission => ({
+        allowed: false,
+        message:
+          "This work's Bot mode couldn't be checked, so the step didn't run.",
+      }),
+    );
   if (admission.allowed) return null;
   // A run cancelled or checkpointed while it asked ends the step as such,
   // not as a refusal; nothing ran either way.
@@ -7285,6 +7270,8 @@ async function botModeStepRefusal(
     started_at: startedAt,
     completed_at: new Date().toISOString(),
     ...(!cancelled && { error: admission.message }),
+    ...(!cancelled &&
+      admission.block !== undefined && { bot_mode_block: admission.block }),
   });
 }
 
@@ -7467,17 +7454,9 @@ async function runStepBody(
     }
 
     // Before any of the step's inputs or models resolve (CAN-10162 R5).
-    const botModeKind = effectiveRunsUsing(action, options.runtime);
     const refused = await botModeStepRefusal(
       options,
-      botModeKind === 'composite' || botModeKind === 'pipeline'
-        ? { kind: botModeKind }
-        : botModeKind === 'host'
-          ? {
-              kind: 'host',
-              action: hostActionIdOf(action, options.runtime.bundledActionsDir),
-            }
-          : { kind: 'process' },
+      botModeStepOfAction(action, options.runtime),
       startedAt,
     );
     if (refused) return { ...refused, log_file: logFile };

@@ -15,6 +15,7 @@ import type {
   PlatformOperatingSystem,
 } from '@canopy/core-runtime';
 import { CORE_WORKSPACE_CONTEXT_CALLER_GRANTS } from '@canopy/core-runtime/node/workspace/daemon-workspace-context';
+import { CoworkFolderMissingError } from '@canopy/core-runtime/node/workspace/cowork-folder';
 import { DAEMON_WORKSPACE_ITEMS_PEER_GRANT } from '@canopy/core-runtime/node/workspace/daemon-workspace-items';
 import {
   decodeWorkspaceItemId,
@@ -26,7 +27,9 @@ import type {
 } from '@canopy/core-runtime/node/workspace/workspace-items';
 import {
   CanopyErrorPayloadSchema,
+  CORE_WORKSPACE_ITEM_COWORK_ATTACHMENTS_SCHEMA_REVISION,
   CORE_WORKSPACE_ITEM_GRANTS,
+  CoworkFolderMissingSchema,
   type CanopyCallerDescriptor,
   type CanopyErrorPayload,
   type CoreWorkspaceContextEvent,
@@ -41,6 +44,8 @@ import {
   type CoreWorkspaceItemImportResult,
   type CoreWorkspaceItemListParams,
   type CoreWorkspaceItemListResult,
+  type CoreWorkspaceItemRollbackPromotedParams,
+  type CoreWorkspaceItemRollbackPromotedResult,
   type CoreWorkspaceItemUpsertParams,
 } from '@canopy/protocol/canopy-core';
 import { isBotProjectId } from '@canopy/protocol/chat-targets';
@@ -163,7 +168,10 @@ export interface DaemonWorkspaceItemsStreamHandle {
 export interface DaemonWorkspaceItemsClient {
   readonly signal: AbortSignal;
   readonly identity?: object;
-  readonly manifest?: Pick<FullElectronDaemonClient['manifest'], 'has'>;
+  readonly manifest?: Pick<
+    FullElectronDaemonClient['manifest'],
+    'has' | 'schemaRevisions'
+  >;
   query(
     name: 'core.workspace.item.get',
     params: CoreWorkspaceItemGetParams,
@@ -191,6 +199,11 @@ export interface DaemonWorkspaceItemsClient {
     params: CoreWorkspaceItemDeleteParams,
     options?: CanopyClientInstructionOptions,
   ): Promise<CoreWorkspaceItemDeleteResult>;
+  instruction(
+    name: 'core.workspace.item.rollbackPromoted',
+    params: CoreWorkspaceItemRollbackPromotedParams,
+    options?: CanopyClientInstructionOptions,
+  ): Promise<CoreWorkspaceItemRollbackPromotedResult>;
   instruction(
     name: 'core.workspace.context.set',
     params: CoreWorkspaceContextSetParams,
@@ -285,6 +298,13 @@ export interface DaemonWorkspaceItemsRoute {
     params: CoreWorkspaceItemDeleteParams,
     context: TextItemWriteContext,
   ): Promise<CoreWorkspaceItemDeleteResult>;
+  /**
+   * Receipt-matched Cowork promoted-attachment rollback or reconciliation,
+   * on the daemon only (`CAN-4735` / `CAN-9912`). Never falls back in process.
+   */
+  rollbackPromotedAttachments(
+    params: CoreWorkspaceItemRollbackPromotedParams,
+  ): Promise<CoreWorkspaceItemRollbackPromotedResult>;
   getWorkspaceContext(
     inProcess: () => Promise<CoreWorkspaceContextSnapshot>,
   ): Promise<CoreWorkspaceContextSnapshot>;
@@ -311,6 +331,8 @@ const ITEM_LIST = 'core.workspace.item.list';
 const ITEM_IMPORT = 'core.workspace.item.import';
 const ITEM_UPSERT = 'core.workspace.item.upsert';
 const ITEM_DELETE = 'core.workspace.item.delete';
+const ITEM_ROLLBACK_PROMOTED = 'core.workspace.item.rollbackPromoted';
+export const COWORK_ATTACHMENTS_CAPABILITY_OPERATION = ITEM_ROLLBACK_PROMOTED;
 const SAME_IDEMPOTENCY_KEY = 'same_idempotency_key';
 const UNAVAILABLE = 'unavailable';
 const CONNECTION_LOST = 'connection_lost';
@@ -336,6 +358,45 @@ function lacksPeerItemWrite(client: DaemonWorkspaceItemsClient): boolean {
   return (
     client.manifest !== undefined &&
     !client.manifest.has('operations', PEER_ONLY_OPERATION)
+  );
+}
+
+/**
+ * Capability gate for Cowork promoted-attachment rollback on `core-daemon`
+ * (`CAN-4735` / `CAN-9912`). Fails closed whenever the daemon handshake
+ * manifest is absent or does not advertise `core.workspace.item.rollbackPromoted`
+ * (pre-cutover daemons or non-peer sessions).
+ */
+export function hasCoworkRollbackPromotedCapability(
+  client: Pick<DaemonWorkspaceItemsClient, 'manifest'>,
+): boolean {
+  return (
+    client.manifest !== undefined &&
+    client.manifest.has('operations', COWORK_ATTACHMENTS_CAPABILITY_OPERATION)
+  );
+}
+
+/**
+ * Capability gate for Cowork attachment I/O (`get`/`list`/`import`/`delete`)
+ * that S2 keys off so neither pre-S1 daemons nor S1-only daemons (which lack
+ * Cowork `list`/`get`/`import`/`delete` handlers) can silently return empty
+ * results for Cowork scopes. Requires both the S1 Cowork store foundation
+ * operation and schema revision `>= 2` on the addressed v1 operation.
+ */
+export function hasCoworkAttachmentIoCapability(
+  client: Pick<DaemonWorkspaceItemsClient, 'manifest'>,
+  operation:
+    | 'core.workspace.item.get'
+    | 'core.workspace.item.list'
+    | 'core.workspace.item.import'
+    | 'core.workspace.item.delete',
+): boolean {
+  return (
+    hasCoworkRollbackPromotedCapability(client) &&
+    client.manifest !== undefined &&
+    client.manifest.has('operations', operation) &&
+    (client.manifest.schemaRevisions?.get(operation) ?? 1) >=
+      CORE_WORKSPACE_ITEM_COWORK_ATTACHMENTS_SCHEMA_REVISION
   );
 }
 
@@ -457,6 +518,20 @@ function itemWriteUnavailable(
         idempotencyKey === undefined ? 'same_request' : SAME_IDEMPOTENCY_KEY,
     },
   });
+}
+
+function wrapDaemonClientError(error: unknown): unknown {
+  if (!(error instanceof CanopyClientError)) return error;
+  if (error.payload.code === 'core.workspace.item.coworkFolderMissing') {
+    const parsed = CoworkFolderMissingSchema.safeParse(error.payload.details);
+    if (parsed.success) {
+      return new CanopyOperationError(
+        error.payload,
+        CoworkFolderMissingError.fromPayload(parsed.data),
+      );
+    }
+  }
+  return new CanopyOperationError(error.payload, error);
 }
 
 function writeOptions(
@@ -685,6 +760,7 @@ export function createDaemonWorkspaceItemsRoute(
       readonly observeContextLifecycle?: boolean;
       readonly itemWrite?: { readonly idempotencyKey: string | undefined };
       readonly itemRead?: true;
+      readonly requireCoworkRollbackCapability?: true;
     },
   ): Promise<Result> {
     if (!selectDaemonWorkspaceItems(currentPlatform())) return inProcess();
@@ -708,11 +784,13 @@ export function createDaemonWorkspaceItemsRoute(
         observeSession(session);
       }
       const localOnly =
-        itemWrite &&
-        (lacksPeerItemWrite(client) ||
-          (operation === ITEM_IMPORT &&
-            client.manifest &&
-            !client.manifest.has('operations', operation)));
+        (options.requireCoworkRollbackCapability === true &&
+          !hasCoworkRollbackPromotedCapability(client)) ||
+        (itemWrite &&
+          (lacksPeerItemWrite(client) ||
+            (operation === ITEM_IMPORT &&
+              client.manifest &&
+              !client.manifest.has('operations', operation))));
       if (!localOnly) {
         if (failClosed && (session.signal.aborted || client.signal.aborted))
           throw markUnreachable(new Error('Session closed'), CONNECTION_LOST);
@@ -756,7 +834,7 @@ export function createDaemonWorkspaceItemsRoute(
       }
       if (refusal) return inProcess();
       throw error instanceof CanopyClientError
-        ? new CanopyOperationError(error.payload, error)
+        ? wrapDaemonClientError(error)
         : error;
     }
     // A local failure must never enter the daemon's recovery path.
@@ -918,6 +996,28 @@ export function createDaemonWorkspaceItemsRoute(
     );
   }
 
+  /**
+   * Receipt-matched Cowork promoted-attachment rollback/reconciliation on the
+   * daemon (`CAN-4735` / `CAN-9912`). Fails closed on outage, latch, older
+   * daemon, or attached-only session with no in-process fallback.
+   */
+  function rollbackPromotedAttachments(
+    params: CoreWorkspaceItemRollbackPromotedParams,
+  ): Promise<CoreWorkspaceItemRollbackPromotedResult> {
+    const refuse = (): Promise<CoreWorkspaceItemRollbackPromotedResult> =>
+      Promise.reject(textItemUnavailable(undefined));
+    return runOnDaemon(
+      (client) => client.instruction(ITEM_ROLLBACK_PROMOTED, params),
+      refuse,
+      {
+        operations: [ITEM_ROLLBACK_PROMOTED],
+        allowEvictedLease: false,
+        itemWrite: { idempotencyKey: undefined },
+        requireCoworkRollbackCapability: true,
+      },
+    );
+  }
+
   function getWorkspaceContext(
     inProcess: () => Promise<CoreWorkspaceContextSnapshot>,
   ): Promise<CoreWorkspaceContextSnapshot> {
@@ -1064,6 +1164,7 @@ export function createDaemonWorkspaceItemsRoute(
     listTextItems,
     upsertTextItem,
     deleteTextItem,
+    rollbackPromotedAttachments,
     getWorkspaceContext,
     setWorkspaceContext,
     syncWorkspaceContextAccount,
@@ -1225,3 +1326,13 @@ export function subscribeWorkspaceContextEventsInDaemon(
 /** Lazy-loaded daemon bridge used by `workspace-context-service.ts`. */
 export const workspaceContextDaemonBridge: WorkspaceContextDaemonBridge =
   defaultRoute.workspaceContextBridge;
+
+/**
+ * Roll back or reconcile promoted Cowork attachments on `core-daemon` only
+ * (`CAN-4735` / `CAN-9912`), failing closed with no in-process fallback.
+ */
+export function rollbackPromotedAttachmentsInDaemon(
+  params: CoreWorkspaceItemRollbackPromotedParams,
+): Promise<CoreWorkspaceItemRollbackPromotedResult> {
+  return defaultRoute.rollbackPromotedAttachments(params);
+}

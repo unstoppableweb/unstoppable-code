@@ -340,7 +340,54 @@ afterEach(() => {
   mockDaemonLinks.release();
 });
 
+/**
+ * A window's share fails closed on a daemon outage (CAN-9913 7.11be): rows
+ * that call this run main's own client behind a reachable daemon that doesn't
+ * offer the share ops.
+ */
+function behindDaemonWithoutShareOps(): void {
+  const daemonSpies: jest.SpyInstance[] = [];
+  beforeEach(() => {
+    const access = jest.requireMock<typeof DaemonAccessModule>(
+      '../../canopy-runtime/electron-daemon-access',
+    );
+    daemonSpies.push(
+      jest
+        .spyOn(access, 'getElectronDaemonFilesContext')
+        .mockImplementation(() =>
+          Promise.resolve({
+            authorityId: 'local',
+            canonicalDataRoot: jest
+              .requireActual<{ getDataDir: () => string }>('../../lib/paths')
+              .getDataDir(),
+          }),
+        ),
+      jest.spyOn(access, 'getElectronDaemonConnections').mockReturnValue({
+        get: () =>
+          Promise.resolve({
+            client: { manifest: { has: (): boolean => false } },
+          }),
+      } as unknown as ReturnType<typeof access.getElectronDaemonConnections>),
+      jest
+        .spyOn(
+          jest
+            .requireActual<{
+              getElectronDaemonHealth: () => { isLatched: () => boolean };
+            }>('../../canopy-runtime/electron-daemon-health')
+            .getElectronDaemonHealth(),
+          'isLatched',
+        )
+        .mockReturnValue(false),
+    );
+  });
+  afterEach(() => {
+    for (const spy of daemonSpies.splice(0)) spy.mockRestore();
+  });
+}
+
 describe('desktop single-skill share refuses secret-looking text before upload (CAN-7226)', () => {
+  // CAN-10540: a window's create and update go through core-daemon too.
+  behindDaemonWithoutShareOps();
   it.each([
     [
       'create',
@@ -814,46 +861,7 @@ describe('desktop collection share refuses an inline custom skill holding secret
     expect(mockOtherRequests).toEqual([]);
     expect(mockStoreReads).toEqual([]);
   };
-  // A window's share fails closed on a daemon outage (CAN-9913 7.11be): these
-  // rows run main's own client behind a reachable daemon that doesn't offer
-  // the share ops.
-  const daemonSpies: jest.SpyInstance[] = [];
-  beforeEach(() => {
-    const access = jest.requireMock<typeof DaemonAccessModule>(
-      '../../canopy-runtime/electron-daemon-access',
-    );
-    daemonSpies.push(
-      jest
-        .spyOn(access, 'getElectronDaemonFilesContext')
-        .mockImplementation(() =>
-          Promise.resolve({
-            authorityId: 'local',
-            canonicalDataRoot: jest
-              .requireActual<{ getDataDir: () => string }>('../../lib/paths')
-              .getDataDir(),
-          }),
-        ),
-      jest.spyOn(access, 'getElectronDaemonConnections').mockReturnValue({
-        get: () =>
-          Promise.resolve({
-            client: { manifest: { has: (): boolean => false } },
-          }),
-      } as unknown as ReturnType<typeof access.getElectronDaemonConnections>),
-      jest
-        .spyOn(
-          jest
-            .requireActual<{
-              getElectronDaemonHealth: () => { isLatched: () => boolean };
-            }>('../../canopy-runtime/electron-daemon-health')
-            .getElectronDaemonHealth(),
-          'isLatched',
-        )
-        .mockReturnValue(false),
-    );
-  });
-  afterEach(() => {
-    for (const spy of daemonSpies.splice(0)) spy.mockRestore();
-  });
+  behindDaemonWithoutShareOps();
   const caught = (promise: Promise<unknown>): Promise<unknown> =>
     promise.then(
       () => undefined,

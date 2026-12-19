@@ -1723,6 +1723,8 @@ function decodeLegacyDelegateWatcher(
 
 export {
   buildDedupeKey,
+  CHAT_AUTHORITY_RECEIPT_LIMIT,
+  CHAT_AUTHORITY_RECEIPT_RETENTION_MS,
   committedCanonicalRows,
   COMPLETED_STATUSES,
   decodeCanonicalRow,

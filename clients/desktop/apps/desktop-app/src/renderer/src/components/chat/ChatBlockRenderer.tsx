@@ -1,4 +1,5 @@
 import { LiveShareCommentRow } from '@/live-share/LiveShareCommentRow';
+import { LiveSharePresenceDivider } from '@canopy/ui-app/sharing';
 import { CodeBlock } from '@canopy/ui-shared/components';
 import { ImageThumbnail } from '@canopy/ui-shared/components';
 import { StepRow } from '@canopy/ui-shared/components';
@@ -47,7 +48,6 @@ import {
   compactionHeadline,
   CompactionInfoBlock,
   copyTextToClipboard,
-  DEFAULT_MARKDOWN_OVERRIDES,
   extractExitPlanModePlan,
   Markdown,
   ErrorBanner,
@@ -68,6 +68,7 @@ import {
   ClaudeTerminalSyncWarningNotice,
   TranscriptEventRow,
   TRANSCRIPT_PROSE_CLASS,
+  TRANSCRIPT_PROSE_OPTIONS,
   useTranscriptBlockWindow,
   useSmoothStreaming,
   withSoftLineBreaks,
@@ -235,7 +236,7 @@ function canRenderAsPlainParagraph(text: string): boolean {
 }
 
 const MARKDOWN_COMPONENTS: MarkdownOverrides = {
-  ...DEFAULT_MARKDOWN_OVERRIDES,
+  ...TRANSCRIPT_PROSE_OPTIONS.overrides,
   a: ChatMarkdownLink,
   img: ({
     src,
@@ -907,7 +908,7 @@ const MENTION_MARKDOWN_COMPONENTS: MarkdownOverrides = {
     ...props
   }: ComponentPropsWithoutRef<'blockquote'>): JSX.Element {
     return (
-      <blockquote {...props}>
+      <blockquote {...props} dir="auto">
         {useDecoratedChildren(children, 'blockquote')}
       </blockquote>
     );
@@ -2032,6 +2033,11 @@ export const ChatBlockRenderer = memo(function ChatBlockRenderer({
 
     case 'live_share_comment':
       return <LiveShareCommentRow block={block} />;
+
+    case 'live_share_presence':
+      return (
+        <LiveSharePresenceDivider text={block.text} at={block.timestamp} />
+      );
 
     case 'claude_terminal_sync_warning':
       return (

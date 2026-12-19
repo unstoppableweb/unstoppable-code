@@ -313,6 +313,9 @@ export function deleteRoutedCliWorktree(
           signal.throwIfAborted();
           let cleanupCode: string | undefined;
           try {
+            // Preserves daemon-owned `panel-layout.json` on disk (CAN-9905);
+            // live Desktop reconciliation or next-boot recovery delegates its
+            // unlink to `core-daemon` under a confirmed `dataCleanup` hold.
             await removePersistedWorktreeDataDirectory(
               options.workspaceId,
               options.worktreeId,

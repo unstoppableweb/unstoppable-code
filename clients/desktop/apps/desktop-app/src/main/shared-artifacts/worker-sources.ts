@@ -1,16 +1,17 @@
 import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import {
   SHARED_ARTIFACT_ERROR_CODES,
-  WORKER_SHARED_ARTIFACT_GRANTS,
   WORKER_SHARED_ARTIFACT_SOURCE_ERROR_CODES,
   WorkerSharedArtifactSourceRefusalDetailsSchema,
-  type CanopyCallerDescriptor,
   type WorkerSharedArtifactSource,
   type WorkerSharedArtifactSourcePrepareResult,
 } from '@canopy/protocol/canopy-core';
 import type { SharedArtifactSource } from '@canopy/protocol/shared-artifacts';
-import type { DesktopCanopyDispatcher } from '../canopy-runtime/desktop-runtime';
-import { LOCAL_DESKTOP_AUTHORITY_ID } from '../canopy-runtime/desktop-runtime-identity';
+import {
+  prepareSharedArtifactSourceInDaemon,
+  readSharedArtifactPageTitleInDaemon,
+  resolveSharedArtifactSourceInDaemon,
+} from '../canopy-runtime/daemon-shared-artifact-source-route';
 import {
   SharedArtifactHostedError,
   sharedArtifactFailure,
@@ -23,26 +24,17 @@ import type {
 } from './prepare';
 
 /**
- * Shared artifact source reads through the worker boundary (CAN-8223). A
- * workspace file or site folder is resolved, confirmed, read, prepared and
- * titled by `worker.sharedArtifact.source.*` on the desktop dispatcher, so
- * its default title and its published bytes come from one confined read. A
- * chat visual is chat state: its bytes are read through
+ * Shared artifact source reads through the daemon worker boundary (CAN-9907).
+ * A workspace file or site folder is resolved, confirmed, read, prepared and
+ * titled by `worker.sharedArtifact.source.*` on `core-daemon`, fail-closed,
+ * so its default title and its published bytes come from one confined read.
+ * A chat visual is chat state: its bytes are read through
  * `core.chat.visual.read` (`chat-visuals.ts`), and its key needs no read.
  *
  * Failures come back as the typed failures preparation always answered
  * (`tooLarge`, `unsupportedContent` with a site refusal's detail and page,
- * `not_found`); anything unexpected is `unavailable`, as before.
+ * `not_found`); anything unexpected or a daemon outage is `unavailable`.
  */
-
-/** Its own principal with only the read grant, as the poster capture has. */
-const SOURCES_CALLER: CanopyCallerDescriptor = {
-  principalId: 'desktop-shared-artifact-sources',
-  clientInstanceId: 'desktop-main',
-  authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
-  interfaceKind: 'desktop',
-  grants: [WORKER_SHARED_ARTIFACT_GRANTS.read],
-};
 
 type WorkspaceSource = Extract<
   SharedArtifactSource,
@@ -73,6 +65,7 @@ const PASSED_KINDS: ReadonlySet<string> = new Set([
   'not_found',
   'failed_precondition',
   'unavailable',
+  'deadline_exceeded',
 ]);
 
 /** The worker's typed error as the failure preparation answered in main. */
@@ -99,13 +92,6 @@ function toFailure(error: unknown): SharedArtifactHostedError {
   return sharedArtifactFailure(kind);
 }
 
-// The runtime loads only when something is shared.
-async function dispatcher(): Promise<DesktopCanopyDispatcher> {
-  const { getActiveDesktopRuntime } =
-    await import('../canopy-runtime/desktop-runtime');
-  return getActiveDesktopRuntime();
-}
-
 /** The source index key and kind, without reading content. */
 export async function resolveSharedArtifactSource(
   source: SharedArtifactSource,
@@ -113,11 +99,7 @@ export async function resolveSharedArtifactSource(
   if (source.type === 'chatVisual')
     return (await prepareModule()).resolveSharedArtifactSource(source);
   try {
-    const resolved = await (
-      await dispatcher()
-    ).query('worker.sharedArtifact.source.resolve', request(source), {
-      caller: SOURCES_CALLER,
-    });
+    const resolved = await resolveSharedArtifactSourceInDaemon(request(source));
     return {
       scope: { projectId: source.projectId, worktreeId: source.worktreeId },
       sourceKey: resolved.sourceKey,
@@ -137,13 +119,10 @@ export async function confirmSharedArtifactSource(
   source: WorkspaceSource,
 ): Promise<void> {
   try {
-    await (
-      await dispatcher()
-    ).query(
-      'worker.sharedArtifact.source.resolve',
-      { ...request(source), confirm: true },
-      { caller: SOURCES_CALLER },
-    );
+    await resolveSharedArtifactSourceInDaemon({
+      ...request(source),
+      confirm: true,
+    });
   } catch (error) {
     throw toFailure(error);
   }
@@ -157,11 +136,7 @@ export async function prepareSharedArtifactSource(
     return (await prepareModule()).prepareSharedArtifactSource(source);
   let prepared: WorkerSharedArtifactSourcePrepareResult;
   try {
-    prepared = await (
-      await dispatcher()
-    ).query('worker.sharedArtifact.source.prepare', request(source), {
-      caller: SOURCES_CALLER,
-    });
+    prepared = await prepareSharedArtifactSourceInDaemon(request(source));
   } catch (error) {
     throw toFailure(error);
   }
@@ -180,19 +155,17 @@ export async function prepareSharedArtifactSource(
 }
 
 /**
- * The `<title>` of the page a source shares (CAN-8219), read by the worker
- * that prepares it. Null for a chat visual (ShowVisual titled it).
+ * The `<title>` of the page a source shares (CAN-8219), read by the daemon
+ * worker that prepares it. Null for a chat visual (ShowVisual titled it).
  */
 export async function readSharedArtifactPageTitle(
   source: SharedArtifactSource,
 ): Promise<string | null> {
   if (source.type === 'chatVisual') return null;
   try {
-    const { title } = await (
-      await dispatcher()
-    ).query('worker.sharedArtifact.source.pageTitle', request(source), {
-      caller: SOURCES_CALLER,
-    });
+    const { title } = await readSharedArtifactPageTitleInDaemon(
+      request(source),
+    );
     return title;
   } catch (error) {
     throw toFailure(error);

@@ -1,17 +1,29 @@
-import type {
-  CORE_CATALOG_MCP_SERVER_INSTRUCTION_DEFINITIONS,
-  CORE_CATALOG_MCP_SERVER_QUERY_DEFINITIONS,
-  CatalogMcpServerDetectedListResult,
-  CatalogMcpServerDetectedSelections,
-  CatalogMcpServerFileView,
-  CatalogMcpServerHealthCheckResult,
-  CatalogMcpServerIndexListResult,
-  CatalogMcpServerSaveParams,
-  CatalogMcpServerStatusEntry,
-  CatalogMcpServerTestConnectionResult,
-  CatalogMcpServerToolsCacheEntry,
+import {
+  CatalogMcpServerIndexListRevision1ResultSchema,
+  CORE_CATALOG_MCP_SERVER_DELETE_REVISION,
+  CORE_CATALOG_MCP_SERVER_STORED_VALUES_REVISION,
+  McpServerFileViewSchema,
+  safeParseCanopySchema,
+  type CanopySchema,
+  type CORE_CATALOG_MCP_SERVER_INSTRUCTION_DEFINITIONS,
+  type CORE_CATALOG_MCP_SERVER_QUERY_DEFINITIONS,
+  type CatalogMcpServerDeletePlanResult,
+  type CatalogMcpServerDeletePrecondition,
+  type CatalogMcpServerDeleteScopeFence,
+  type CatalogMcpServerDetectedListResult,
+  type CatalogMcpServerDetectedSelections,
+  type CatalogMcpServerFileView,
+  type CatalogMcpServerHealthCheckResult,
+  type CatalogMcpServerIndexListResult,
+  type CatalogMcpServerSaveParams,
+  type CatalogMcpServerStatusEntry,
+  type CatalogMcpServerTestConnectionResult,
+  type CatalogMcpServerToolsCacheEntry,
 } from '@canopy/protocol/canopy-core';
-import { CanopyOperationError } from '../../runtime/errors';
+import {
+  CanopyOperationError,
+  canopyInvalidHandlerResultError,
+} from '../../runtime/errors';
 import type {
   CanopyDispatcherHandlerMap,
   CanopyDispatcherInstructionHandlerMap,
@@ -22,6 +34,7 @@ import {
   McpCuratedTransitionError,
   McpPublicationUncertainError,
   McpRemovalRefusedError,
+  McpServerUnlinkError,
 } from './mcp-server-repository';
 import { McpStoredSecretError } from './mcp-server-security';
 
@@ -33,7 +46,16 @@ export interface CoreMcpServerHost {
     params: CatalogMcpServerSaveParams,
     signal?: AbortSignal,
   ): Promise<CatalogMcpServerFileView>;
-  deleteServer(serverId: string, signal?: AbortSignal): Promise<void>;
+  deleteServer(
+    serverId: string,
+    signal?: AbortSignal,
+    precondition?: CatalogMcpServerDeletePrecondition,
+    scopeFence?: CatalogMcpServerDeleteScopeFence,
+  ): Promise<void>;
+  planDelete(
+    serverId: string,
+    signal?: AbortSignal,
+  ): Promise<CatalogMcpServerDeletePlanResult>;
   setConfigEnabled(
     serverId: string,
     configId: string,
@@ -146,7 +168,65 @@ function toSaveError(error: unknown): CanopyOperationError {
   );
 }
 
-function toDeleteError(error: unknown): CanopyOperationError {
+function toDeleteError(
+  error: unknown,
+  revision: typeof CORE_CATALOG_MCP_SERVER_DELETE_REVISION | undefined,
+): CanopyOperationError {
+  if (error instanceof CanopyOperationError) return error;
+  if (
+    error instanceof McpRemovalRefusedError &&
+    error.code === 'source_changed'
+  ) {
+    return new CanopyOperationError(
+      {
+        kind: 'conflict',
+        code: 'core.catalog.mcpServer.sourceChanged',
+        message: error.message,
+        retry: { kind: 'never' },
+      },
+      error,
+    );
+  }
+  if (error instanceof McpRemovalRefusedError) {
+    return new CanopyOperationError(
+      {
+        kind: 'failed_precondition',
+        message: error.message,
+        details: { code: error.code },
+        retry: { kind: 'never' },
+      },
+      error,
+    );
+  }
+  // Nothing was removed: not an index failure after the definition went.
+  // Revision 1 doesn't declare the code, so it keeps its index failure.
+  if (
+    error instanceof McpServerUnlinkError &&
+    revision === CORE_CATALOG_MCP_SERVER_DELETE_REVISION
+  ) {
+    return new CanopyOperationError(
+      {
+        kind: 'unavailable',
+        code: 'core.catalog.mcpServer.unlinkFailed',
+        message: error.message,
+        retry: { kind: 'same_request' },
+      },
+      error,
+    );
+  }
+  // A filesystem error names host paths: it stays the cause, off the wire.
+  return new CanopyOperationError(
+    {
+      kind: 'unavailable',
+      code: 'core.catalog.mcpServer.indexWriteFailed',
+      message: 'Failed to delete MCP server.',
+      retry: { kind: 'same_request' },
+    },
+    error,
+  );
+}
+
+function toDeletePlanError(error: unknown): CanopyOperationError {
   if (error instanceof CanopyOperationError) return error;
   if (error instanceof McpRemovalRefusedError) {
     return new CanopyOperationError(
@@ -159,12 +239,22 @@ function toDeleteError(error: unknown): CanopyOperationError {
       error,
     );
   }
+  if (error instanceof McpConfigStateError) {
+    return new CanopyOperationError(
+      {
+        kind: 'failed_precondition',
+        code: 'core.catalog.mcpServer.stateUnusable',
+        message: error.message,
+        retry: { kind: 'never' },
+      },
+      error,
+    );
+  }
+  // A filesystem error names host paths: it stays the cause, off the wire.
   return new CanopyOperationError(
     {
       kind: 'unavailable',
-      code: 'core.catalog.mcpServer.indexWriteFailed',
-      message:
-        error instanceof Error ? error.message : 'Failed to delete MCP server.',
+      message: 'Could not read the MCP server to delete.',
       retry: { kind: 'same_request' },
     },
     error,
@@ -242,6 +332,17 @@ function toProbeError(error: unknown): CanopyOperationError {
   );
 }
 
+/**
+ * A caller that sent no `revision` validates the revision-1 reply, so it
+ * gets that reply or the `internal` failure an out-of-bounds value gave
+ * before CAN-10371, never the wider revision-2 values (protocol rule 5).
+ */
+function revision1Reply<T>(schema: CanopySchema, reply: T): T {
+  if (!safeParseCanopySchema(schema, reply).success)
+    throw canopyInvalidHandlerResultError();
+  return reply;
+}
+
 export function createCoreMcpServerHandlers(host: CoreMcpServerHost): {
   queries: CanopyDispatcherHandlerMap<
     typeof CORE_CATALOG_MCP_SERVER_QUERY_DEFINITIONS
@@ -259,19 +360,31 @@ export function createCoreMcpServerHandlers(host: CoreMcpServerHost): {
           throw toReadError(error);
         }
       },
-      'core.catalog.mcpServer.index.list': async () => {
+      'core.catalog.mcpServer.index.list': async (params) => {
+        let reply: CatalogMcpServerIndexListResult;
         try {
-          return await host.loadIndex();
+          reply = await host.loadIndex();
         } catch (error) {
           throw toReadError(error);
         }
+        if (params.revision === CORE_CATALOG_MCP_SERVER_STORED_VALUES_REVISION)
+          return reply;
+        return revision1Reply(CatalogMcpServerIndexListRevision1ResultSchema, {
+          version: reply.version,
+          servers: reply.servers,
+          backfilled: reply.backfilled,
+        });
       },
       'core.catalog.mcpServer.get': async (params) => {
+        let reply: CatalogMcpServerFileView;
         try {
-          return await host.loadServer(params.serverId);
+          reply = await host.loadServer(params.serverId);
         } catch (error) {
           throw toReadError(error);
         }
+        if (params.revision === CORE_CATALOG_MCP_SERVER_STORED_VALUES_REVISION)
+          return reply;
+        return revision1Reply(McpServerFileViewSchema, reply);
       },
       'core.catalog.mcpServer.tools.get': async (params, context) => {
         try {
@@ -294,6 +407,13 @@ export function createCoreMcpServerHandlers(host: CoreMcpServerHost): {
           throw toReadError(error);
         }
       },
+      'core.catalog.mcpServer.delete.plan': async (params, context) => {
+        try {
+          return await host.planDelete(params.serverId, context.signal);
+        } catch (error) {
+          throw toDeletePlanError(error);
+        }
+      },
     },
     instructions: {
       'core.catalog.mcpServer.save': async (params, context) => {
@@ -304,11 +424,17 @@ export function createCoreMcpServerHandlers(host: CoreMcpServerHost): {
         }
       },
       'core.catalog.mcpServer.delete': async (params, context) => {
+        const revision2 = 'revision' in params ? params : undefined;
         try {
-          await host.deleteServer(params.serverId, context.signal);
+          await host.deleteServer(
+            params.serverId,
+            context.signal,
+            revision2?.precondition,
+            revision2?.scopeFence,
+          );
           return {};
         } catch (error) {
-          throw toDeleteError(error);
+          throw toDeleteError(error, revision2?.revision);
         }
       },
       'core.catalog.mcpServer.config.setEnabled': async (params, context) => {

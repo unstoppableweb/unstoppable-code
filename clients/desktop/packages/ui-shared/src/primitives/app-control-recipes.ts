@@ -74,7 +74,7 @@ export const APP_CONTROL_RECIPES = {
   'team-open':
     'flex w-full flex-wrap items-center justify-between gap-3 rounded-md border px-4 py-3 text-left transition-colors hover:bg-secondary',
   'transcript-file-open':
-    'focus-ring inline break-all rounded-sm disabled:cursor-progress fg-accent underline decoration-accent/30 decoration-1 underline-offset-4 hover:decoration-current focus-visible:decoration-current',
+    'focus-ring inline-block align-middle rounded-sm fg-info disabled:cursor-progress',
   'work-row-drawer-header':
     'focus-visible:outline focus-visible:outline-1 focus-visible:outline-line-focus focus-visible:-outline-offset-1 outline-none group/header flex h-9 min-w-0 flex-1 items-center gap-2.5 text-left rounded-drawer-row pl-2.75',
   'work-row-modal-header':

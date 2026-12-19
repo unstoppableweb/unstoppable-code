@@ -8,6 +8,8 @@ import { WorktreeLaunchButton } from '@/components/activity/WorktreeLaunchButton
 import { CollapsedTitlebarToggle } from '@/components/sidebar/CollapsedTitlebarToggle';
 import { WorkspaceLayoutControls } from '@/components/panels/WorkspaceLayoutControls';
 import { DesktopLiveShareButton } from '@/live-share/DesktopLiveShareButton';
+import { OpenDropdown } from '@/components/worktree/OpenDropdown';
+import { HEADER_PRIORITY } from '@canopy/ui-app/pull-requests';
 
 export interface WorktreeTopBarProps {
   projectId: string;
@@ -30,10 +32,11 @@ export interface WorktreeTopBarProps {
  *
  * - {@link PrStatusBar} (branch/PR/CI state + git actions) filling the status
  *   region;
- * - {@link WorktreeLaunchButton} (Launch/Stop scripts + the aggregated
- *   dev-server open control) in the launch cluster;
- * - {@link SaveLayoutDefaultControl} as the trailing accessory;
- * - the pinned scripts it is given, before the launch cluster.
+ * - the pinned scripts it is given, then {@link DesktopLiveShareButton}
+ *   (presence and Share), then {@link OpenDropdown} (`Open in`), then
+ *   {@link WorktreeLaunchButton} (Launch/Stop scripts + the aggregated
+ *   dev-server open control): Launch is the last button (CAN-10561);
+ * - {@link WorkspaceLayoutControls} (☰ and ⋯) as the trailing accessory.
  *
  * When the sidebar is collapsed, the persistent titlebar corner overlay (the
  * sidebar toggle and adjacent controls, rendered by App.tsx) occupies the
@@ -57,20 +60,28 @@ export const WorktreeTopBar = memo(function WorktreeTopBar({
           viewModeReady={viewModeReady}
         />
       }
+      shareControl={
+        <DesktopLiveShareButton projectId={projectId} worktreeId={worktreeId} />
+      }
+      openControl={
+        // The last header tier to go: below it only Launch and the menus
+        // remain.
+        <div className={HEADER_PRIORITY.openIn}>
+          <OpenDropdown
+            projectId={projectId}
+            worktreeId={worktreeId}
+            labelBreakpoint="topbar-640"
+          />
+        </div>
+      }
       launchControl={
         <WorktreeLaunchButton projectId={projectId} worktreeId={worktreeId} />
       }
       trailingAccessory={
-        <>
-          <DesktopLiveShareButton
-            projectId={projectId}
-            worktreeId={worktreeId}
-          />
-          <WorkspaceLayoutControls
-            projectId={projectId}
-            worktreeId={worktreeId}
-          />
-        </>
+        <WorkspaceLayoutControls
+          projectId={projectId}
+          worktreeId={worktreeId}
+        />
       }
     />
   );

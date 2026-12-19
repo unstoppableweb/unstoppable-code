@@ -1,4 +1,11 @@
-import { mkdir, open, writeFile } from 'node:fs/promises';
+import {
+  mkdir,
+  open,
+  rm,
+  symlink,
+  truncate,
+  writeFile,
+} from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { open as openZip, type Entry, type ZipFile } from 'yauzl';
 import {
@@ -6,8 +13,14 @@ import {
   type AgentAuditEntry,
 } from '@canopy/desktop-shared/types';
 import { defaultToolCounts } from '@canopy/core-runtime/observability';
-import { FeedbackBundleBuilder } from '../feedback-archive';
-import { feedbackChatDetailsForTests } from '../feedback-bundle';
+import { FeedbackBundleBuilder, MAX_FILE_BYTES } from '../feedback-archive';
+import {
+  feedbackChatDetailsForTests,
+  prepareFeedbackBundle,
+  releaseTemporaryFeedbackBundle,
+} from '../feedback-bundle';
+import type * as DaemonAccess from '../../canopy-runtime/electron-daemon-access';
+import type * as DaemonHealth from '../../canopy-runtime/electron-daemon-health';
 import {
   appendWorkflowTranscript,
   auditTranscriptPath,
@@ -19,6 +32,7 @@ import {
   getAgentObservabilityTranscriptFilePath,
   getAgentObservabilityAuditDayFilePath,
   getDataDir,
+  getMcpServersIndexFilePath,
 } from '../../lib/paths';
 // CAN-4171 capture golden: turn, product and org-memory feedback as the
 // desktop serves them today, pinned before preparation and delivery move
@@ -39,7 +53,11 @@ import {
   CORE_FEEDBACK_QUERY_DEFINITIONS,
   FEEDBACK_GRANTS,
 } from '@canopy/protocol/canopy-core/core';
-import type { CanopyCallerDescriptor } from '@canopy/protocol/canopy-core';
+import {
+  CORE_CATALOG_MCP_SERVER_SCHEMA_REVISIONS,
+  CORE_CATALOG_MCP_SERVER_STORED_VALUES_REVISION,
+  type CanopyCallerDescriptor,
+} from '@canopy/protocol/canopy-core';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from '../../canopy-runtime/desktop-runtime-identity';
 import type * as FeedbackAdapter from '../../canopy-runtime/core-feedback-adapter';
 import type { FeedbackDispatcher } from '../../ipc/turn-feedback';
@@ -1978,3 +1996,164 @@ it.each(['sealed', 'legacy'] as const)(
     }
   },
 );
+
+// CAN-10371: a Plugins bundle carries the MCP index as the daemon lists it,
+// never the file main read before. An outage or a reply that fails its schema
+// writes a marker and the bundle is still made; a symlinked or oversized
+// index file is never sent to the daemon to read.
+describe('the MCP index in a Plugins diagnostics bundle (CAN-10371)', () => {
+  const INDEX_ZIP_PATH = 'mcp-servers/index.json';
+  const SERVER = {
+    id: 'golden-mcp',
+    name: 'Golden MCP',
+    description: 'A saved server',
+    type: 'http' as const,
+    configs: [{ id: 'default', name: 'Default', enabled: true }],
+    updatedAt: '2026-12-01T00:00:00.000Z',
+  };
+  let query: jest.Mock<Promise<unknown>, [string, unknown]>;
+  let latched: boolean;
+  const spies: jest.SpyInstance[] = [];
+
+  beforeEach(async () => {
+    latched = false;
+    query = jest.fn<Promise<unknown>, [string, unknown]>(() =>
+      Promise.resolve({
+        version: 1,
+        servers: [SERVER],
+        backfilled: false,
+        state: 'valid',
+      }),
+    );
+    const client = {
+      manifest: {
+        has: (): boolean => true,
+        schemaRevisions: new Map(
+          Object.entries(CORE_CATALOG_MCP_SERVER_SCHEMA_REVISIONS),
+        ),
+      },
+      signal: new AbortController().signal,
+      query,
+    };
+    const access = jest.requireActual<typeof DaemonAccess>(
+      '../../canopy-runtime/electron-daemon-access',
+    );
+    const { getElectronDaemonHealth } = jest.requireActual<typeof DaemonHealth>(
+      '../../canopy-runtime/electron-daemon-health',
+    );
+    spies.push(
+      jest.spyOn(access, 'getElectronDaemonConnections').mockReturnValue({
+        get: () => Promise.resolve({ client }),
+      } as unknown as ReturnType<typeof access.getElectronDaemonConnections>),
+      jest.spyOn(access, 'getElectronDaemonFilesContext').mockResolvedValue({
+        authorityId: 'local-authority',
+        canonicalDataRoot: getDataDir(),
+      }),
+      jest
+        .spyOn(getElectronDaemonHealth(), 'isLatched')
+        .mockImplementation(() => latched),
+      jest.spyOn(app, 'getPath').mockReturnValue(join(suiteRoot, 'out')),
+    );
+    await rm(getMcpServersIndexFilePath(), { force: true });
+    await mkdir(dirname(getMcpServersIndexFilePath()), { recursive: true });
+    await writeFile(
+      getMcpServersIndexFilePath(),
+      JSON.stringify({ version: 1, servers: [SERVER] }),
+    );
+  });
+
+  afterEach(async () => {
+    for (const spy of spies.splice(0)) spy.mockRestore();
+    await rm(getMcpServersIndexFilePath(), { force: true });
+  });
+
+  async function pluginsBundle(): Promise<{
+    index: unknown;
+    skipped: unknown;
+  }> {
+    const prepared = await prepareFeedbackBundle(
+      { description: 'MCP index golden', area: 'plugins' },
+      { destination: 'temp' },
+    );
+    try {
+      const files = await readWorkflowFeedbackZip(prepared.absolutePath);
+      const manifest: unknown = JSON.parse(
+        files.get('feedback.json')?.toString('utf8') ?? 'null',
+      );
+      const entry = files.get(INDEX_ZIP_PATH);
+      return {
+        index: entry === undefined ? undefined : JSON.parse(entry.toString()),
+        skipped:
+          typeof manifest === 'object' &&
+          manifest !== null &&
+          'skippedFiles' in manifest
+            ? manifest.skippedFiles
+            : undefined,
+      };
+    } finally {
+      releaseTemporaryFeedbackBundle(prepared.absolutePath);
+      await rm(prepared.absolutePath, { force: true });
+    }
+  }
+
+  it("writes the daemon's index listing in place of the file", async () => {
+    const bundle = await pluginsBundle();
+    expect(bundle.index).toEqual({
+      version: 1,
+      state: 'valid',
+      servers: [SERVER],
+    });
+    expect(query).toHaveBeenCalledWith('core.catalog.mcpServer.index.list', {
+      revision: CORE_CATALOG_MCP_SERVER_STORED_VALUES_REVISION,
+    });
+  });
+
+  it('notes an outage instead of failing the bundle, without reading the file', async () => {
+    latched = true;
+    await expect(pluginsBundle()).resolves.toMatchObject({
+      index: { unavailable: true, reason: 'background_service_unavailable' },
+    });
+    expect(query).not.toHaveBeenCalled();
+  });
+
+  it('notes a reply that fails its schema apart from an outage', async () => {
+    query.mockRejectedValue(
+      new CanopyClientError({
+        kind: 'internal',
+        message: 'Invalid reply.',
+        retry: { kind: 'never' },
+      }),
+    );
+    await expect(pluginsBundle()).resolves.toMatchObject({
+      index: { unavailable: true, reason: 'background_service_reply_invalid' },
+    });
+  });
+
+  it('never asks the daemon for a symlinked index', async () => {
+    const target = join(suiteRoot, 'linked-index.json');
+    await writeFile(target, JSON.stringify({ version: 1, servers: [SERVER] }));
+    await rm(getMcpServersIndexFilePath(), { force: true });
+    await symlink(target, getMcpServersIndexFilePath());
+    await expect(pluginsBundle()).resolves.toMatchObject({
+      index: { unavailable: true, reason: 'unconfirmed_source' },
+    });
+    expect(query).not.toHaveBeenCalled();
+  });
+
+  it('skips an index over the per-file cap as too large, without asking the daemon', async () => {
+    await truncate(getMcpServersIndexFilePath(), MAX_FILE_BYTES + 1);
+    const bundle = await pluginsBundle();
+    expect(bundle.index).toBeUndefined();
+    expect(bundle.skipped).toEqual(
+      expect.arrayContaining([{ path: INDEX_ZIP_PATH, reason: 'too-large' }]),
+    );
+    expect(query).not.toHaveBeenCalled();
+  });
+
+  it('still lists an index exactly at the per-file cap', async () => {
+    await truncate(getMcpServersIndexFilePath(), MAX_FILE_BYTES);
+    await expect(pluginsBundle()).resolves.toMatchObject({
+      index: { version: 1, state: 'valid', servers: [SERVER] },
+    });
+  });
+});

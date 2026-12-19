@@ -21,6 +21,11 @@ export type CloudAccountProbe =
   | {
       readonly kind: 'authenticated';
       readonly capabilities: readonly string[];
+      /**
+       * True when either `/account` or `/.well-known/*` explicitly returned a
+       * `capabilities` array; false when neither did (inconclusive discovery).
+       */
+      readonly capabilitiesConfirmed?: boolean;
       /** The account response body; never logged. */
       readonly payload: unknown;
     }
@@ -99,6 +104,7 @@ export async function probeCloudAccount(
       typeof wellKnown.body === 'object' && wellKnown.body !== null
         ? Reflect.get(wellKnown.body, 'capabilities')
         : undefined;
+    let capabilitiesConfirmed = Array.isArray(advertised);
     let capabilities = Array.isArray(advertised)
       ? advertised.filter((item): item is string => typeof item === 'string')
       : [];
@@ -118,11 +124,18 @@ export async function probeCloudAccount(
       typeof account.body === 'object' && account.body !== null
         ? Reflect.get(account.body, 'capabilities')
         : undefined;
-    if (Array.isArray(effective))
+    if (Array.isArray(effective)) {
+      capabilitiesConfirmed = true;
       capabilities = effective.filter(
         (item): item is string => typeof item === 'string',
       );
-    return { kind: 'authenticated', capabilities, payload: account.body };
+    }
+    return {
+      kind: 'authenticated',
+      capabilities,
+      capabilitiesConfirmed,
+      payload: account.body,
+    };
   } catch {
     return { kind: 'offline' };
   }

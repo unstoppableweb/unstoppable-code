@@ -455,6 +455,37 @@ it('guards the Ledger store and journals under <data>/ledger only, admitting onl
     expect(admittedStorageRowForPath(join(ROOT, tail), ROOT)).toBeUndefined();
 });
 
+// CAN-9910: core-daemon's script-actions service alone writes these two files.
+it('guards script-actions and script-aliases paths without claiming app-workspaces or nested files', () => {
+  for (const [tail, row] of [
+    ['script-aliases.json', 'personal_script_aliases'],
+    ['Script-Aliases.json', 'personal_script_aliases'],
+    ['workspaces/id-1/script-actions.json', 'script_action_preferences'],
+    ['Workspaces/ID-1/Script-Actions.json', 'script_action_preferences'],
+  ] as const) {
+    const target = join(ROOT, tail);
+    expect(isAdmittedStorageCandidate(target)).toBe(true);
+    expect(admittedStorageRowForPath(target, ROOT)).toBe(row);
+    expect(admittedStorageRowForPath(target, null)).toBe(row);
+    expect(
+      admittedStorageRowForPath(target, join(ROOT, 'another-root')),
+    ).toBeUndefined();
+    expect(() => writeFileAtomicallySync(target, '{}')).toThrow(
+      new RegExp(`${row}.*unadmitted_writer`),
+    );
+  }
+  for (const tail of [
+    'script-actions.json',
+    'workspaces/script-actions.json',
+    'workspaces/id-1/unowned/script-actions.json',
+    'app-workspaces/id-1/script-actions.json',
+    'other/workspaces/id-1/script-actions.json',
+    'other/script-aliases.json',
+  ]) {
+    expect(admittedStorageRowForPath(join(ROOT, tail), ROOT)).toBeUndefined();
+  }
+});
+
 describe('Bot memory folders (CAN-7379)', () => {
   const STORE = {
     namespace: 'bot_memory',

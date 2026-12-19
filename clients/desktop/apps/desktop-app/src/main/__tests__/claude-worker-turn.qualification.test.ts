@@ -3988,6 +3988,7 @@ describe('CAN-9909 A3 main follows the provider auth owner', () => {
         retireLogin: jest.fn(() => Promise.resolve()),
         verifyAccount: jest.fn(() => Promise.resolve({})),
         close: jest.fn(() => Promise.resolve()),
+        ready: Promise.resolve(),
       },
       releaseSessions: release,
     });

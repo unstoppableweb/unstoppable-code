@@ -441,13 +441,20 @@ export function diskFullAsReserve(error: unknown): unknown {
     : error;
 }
 
-/** Deterministic folder prefix for private copies of one database filename. */
-export function copyPrefix(databaseName: string): string {
+type CopyFolderPrefix =
+  | typeof SQLITE_STORE_COPY_FOLDER_PREFIX
+  | typeof SQLITE_STORE_RECOVERY_FOLDER_PREFIX;
+
+export function copyPrefix(
+  databaseName: string,
+  prefix: CopyFolderPrefix = SQLITE_STORE_COPY_FOLDER_PREFIX,
+): string {
+  if (prefix === SQLITE_STORE_RECOVERY_FOLDER_PREFIX) return prefix;
   const tag = createHash('sha256')
     .update(databaseName)
     .digest('hex')
     .slice(0, 12);
-  return `${SQLITE_STORE_COPY_FOLDER_PREFIX}${tag}-`;
+  return `${prefix}${tag}-`;
 }
 
 /** Whether `name` has the exact shape of a kept private copy folder. */
@@ -749,6 +756,7 @@ export async function listKeptCopies(
   chain: readonly CheckedFolder[],
   databaseName: string,
   route: 'identify' | 'stats',
+  folderPrefix: CopyFolderPrefix = SQLITE_STORE_COPY_FOLDER_PREFIX,
 ): Promise<KeptCopy[]> {
   const storeFolder = chain[chain.length - 1];
   if (
@@ -767,18 +775,24 @@ export async function listKeptCopies(
     return [];
   }
   const realFolder = storeFolder.path;
-  const prefix = copyPrefix(databaseName);
+  const prefix = copyPrefix(databaseName, folderPrefix);
+  const recovery = prefix === SQLITE_STORE_RECOVERY_FOLDER_PREFIX;
   const names = await readdir(realFolder).catch((error: unknown): string[] => {
     if (fsErrorCode(error) === 'ENOENT') return [];
     throw folderNotTrusted();
   });
   const kept: KeptCopy[] = [];
   for (const name of names) {
-    if (!isCopyFolderName(name)) continue;
+    if (recovery ? !isRecoveryFolderName(name) : !isCopyFolderName(name))
+      continue;
     const own = name.startsWith(prefix);
     const folder = join(realFolder, name);
     const entry = await lstatOrAbsent(folder, folderNotTrusted);
     if (entry === undefined || entry.isSymbolicLink() || !entry.isDirectory()) {
+      continue;
+    }
+    if (recovery) {
+      kept.push({ folder, bytes: 0n, record: undefined });
       continue;
     }
     let bytes = 0n;

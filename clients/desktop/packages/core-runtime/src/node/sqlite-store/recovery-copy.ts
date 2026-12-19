@@ -17,7 +17,10 @@ import {
   SqliteStoreError,
   toSqliteStoreError,
 } from './errors';
-import type { CopyMainFile } from './main-file-copier';
+import {
+  type CopyMainFile,
+  MAIN_FILE_COPY_START_ALLOWANCE_MS,
+} from './main-file-copier';
 import { MAIN_FILE_COPY_NAME } from './main-file-copier-child';
 import type { ExistingStoreMetadata } from './metadata';
 import type { CheckedSource } from './private-image-format';
@@ -62,7 +65,6 @@ const COPY_NAMES: readonly string[] = [COPY_NAME, WAL_COPY_NAME];
 export const SQLITE_STORE_RECOVERY_MAX_BYTES = 256n * 1024n * 1024n;
 /** A floor for the deadline gate (50 MB/s), not a measured rate. */
 const FLOOR_BYTES_PER_MS = 50_000;
-const STEP_ALLOWANCE_MS = 2_000;
 const SQLITE_CORRUPT = 11;
 const SQLITE_NOTADB = 26;
 
@@ -150,12 +152,12 @@ export function requireRecoveryHooks(
   return { takeImageGrant, copyMainFile, remainingMs, requireCallLive };
 }
 
-/** The deadline gate before each step: size / 50 MB/s + 2 s must remain. */
 export function requireRecoveryTime(
   remainingMs: () => number,
   bytes: bigint,
 ): void {
-  const need = Number(bytes) / FLOOR_BYTES_PER_MS + STEP_ALLOWANCE_MS;
+  const need =
+    Number(bytes) / FLOOR_BYTES_PER_MS + MAIN_FILE_COPY_START_ALLOWANCE_MS;
   if (!(remainingMs() >= need)) throw refusal('timeout');
 }
 
@@ -380,7 +382,7 @@ function recoverCopy(
         }),
     );
     const copy = db;
-    let begun = false;
+    let checkDamageOnFailure = false;
     let metadata: ExistingStoreMetadata;
     try {
       metadata = request.runOpenPrefix(copy, {
@@ -388,15 +390,25 @@ function recoverCopy(
           requireCopies();
           // The gate again, in the turn of the private BEGIN EXCLUSIVE.
           request.gateNow();
-          begun = true;
+          checkDamageOnFailure = true;
         },
         check: (): void => undefined,
-        afterCommit: request.gateNow,
+        afterCommit: (): void => {
+          request.gateNow();
+          if (
+            copy.prepare('PRAGMA main.journal_mode').get()?.['journal_mode'] !==
+            'wal'
+          ) {
+            checkDamageOnFailure = false;
+            throw copyRouteRefused();
+          }
+          request.gateNow();
+        },
         beforeTransaction: request.gateNow,
       });
     } catch (error) {
       // Damage first: a metadata refusal comes only from an undamaged result.
-      if (begun) {
+      if (checkDamageOnFailure) {
         request.gateNow();
         requireQuickCheck(copy);
       }

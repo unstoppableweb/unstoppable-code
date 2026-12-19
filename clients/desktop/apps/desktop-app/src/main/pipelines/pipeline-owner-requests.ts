@@ -914,6 +914,8 @@ export class PipelineOwnerRunContext {
           kind: 'pipeline.botModeStep',
           allowed: answer.allowed,
           ...(!answer.allowed && { message: answer.message }),
+          ...(!answer.allowed &&
+            answer.block !== undefined && { block: answer.block }),
         });
       }
       default:

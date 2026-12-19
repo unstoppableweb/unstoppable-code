@@ -3,7 +3,10 @@ import {
   WorktreeUpdateRefusedError,
 } from '../lib/worktree-update';
 import { serializeWorkspaceMutation } from '../lib/chat-project-operation-queue';
-import { readPreferencesFile } from '../lib/preferences-store';
+import {
+  readGroupChildBranchesWithBaseReadOnly,
+  readPreferencesFile,
+} from '../lib/preferences-store';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import {
@@ -32,6 +35,8 @@ import type {
   WorktreeData,
 } from '@canopy/desktop-shared/types';
 import {
+  MAX_SIDEBAR_GROUPS_FILE_BYTES,
+  SidebarItemGroupsFileTooLargeError,
   readSidebarItemGroups,
   readSidebarItemGroupsViews,
   readSidebarItemGroupsEnvelope,
@@ -53,13 +58,21 @@ import {
 import { resolveCoworkWorkspaceId } from '../lib/cowork-migration-map';
 import { validateId } from '../lib/validation';
 import { assertWritableScope } from '../lib/read-only-scope';
-import { getW5IdentityStore } from '../lib/w5-commit-log-file-store';
+import { SIDEBAR_GROUP_LIST_DEADLINE } from '../canopy-runtime/daemon-sidebar-group-route';
+import { markIpcOperationPayload } from '@canopy/desktop-shared/ipc/operation-failure';
+import { getWorkspaceWorkEntriesFilePath } from '../lib/paths';
+import {
+  getW5IdentityStore,
+  runW5ReadView,
+} from '../lib/w5-commit-log-file-store';
+import { streamWorkEntriesForSidebarGroups } from '@canopy/core-runtime/node/work-entries';
 import {
   createSidebarGroupRegistryReconcilers,
   orderedRows,
   requireAppliedWorktreeInventory as requireAppliedW5WorktreeInventory,
   sidebarGroupItemId,
   sidebarGroupRegistryItems,
+  type SidebarGroupWorkEntryRow,
 } from '@canopy/core-runtime/node/sidebar-groups/registry-reconcile';
 import {
   SidebarItemGroupRefusalError,
@@ -173,6 +186,142 @@ export interface SidebarItemGroupCommitOptions {
 }
 
 /**
+ * Pure list snapshot read: does not wait behind `serializeWorkspaceMutation`,
+ * take a registry write lock, reconcile the sidecar, or quarantine corrupt
+ * files. Wraps W5 reads in `runW5ReadView` so permitted outage fallbacks can
+ * use disk projection while preserving explicit authority refusals, and streams
+ * Work Entry registries chunk-by-chunk without buffering summaries (CAN-9905).
+ */
+export interface SidebarItemGroupListOptions {
+  readonly signal?: AbortSignal;
+  /**
+   * A paired remote window's read: after a failed startup W5 handoff it
+   * refuses instead of reading the files directly (CAN-8398, CAN-9905).
+   */
+  readonly paired?: boolean;
+}
+
+async function readGroupListSnapshot(
+  scope: SidebarItemGroupScope,
+  options?: SidebarItemGroupListOptions,
+): Promise<SidebarItemGroup[]> {
+  const signal = options?.signal;
+  signal?.throwIfAborted();
+  let workspaceId: string;
+  let workEntries: boolean;
+  let items: readonly (WorktreeData | SidebarGroupWorkEntryRow)[];
+  let units: string[][];
+  if (scope.appAdvisor === true) {
+    workspaceId = 'app-advisor';
+    workEntries = true;
+    const entries = await streamWorkEntriesForSidebarGroups(
+      getWorkspaceWorkEntriesFilePath(workspaceId),
+      signal,
+    );
+    signal?.throwIfAborted();
+    items = entries;
+    units = entries.map((entry) => [entry.id]);
+  } else {
+    validateId(scope.workspaceLocalId, 'workspace id');
+    assertWritableScope(scope.workspaceLocalId);
+    workspaceId = resolveCoworkWorkspaceId(scope.workspaceLocalId);
+    assertWritableScope(workspaceId);
+    const captureTimeoutMs = Math.max(
+      1,
+      Math.min(500, Math.floor(SIDEBAR_GROUP_LIST_DEADLINE.ms / 2)),
+    );
+    const w5 = await runW5ReadView(
+      {
+        files: [
+          { kind: 'manifest', workspaceId },
+          { kind: 'worktrees', workspaceId },
+        ],
+        discoverWorkspaces: false,
+      },
+      async (view) => {
+        signal?.throwIfAborted();
+        if (
+          options?.paired === true &&
+          view.status === 'uncaptured' &&
+          view.reason === 'handoff-degraded'
+        ) {
+          throw new WorktreeUpdateRefusedError(
+            'worktrees-unavailable',
+            'Worktree registry is unavailable',
+          );
+        }
+        const detailed = await readWorkspaceConfigDetailed(workspaceId);
+        signal?.throwIfAborted();
+        if (detailed.authority !== 'ok')
+          throw new Error('Sidebar group project is unavailable');
+        if (detailed.config.type === 'cowork') {
+          return { workEntries: true as const };
+        }
+        const worktreesRead = await readWorkspaceWorktreesUnlocked(workspaceId);
+        signal?.throwIfAborted();
+        return { workEntries: false as const, worktreesRead };
+      },
+      {
+        ...(signal ? { signal } : {}),
+        skipWriterWait: true,
+        captureTimeoutMs,
+      },
+    );
+    signal?.throwIfAborted();
+    workEntries = w5.workEntries;
+    if (w5.workEntries) {
+      const entries = await streamWorkEntriesForSidebarGroups(
+        getWorkspaceWorkEntriesFilePath(workspaceId),
+        signal,
+      );
+      signal?.throwIfAborted();
+      items = entries;
+      units = entries.map((entry) => [entry.id]);
+    } else {
+      const { worktreesRead } = w5;
+      if (
+        worktreesRead.authority === 'unreadable' ||
+        worktreesRead.authority === 'partial'
+      ) {
+        throw new WorktreeUpdateRefusedError(
+          'worktrees-unavailable',
+          'Worktree registry is unavailable',
+        );
+      }
+      const groupChildBranchesWithBase =
+        await readGroupChildBranchesWithBaseReadOnly(signal);
+      signal?.throwIfAborted();
+      // Match sidebar visibility without taking a write lock or persisting cleanup.
+      const worktrees = worktreesRead.worktrees.filter(
+        (item) =>
+          !isWorkspaceWorktreeRecentlyRemoved(
+            workspaceId,
+            item.uuid,
+            item.createdAt,
+          ),
+      );
+      items = worktrees;
+      units = sidebarGroupStackUnits(worktrees, groupChildBranchesWithBase);
+    }
+  }
+  const inventory = sidebarGroupInventory(
+    sidebarGroupRegistryItems(items),
+    units.flatMap((unit) => unit.slice(1)),
+    workEntries ? undefined : workspaceId,
+  );
+  const views = await readSidebarItemGroupsViews(workspaceId, inventory, {
+    readOnly: true,
+    maxBytes: MAX_SIDEBAR_GROUPS_FILE_BYTES,
+    ...(signal ? { signal } : {}),
+  });
+  signal?.throwIfAborted();
+  return navOrderedGroups({
+    groups: views.groups,
+    order: items.map(sidebarGroupItemId),
+  });
+}
+
+/**
  * Pure snapshot read: does not wait behind `serializeWorkspaceMutation`, take a
  * registry write lock, reconcile the sidecar, or quarantine corrupt files.
  */
@@ -189,9 +338,9 @@ async function readSnapshot<T>(
     items = entries;
     units = entries.map((entry) => [entry.id]);
   } else {
-    const [worktreesRead, preferences] = await Promise.all([
+    const [worktreesRead, groupChildBranchesWithBase] = await Promise.all([
       readWorkspaceWorktreesUnlocked(resolved.workspaceId),
-      readPreferencesFile(),
+      readGroupChildBranchesWithBaseReadOnly(),
     ]);
     if (
       worktreesRead.authority === 'unreadable' ||
@@ -212,10 +361,7 @@ async function readSnapshot<T>(
         ),
     );
     items = worktrees;
-    units = sidebarGroupStackUnits(
-      worktrees,
-      preferences.groupChildBranchesWithBase,
-    );
+    units = sidebarGroupStackUnits(worktrees, groupChildBranchesWithBase);
   }
   const inventory = sidebarGroupInventory(
     sidebarGroupRegistryItems(items),
@@ -418,8 +564,25 @@ export const sidebarItemGroupsService = {
     });
   },
   /** Left-nav order, so pickers list groups where the sidebar shows them. */
-  list: async (scope: SidebarItemGroupScope): Promise<SidebarItemGroup[]> =>
-    readSnapshot(scopeSchema.parse(scope), navOrderedGroups),
+  list: async (
+    scope: SidebarItemGroupScope,
+    options?: SidebarItemGroupListOptions,
+  ): Promise<SidebarItemGroup[]> => {
+    try {
+      return await readGroupListSnapshot(scopeSchema.parse(scope), options);
+    } catch (error) {
+      // The same typed refusal the daemon route reconstructs (CAN-9905).
+      if (error instanceof SidebarItemGroupsFileTooLargeError)
+        throw markIpcOperationPayload(error, {
+          kind: 'resource_exhausted',
+          code: 'core.sidebar.workspaceUnavailable',
+          message: error.message,
+          details: { reason: 'fileTooLarge', maxBytes: error.maxBytes },
+          retry: { kind: 'never' },
+        });
+      throw error;
+    }
+  },
   create: async (
     input: unknown,
     { canCommit }: SidebarItemGroupCommitOptions = {},

@@ -1,4 +1,4 @@
-import { basename, join } from 'node:path';
+import { basename, isAbsolute, join } from 'node:path';
 import {
   CORE_SCRIPT_DEFINITION_INSTRUCTIONS,
   CORE_SCRIPT_DEFINITION_QUERIES,
@@ -11,10 +11,19 @@ import {
   type RuntimeModule,
 } from '../../kernel/runtime-profile-graph';
 import { CanopyOperationError } from '../../runtime/errors';
-import { W5RevisionConflictError } from '../w5/commit-log-file-store';
+import {
+  W5RevisionConflictError,
+  type W5CommitLogHostPort,
+} from '../w5/commit-log-file-store';
+import type { W5FileImage } from '../w5/commit-log/capture-contract';
 import { W5CommitRefusedError } from '../w5/commit-log/errors';
-import { readNodeW5File } from '../w5/file-store';
+import {
+  WorkspaceConfigUnreadableError,
+  type W5FileRead,
+} from '../w5/file-store';
 import { createW5RecordImageReaders } from '../w5/record-image-repositories';
+import { w5RecordPathFor, w5RecordTargetFor } from '../w5/record-port/contract';
+import { WorkspaceIndexUnreadableError } from '../w5/workspace-index-repository';
 import type { WorkspaceManifestRead } from '../w5/workspace-manifest-repository';
 import {
   ScriptHookSettingsRefusedError,
@@ -44,8 +53,10 @@ import {
   type CoreScriptDefinitionsHost,
 } from './core-script-definitions';
 import {
+  collectProjectScriptLayers,
   collectWorkspaceRepoScriptLayers,
   collectWorkspaceRootScriptLayers,
+  resolveProjectScriptMap,
   resolveWorkspaceRepoScriptMap,
   resolveWorkspaceRootScriptMap,
   type ResolvedScriptMap,
@@ -56,13 +67,13 @@ import { conductorReader } from './conductor-json';
 import { normalizeLegacyScriptFields } from './legacy-script-fields';
 
 /*
- * CAN-7973: the daemon's host for `core.script.definition.*` on workspace
- * targets. It reads the same sources as the desktop host (apps/desktop-app
- * main lib script-definition-host.ts and script-resolver.ts) and ranks them
- * with the same core policy, so both answer alike (golden C). A change goes
- * through the daemon's hosted W5 settings command, the one main's own writes
- * reach over the same commit log. Project targets and the local settings
- * layer stay with Electron main.
+ * CAN-7973 / CAN-9907: the daemon's host for `core.script.definition.*` across
+ * project, workspace-root and workspace-repo targets on both effective and
+ * local layers. It reads the same sources as the desktop host
+ * (apps/desktop-app main lib script-definition-host.ts and script-resolver.ts)
+ * and ranks them with the same core policy, so both answer alike. Changes go
+ * through the daemon's hosted W5 settings command over the same commit log,
+ * and `layer: 'local'` reads revisions from the W5 commit-log port.
  */
 
 export interface DaemonScriptDefinitionsHostOptions {
@@ -75,13 +86,22 @@ export interface DaemonScriptDefinitionsHostOptions {
    */
   repoRoot?: (sourceRepoPath: string) => Promise<string>;
   /**
+   * Confined W5 record-store capture for index and manifest reads (symlink
+   * rejection on POSIX, handle confinement on Windows).
+   */
+  capture?: W5CommitLogHostPort['capture'];
+  /**
+   * Reads the W5 workspace revision before a `layer: 'local'` read, so changes
+   * planned from it can supply `expectedRevision`.
+   */
+  readRevision?: W5CommitLogHostPort['revision'];
+  /**
    * The daemon's hosted `core.workspace.scripts.update`, once its W5 host has
    * handed it out. Without it a change is `capability_unavailable`.
    */
   updateScripts?: () => CoreWorkspaceMetadataHost['updateScripts'] | undefined;
 }
 
-/** The workspace has no repository with this id. */
 /**
  * A canopy.json the daemon could not read or validate. It keeps the desktop's
  * message and is declared as `core.script.configurationUnavailable`, so the
@@ -94,11 +114,26 @@ export class DaemonScriptConfigurationError extends Error {
   }
 }
 
+/** The workspace has no repository with this id. */
 export class DaemonScriptRepoNotFoundError extends Error {
   constructor(workspaceId: string, repoId: string) {
     super(`Repo ${repoId} not found in project ${workspaceId}`);
     this.name = 'DaemonScriptRepoNotFoundError';
   }
+}
+
+/** No single-repo project exists with this id. */
+export class DaemonScriptProjectNotFoundError extends Error {
+  constructor() {
+    super('Project not found.');
+    this.name = 'DaemonScriptProjectNotFoundError';
+  }
+}
+
+interface SingleRepoProjectView {
+  readonly checkoutRoot: string;
+  readonly repoPath: string;
+  readonly scripts: ScriptSourceMap | undefined;
 }
 
 interface WorkspaceRepoView {
@@ -218,13 +253,142 @@ export function createDaemonScriptDefinitionsHost(
   options: DaemonScriptDefinitionsHostOptions,
 ): CoreScriptDefinitionsHost {
   const { dataRoot, canopyJson } = options;
-  const manifests = createW5RecordImageReaders({
-    root: () => join(dataRoot, 'workspaces'),
-    store: { read: readNodeW5File },
-  }).manifest();
+  const workspacesRoot = join(dataRoot, 'workspaces');
+
+  function fileImageToRead(image: W5FileImage | undefined): W5FileRead {
+    if (!image) {
+      return {
+        state: 'unreadable',
+        error: new Error('This project file was not part of the read.'),
+      };
+    }
+    if (image.state === 'present') {
+      return {
+        state: 'present',
+        raw: Buffer.from(image.base64, 'base64').toString('utf8'),
+      };
+    }
+    if (image.state === 'absent') return { state: 'absent' };
+    return {
+      state: 'unreadable',
+      error: new Error(
+        `This project file could not be read (${image.reason}).`,
+      ),
+    };
+  }
+
+  async function readConfinedW5File(filePath: string): Promise<W5FileRead> {
+    const capture = options.capture;
+    if (!capture) {
+      return {
+        state: 'unreadable',
+        error: new Error('W5 record capture is unavailable on this host.'),
+      };
+    }
+    const target = w5RecordTargetFor(workspacesRoot, filePath);
+    if (!target) {
+      return {
+        state: 'unreadable',
+        error: new Error('This project file path is outside the W5 store.'),
+      };
+    }
+    try {
+      const result = await capture({
+        files: [target],
+        discoverWorkspaces: false,
+      });
+      const found = result.files.find(
+        (entry) => w5RecordPathFor(workspacesRoot, entry) === filePath,
+      );
+      return fileImageToRead(found);
+    } catch (error) {
+      return {
+        state: 'unreadable',
+        error: error instanceof Error ? error : new Error(String(error)),
+      };
+    }
+  }
+
+  const readers = createW5RecordImageReaders({
+    root: () => workspacesRoot,
+    store: { read: readConfinedW5File },
+  });
+  const index = readers.index(() => undefined);
+  const manifests = readers.manifest();
 
   async function readConfig(workspaceId: string): Promise<WorkspaceConfigView> {
-    return workspaceConfigView(await manifests.read(workspaceId));
+    const read = await manifests.read(workspaceId);
+    if (read.authority === 'unreadable') {
+      throw new ScriptHookSettingsRefusedError(
+        'configuration-unavailable',
+        new WorkspaceConfigUnreadableError(read.error).message,
+      );
+    }
+    return workspaceConfigView(read);
+  }
+
+  async function readSingleRepoProject(
+    projectId: string,
+  ): Promise<SingleRepoProjectView> {
+    const indexRead = await index.read();
+    if (indexRead.authority === 'unreadable') {
+      throw new ScriptHookSettingsRefusedError(
+        'configuration-unavailable',
+        new WorkspaceIndexUnreadableError(indexRead.unserved).message,
+      );
+    }
+    const entry = indexRead.entries.find(
+      (candidate) => candidate.id === projectId,
+    );
+    if (!entry) {
+      if (
+        indexRead.authority === 'partial' &&
+        indexRead.unreadableRowIds?.includes(projectId)
+      ) {
+        throw new ScriptHookSettingsRefusedError(
+          'configuration-unavailable',
+          new WorkspaceIndexUnreadableError().message,
+        );
+      }
+      throw new DaemonScriptProjectNotFoundError();
+    }
+    if (entry.type !== 'single-repo') {
+      throw new DaemonScriptProjectNotFoundError();
+    }
+    const manifestRead = await manifests.read(projectId);
+    if (manifestRead.authority === 'unreadable') {
+      throw new ScriptHookSettingsRefusedError(
+        'configuration-unavailable',
+        new WorkspaceConfigUnreadableError(manifestRead.error).message,
+      );
+    }
+    if (manifestRead.authority !== 'ok') {
+      throw new DaemonScriptProjectNotFoundError();
+    }
+    const repoPath = manifestRead.document.repoPath;
+    if (typeof repoPath !== 'string' || !isAbsolute(repoPath)) {
+      throw new DaemonScriptProjectNotFoundError();
+    }
+    return {
+      checkoutRoot: worktreeCheckoutRootOfManifest(manifestRead.document),
+      repoPath,
+      scripts: normalizeLegacyScriptFields(manifestRead.document),
+    };
+  }
+
+  function projectRepoPath(
+    project: SingleRepoProjectView,
+    target: Extract<CoreScriptTarget, { kind: 'project' }>,
+  ): string {
+    return target.worktreeId
+      ? join(
+          dataRoot,
+          'workspaces',
+          target.workspaceId,
+          project.checkoutRoot,
+          worktreeCheckoutName(target.workspaceId, target.worktreeId),
+        )
+      : project.repoPath;
   }
 
   async function baselineReadPath(sourceRepoPath: string): Promise<string> {
@@ -308,6 +472,31 @@ export function createDaemonScriptDefinitionsHost(
         ? canopyJson.repoEntry(workspaceManifest, repoId)?.scripts
         : undefined,
     };
+  }
+
+  async function resolveProject(
+    project: SingleRepoProjectView,
+    repoPath: string,
+  ): Promise<ResolvedScriptMap> {
+    const repoManifest = await readCanopyJson(repoPath);
+    return resolveProjectScriptMap({
+      repoScripts: scriptsOf(repoManifest),
+      localScripts: project.scripts,
+      readConductor: conductorReader(repoPath),
+    });
+  }
+
+  async function projectLayers(
+    project: SingleRepoProjectView,
+    repoPath: string,
+    name: string,
+  ): Promise<CoreScriptSourceLayer[]> {
+    return collectProjectScriptLayers({
+      scriptName: name,
+      localScripts: project.scripts,
+      repoConfigFiles: await configFiles(repoPath, scriptsOf),
+      readConductor: conductorReader(repoPath),
+    });
   }
 
   async function resolveRoot(
@@ -404,15 +593,13 @@ export function createDaemonScriptDefinitionsHost(
         };
   }
 
-  function inProcessOnly(what: string): Error {
-    return new Error(`${what} is read by the desktop, not the daemon.`);
-  }
-
   return {
     async resolve(target) {
       switch (target.kind) {
-        case 'project':
-          throw inProcessOnly('A project script target');
+        case 'project': {
+          const project = await readSingleRepoProject(target.workspaceId);
+          return resolveProject(project, projectRepoPath(project, target));
+        }
         case 'workspace-root':
           return resolveRoot(target.workspaceId, await worktreePaths(target));
         case 'workspace-repo':
@@ -423,16 +610,51 @@ export function createDaemonScriptDefinitionsHost(
           );
       }
     },
-    readLocal() {
-      return Promise.reject(inProcessOnly('The local script layer'));
+    async readLocal(target) {
+      if (target.kind === 'project') {
+        return (await readSingleRepoProject(target.workspaceId)).scripts;
+      }
+      // The settings writer refuses a manifest it can't read, so a read that
+      // plans a change refuses it too instead of reporting no settings.
+      const read = await manifests.read(target.workspaceId);
+      if (read.authority !== 'ok') {
+        throw new ScriptHookSettingsRefusedError(
+          'configuration-unavailable',
+          new WorkspaceConfigUnreadableError(
+            read.authority === 'unreadable' ? read.error : undefined,
+          ).message,
+        );
+      }
+      const config = workspaceConfigView(read);
+      if (target.kind === 'workspace-root') return config.scripts;
+      const repo = config.repos.find(
+        (candidate) => candidate.id === target.repoId,
+      );
+      if (!repo) {
+        throw new ScriptHookSettingsRefusedError(
+          'not-found',
+          `Repo ${target.repoId} not found in project ${target.workspaceId}`,
+        );
+      }
+      return repo.scripts;
     },
-    localRevision() {
-      return Promise.reject(inProcessOnly('The local script layer'));
+    async localRevision(target) {
+      return options.readRevision?.({
+        kind: 'workspace',
+        workspaceId: target.workspaceId,
+      });
     },
     async inspect(target, name) {
       switch (target.kind) {
-        case 'project':
-          throw inProcessOnly('A project script target');
+        case 'project': {
+          const project = await readSingleRepoProject(target.workspaceId);
+          const repoPath = projectRepoPath(project, target);
+          const [resolved, layers] = await Promise.all([
+            resolveProject(project, repoPath),
+            projectLayers(project, repoPath, name),
+          ]);
+          return { resolved, layers };
+        }
         case 'workspace-root': {
           const paths = await worktreePaths(target);
           const [resolved, layers] = await Promise.all([
@@ -452,8 +674,6 @@ export function createDaemonScriptDefinitionsHost(
       }
     },
     async change({ target, change, idempotencyKey, expectedRevision, caller }) {
-      if (target.kind === 'project')
-        throw inProcessOnly('A project script target');
       const updateScripts = options.updateScripts?.();
       if (!updateScripts) throw writesUnavailable();
       const repo =
@@ -476,7 +696,10 @@ export function createDaemonScriptDefinitionsHost(
       );
     },
     errorCode(error) {
-      if (error instanceof DaemonScriptRepoNotFoundError)
+      if (
+        error instanceof DaemonScriptRepoNotFoundError ||
+        error instanceof DaemonScriptProjectNotFoundError
+      )
         return 'core.script.notFound';
       if (error instanceof DaemonScriptConfigurationError)
         return 'core.script.configurationUnavailable';

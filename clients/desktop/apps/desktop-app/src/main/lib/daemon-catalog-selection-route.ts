@@ -26,10 +26,12 @@ import {
 } from '../canopy-runtime/electron-daemon-access';
 import {
   daemonUnreachableReason,
+  isElectronDaemonPreForwardRefusal,
   markUnreachable,
 } from '../canopy-runtime/electron-daemon-connection';
 import { getElectronDaemonHealth } from '../canopy-runtime/electron-daemon-health';
 import type { ElectronDaemonClient } from '../canopy-runtime/electron-daemon-host';
+import { afterSave } from '../canopy-runtime/electron-daemon-worktree-settings-access';
 import { markDesktopW5ReadCacheDirty } from '../canopy-runtime/w5-read-cache-server';
 import {
   ensureDaemonPipelineOwnerSettlement,
@@ -43,6 +45,7 @@ import {
 import { logMainProcessWarn } from './main-process-logging';
 import { getDataDir, isSameDataRoot } from './paths';
 import { prepareDaemonPluginDefaultsSave } from './workspace-persistence';
+import { markDaemonPluginDefaultsUnsettled } from './workspace-plugin-defaults';
 
 /*
  * CAN-9911 T05: core.catalog.snapshot.get, .selection.get and
@@ -300,6 +303,8 @@ export const daemonCatalogSelectionUpdate: SelectionUpdateHandler = async (
   let held: PreparedPreimage | undefined;
   // Asserted, not narrowed: the session callback below also assigns it.
   let outcome = 'uncertain' as 'written' | 'uncertain' | 'refused';
+  // The session proxy stopped this send before forwarding it to the daemon.
+  let notForwarded: boolean = false;
   try {
     return await onSession(async (session) => {
       // CAN-9912's handshake: main normalizes the workspace's legacy chats
@@ -354,6 +359,7 @@ export const daemonCatalogSelectionUpdate: SelectionUpdateHandler = async (
         // (an unknown entry id), so it says nothing about another send of
         // the key, which may still have written.
         outcome = sendOutcome(error, session);
+        notForwarded = isElectronDaemonPreForwardRefusal(error);
         throw error;
       }
     });
@@ -371,18 +377,31 @@ export const daemonCatalogSelectionUpdate: SelectionUpdateHandler = async (
       )
         preparedPreimages.delete(attempt);
     }
-    // A workspace save the daemon took or may have applied: main's cached
-    // manifest and plugin layer stop being served, as after any daemon
-    // plugin defaults save.
+    // Marked before the answer, settled by the daemon's commit event or the
+    // first chat read. A save the daemon took or may have applied gets the
+    // one rule of every daemon plugin defaults save (CAN-10387). One refused,
+    // never sent or never forwarded decided nothing, so only the owed
+    // reconcile may advance the revision; another send of its key marks
+    // itself when it settles. A workspace send always holds an entry, so
+    // `held` says it was sent.
     if (workspaceId !== undefined) {
-      markDesktopW5ReadCacheDirty([{ kind: 'manifest', workspaceId }]);
-      const { reconcileDaemonPluginDefaults } =
-        await import('./workspace-plugin-defaults');
-      await reconcileDaemonPluginDefaults(workspaceId).catch((error: unknown) =>
-        logMainProcessWarn('Catalog selection: plugin layer not settled', {
+      try {
+        if (held !== undefined && outcome !== 'refused' && !notForwarded)
+          await afterSave({
+            operation: 'core.workspace.plugins.update',
+            workspaceId,
+          });
+        else {
+          markDesktopW5ReadCacheDirty([{ kind: 'manifest', workspaceId }]);
+          markDaemonPluginDefaultsUnsettled(workspaceId, false);
+        }
+      } catch (error) {
+        // The save's own answer or typed error stands. Only the error's name
+        // leaves main: a message can name a local path.
+        logMainProcessWarn('Catalog selection mark failed', {
           reason: error instanceof Error ? error.name : typeof error,
-        }),
-      );
+        });
+      }
     }
   }
 };

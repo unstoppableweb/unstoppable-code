@@ -334,6 +334,77 @@ export async function readFilesystemFile(
   }
 }
 
+export interface FilesystemFileRangeReadInput {
+  readonly roots: readonly Pick<FilesystemRoot, 'id' | 'absolutePath'>[];
+  readonly fileRootId: string;
+  readonly relativePath: string;
+  readonly offset: number;
+  readonly length: number;
+  readonly io?: FilesystemFileReadIo;
+}
+
+export interface FilesystemFileRangeRead {
+  /** The verified file's resolved name, for its classification. */
+  readonly name: string;
+  readonly sizeBytes: number;
+  readonly mtimeMs: number;
+  /** Up to `length` bytes from `offset`; fewer at the end of the file. */
+  readonly bytes: Buffer;
+}
+
+/**
+ * Reads one byte range of a contained regular file, with the same
+ * containment and handle checks as {@link readFilesystemFile}: the bytes and
+ * the `fstat` come from one verified handle, so a caller that compares
+ * `sizeBytes` and `mtimeMs` with an earlier chunk's never joins two versions
+ * of a file it can tell apart.
+ */
+export async function readFilesystemFileRange(
+  input: FilesystemFileRangeReadInput,
+): Promise<FilesystemFileRangeRead> {
+  const io = input.io ?? NODE_IO;
+  const candidate = resolveFilesystemRootRelativePath(
+    input.roots,
+    input.fileRootId,
+    input.relativePath,
+  );
+  let opened: Awaited<ReturnType<typeof openContainedRegularFile>>;
+  try {
+    opened = await openContainedRegularFile(candidate, input.roots, io);
+  } catch (error) {
+    throw readFailure(error);
+  }
+  const { canonical, handle, stats } = opened;
+  try {
+    const length = Math.max(
+      0,
+      Math.min(input.length, stats.size - input.offset),
+    );
+    const bytes = Buffer.allocUnsafe(length);
+    let total = 0;
+    while (total < length) {
+      const { bytesRead } = await handle.read(
+        bytes,
+        total,
+        length - total,
+        input.offset + total,
+      );
+      if (bytesRead === 0) break;
+      total += bytesRead;
+    }
+    return {
+      name: basename(canonical),
+      sizeBytes: stats.size,
+      mtimeMs: stats.mtimeMs,
+      bytes: bytes.subarray(0, total),
+    };
+  } catch (error) {
+    throw readFailure(error);
+  } finally {
+    await handle.close();
+  }
+}
+
 /** The JSON-encoded size of a result, for a framed binding's budget. */
 export function encodedFileReadResultBytes(
   result: WorkerFilesystemFileReadResult,

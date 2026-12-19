@@ -97,7 +97,7 @@ import {
   listUnmanagedWorktreeRepositories,
   type UnmanagedWorktreeRepositoryEntry,
 } from './unmanaged-worktree-repository';
-import { lstat, rm } from 'node:fs/promises';
+import { lstat } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import type { BrowserWindow } from 'electron';
@@ -190,6 +190,7 @@ import {
 } from './git';
 import {
   getWorktreeDataDir,
+  getWorktreeDataRootDir,
   getWorktreeDir,
   getWorkspaceWorktreeDir,
   getWorkspaceWorktreeRepoDir,
@@ -310,6 +311,10 @@ import {
 } from './worktree-base-branches';
 import { listWorkspaceWorktreeRepoEntries } from './worktree-repo-entries';
 import { cleanupPersistedWorktreeData } from './worktree-data-cleanup';
+import {
+  acquireWorktreePanelLayoutCleanupHold,
+  removeWorktreeDataDirectoryPreservingPanelLayout,
+} from './worktree-item-store';
 import { cleanupWorktreePipelines } from '../pipelines/worktree-cleanup';
 import { createElectronExecutionRuntime } from '../pipelines/execution-runtime';
 import { listExecutionSummaries } from '@canopy/execution-engine/node/pipelines/executor/execution-state';
@@ -2231,7 +2236,28 @@ async function removeMetadataDirIfReservationIsStale(
     return;
   }
 
-  await rm(metadataDir, { recursive: true, force: true }).catch(() => {});
+  const storageKey = basename(metadataDir);
+  const layoutHold = await acquireWorktreePanelLayoutCleanupHold(
+    ref.workspaceId,
+    ref.worktreeId,
+    storageKey,
+  );
+  try {
+    if (await isReservedWorktreeCurrent(ref)) {
+      return;
+    }
+    await removeWorktreeDataDirectoryPreservingPanelLayout(
+      ref.workspaceId,
+      ref.worktreeId,
+      {
+        worktreeDataRootDir: getWorktreeDataRootDir(ref.workspaceId),
+        worktreeDataTargetPath: metadataDir,
+      },
+    ).catch(() => {});
+    await layoutHold.queueDeferredPurge();
+  } finally {
+    layoutHold.release();
+  }
 }
 
 async function isSupersededByReusedWorktreeId(
@@ -2398,15 +2424,35 @@ export async function rollbackPersistedReservation(
   metadataDir: string,
   commitRemoval?: (remove: () => Promise<boolean>) => Promise<boolean>,
 ): Promise<void> {
-  const remove = (): Promise<boolean> =>
-    removeWorktreeRecord(workspaceId, worktreeId);
-  const [removed] = await settleEach([
-    commitRemoval ? commitRemoval(remove) : remove(),
-    rm(metadataDir, { recursive: true, force: true }),
-  ]);
-  // The old rollback settles both effects. A keyed outcome must also know its
-  // receipt decision succeeded; otherwise retain the uncertain reservation.
-  if (commitRemoval && removed.status === 'rejected') throw removed.reason;
+  const storageKey = basename(metadataDir);
+  const layoutHold = await acquireWorktreePanelLayoutCleanupHold(
+    workspaceId,
+    worktreeId,
+    storageKey,
+  );
+  try {
+    const remove = (): Promise<boolean> =>
+      removeWorktreeRecord(workspaceId, worktreeId);
+    const [removed] = await settleEach([
+      commitRemoval ? commitRemoval(remove) : remove(),
+      removeWorktreeDataDirectoryPreservingPanelLayout(
+        workspaceId,
+        worktreeId,
+        {
+          worktreeDataRootDir: getWorktreeDataRootDir(workspaceId),
+          worktreeDataTargetPath: metadataDir,
+        },
+      ),
+    ]);
+    if (removed.status === 'fulfilled') {
+      await layoutHold.queueDeferredPurge();
+    }
+    // The old rollback settles both effects. A keyed outcome must also know its
+    // receipt decision succeeded; otherwise retain the uncertain reservation.
+    if (commitRemoval && removed.status === 'rejected') throw removed.reason;
+  } finally {
+    layoutHold.release();
+  }
 }
 
 function normalizeRequestedBranch(

@@ -1,6 +1,7 @@
 import type { StoredDelegation } from '@canopy/core-runtime/node/chat/delegation/broker';
 import { registerDaemonCodexSeedRouteSuite } from './daemon-codex-seed-route-suite';
 import { registerDaemonClaudeWorkerRuntimeRouteSuite } from './daemon-claude-worker-runtime-route-suite';
+import { registerDaemonProviderUsageFollowupSuite } from './daemon-provider-usage-followup-suite';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import type * as CostReadRoute from '../../lib/daemon-cost-read-route';
 import type * as ObsReadRoute from '../daemon-observability-read-route';
@@ -28,6 +29,8 @@ import type * as DesktopRuntimeModule from '../desktop-runtime';
 import type * as DesktopRuntimeIdentityModule from '../desktop-runtime-identity';
 import type * as AgentHostingModule from '@canopy/core-runtime/node/agent/hosting';
 import type * as StorageOwnershipModule from '@canopy/core-runtime/storage';
+import type * as PersistenceBridgeModule from '../../../renderer/src/lib/panels/persistence-bridge';
+import type * as PanelLayoutStoreModule from '../../../renderer/src/stores/panelLayoutStore';
 import type * as ProtocolCanopyCoreModule from '@canopy/protocol/canopy-core';
 import type * as DaemonClaudeModsRoute from '../../lib/daemon-claude-mods-route';
 import type * as PreferencesDaemonClientModule from '../preferences-daemon-client';
@@ -47,6 +50,13 @@ import type {
 import type * as CliStatusRouteModule from '../daemon-github-cli-status-route';
 import type * as GitHubAuthModule from '../../lib/github-auth';
 import type { CoreIntegrationGitHubCliStatusReadResult } from '@canopy/protocol/canopy-core';
+import type * as NodeFsSync from 'node:fs';
+import type * as ElectronDaemonAccessModule from '../electron-daemon-access';
+import type * as DaemonPanelLayoutRouteModule from '../../panels/daemon-panel-layout-route';
+import type * as PanelLayoutPersistenceModule from '../../panels/persistence';
+import type * as PanelLayoutIpcModule from '../../ipc/panel-layout';
+import type * as SurfaceAllowlistModule from '../renderer-relay/surface-allowlist';
+import type * as InterfaceAllowlistGenModule from '../renderer-relay/interface-allowlist.generated';
 
 // Keep one copy of the real protocol schemas across isolated route loads.
 // Rebuilding the catalog for every registry exhausts the Jest worker heap.
@@ -7526,6 +7536,9 @@ registerDaemonCodexSeedRouteSuite();
 // CAN-9909 W-a1': Claude worker runtime folders through core-daemon.
 registerDaemonClaudeWorkerRuntimeRouteSuite();
 
+// CAN-9909: provider-usage monotonic fencing and source-timeout recovery.
+registerDaemonProviderUsageFollowupSuite();
+
 // Kept last in the file: it mocks the Cloud config and Settings modules.
 // CAN-9905: a candidate Cloud API key validates on core-daemon when its Cloud
 // is main's own, and the daemon's account status maps back to the Settings
@@ -8026,3 +8039,1014 @@ describe('Cloud key validate route (CAN-9905)', () => {
 
 import { registerLinearIssueSearchRouteSuite } from './daemon-linear-issue-search-route-suite';
 registerLinearIssueSearchRouteSuite();
+
+describe('worktree panel layout daemon route, IPC, persistence facade, and fork (CAN-9905)', () => {
+  const SAMPLE_LAYOUT = {
+    version: 1 as const,
+    grid: {
+      orientation: 1 as const,
+      width: 1200,
+      height: 800,
+      root: {
+        type: 'leaf' as const,
+        groupId: 'g-1',
+        panels: [{ panelId: 'p-1', kind: 'chat' as const }],
+        activePanelId: 'p-1',
+        size: 1200,
+      },
+    },
+    activeGroupId: 'g-1',
+    mostRecentActiveGroupIds: ['g-1'],
+  };
+
+  it('routes panel-layout:load, panel-layout:save, and panel-layout:delete on darwin, linux, and win32 with aux-bounds canonicalization, cowork customization, fail-closed errors, and zero local fs writer', async () => {
+    const nodeFs = jest.requireActual<typeof NodeFsSync>('node:fs');
+    const nodePath = jest.requireActual<typeof CostReadNodePath>('node:path');
+    const persistenceSource = nodeFs.readFileSync(
+      nodePath.join(__dirname, '../../panels/persistence.ts'),
+      'utf8',
+    );
+    expect(persistenceSource).not.toMatch(/node:fs/);
+    expect(persistenceSource).not.toMatch(/writeFileSync|rmSync|mkdirSync/);
+
+    const actualAccess = jest.requireActual<typeof ElectronDaemonAccessModule>(
+      '../electron-daemon-access',
+    );
+    const actualConnection = jest.requireActual<
+      typeof ArchiveListElectronDaemonConnection
+    >('../electron-daemon-connection');
+    const actualClient = jest.requireActual<typeof ArchiveListCoreClient>(
+      '@canopy/core-client',
+    );
+    const actualRuntime = jest.requireActual<
+      typeof DelegationControlCoreRuntime
+    >('@canopy/core-runtime');
+
+    let mockPlatform = 'darwin';
+    let mockLatched = false;
+    let mockWorkEntryWorkspace = false;
+    const mockGet = jest.fn();
+    const mockFilesContext = jest.fn(() =>
+      Promise.resolve({
+        authorityId: 'local',
+        canonicalDataRoot: '/data',
+      }),
+    );
+    const mockAdoptOwner = jest.fn(() => Promise.resolve({}));
+    const mockUpdateWorkEntry = jest.fn<Promise<boolean>, unknown[]>(() =>
+      Promise.resolve(true),
+    );
+    const mockReadWorkEntryRegistryRowState = jest.fn<
+      Promise<string>,
+      unknown[]
+    >(() => Promise.resolve('present'));
+    const mockCanonicalize = jest.fn(<T>(layout: T): T => layout);
+    const registeredHandlers = new Map<
+      string,
+      (event: unknown, ...args: unknown[]) => unknown
+    >();
+
+    const MOCKED = [
+      '@canopy/core-platform',
+      '@canopy/core-client',
+      '@canopy/core-runtime',
+      '../electron-daemon-connection',
+      '../electron-daemon-access',
+      '../electron-daemon-health',
+      '../electron-daemon-owner',
+      '../../lib/paths',
+      '../../ipc/register',
+      '../../lib/workspace-registry',
+      '../../panels/aux-window-service',
+      '../../lib/cowork-work-entries',
+    ];
+
+    let routeMod!: typeof DaemonPanelLayoutRouteModule;
+    let persistenceMod!: typeof PanelLayoutPersistenceModule;
+    let ipcMod!: typeof PanelLayoutIpcModule;
+    let surfaceAllowlistMod!: typeof SurfaceAllowlistModule;
+    let allowlistGenMod!: typeof InterfaceAllowlistGenModule;
+
+    try {
+      jest.resetModules();
+      jest.doMock('@canopy/core-platform', () => ({
+        hostPlatformOperatingSystem: (): string => mockPlatform,
+      }));
+      jest.doMock('@canopy/core-client', () => actualClient);
+      jest.doMock('@canopy/core-runtime', () => actualRuntime);
+      jest.doMock('../electron-daemon-connection', () => actualConnection);
+      jest.doMock('../electron-daemon-access', () => ({
+        ...actualAccess,
+        getElectronDaemonConnections: (): { get: typeof mockGet } => ({
+          get: mockGet,
+        }),
+        getElectronDaemonFilesContext: mockFilesContext,
+        isAdmittedAnotherBuildDaemon: (): boolean => false,
+        onElectronDaemonLeaseActive: (): (() => undefined) => (): undefined =>
+          undefined,
+      }));
+      jest.doMock('../electron-daemon-health', () => ({
+        getElectronDaemonHealth: (): {
+          isLatched: () => boolean;
+          setConsumerEnabled: () => undefined;
+          noteFallback: () => undefined;
+        } => ({
+          isLatched: (): boolean => mockLatched,
+          setConsumerEnabled: (): undefined => undefined,
+          noteFallback: (): undefined => undefined,
+        }),
+      }));
+      jest.doMock('../electron-daemon-owner', () => ({
+        getDaemonOwnerSession: mockAdoptOwner,
+      }));
+      jest.doMock('../../lib/paths', () => ({
+        getDataDir: (): string => '/data',
+        isSameDataRoot: (a: string, b: string): Promise<boolean> =>
+          Promise.resolve(a === b),
+      }));
+      jest.doMock('../../ipc/register', () => ({
+        registerIpcHandler: (
+          channel: string,
+          handler: (event: unknown, ...args: unknown[]) => unknown,
+        ): void => {
+          registeredHandlers.set(channel, handler);
+        },
+      }));
+      jest.doMock('../../lib/workspace-registry', () => ({
+        isWorkEntryWorkspace: (): boolean => mockWorkEntryWorkspace,
+      }));
+      jest.doMock('../../panels/aux-window-service', () => ({
+        canonicalizePanelAuxWindowBounds: mockCanonicalize,
+      }));
+      jest.doMock('../../lib/cowork-work-entries', () => ({
+        updateWorkEntry: mockUpdateWorkEntry,
+        readWorkEntryRegistryRowState: mockReadWorkEntryRegistryRowState,
+      }));
+
+      await jest.isolateModulesAsync(async () => {
+        routeMod = await import('../../panels/daemon-panel-layout-route');
+        persistenceMod = await import('../../panels/persistence');
+        ipcMod = await import('../../ipc/panel-layout');
+        surfaceAllowlistMod =
+          await import('../renderer-relay/surface-allowlist');
+        allowlistGenMod =
+          await import('../renderer-relay/interface-allowlist.generated');
+      });
+
+      const { IPC_CHANNELS } = await import('@canopy/desktop-shared/types');
+      ipcMod.registerPanelLayoutHandlers();
+
+      const offered = new Set([
+        'core.panelLayout.default.get',
+        'core.panelLayout.default.save',
+        'core.panelLayout.mode.get',
+        'core.panelLayout.mode.initialize',
+        'core.panelLayout.mode.save',
+        'core.panelLayout.worktree.get',
+        'core.panelLayout.worktree.save',
+        'core.panelLayout.worktree.delete',
+      ]);
+      const query = jest.fn((op: string): Promise<unknown> => {
+        if (op === 'core.panelLayout.worktree.get') {
+          return Promise.resolve({
+            layout: { ...SAMPLE_LAYOUT, hasUserChanges: true },
+          });
+        }
+        return Promise.reject(new Error(`unexpected query ${op}`));
+      });
+      const instruction = jest.fn((op: string): Promise<unknown> => {
+        if (op === 'core.panelLayout.worktree.save') {
+          return Promise.resolve({ saved: true });
+        }
+        if (op === 'core.panelLayout.worktree.delete') {
+          return Promise.resolve({});
+        }
+        return Promise.reject(new Error(`unexpected instruction ${op}`));
+      });
+      mockGet.mockResolvedValue({
+        close: jest.fn(() => Promise.resolve()),
+        client: {
+          manifest: {
+            has: (_kind: string, op: string): boolean => offered.has(op),
+          },
+          signal: new AbortController().signal,
+          query,
+          instruction,
+        },
+      });
+
+      // Platforms darwin, linux, and win32 all select daemon routing.
+      for (const p of ['darwin', 'linux', 'win32']) {
+        mockPlatform = p;
+        expect(routeMod.selectDaemonPanelLayout()).toBe(true);
+      }
+
+      // IPC panel-layout:load routes to core.panelLayout.worktree.get.
+      const loaded = await registeredHandlers.get(
+        IPC_CHANNELS.panelLayoutLoad,
+      )?.({}, { projectId: 'proj-1', worktreeId: 'wt-1' });
+      expect(loaded).toEqual({
+        layout: { ...SAMPLE_LAYOUT, hasUserChanges: true },
+      });
+      expect(query).toHaveBeenCalledWith(
+        'core.panelLayout.worktree.get',
+        { workspaceId: 'proj-1', worktreeId: 'wt-1' },
+        expect.anything(),
+      );
+
+      // IPC panel-layout:save canonicalizes aux bounds and marks cowork customized.
+      mockWorkEntryWorkspace = true;
+      const fakeSender = { id: 42 };
+      await registeredHandlers.get(IPC_CHANNELS.panelLayoutSave)?.(
+        { sender: fakeSender },
+        { projectId: 'cw-1', worktreeId: 'entry-1', layout: SAMPLE_LAYOUT },
+      );
+      expect(mockCanonicalize).toHaveBeenCalledWith(SAMPLE_LAYOUT, fakeSender);
+      expect(instruction).toHaveBeenCalledWith(
+        'core.panelLayout.worktree.save',
+        {
+          workspaceId: 'cw-1',
+          worktreeId: 'entry-1',
+          layout: SAMPLE_LAYOUT,
+          hasUserChanges: true,
+        },
+        expect.anything(),
+      );
+      expect(mockUpdateWorkEntry).toHaveBeenCalledWith('cw-1', 'entry-1', {
+        hasUserChanges: true,
+      });
+
+      // hasUserChanges: false does NOT mark cowork customized.
+      mockUpdateWorkEntry.mockClear();
+      await registeredHandlers.get(IPC_CHANNELS.panelLayoutSave)?.(
+        { sender: fakeSender },
+        {
+          projectId: 'cw-1',
+          worktreeId: 'entry-1',
+          layout: SAMPLE_LAYOUT,
+          hasUserChanges: false,
+        },
+      );
+      expect(mockUpdateWorkEntry).not.toHaveBeenCalled();
+
+      // IPC panel-layout:delete routes to core.panelLayout.worktree.delete.
+      await registeredHandlers.get(IPC_CHANNELS.panelLayoutDelete)?.(
+        {},
+        { projectId: 'proj-1', worktreeId: 'wt-1' },
+      );
+      expect(instruction).toHaveBeenCalledWith(
+        'core.panelLayout.worktree.delete',
+        { workspaceId: 'proj-1', worktreeId: 'wt-1' },
+        expect.anything(),
+      );
+
+      // Persistence facade delegates async calls & flushAllSync is a safe no-op.
+      expect(
+        await persistenceMod.panelLayoutPersistenceStore.loadWorktreeLayout(
+          'proj-1',
+          'wt-1',
+        ),
+      ).toEqual({ ...SAMPLE_LAYOUT, hasUserChanges: true });
+      expect(() =>
+        persistenceMod.panelLayoutPersistenceStore.flushAllSync(),
+      ).not.toThrow();
+
+      // A Work Entry proven gone (rolled back) gets no daemon write.
+      mockUpdateWorkEntry.mockClear();
+      mockUpdateWorkEntry.mockResolvedValueOnce(false);
+      mockReadWorkEntryRegistryRowState.mockResolvedValueOnce('absent');
+      const callsBeforeGoneEntry = instruction.mock.calls.length;
+      await registeredHandlers.get(IPC_CHANNELS.panelLayoutSave)?.(
+        { sender: fakeSender },
+        { projectId: 'cw-1', worktreeId: 'entry-gone', layout: SAMPLE_LAYOUT },
+      );
+      expect(mockUpdateWorkEntry).toHaveBeenCalledTimes(1);
+      expect(instruction.mock.calls.length).toBe(callsBeforeGoneEntry);
+
+      // Latched daemon fails closed. The Work Entry is marked customized
+      // before the write (CAN-9912 rollback ordering), so the mark still runs.
+      mockLatched = true;
+      mockUpdateWorkEntry.mockClear();
+      await expect(
+        registeredHandlers.get(IPC_CHANNELS.panelLayoutSave)?.(
+          { sender: fakeSender },
+          { projectId: 'cw-1', worktreeId: 'entry-1', layout: SAMPLE_LAYOUT },
+        ),
+      ).rejects.toMatchObject({
+        payload: {
+          kind: 'unavailable',
+          code: 'core.panelLayout.daemonUnavailable',
+        },
+      });
+      expect(mockUpdateWorkEntry).toHaveBeenCalledTimes(1);
+
+      // Dual renderer relay defense: generated allowlist lists them, surface allowlist blocks them.
+      expect(
+        allowlistGenMod.INTERFACE_RELAY_ALLOWLIST.authority.query,
+      ).toContain('core.panelLayout.worktree.get');
+      expect(
+        allowlistGenMod.INTERFACE_RELAY_ALLOWLIST.authority.instruction,
+      ).toContain('core.panelLayout.worktree.save');
+      expect(
+        allowlistGenMod.INTERFACE_RELAY_ALLOWLIST.authority.instruction,
+      ).toContain('core.panelLayout.worktree.delete');
+      expect(
+        surfaceAllowlistMod.relayAllows(
+          'main',
+          'query',
+          'core.panelLayout.worktree.get',
+        ),
+      ).toBe(false);
+      expect(
+        surfaceAllowlistMod.relayAllows(
+          'main',
+          'instruction',
+          'core.panelLayout.worktree.save',
+        ),
+      ).toBe(false);
+      expect(
+        surfaceAllowlistMod.relayAllows(
+          'main',
+          'instruction',
+          'core.panelLayout.worktree.delete',
+        ),
+      ).toBe(false);
+
+      // cancelPendingWrite rejects a queued IPC save with typed `cancelled`.
+      // A non-Work-Entry workspace keeps the save on the direct path, so it is
+      // queued behind the first save synchronously and never marks anything.
+      mockLatched = false;
+      mockWorkEntryWorkspace = false;
+      mockUpdateWorkEntry.mockClear();
+      let releaseFirstSave!: () => void;
+      const firstSaveStarted = new Promise<void>((resolve) => {
+        instruction.mockImplementationOnce(
+          () =>
+            new Promise((res) => {
+              resolve();
+              releaseFirstSave = (): void => res({ saved: true });
+            }),
+        );
+      });
+      const firstSave =
+        persistenceMod.panelLayoutPersistenceStore.saveWorktreeLayout(
+          'proj-cancel',
+          'wt-cancel',
+          SAMPLE_LAYOUT,
+        );
+      await firstSaveStarted;
+      const queuedIpcSave = registeredHandlers.get(
+        IPC_CHANNELS.panelLayoutSave,
+      )?.(
+        { sender: fakeSender },
+        {
+          projectId: 'proj-cancel',
+          worktreeId: 'wt-cancel',
+          layout: SAMPLE_LAYOUT,
+          hasUserChanges: true,
+        },
+      );
+      persistenceMod.panelLayoutPersistenceStore.cancelPendingWrite(
+        'proj-cancel',
+        'wt-cancel',
+      );
+      const callsBeforeRelease = instruction.mock.calls.length;
+      releaseFirstSave();
+      await firstSave;
+      await expect(queuedIpcSave).rejects.toMatchObject({
+        payload: { kind: 'cancelled' },
+      });
+      expect(instruction.mock.calls.length).toBe(callsBeforeRelease);
+      expect(mockUpdateWorkEntry).not.toHaveBeenCalled();
+
+      // Cancellation while session acquisition is paused must also reject with
+      // typed `cancelled` (never rewritten to `unavailable`), send zero RPCs,
+      // and never reach `markWorkEntryCustomized` (non-Work-Entry workspace).
+      routeMod.resetDaemonPanelLayoutSessionForTests();
+      mockUpdateWorkEntry.mockClear();
+      const sessionHandle = {
+        close: jest.fn(() => Promise.resolve()),
+        client: {
+          manifest: {
+            has: (_kind: string, op: string): boolean => offered.has(op),
+          },
+          signal: new AbortController().signal,
+          query,
+          instruction,
+        },
+      };
+      let releaseSessionAcquire!: () => void;
+      const sessionAcquireStarted = new Promise<void>((resolve) => {
+        mockGet.mockImplementationOnce(
+          () =>
+            new Promise((res) => {
+              resolve();
+              releaseSessionAcquire = (): void => res(sessionHandle);
+            }),
+        );
+      });
+      const callsBeforeSessionAcquire = instruction.mock.calls.length;
+      const acquiringIpcSave = registeredHandlers.get(
+        IPC_CHANNELS.panelLayoutSave,
+      )?.(
+        { sender: fakeSender },
+        {
+          projectId: 'proj-cancel-acquire',
+          worktreeId: 'wt-cancel-acquire',
+          layout: SAMPLE_LAYOUT,
+          hasUserChanges: true,
+        },
+      );
+      await sessionAcquireStarted;
+      persistenceMod.panelLayoutPersistenceStore.cancelPendingWrite(
+        'proj-cancel-acquire',
+        'wt-cancel-acquire',
+      );
+      releaseSessionAcquire();
+      await expect(acquiringIpcSave).rejects.toMatchObject({
+        payload: { kind: 'cancelled' },
+      });
+      expect(instruction.mock.calls.length).toBe(callsBeforeSessionAcquire);
+      expect(mockUpdateWorkEntry).not.toHaveBeenCalled();
+      mockGet.mockResolvedValue(sessionHandle);
+
+      // drainPendingSaves waits for an in-flight save to commit and bounds hangs.
+      let releaseDrainSave!: () => void;
+      let drainSaveSettled = false;
+      const drainSaveStarted = new Promise<void>((resolve) => {
+        instruction.mockImplementationOnce(
+          () =>
+            new Promise((res) => {
+              resolve();
+              releaseDrainSave = (): void => {
+                drainSaveSettled = true;
+                res({ saved: true });
+              };
+            }),
+        );
+      });
+      const inFlightSave =
+        persistenceMod.panelLayoutPersistenceStore.saveWorktreeLayout(
+          'proj-drain',
+          'wt-drain',
+          SAMPLE_LAYOUT,
+        );
+      await drainSaveStarted;
+      const drainPromise =
+        persistenceMod.panelLayoutPersistenceStore.drainPendingSaves(1_000);
+      expect(drainSaveSettled).toBe(false);
+      releaseDrainSave();
+      await Promise.all([inFlightSave, drainPromise]);
+      expect(drainSaveSettled).toBe(true);
+
+      // Bounded drain exits cleanly when a daemon save hangs past its deadline.
+      instruction.mockImplementationOnce(() => new Promise(() => undefined));
+      void persistenceMod.panelLayoutPersistenceStore
+        .saveWorktreeLayout('proj-hang', 'wt-hang', SAMPLE_LAYOUT)
+        .catch(() => undefined);
+      const startedAt = Date.now();
+      await persistenceMod.panelLayoutPersistenceStore.drainPendingSaves(40);
+      expect(Date.now() - startedAt).toBeLessThan(1_000);
+
+      // Shutdown drain (no explicit short timeout) quiesces new save admission
+      // and awaits an accepted in-flight save until daemon acknowledgement.
+      routeMod.resetDaemonPanelLayoutSessionForTests();
+      mockGet.mockResolvedValue(sessionHandle);
+      let releaseShutdownSave!: () => void;
+      let shutdownSaveDone = false;
+      const shutdownSaveStarted = new Promise<void>((resolve) => {
+        instruction.mockImplementationOnce(
+          () =>
+            new Promise((res) => {
+              resolve();
+              releaseShutdownSave = (): void => {
+                shutdownSaveDone = true;
+                res({ saved: true });
+              };
+            }),
+        );
+      });
+      const acceptedAtQuit =
+        persistenceMod.panelLayoutPersistenceStore.saveWorktreeLayout(
+          'proj-quit',
+          'wt-quit',
+          SAMPLE_LAYOUT,
+        );
+      await shutdownSaveStarted;
+      const shutdownDrain =
+        persistenceMod.panelLayoutPersistenceStore.drainPendingSaves();
+      // New saves after shutdown drain begins are rejected immediately.
+      await expect(
+        persistenceMod.panelLayoutPersistenceStore.saveWorktreeLayout(
+          'proj-quit',
+          'wt-late',
+          SAMPLE_LAYOUT,
+        ),
+      ).rejects.toMatchObject({
+        payload: {
+          kind: 'unavailable',
+          code: 'core.panelLayout.daemonUnavailable',
+        },
+      });
+      expect(shutdownSaveDone).toBe(false);
+      releaseShutdownSave();
+      await Promise.all([acceptedAtQuit, shutdownDrain]);
+      expect(shutdownSaveDone).toBe(true);
+    } finally {
+      routeMod?.resetDaemonPanelLayoutSessionForTests();
+      for (const mod of MOCKED) {
+        jest.dontMock(mod);
+      }
+      jest.resetModules();
+    }
+  });
+
+  it('awaits async daemon-backed loadPanelLayout and savePanelLayout in forkOpenWorktreeTabs', async () => {
+    const { forkOpenWorktreeTabs } =
+      await import('../../lib/worktree-open-tabs-fork');
+    const saved: Array<{
+      projectId: string;
+      worktreeId: string;
+      layout: unknown;
+    }> = [];
+    const loadPanelLayout = jest.fn(() =>
+      Promise.resolve({
+        ...SAMPLE_LAYOUT,
+        grid: {
+          ...SAMPLE_LAYOUT.grid,
+          root: {
+            ...SAMPLE_LAYOUT.grid.root,
+            panels: [
+              {
+                panelId: 'p-1',
+                kind: 'chat' as const,
+                instance: { chatId: 'tab-src' },
+              },
+            ],
+            activePanelId: 'p-1',
+          },
+        },
+      }),
+    );
+    const savePanelLayout = jest.fn(
+      (
+        projectId: string,
+        worktreeId: string,
+        layout: unknown,
+      ): Promise<void> => {
+        saved.push({ projectId, worktreeId, layout });
+        return Promise.resolve();
+      },
+    );
+    await forkOpenWorktreeTabs(
+      {
+        projectId: 'proj-fork',
+        sourceWorktreeId: 'wt-src',
+        destinationWorktreeId: 'wt-dst',
+        forkPanelLayout: true,
+      },
+      {
+        readTabs: () =>
+          Promise.resolve({
+            version: 1,
+            tabs: [
+              {
+                id: 'tab-src',
+                title: 'Chat 1',
+                messages: [],
+                createdAt: '2026-01-01T00:00:00.000Z',
+                updatedAt: '2026-01-01T00:00:00.000Z',
+              },
+            ],
+            activeTabId: 'tab-src',
+          }),
+        writeTabs: () => Promise.resolve(undefined),
+        copyTabs: () => Promise.resolve(undefined),
+        resolveCwd: () => '/tmp/wt-src',
+        getCurrentBranch: () => Promise.resolve('main'),
+        nextId: () => 'tab-dst',
+        now: () => new Date('2026-01-01T00:00:00.000Z'),
+        loadPanelLayout,
+        savePanelLayout,
+        nextAuxWindowId: () => 'aux-1',
+      },
+    );
+    expect(loadPanelLayout).toHaveBeenCalledWith('proj-fork', 'wt-src');
+    expect(savePanelLayout).toHaveBeenCalledTimes(1);
+    expect(saved[0]).toMatchObject({
+      projectId: 'proj-fork',
+      worktreeId: 'wt-dst',
+    });
+  }, 30_000);
+
+  it('blocks writes from a provisional grid after a transient layout read failure, retries on recovery, and awaits pending saves on flushAndAwaitPendingPanelLayoutSaves (CAN-9905)', async () => {
+    const previousWindow = Object.getOwnPropertyDescriptor(
+      globalThis,
+      'window',
+    );
+    const previousDocument = Object.getOwnPropertyDescriptor(
+      globalThis,
+      'document',
+    );
+    const { JSDOM } = await import('jsdom');
+    const dom = new JSDOM('<!doctype html><html><body></body></html>');
+    const listeners = new Map<string, Set<() => void>>();
+    // A holder, so the listener the bridge registers is not narrowed to null.
+    const status: { listener: ((status: { state: string }) => void) | null } = {
+      listener: null,
+    };
+    const savedLayoutFromDisk = {
+      version: 1 as const,
+      grid: {
+        orientation: 1 as const,
+        width: 1200,
+        height: 800,
+        root: {
+          type: 'leaf' as const,
+          groupId: 'saved-group',
+          panels: [
+            { panelId: 'saved-files', kind: 'file-explorer' as const },
+            { panelId: 'saved-terminal', kind: 'terminal' as const },
+          ],
+          activePanelId: 'saved-files',
+          size: 1200,
+        },
+      },
+      activeGroupId: 'saved-group',
+      mostRecentActiveGroupIds: ['saved-group'],
+      hasUserChanges: true,
+    };
+    let readShouldFail = true;
+    const loadWorktreeLayout = jest.fn(
+      (req: { projectId: string; worktreeId: string }) => {
+        if (req.worktreeId === 'wt-corrupt') {
+          return Promise.resolve({
+            layout: null,
+            fileState: 'corrupt' as const,
+          });
+        }
+        if (req.worktreeId === 'wt-edit-race') {
+          if (readShouldFail) {
+            return Promise.reject(new Error('Background service unavailable'));
+          }
+          return Promise.resolve({
+            layout: null,
+            fileState: 'absent' as const,
+          });
+        }
+        if (readShouldFail) {
+          return Promise.reject(new Error('Background service unavailable'));
+        }
+        return Promise.resolve({
+          layout: savedLayoutFromDisk,
+          fileState: 'present' as const,
+        });
+      },
+    );
+    const loadDefaultLayout = jest.fn(
+      (): Promise<{ layout: unknown }> => Promise.resolve({ layout: null }),
+    );
+    const saveWorktreeLayout = jest.fn<
+      Promise<void>,
+      [
+        {
+          projectId: string;
+          worktreeId: string;
+          layout: { activeGroupId?: string };
+        },
+      ]
+    >(() => Promise.resolve());
+    const fakeWindow = {
+      addEventListener: (event: string, cb: () => void): void => {
+        const set = listeners.get(event) ?? new Set();
+        set.add(cb);
+        listeners.set(event, set);
+      },
+      removeEventListener: (event: string, cb: () => void): void => {
+        listeners.get(event)?.delete(cb);
+      },
+      api: {
+        panelLayout: {
+          loadWorktreeLayout,
+          saveWorktreeLayout,
+          loadDefaultLayout,
+        },
+        backgroundService: {
+          onStatusChanged: (
+            cb: (status: { state: string }) => void,
+          ): (() => void) => {
+            status.listener = cb;
+            return (): void => {
+              if (status.listener === cb) status.listener = null;
+            };
+          },
+        },
+      },
+    };
+    const MOCKED_RENDERER = [
+      '@/stores/workspaceLayoutModeStore',
+      '@/lib/panels/browser-panel-migration',
+      '@/lib/panels/start-page',
+      '@/lib/panels/scope-panel-kinds',
+      '@/stores/standaloneChatStore',
+      '@/stores/chatStore',
+      '@/stores/browserStore',
+      '@/stores/terminalStore',
+      '@/components/terminal/terminalDrawerExitSubscription',
+      '@/lib/paired-teardown',
+    ];
+    try {
+      Object.defineProperty(globalThis, 'window', {
+        value: fakeWindow,
+        configurable: true,
+        writable: true,
+      });
+      jest.resetModules();
+      jest.doMock('@/stores/workspaceLayoutModeStore', () => ({
+        getWorkspaceLayoutMode: (): 'advanced' => 'advanced',
+        useWorkspaceLayoutModeStore: {
+          getState: (): {
+            entries: Record<string, never>;
+            load: () => Promise<'advanced'>;
+          } => ({
+            entries: {},
+            load: (): Promise<'advanced'> => Promise.resolve('advanced'),
+          }),
+        },
+      }));
+      jest.doMock('@/lib/panels/browser-panel-migration', () => ({
+        prepareBrowserPanelMigration: (
+          _key: string,
+          layout: unknown,
+        ): Promise<{ layout: unknown; finalize: () => Promise<void> }> =>
+          Promise.resolve({
+            layout,
+            finalize: (): Promise<void> => Promise.resolve(),
+          }),
+        readBrowserStateAhead: (): Promise<null> => Promise.resolve(null),
+      }));
+      jest.doMock('@/lib/panels/start-page', () => ({
+        maybeOpenStartPage: (): Promise<void> => Promise.resolve(),
+      }));
+      jest.doMock('@/lib/panels/scope-panel-kinds', () => ({
+        ensureScopePanelRules: (): void => undefined,
+        layoutScopeServesPanelKind: (): boolean => true,
+        removeScopeUnavailablePanels: (): void => undefined,
+      }));
+      jest.doMock('@/stores/standaloneChatStore', () => ({
+        useStandaloneChatStore: {
+          getState: (): { markWorkEntryCustomized: jest.Mock } => ({
+            markWorkEntryCustomized: jest.fn(),
+          }),
+        },
+      }));
+      jest.doMock('@/stores/chatStore', () => ({
+        useChatStore: {
+          getState: (): Record<string, Record<string, never>> => ({
+            worktreeChats: {},
+            tabsByWorktree: {},
+            activeTabByWorktree: {},
+          }),
+        },
+      }));
+      jest.doMock('@/stores/browserStore', () => ({
+        useBrowserStore: {
+          getState: (): { sessionsByWorktree: Record<string, never> } => ({
+            sessionsByWorktree: {},
+          }),
+        },
+      }));
+      jest.doMock('@/stores/terminalStore', () => ({
+        ensureTerminalWorktreeHydrated: (): Promise<void> => Promise.resolve(),
+        useTerminalStore: {
+          getState: (): { terminalsByWorktree: Record<string, never> } => ({
+            terminalsByWorktree: {},
+          }),
+        },
+      }));
+      jest.doMock(
+        '@/components/terminal/terminalDrawerExitSubscription',
+        () => ({
+          ensureTerminalDrawerExitSubscription: (): void => undefined,
+        }),
+      );
+      jest.doMock('@/lib/paired-teardown', () => ({
+        registerPairedTeardown: (): void => undefined,
+      }));
+
+      let bridge!: typeof PersistenceBridgeModule;
+      let layoutStoreMod!: typeof PanelLayoutStoreModule;
+      await jest.isolateModulesAsync(async () => {
+        layoutStoreMod =
+          await import('../../../renderer/src/stores/panelLayoutStore');
+        bridge =
+          await import('../../../renderer/src/lib/panels/persistence-bridge');
+      });
+      Object.defineProperty(globalThis, 'document', {
+        value: dom.window.document,
+        configurable: true,
+        writable: true,
+      });
+
+      const key = 'proj-transient/wt-transient';
+      await bridge.ensureWorktreePanelLayout(key);
+      // Provisional default grid is mounted, but verification is pending so writes are blocked.
+      expect(
+        layoutStoreMod.usePanelLayoutStore.getState().layouts[key],
+      ).toBeDefined();
+      expect(bridge.isPendingWorktreeLayoutReadVerification(key)).toBe(true);
+
+      // Mutating the provisional grid and flushing must NOT write over the unread layout.
+      bridge.schedulePanelLayoutSave(key);
+      await bridge.flushAndAwaitPendingPanelLayoutSaves();
+      expect(saveWorktreeLayout).not.toHaveBeenCalled();
+
+      // Daemon recovers: retry loads and restores the real saved layout from disk.
+      readShouldFail = false;
+      expect(status.listener).not.toBeNull();
+      status.listener?.({ state: 'ok' });
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      expect(bridge.isPendingWorktreeLayoutReadVerification(key)).toBe(false);
+      const restored = layoutStoreMod.usePanelLayoutStore
+        .getState()
+        .serializeLayout(key);
+      expect(restored?.activeGroupId).toBe('saved-group');
+      expect(saveWorktreeLayout).not.toHaveBeenCalled();
+
+      // Now that the real layout is loaded, a user edit + quit flush saves and awaits completion.
+      let releaseFlushSave!: () => void;
+      let flushSaveDone = false;
+      saveWorktreeLayout.mockImplementationOnce(
+        () =>
+          new Promise<void>((resolve) => {
+            releaseFlushSave = (): void => {
+              flushSaveDone = true;
+              resolve();
+            };
+          }),
+      );
+      bridge.schedulePanelLayoutSave(key);
+      const flushPromise = bridge.flushAndAwaitPendingPanelLayoutSaves();
+      expect(saveWorktreeLayout).toHaveBeenCalledTimes(1);
+      expect(flushSaveDone).toBe(false);
+      releaseFlushSave();
+      await flushPromise;
+      expect(flushSaveDone).toBe(true);
+
+      // Previously failed saves are retried during flushAndAwaitPendingPanelLayoutSaves
+      // and return `{ settled: false }` from flushPanelLayoutSavesForProject instead of throwing.
+      saveWorktreeLayout.mockClear();
+      saveWorktreeLayout.mockRejectedValueOnce(
+        new Error('Brief daemon outage'),
+      );
+      const failedFlushOutcome =
+        await bridge.flushPanelLayoutSavesForProject('proj-transient');
+      expect(failedFlushOutcome).toEqual({ settled: true });
+      bridge.schedulePanelLayoutSave(key);
+      const failingProjectFlush =
+        await bridge.flushPanelLayoutSavesForProject('proj-transient');
+      expect(failingProjectFlush).toEqual({ settled: false });
+      expect(saveWorktreeLayout).toHaveBeenCalledTimes(1);
+      // On clean quit after daemon recovers, flushAndAwaitPendingPanelLayoutSaves
+      // retries the previously failed key and persists it.
+      saveWorktreeLayout.mockResolvedValueOnce(undefined);
+      await expect(
+        bridge.flushAndAwaitPendingPanelLayoutSaves(),
+      ).resolves.toEqual({ committed: true });
+      expect(saveWorktreeLayout).toHaveBeenCalledTimes(2);
+
+      // Close/quit with a stalled daemon: a rejected last save is reported as
+      // uncommitted, so main keeps the window for a retry instead of dropping
+      // the edit; the retry commits it once the daemon answers.
+      saveWorktreeLayout.mockClear();
+      saveWorktreeLayout.mockRejectedValueOnce(new Error('Daemon stalled'));
+      bridge.schedulePanelLayoutSave(key);
+      await expect(
+        bridge.flushAndAwaitPendingPanelLayoutSaves(),
+      ).resolves.toEqual({ committed: false });
+      await expect(
+        bridge.flushAndAwaitPendingPanelLayoutSaves(),
+      ).resolves.toEqual({ committed: true });
+      expect(saveWorktreeLayout).toHaveBeenCalledTimes(2);
+
+      // A real edit to the provisional grid during an outage never replaces the
+      // recovered saved grid: the saved splits win and the merged result saves.
+      readShouldFail = true;
+      const editedKey = 'proj-transient/wt-edited';
+      await bridge.ensureWorktreePanelLayout(editedKey);
+      expect(bridge.isPendingWorktreeLayoutReadVerification(editedKey)).toBe(
+        true,
+      );
+      const provisional = layoutStoreMod.usePanelLayoutStore
+        .getState()
+        .serializeLayout(editedKey);
+      if (provisional === null) {
+        throw new Error('Expected a provisional layout before the edit');
+      }
+      expect(
+        layoutStoreMod.usePanelLayoutStore
+          .getState()
+          .splitGroup(editedKey, provisional.activeGroupId, 'right'),
+      ).not.toBeNull();
+      saveWorktreeLayout.mockClear();
+      readShouldFail = false;
+      status.listener?.({ state: 'ok' });
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      expect(bridge.isPendingWorktreeLayoutReadVerification(editedKey)).toBe(
+        false,
+      );
+      expect(
+        layoutStoreMod.usePanelLayoutStore.getState().serializeLayout(editedKey)
+          ?.activeGroupId,
+      ).toBe('saved-group');
+      await bridge.flushAndAwaitPendingPanelLayoutSaves();
+      const editedSaves = saveWorktreeLayout.mock.calls.filter(
+        ([request]) => request.worktreeId === 'wt-edited',
+      );
+      expect(editedSaves.length).toBeGreaterThan(0);
+      for (const [request] of editedSaves)
+        expect(request.layout.activeGroupId).toBe('saved-group');
+
+      // Corrupt fileState must stay write-blocked and unhydrated (never treated as absent).
+      const corruptKey = 'proj-transient/wt-corrupt';
+      await bridge.ensureWorktreePanelLayout(corruptKey);
+      expect(bridge.isPendingWorktreeLayoutReadVerification(corruptKey)).toBe(
+        true,
+      );
+      saveWorktreeLayout.mockClear();
+      bridge.schedulePanelLayoutSave(corruptKey);
+      await bridge.flushAndAwaitPendingPanelLayoutSaves();
+      expect(saveWorktreeLayout).not.toHaveBeenCalled();
+
+      // Recovery edit-loss guard: a user edit made while loadDefaultLayout is
+      // awaited after confirming absence is preserved and NOT overwritten by the
+      // asynchronously fetched default template.
+      readShouldFail = true;
+      const raceKey = 'proj-race/wt-edit-race';
+      await bridge.ensureWorktreePanelLayout(raceKey);
+      expect(bridge.isPendingWorktreeLayoutReadVerification(raceKey)).toBe(
+        true,
+      );
+      let releaseDefaultTemplate!: () => void;
+      const defaultFetchStarted = new Promise<void>((resolve) => {
+        loadDefaultLayout.mockImplementationOnce(
+          () =>
+            new Promise((res) => {
+              resolve();
+              releaseDefaultTemplate = (): void =>
+                res({ layout: savedLayoutFromDisk });
+            }),
+        );
+      });
+      readShouldFail = false;
+      status.listener?.({ state: 'ok' });
+      await defaultFetchStarted;
+      // Verification must remain pending during the default template fetch.
+      expect(bridge.isPendingWorktreeLayoutReadVerification(raceKey)).toBe(
+        true,
+      );
+      // Perform a real layout edit on the provisional grid while the template fetch is held.
+      const beforeEdit = layoutStoreMod.usePanelLayoutStore
+        .getState()
+        .serializeLayout(raceKey);
+      if (beforeEdit === null) {
+        throw new Error('Expected provisional layout before edit');
+      }
+      const splitGroupId = layoutStoreMod.usePanelLayoutStore
+        .getState()
+        .splitGroup(raceKey, beforeEdit.activeGroupId, 'right');
+      expect(splitGroupId).not.toBeNull();
+      saveWorktreeLayout.mockClear();
+      releaseDefaultTemplate();
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      expect(bridge.isPendingWorktreeLayoutReadVerification(raceKey)).toBe(
+        false,
+      );
+      // The fetched default template (`saved-group`) must NOT have overwritten the user's edit.
+      const afterRace = layoutStoreMod.usePanelLayoutStore
+        .getState()
+        .serializeLayout(raceKey);
+      expect(afterRace?.activeGroupId).toBe(splitGroupId);
+      expect(afterRace?.activeGroupId).not.toBe('saved-group');
+      // And flushing persists the edited grid once absence is confirmed.
+      await bridge.flushAndAwaitPendingPanelLayoutSaves();
+      expect(saveWorktreeLayout).toHaveBeenCalledTimes(1);
+    } finally {
+      for (const mod of MOCKED_RENDERER) {
+        jest.dontMock(mod);
+      }
+      jest.resetModules();
+      if (previousWindow === undefined) {
+        Reflect.deleteProperty(globalThis, 'window');
+      } else {
+        Object.defineProperty(globalThis, 'window', previousWindow);
+      }
+      if (previousDocument === undefined) {
+        Reflect.deleteProperty(globalThis, 'document');
+      } else {
+        Object.defineProperty(globalThis, 'document', previousDocument);
+      }
+      dom.window.close();
+    }
+  }, 30_000);
+});

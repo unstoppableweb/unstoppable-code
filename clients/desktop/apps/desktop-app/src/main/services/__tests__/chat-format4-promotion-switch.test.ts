@@ -619,6 +619,7 @@ describe('the lazy chat-persistence callers on a full flip', () => {
     isDaemon: jest.fn(() => true),
     flush: jest.fn(() => Promise.resolve()),
     withFence: jest.fn(),
+    archiveWorkEntry: jest.fn(),
     wipe: jest.fn(),
   };
   let daemonPort: { getState: jest.Mock; command: jest.Mock };

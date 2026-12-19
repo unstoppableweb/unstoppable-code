@@ -14,6 +14,7 @@ import { guardBotStorage, isCustomBotProject } from '../bots/bot-entry-guard';
 import { assertCodeReviewStorageWriter } from './code-review-storage-admission';
 import {
   runWithCapturedWorktreeKeys,
+  worktreeStorageKey,
   type CapturedWorktreeKeys,
 } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 import { removeEntryCost } from '../cost-index/lifecycle';
@@ -76,6 +77,8 @@ interface CleanupTask {
 }
 
 export interface CleanupPersistedWorktreeDataOptions {
+  /** Work Entry archive already wiped on its capture fence and still holds service admission. */
+  archivedChatsWiped?: boolean;
   observabilityMode?: 'persisted-only' | 'live-service';
   chatSearchDisposition?: 'delete' | 'container-archived';
   deferLocalWatcherCancellationCommit?: boolean;
@@ -106,6 +109,7 @@ export interface CleanupPersistedWorktreeDataOptions {
 }
 
 interface NormalizedCleanupPersistedWorktreeDataOptions {
+  archivedChatsWiped: boolean;
   observabilityMode: 'persisted-only' | 'live-service';
   chatSearchDisposition: 'delete' | 'container-archived';
   deferTerminalRecordRetirement: boolean;
@@ -186,6 +190,7 @@ function normalizeCleanupOptions(
   options: CleanupPersistedWorktreeDataOptions | undefined,
 ): NormalizedCleanupPersistedWorktreeDataOptions {
   return {
+    archivedChatsWiped: options?.archivedChatsWiped ?? false,
     observabilityMode: options?.observabilityMode ?? 'persisted-only',
     chatSearchDisposition: options?.chatSearchDisposition ?? 'delete',
     deferTerminalRecordRetirement:
@@ -204,7 +209,9 @@ function buildCleanupTasks(
     {
       label: 'chat state',
       run: (): Promise<void> =>
-        getChatStateService().deleteScope({ projectId, worktreeId }),
+        options.archivedChatsWiped
+          ? Promise.resolve()
+          : getChatStateService().deleteScope({ projectId, worktreeId }),
     },
     {
       label: 'chat search index',
@@ -442,6 +449,47 @@ function buildCleanupTasks(
             worktreeId,
           });
         panelLayoutPersistenceStore.cancelPendingWrite(projectId, worktreeId);
+        // core-daemon is the sole deleter of panel-layout.json (CAN-9905): only
+        // ask the daemon to unlink it when desktop holds a confirmed
+        // dataCleanup fence for this worktree. When fence confirmation failed
+        // or daemon cleanup fails, suppress/defer the unlink, keep
+        // panel-layout.json untouched on disk, and retain a deferred purge entry.
+        const {
+          hasConfirmedWorktreeDataHold,
+          keepsData,
+          queueWorktreeDataPurge,
+        } = await import('./worktree-data-purge-queue');
+        let panelLayoutCleaned = false;
+        if (hasConfirmedWorktreeDataHold(projectId, worktreeId)) {
+          try {
+            await panelLayoutPersistenceStore.cleanupWorktreeLayout(
+              projectId,
+              worktreeId,
+              worktreeStorageKey(projectId, worktreeId),
+            );
+            panelLayoutCleaned = true;
+          } catch {
+            // Daemon cleanup failed; queue deferred purge below.
+          }
+        }
+        if (!panelLayoutCleaned) {
+          const tracksPlans = await keepsData({ projectId, worktreeId });
+          await queueWorktreeDataPurge({
+            projectId,
+            worktreeId,
+            ...(tracksPlans ? {} : { includePanelLayout: true }),
+          }).catch((queueError: unknown) => {
+            logMainProcessWarn(
+              'Failed to queue deferred panel-layout cleanup for deleted worktree.',
+              {
+                error:
+                  queueError instanceof Error
+                    ? queueError.message
+                    : String(queueError),
+              },
+            );
+          });
+        }
         await panelLayoutModePersistenceStore.cancelPendingInitialization(
           projectId,
           worktreeId,
@@ -596,12 +644,27 @@ async function cleanupPersistedWorktreeDataAsHolder(
     // plans back. When the caller already holds the dataCleanup fence across
     // both cleanup and registry row removal, skip acquiring a duplicate hold.
     if (!options?.worktreeDataHoldHeld) {
-      const { holdWorktreeDataForCleanup } =
-        await import('./worktree-data-purge-queue');
-      releaseWorktreeDataHold = await holdWorktreeDataForCleanup(
+      // A whole-workspace deletion (Cowork) holds every entry under one scope
+      // and one confirmation budget; reuse it rather than confirming each
+      // entry again, which a stalled daemon would turn into one ACK timeout
+      // per entry (CAN-9905).
+      const { holdWorktreeDataInWorkspaceDeletion } =
+        await import('./w5-workspace-directory-removal');
+      const scoped = await holdWorktreeDataInWorkspaceDeletion(
         projectId,
         worktreeId,
+        worktreeStorageKey(projectId, worktreeId),
       );
+      if (scoped !== null) {
+        releaseWorktreeDataHold = scoped;
+      } else {
+        const { holdWorktreeDataForCleanup } =
+          await import('./worktree-data-purge-queue');
+        releaseWorktreeDataHold = await holdWorktreeDataForCleanup(
+          projectId,
+          worktreeId,
+        );
+      }
     }
   } catch (error) {
     releaseWorktreeDataHold();
@@ -611,41 +674,41 @@ async function cleanupPersistedWorktreeDataAsHolder(
   }
   try {
     await watcherService.cancelLocalScope(projectId, worktreeId);
-    const warnings = await getChatStateService().runWithScopeDeletion(
-      scope,
-      async () => {
-        // Synchronous map cleanup: drop the worktree's main-side portal PR
-        // tracking (creation feed + last projected payload) so deleted worktrees
-        // do not pin entries for the process lifetime (CAN-1528 L2).
-        clearRemoteControlPrTracking(projectId, worktreeId);
-        clearPrMergeTracking(projectId, worktreeId);
-        const tasks = buildCleanupTasks(
-          projectId,
-          worktreeId,
-          normalizeCleanupOptions(options),
-        );
-        const metadataTaskIndex = tasks.findIndex(
-          (task) => task.label === 'worktree metadata',
-        );
-        const beforeMetadataTasks =
-          metadataTaskIndex === -1
-            ? tasks
-            : tasks.filter((_, index) => index !== metadataTaskIndex);
-        const metadataTasks =
-          metadataTaskIndex === -1 ? [] : [tasks[metadataTaskIndex]];
+    const cleanup = async (): Promise<string[]> => {
+      // Synchronous map cleanup: drop the worktree's main-side portal PR
+      // tracking (creation feed + last projected payload) so deleted worktrees
+      // do not pin entries for the process lifetime (CAN-1528 L2).
+      clearRemoteControlPrTracking(projectId, worktreeId);
+      clearPrMergeTracking(projectId, worktreeId);
+      const tasks = buildCleanupTasks(
+        projectId,
+        worktreeId,
+        normalizeCleanupOptions(options),
+      );
+      const metadataTaskIndex = tasks.findIndex(
+        (task) => task.label === 'worktree metadata',
+      );
+      const beforeMetadataTasks =
+        metadataTaskIndex === -1
+          ? tasks
+          : tasks.filter((_, index) => index !== metadataTaskIndex);
+      const metadataTasks =
+        metadataTaskIndex === -1 ? [] : [tasks[metadataTaskIndex]];
 
-        const cleanupWarnings: string[] = [];
-        cleanupWarnings.push(...(await runCleanupTasks(beforeMetadataTasks)));
-        // UI automation uses this checkpoint after the live chat sidecars have
-        // been removed but while the outer scope-deletion fence is still held.
-        // That makes a late renderer flush deterministic without changing any
-        // production build: `__CANOPY_E2E__` is compile-time false outside E2E.
-        await waitForE2eDeletionFenceCheckpoint();
-        cleanupWarnings.push(...(await runCleanupTasks(metadataTasks)));
+      const cleanupWarnings: string[] = [];
+      cleanupWarnings.push(...(await runCleanupTasks(beforeMetadataTasks)));
+      // UI automation uses this checkpoint after the live chat sidecars have
+      // been removed but while the outer scope-deletion fence is still held.
+      // That makes a late renderer flush deterministic without changing any
+      // production build: `__CANOPY_E2E__` is compile-time false outside E2E.
+      await waitForE2eDeletionFenceCheckpoint();
+      cleanupWarnings.push(...(await runCleanupTasks(metadataTasks)));
 
-        return cleanupWarnings;
-      },
-    );
+      return cleanupWarnings;
+    };
+    const warnings = options?.archivedChatsWiped
+      ? await cleanup()
+      : await getChatStateService().runWithScopeDeletion(scope, cleanup);
     worktreeDataRemoved = true;
     if (!options?.deferLocalWatcherCancellationCommit) {
       await watcherService.commitLocalScopeCancellation(projectId, worktreeId);
@@ -725,6 +788,7 @@ export async function rollbackWorkEntryWithCleanupHolds(
           projectId,
           worktreeId,
           includePanelLayoutMode: true,
+          includePanelLayout: true,
         }).catch(() => undefined);
       }
       await removeRow();

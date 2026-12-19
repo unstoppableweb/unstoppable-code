@@ -355,6 +355,143 @@ export function attachProjectPipelineShareLinks(
 }
 
 /**
+ * Read-only variant of {@link attachProjectPipelineShareLinks}: matches exact
+ * logical paths first (preserving aliases and `/var` vs `/private/var` checkout
+ * spellings), then uniquely matches unmatched file identities within the same
+ * checkout identity so renames keep their binding without ever duplicating a
+ * link onto a symlink alias or writing to disk.
+ */
+export function attachProjectPipelineShareLinksReadOnly(
+  options: ProjectPipelineShareLinksOptions,
+  pipelines: PipelineInfo[],
+  projectRootPath: string,
+  existingFilePaths: readonly string[] = pipelines.flatMap((pipeline) =>
+    pipeline.filePath ? [pipeline.filePath] : [],
+  ),
+  alternateProjectRootPath?: string,
+): PipelineInfo[] {
+  let links: Record<string, ProjectPipelineShareLink>;
+  try {
+    links = readProjectPipelineShareLinks(options.dataRoot);
+  } catch {
+    return pipelines;
+  }
+  let rootIdentity: string;
+  try {
+    rootIdentity = filesystemIdentity(projectRootPath);
+  } catch {
+    return pipelines;
+  }
+
+  const resolvedPrimaryRoot = path.resolve(projectRootPath);
+  const resolvedAlternateRoot = alternateProjectRootPath
+    ? path.resolve(alternateProjectRootPath)
+    : undefined;
+
+  const candidateKeysFor = (filePath: string): string[] => {
+    const keys: string[] = [projectPipelineShareLinkKey(filePath)];
+    if (
+      resolvedAlternateRoot &&
+      resolvedAlternateRoot !== resolvedPrimaryRoot
+    ) {
+      const resolvedFile = path.resolve(filePath);
+      const rel = path.relative(resolvedPrimaryRoot, resolvedFile);
+      if (
+        rel &&
+        rel !== '..' &&
+        !rel.startsWith(`..${path.sep}`) &&
+        !path.isAbsolute(rel)
+      ) {
+        const altKey = projectPipelineShareLinkKey(
+          path.join(resolvedAlternateRoot, rel),
+        );
+        if (!keys.includes(altKey)) keys.push(altKey);
+      }
+    }
+    return keys;
+  };
+
+  const allPaths = Array.from(
+    new Set([
+      ...existingFilePaths,
+      ...pipelines.flatMap((pipeline) =>
+        pipeline.filePath ? [pipeline.filePath] : [],
+      ),
+    ]),
+  );
+
+  const claimedLinkKeys = new Set<string>();
+  const matchedByPath = new Map<string, ShareRemoteMetadata>();
+  const unmatchedPaths: string[] = [];
+
+  // Pass 1: exact logical-path matches first so a symlink alias can never
+  // steal a link owned by the canonical logical path.
+  for (const filePath of allPaths) {
+    let matchedKey: string | undefined;
+    let matchedLink: ProjectPipelineShareLink | undefined;
+    for (const key of candidateKeysFor(filePath)) {
+      const candidate = links[key];
+      if (
+        candidate &&
+        candidate.rootIdentity === rootIdentity &&
+        !claimedLinkKeys.has(key)
+      ) {
+        matchedKey = key;
+        matchedLink = candidate;
+        break;
+      }
+    }
+    if (matchedKey && matchedLink) {
+      claimedLinkKeys.add(matchedKey);
+      matchedByPath.set(filePath, { ...matchedLink.remote });
+    } else {
+      unmatchedPaths.push(filePath);
+    }
+  }
+
+  // Pass 2: uniquely match renamed files by file identity within the same
+  // checkout identity, refusing ambiguous links or multiple aliases sharing
+  // the same file identity.
+  const identityByUnmatchedPath = new Map<string, string>();
+  const unmatchedPathCountByIdentity = new Map<string, number>();
+  for (const filePath of unmatchedPaths) {
+    try {
+      const fileIdentity = filesystemIdentity(filePath);
+      identityByUnmatchedPath.set(filePath, fileIdentity);
+      unmatchedPathCountByIdentity.set(
+        fileIdentity,
+        (unmatchedPathCountByIdentity.get(fileIdentity) ?? 0) + 1,
+      );
+    } catch {
+      // Unreadable candidate stays unmatched.
+    }
+  }
+
+  for (const filePath of unmatchedPaths) {
+    const fileIdentity = identityByUnmatchedPath.get(filePath);
+    if (!fileIdentity) continue;
+    if ((unmatchedPathCountByIdentity.get(fileIdentity) ?? 0) !== 1) continue;
+    const renamedMatches = Object.entries(links).filter(
+      ([candidateKey, candidate]) =>
+        !claimedLinkKeys.has(candidateKey) &&
+        candidate.rootIdentity === rootIdentity &&
+        candidate.fileIdentity === fileIdentity,
+    );
+    if (renamedMatches.length === 1) {
+      const [previousKey, renamedLink] = renamedMatches[0];
+      claimedLinkKeys.add(previousKey);
+      matchedByPath.set(filePath, { ...renamedLink.remote });
+    }
+  }
+
+  return pipelines.map((pipeline) => {
+    if (!pipeline.filePath) return pipeline;
+    const remote = matchedByPath.get(pipeline.filePath);
+    return remote ? { ...pipeline, remote } : pipeline;
+  });
+}
+
+/**
  * Read the recorded author-side link for one project definition, without
  * reconciling the catalog. Only the exact path in the same project root
  * matches; rename migration and identity refresh stay with discovery, so a

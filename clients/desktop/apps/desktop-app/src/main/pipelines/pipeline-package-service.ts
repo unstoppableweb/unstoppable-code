@@ -128,8 +128,10 @@ import {
   capabilityPackageBindingKey,
   capabilityPackageStepBindingKey,
   groupCapabilityPackageProviderTwins,
+  isPipelinePackageDigest,
   listCapabilityPackageExecutablePaths,
 } from '@canopy/protocol/pipelines';
+import { isCuratedCatalogKey } from '@canopy/protocol/plugin-catalog';
 import { isSafeCapabilityRelativePath } from '@canopy/protocol/capability-files';
 import {
   CUSTOM_SKILL_SOURCE_ID,
@@ -235,11 +237,13 @@ import {
   uploadPipelinePackageBlob,
 } from './canopy-server-client';
 import { getPublicPipelineShareSnapshot } from '../canopy-cloud/public-share-client';
+import { cloudAccountCredentialDigest } from '../canopy-cloud/daemon-account-route';
 import {
   CanopyCloudClientError,
   resolveCanopyCloudCredentialContext,
   type CanopyCloudCredentialContext,
 } from '../canopy-cloud/client';
+import { readCanopyCloudAccountWithStatus } from '../lib/canopy-cloud-account-store';
 import {
   PackageAnalysisBlockedError,
   PackageAnalysisMissingError,
@@ -4002,6 +4006,98 @@ export async function getAutomationCapabilityPackageReadiness(input: {
   source?: 'shared' | 'public' | 'curated';
 }): Promise<PipelinePackageReadiness> {
   const source = input.source ?? (input.publicShare ? 'public' : 'shared');
+  const allowCloudCredentials = source !== 'public';
+  if (daemonSharing) {
+    if (!isPipelinePackageDigest(input.packageRef?.digest)) {
+      return { status: 'invalid', requirements: [] };
+    }
+    if (source === 'curated' && !isCuratedCatalogKey(input.remoteId)) {
+      throw new Error('Invalid curated workflow key.');
+    }
+    let capturedCredential:
+      | { readonly accountId: string; readonly digest: string }
+      | undefined;
+    if (allowCloudCredentials) {
+      const accountRead = await readCanopyCloudAccountWithStatus();
+      if (accountRead.status !== 'ok') {
+        throw new CanopyCloudClientError(
+          'network-error',
+          'The automation service is unavailable.',
+        );
+      }
+      if (!accountRead.entry?.account?.id || !accountRead.entry.apiKey) {
+        throw new CanopyCloudClientError(
+          'missing-api-key',
+          `${BRAND.displayName} Cloud API key is required.`,
+        );
+      }
+      capturedCredential = {
+        accountId: accountRead.entry.account.id,
+        digest: cloudAccountCredentialDigest(accountRead.entry.apiKey),
+      };
+    }
+    const assertAccountUnchanged = async (): Promise<void> => {
+      if (!capturedCredential) return;
+      const current = await readCanopyCloudAccountWithStatus();
+      if (current.status !== 'ok') {
+        throw new CanopyCloudClientError(
+          'network-error',
+          'The automation service is unavailable.',
+        );
+      }
+      if (
+        current.entry?.account?.id !== capturedCredential.accountId ||
+        !current.entry.apiKey ||
+        cloudAccountCredentialDigest(current.entry.apiKey) !==
+          capturedCredential.digest
+      ) {
+        throw new CanopyCloudClientError(
+          'missing-api-key',
+          `The signed-in ${BRAND.displayName} Cloud account changed.`,
+        );
+      }
+    };
+    let snapshot: string | undefined;
+    if (source === 'shared' && pipelineResourceContextEnabled()) {
+      snapshot = await pipelineContextSnapshot();
+      const { getSharedAutomation } =
+        await import('../automations/canopy-server-client');
+      await getSharedAutomation(input.remoteId);
+      await assertPipelineContextSnapshot(snapshot);
+      await assertAccountUnchanged();
+    }
+    const { sharedAutomationDaemon } =
+      await import('../automations/daemon-shared-route');
+    const routeOptions =
+      snapshot !== undefined || capturedCredential !== undefined
+        ? {
+            ...(snapshot !== undefined ? { snapshot } : {}),
+            ...(capturedCredential !== undefined
+              ? { credential: capturedCredential }
+              : {}),
+          }
+        : undefined;
+    const daemonReadiness = await sharedAutomationDaemon.packageReadiness(
+      {
+        source,
+        remoteId: input.remoteId,
+        expectedPackageDigest: input.packageRef.digest,
+      },
+      routeOptions,
+    );
+    if (snapshot !== undefined) {
+      await assertPipelineContextSnapshot(snapshot);
+    }
+    await assertAccountUnchanged();
+    const refined = await refineDaemonPackageReadiness(daemonReadiness, {
+      allowCloudCredentials,
+    });
+    if (snapshot !== undefined) {
+      await assertPipelineContextSnapshot(snapshot);
+    }
+    await assertAccountUnchanged();
+    return refined;
+  }
   const download =
     source === 'public'
       ? await getPublicAutomationPackage(
@@ -4023,7 +4119,8 @@ export async function getAutomationCapabilityPackageReadiness(input: {
   return {
     ...(await evaluatePipelinePackageRequirements(
       download.manifest.environmentRequirements,
-      probePipelinePackageRequirement,
+      (requirement) =>
+        probePipelinePackageRequirement(requirement, { allowCloudCredentials }),
     )),
     includedResources: download.manifest.resources.map((resource) => ({
       id: resource.id,
@@ -5175,6 +5272,17 @@ export async function getPackageReadiness(
       ? { publisherNotes: daemonReadiness.publisherNotes }
       : {}),
   };
+  return refineDaemonPackageReadiness(readiness);
+}
+
+/**
+ * Refines daemon-evaluated package readiness with main's authoritative model,
+ * MCP, connector, Ollama, and enhanced-PATH probes.
+ */
+async function refineDaemonPackageReadiness(
+  readiness: PipelinePackageReadiness,
+  options?: { readonly allowCloudCredentials?: boolean },
+): Promise<PipelinePackageReadiness> {
   if (readiness.status === 'invalid' || readiness.requirements.length === 0) {
     return readiness;
   }
@@ -5194,7 +5302,7 @@ export async function getPackageReadiness(
       ) {
         return {
           ...requirement,
-          ...(await probePipelinePackageRequirement(requirement)),
+          ...(await probePipelinePackageRequirement(requirement, options)),
         };
       }
       return requirement;
@@ -5270,6 +5378,7 @@ export function mcpRequirementAvailability(
 
 async function probePipelinePackageModel(
   displayName: string,
+  options?: { readonly allowCloudCredentials?: boolean },
 ): Promise<RequirementAvailability> {
   const model = resolveKnownModel(displayName);
   const provider = model ? getProviderForModel(model) : undefined;
@@ -5296,15 +5405,15 @@ async function probePipelinePackageModel(
   }
 
   const gatewayRoute = resolveGatewayModelEntry(model);
-  const ownerPromise = resolveNavigationWorkOwner();
+  const allowCloudCredentials = options?.allowCloudCredentials !== false;
   const [nativeAuth, credits] = await Promise.all([
     gatewayRoute?.gatewayOnly
       ? Promise.resolve(null)
       : provider === 'claude'
         ? getCachedClaudeAuthStatusObserved('pipeline-package-readiness')
         : getCachedCodexAuthStatusObserved('pipeline-package-readiness'),
-    gatewayRoute
-      ? ownerPromise.then((owner) =>
+    gatewayRoute && allowCloudCredentials
+      ? resolveNavigationWorkOwner().then((owner) =>
           getAiCreditsRoutingContextWithStatus({ owner }),
         )
       : Promise.resolve(null),
@@ -5317,6 +5426,9 @@ async function probePipelinePackageModel(
   }
   if (
     nativeAuth?.probeFailed === true ||
+    (gatewayRoute !== undefined &&
+      gatewayRoute !== null &&
+      !allowCloudCredentials) ||
     credits?.degraded === true ||
     credits?.context?.creditsEligibilityKnown === false
   ) {
@@ -5332,6 +5444,7 @@ async function probePipelinePackageModel(
 
 export async function probePipelinePackageRequirement(
   requirement: PipelinePackageEnvironmentRequirement,
+  options?: { readonly allowCloudCredentials?: boolean },
 ): Promise<RequirementAvailability> {
   try {
     if (requirement.kind === 'connector') {
@@ -5345,10 +5458,13 @@ export async function probePipelinePackageRequirement(
     }
 
     if (requirement.kind === 'model') {
-      return await probePipelinePackageModel(requirement.displayName);
+      return await probePipelinePackageModel(requirement.displayName, options);
     }
 
     if (requirement.kind === 'mcp') {
+      if (options?.allowCloudCredentials === false) {
+        return UNKNOWN_REQUIREMENT;
+      }
       const byCatalogId = await getMcpServerStatusByCatalogId(
         requirement.displayName,
       );

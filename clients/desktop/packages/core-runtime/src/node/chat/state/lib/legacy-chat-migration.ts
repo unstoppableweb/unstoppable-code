@@ -711,8 +711,8 @@ async function assertNoLegacyChatFiles(
   }
 }
 
-/** A sealed scope's first version 2 state: no chats, nothing consumed. */
-function emptySealedScopeSource(): ChatMigrationSource {
+/** Initial state for a verified empty scope. No legacy files are consumed. */
+export function emptyChatMigrationSource(): ChatMigrationSource {
   const tabs = createEmptyChatTabsFile();
   return {
     revision: 0,
@@ -755,7 +755,7 @@ export async function migrateLegacyChatScope(
       async () => {
         if (store.sealing.sealed) {
           await assertNoLegacyChatFiles(paths);
-          return emptySealedScopeSource();
+          return emptyChatMigrationSource();
         }
         assertChatStorageWriteAllowed(
           options.writerPrincipal ?? 'electron_main',

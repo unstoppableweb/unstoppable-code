@@ -31,6 +31,7 @@ import { sendToWindow } from '../lib/window-send';
 import { notifyManagedDelegationLifetimePreferencesChanged } from '../agents/delegation/lifetime-status';
 import { notifyDesktopInventoryChanged } from '../services/desktop-inventory-sync-signals';
 import { personalCatalogPreferenceChanged } from '../services/personal-catalog-sync-host';
+import { ACCOUNT_PROXY_PREFERENCE_KEYS } from '../account-proxy/preference-commits';
 import { mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import {
@@ -528,14 +529,6 @@ function changedValues(
   return values;
 }
 
-const ACCOUNT_PROXY_PREFERENCE_KEYS = [
-  'accountProxyEnabled',
-  'accountProxyKeepChatOnOneAccount',
-  'accountProxyRouteClaude',
-  'accountProxyRouteCodex',
-  'accountProxyLocalStartWithApp',
-] as const;
-
 function sameJson(previous: unknown, next: unknown): boolean {
   return JSON.stringify(previous) === JSON.stringify(next);
 }
@@ -983,14 +976,6 @@ async function applyCommitSideEffects(
   // The dedicated `global-focus-shortcut:update` IPC is the intended chord
   // writer; a plain save re-syncs the registration after it persisted.
   await applySettledHostEffects(commit, host, defaultBrowserRegistration);
-  if (commitTouches(commit, ['aiCreditsRoutingMode'])) {
-    // Keep the routing-mode cache warm with the just-saved value so the next
-    // session spawn on any surface reflects the change immediately (the reader
-    // is non-blocking and would otherwise serve a stale value until refresh).
-    const { setAiCreditsRoutingModeCache } =
-      await import('../agents/ai-credits-routing');
-    setAiCreditsRoutingModeCache(normalized.aiCreditsRoutingMode ?? 'off');
-  }
 }
 
 /** What this launch did with the renderer scheme, for the Settings row. */

@@ -28,11 +28,15 @@ export interface UserMessagePresentation {
   } | null;
   /**
    * A live share message the person attached (CAN-10119): the quote marker
-   * leading the text, shown as the "Quoted <name>'s message" chip.
+   * leading the text, shown as the "Quoted <name>'s message" chip; and the
+   * room messages an `@agent` send attached (CAN-10563), shown as "N room
+   * messages attached".
    */
   readonly attachedLiveShareQuote: {
     readonly firstTextBlockIndex: number;
-    readonly commentId: string;
+    /** The message Attach to prompt quoted, if any. */
+    readonly quotedCommentId: string | null;
+    readonly roomCount: number;
     readonly body: string;
   } | null;
   /** The message's own text as the bubble shows it, `@file` references included. */
@@ -82,7 +86,12 @@ export function userMessagePresentation({
       ? null
       : parseLiveShareQuoteMarker(firstText);
   const attachedLiveShareQuote = quote
-    ? { firstTextBlockIndex, commentId: quote.commentId, body: quote.rest }
+    ? {
+        firstTextBlockIndex,
+        quotedCommentId: quote.quotedCommentId,
+        roomCount: quote.roomCommentIds.length,
+        body: quote.rest,
+      }
     : null;
   const copyText = blocks
     .flatMap((block, blockIndex) => {

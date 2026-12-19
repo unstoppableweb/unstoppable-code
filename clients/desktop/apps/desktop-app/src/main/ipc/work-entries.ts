@@ -216,6 +216,9 @@ export function registerWorkEntryHandlers(): void {
         ? {}
         : { sidebarItemGroupId: request.sidebarItemGroupId }),
       ...(request.title !== undefined ? { title: request.title } : {}),
+      ...(request.skipEmptyEntryReuse === true
+        ? { skipEmptyEntryReuse: true }
+        : {}),
     });
   });
 

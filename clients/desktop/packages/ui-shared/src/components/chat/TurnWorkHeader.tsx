@@ -274,8 +274,9 @@ export const TurnWorkHeader = forwardRef<
           ? 'live'
           : 'done';
   const label = headerLabel(state, completionStatus, seconds);
-  // One step row like every other, in the same text, starting at the step
-  // icons' left edge, with a hairline under it that closes the header. The
+  const completed = state === 'done' && completionStatus === 'complete';
+  // One step row starting at the step icons' left edge, with a hairline
+  // under it whether the steps are open or closed. The
   // row is 32px (44px on touch) in every state, Starting, Working, Waiting
   // and Worked alike, so nothing moves when the first output arrives or the
   // turn finishes; 8px above it, 4px from it to the hairline and 4px below
@@ -301,9 +302,6 @@ export const TurnWorkHeader = forwardRef<
           className="flex min-h-8 min-w-0 items-center pointer-coarse:min-h-11"
           data-turn-header-slot=""
         >
-          {/* The chat's body size (text-s), in the step rows' secondary ink:
-              the header names the work, so it reads at the steps' scale
-              rather than as a minor meta line. */}
           <StepRow
             ref={ref}
             icon={
@@ -325,6 +323,7 @@ export const TurnWorkHeader = forwardRef<
                 disabled={!title}
               >
                 <span
+                  className={completed ? 'canopy-transcript-body' : undefined}
                   tabIndex={!foldable && title ? 0 : undefined}
                   data-turn-step-count={stepCount}
                 >

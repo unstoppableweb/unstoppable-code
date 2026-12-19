@@ -1,4 +1,6 @@
+import { lstat, readFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import {
   CanopyOperationError,
   type CanopyDispatcherHandlerMap,
@@ -13,7 +15,10 @@ import {
   type CoreArchiveChatGetHandler,
   type CoreArchiveChatReadHandlers,
 } from '@canopy/core-runtime/node/archive/daemon-archive-reads';
-import { readCommittedChatStateOfDirectory } from '@canopy/core-runtime/node/chat/state/services/chat-state-v2-repository';
+import {
+  readCommittedChatCountsOfDirectory,
+  readCommittedChatStateOfDirectory,
+} from '@canopy/core-runtime/node/chat/state/services/chat-state-v2-repository';
 import {
   githubRepositoryOfRemote,
   recordedWorkspaceType,
@@ -28,7 +33,10 @@ import { createW5RecordImageReaders } from '@canopy/core-runtime/node/w5/record-
 import { CORE_ARCHIVE_PULL_REQUEST_QUERY_DEFINITIONS } from '@canopy/protocol/canopy-core';
 import { SINGLE_REPO_USAGE_REPO_ID } from '@canopy/protocol/github-pr-state';
 import { WORKSPACE_ROOT_REPO_ID } from '@canopy/protocol/ui-labels';
-import type { StorageOwnershipRow } from '@canopy/core-runtime/storage';
+import {
+  STORAGE_OWNERSHIP,
+  type StorageOwnershipRow,
+} from '@canopy/core-runtime/storage';
 import { archivedChatPage } from '@canopy/desktop-shared/lib/chat-history-serialization';
 import { isArchivedContainerExpired } from '@canopy/desktop-shared/lib/archive-retention';
 import { toArchivedContainerSummary } from '@canopy/desktop-shared/lib/archived-container-contracts';
@@ -42,39 +50,142 @@ import {
 } from '@canopy/protocol/canopy-core';
 import { portableDaemonArchivedTab } from './chat-host-transcript-projection';
 
+const APPEND_INTENT_FILENAME = '.append-intent.json';
+
+function parseAppendIntent(value: unknown):
+  | {
+      readonly createdAt: string;
+      readonly projectMcpServers?: readonly {
+        readonly serverId: string;
+        readonly configId: string;
+        readonly connectionId?: string;
+      }[];
+    }
+  | undefined {
+  if (
+    !isRecord(value) ||
+    value.version !== 1 ||
+    typeof value.createdAt !== 'string' ||
+    value.createdAt.length === 0
+  )
+    return undefined;
+  const rawServers = value.projectMcpServers;
+  if (rawServers === undefined) return { createdAt: value.createdAt };
+  if (!Array.isArray(rawServers)) return undefined;
+  const projectMcpServers: {
+    serverId: string;
+    configId: string;
+    connectionId?: string;
+  }[] = [];
+  for (const item of rawServers) {
+    if (
+      !isRecord(item) ||
+      typeof item.serverId !== 'string' ||
+      item.serverId.length === 0 ||
+      typeof item.configId !== 'string' ||
+      item.configId.length === 0 ||
+      (item.connectionId !== undefined &&
+        (typeof item.connectionId !== 'string' ||
+          item.connectionId.length === 0))
+    )
+      return undefined;
+    projectMcpServers.push({
+      serverId: item.serverId,
+      configId: item.configId,
+      ...(item.connectionId !== undefined
+        ? { connectionId: item.connectionId }
+        : {}),
+    });
+  }
+  return { createdAt: value.createdAt, projectMcpServers };
+}
+
 /**
  * The archive Electron main writes, read under the same data root with the
  * manifest reader main uses (CAN-4098). It writes nothing: an expired
  * container is left for main's retention sweep and no disk usage is measured.
+ * When `.append-intent.json` remains from an interrupted retry append, counts
+ * and MCP defaults are reconciled read-only against committed chat storage so
+ * `core.archive.container.list` matches `core.archive.chat.summaries.list`.
  */
 export function createDaemonArchiveListHost(options: {
   /** The canonical data root the daemon serves. */
   readonly dataRoot: string;
   /** The clock the expiry filter reads; `Date.now` by default. */
   readonly now?: () => number;
+  /** Storage ownership rows for read-only committed count projection. */
+  readonly ownership?: readonly StorageOwnershipRow[];
 }): CoreArchiveHost {
   const { dataRoot } = options;
   const now = options.now ?? Date.now;
+  const ownership = options.ownership ?? STORAGE_OWNERSHIP;
   const archiveRoot = (workspaceId: string): string => {
     validateId(workspaceId, 'workspaceId');
     return join(dataRoot, 'workspaces', workspaceId, 'archived-containers');
   };
-  const manifestPath = (workspaceId: string, containerId: string): string => {
+  const containerDir = (workspaceId: string, containerId: string): string => {
     validateId(containerId, 'containerId');
-    return join(archiveRoot(workspaceId), containerId, 'container.json');
+    return join(archiveRoot(workspaceId), containerId);
   };
+  const manifestPath = (workspaceId: string, containerId: string): string =>
+    join(containerDir(workspaceId, containerId), 'container.json');
   return {
     async list(workspaceId) {
       const at = now();
       const manifests = await listArchivedContainerManifestsIn(
         workspaceId,
         archiveRoot,
-        (projectId, containerId) =>
-          readArchivedContainerManifestFile(
+        async (projectId, containerId) => {
+          const manifest = await readArchivedContainerManifestFile(
             projectId,
             containerId,
             manifestPath(projectId, containerId),
-          ),
+          );
+          const dir = containerDir(projectId, containerId);
+          const intentPath = join(dir, APPEND_INTENT_FILENAME);
+          try {
+            const stats = await lstat(intentPath);
+            if (!stats.isFile()) return manifest;
+            const intent = parseAppendIntent(
+              JSON.parse(await readFile(intentPath, 'utf8')),
+            );
+            if (!intent || intent.createdAt !== manifest.createdAt)
+              return manifest;
+            const counts = await readCommittedChatCountsOfDirectory(
+              dir,
+              containerId,
+              {
+                tabs: join(dir, 'chats.json'),
+                archives: join(dir, 'chat-archives.json'),
+                journal: join(dir, 'chat-journal.jsonl'),
+              },
+              ownership,
+            );
+            if (
+              !counts ||
+              (counts.chatCount === manifest.chatCount &&
+                counts.archivedChatCount === manifest.archivedChatCount)
+            )
+              return manifest;
+            const sameMcp = isDeepStrictEqual(
+              manifest.projectMcpServers,
+              intent.projectMcpServers,
+            );
+            const { projectMcpServers: _dropped, ...base } = manifest;
+            void _dropped;
+            return {
+              ...base,
+              ...(sameMcp && manifest.projectMcpServers
+                ? { projectMcpServers: manifest.projectMcpServers }
+                : {}),
+              chatCount: counts.chatCount,
+              archivedChatCount: counts.archivedChatCount,
+            };
+          } catch {
+            // Missing or unreadable intent falls back to raw container.json.
+            return manifest;
+          }
+        },
       );
       return manifests
         .filter((manifest) => !isArchivedContainerExpired(manifest, at))

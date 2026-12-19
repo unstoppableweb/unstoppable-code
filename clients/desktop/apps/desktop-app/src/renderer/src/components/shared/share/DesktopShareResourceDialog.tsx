@@ -33,6 +33,7 @@ import { loadSharedOrganizations, loadSharedTeams } from '@/lib/share-targets';
 import { resolveSharedResourceErrorMessage } from '@/lib/sharedResourceErrors';
 import { postShareToast } from '@/lib/share-toast';
 import { useCloudConnectGateStore } from '@/stores/cloudConnectGateStore';
+import { DesktopErrorBanner } from '@/components/shared/DesktopErrorBanner';
 import { useSidebarScopingContext } from '@/components/sidebar/useSidebarScopingContext';
 import { desktopPersonalOrganizationUpgradePort } from '@/lib/personal-organization-upgrade-port';
 import { unshareMarketplaceResource } from '@/lib/marketplaceUnshare';
@@ -173,6 +174,7 @@ export type DesktopShareResourceDialogProps = Omit<
   | 'onConnect'
   | 'onSetUpOrganization'
   | 'capabilityPackage'
+  | 'ErrorBanner'
 > & {
   readonly capabilityPackage?: DesktopShareCapabilityPackage;
   /**
@@ -294,6 +296,7 @@ export function DesktopShareResourceDialog({
       {...props}
       resourceNoun={resourceNoun}
       copy={mergedCopy}
+      ErrorBanner={DesktopErrorBanner}
       {...(context === undefined ? {} : { context })}
       {...(stopSharing === undefined ? {} : { stopSharing })}
       {...(capabilityPackage

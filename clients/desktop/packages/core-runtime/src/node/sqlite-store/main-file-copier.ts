@@ -75,7 +75,7 @@ export interface PlainNodeCopierScript {
 }
 
 const FLOOR_BYTES_PER_MS = 50_000; // 50 MB/s
-const FIXED_ALLOWANCE_MS = 10_000;
+export const MAIN_FILE_COPY_START_ALLOWANCE_MS = 10_000;
 const RESULT_MAX_BYTES = 4096;
 const SCRIPT_MAX_BYTES = 16 * 1024 * 1024;
 const SHA256_HEX = /^[0-9a-f]{64}$/;
@@ -279,7 +279,8 @@ function childRefusal(code: MainFileCopierCode): SqliteStoreError {
  */
 function copyDeadline(request: MainFileCopyRequest): number {
   const floor =
-    Number(request.expect.size) / FLOOR_BYTES_PER_MS + FIXED_ALLOWANCE_MS;
+    Number(request.expect.size) / FLOOR_BYTES_PER_MS +
+    MAIN_FILE_COPY_START_ALLOWANCE_MS;
   const remaining = request.remainingMs();
   const allowed = Number.isNaN(remaining) ? 0 : Math.min(remaining, floor);
   return performance.now() + allowed;

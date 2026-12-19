@@ -110,9 +110,11 @@ import {
   OPERATION_LEDGER_OWNER_GRANTS,
   WORKER_TERMINAL_GRANTS,
   WORKER_CATALOG_CACHE_GRANTS,
+  WORKER_CATALOG_GRANTS,
   WORKER_OPERATION_RECEIPT_INSTRUCTION_DEFINITIONS,
   ANTIGRAVITY_RUNTIME_GRANT,
   WORKER_AGENT_PROVIDER_USAGE_GRANT,
+  WORKER_SHARED_ARTIFACT_GRANTS,
   WORKER_OPERATION_RECEIPT_QUERY_DEFINITIONS,
   type CanopyCallerDescriptor,
 } from '@canopy/protocol/canopy-core';
@@ -185,6 +187,7 @@ export const DAEMON_PEER_SCOPED_IDEMPOTENCY: ReadonlySet<string> = new Set([
   'worker.agent.subagent.interrupt',
   'worker.catalog.cache.publish',
   'worker.catalog.cache.publishPair',
+  'worker.catalog.materialize',
 ]);
 
 /**
@@ -555,6 +558,7 @@ export function daemonWorkerCaller(
   options: {
     readonly terminals?: boolean;
     readonly catalogCache?: boolean;
+    readonly catalogMaterialization?: boolean;
     readonly codeGraph?: boolean;
     readonly scripts?: boolean;
     readonly pipelines?: boolean;
@@ -563,6 +567,7 @@ export function daemonWorkerCaller(
     readonly antigravityRuntime?: boolean;
     readonly agentProviders?: boolean;
     readonly agentProviderUsage?: boolean;
+    readonly sharedArtifactSource?: boolean;
     readonly agentHelpers?: boolean;
   } = {},
 ): CanopyCallerDescriptor {
@@ -588,6 +593,10 @@ export function daemonWorkerCaller(
       ...(options.catalogCache
         ? [WORKER_CATALOG_CACHE_GRANTS.scan, WORKER_CATALOG_CACHE_GRANTS.write]
         : []),
+      // CAN-9911: and worker catalog materialization sent by the proven owner.
+      ...(options.catalogMaterialization
+        ? [WORKER_CATALOG_GRANTS.read, WORKER_CATALOG_GRANTS.write]
+        : []),
       // CAN-5089: and its code-graph builds and reads.
       ...(options.codeGraph ? WORKER_CODE_GRAPH_CALLER_GRANTS : []),
       // CAN-5087: and its script runs, reads and output streams.
@@ -608,6 +617,10 @@ export function daemonWorkerCaller(
       // CAN-9909: and the provider usage snapshot its proven peer publishes.
       ...(options.agentProviderUsage
         ? [WORKER_AGENT_PROVIDER_USAGE_GRANT]
+        : []),
+      // CAN-9907: and the shared artifact source reads its proven peer sends.
+      ...(options.sharedArtifactSource
+        ? [WORKER_SHARED_ARTIFACT_GRANTS.read]
         : []),
       // CAN-9909 H: and the owner's agent host requests and portable helper
       // requests, where the helper host is composed. The core admits only
@@ -692,6 +705,8 @@ interface DaemonCoreOptions {
   readonly worktreeActivity?: RuntimeModule;
   /** `core.panelLayout.*` default templates and layout modes over the data root (CAN-9905). */
   readonly panelLayout?: RuntimeModule;
+  /** `core.scriptActions.*` sole writer & scanner over the data root (CAN-9910). */
+  readonly scriptActions?: RuntimeModule;
   /** `core.workspace.localRepository.*` add-repository reads (CAN-9912), bundled or split. */
   readonly localRepositories?: RuntimeModule;
   /** `core.memory.snapshot.list` over the data root's device-local memory. */
@@ -838,6 +853,8 @@ interface DaemonCoreOptions {
   readonly pipelineShared?: RuntimeModule;
   /** `core.automation.shared.*` cloud reads, writes and public links (CAN-9910). */
   readonly automationShared?: RuntimeModule;
+  /** `core.slack.interestTerms.*`, the Slack interest profile sync and tab (CAN-9910). */
+  readonly slackInterestTerms?: RuntimeModule;
   /** Plugin and marketplace reads and operation-progress stream (CAN-3166 S8). */
   readonly pluginReads?: RuntimeModule;
   /** MCP curated catalog, remote image cache, read-only removal candidates and inspection, and recommended connectors (CAN-3166 S11b). */
@@ -889,6 +906,8 @@ interface DaemonCoreOptions {
    */
   readonly providerAuth?: RuntimeModule;
   readonly automationStore?: RuntimeModule;
+  /** Sole writer of App Advisor watcher stores (CAN-9910 advwatch S2). */
+  readonly watcherStore?: RuntimeModule;
   /** Automation run archive reads (CAN-9910 S8). */
   readonly automationRuns?: RuntimeModule;
   /** AI Gateway model catalog refresh (CAN-9909); the daemon owns the cache. */
@@ -964,6 +983,8 @@ interface DaemonCoreOptions {
   readonly skillSuggestions?: RuntimeModule;
   /** Electron main's PR watcher refresh ledger (CAN-9912). */
   readonly githubRefreshLedger?: RuntimeModule;
+  /** External project imports ledger (CAN-9912 L6). */
+  readonly externalProjectLedger?: RuntimeModule;
   /** CAN-9912 S3f: the PR poller, inert until the S4 cutover. */
   readonly githubPrPoller?: RuntimeModule;
   /**
@@ -1024,6 +1045,12 @@ export interface CanopyDaemonGraphOptions extends DaemonCoreOptions {
    * catalog and cache index (CAN-9911 T03). The bundled composition only.
    */
   readonly catalogCache?: RuntimeModule;
+  /**
+   * `worker.catalog.{materialize,materialization.get,materialization.release}`:
+   * the daemon's sole owner of catalog materializations and in-process MCP
+   * secret grant redemption (CAN-9911). The bundled composition only.
+   */
+  readonly catalogMaterialization?: RuntimeModule;
   /**
    * `worker.codeGraph.*` over budgeted graph hosts (CAN-5089; on Windows
    * CAN-5091). The bundled composition only.
@@ -1127,6 +1154,11 @@ export interface CanopyDaemonGraphOptions extends DaemonCoreOptions {
    * Electron main publishes. Bundled composition only.
    */
   readonly agentProviderUsage?: RuntimeModule;
+  /**
+   * Shared artifact source reads (`worker.sharedArtifact.source.*`, CAN-9907).
+   * Bundled composition only.
+   */
+  readonly sharedArtifactSource?: RuntimeModule;
   readonly antigravityRuntime?: RuntimeModule;
   /**
    * The helper owner channel (CAN-9909 B1): `worker.agent.hostRequests` and
@@ -1167,6 +1199,7 @@ function coreModules(options: DaemonCoreOptions): RuntimeModule[] {
     ...(options.worktreeReads ? [options.worktreeReads] : []),
     ...(options.worktreeActivity ? [options.worktreeActivity] : []),
     ...(options.panelLayout ? [options.panelLayout] : []),
+    ...(options.scriptActions ? [options.scriptActions] : []),
     ...(options.localRepositories ? [options.localRepositories] : []),
     ...(options.memoryMaintenanceReads ? [options.memoryMaintenanceReads] : []),
     ...(options.approvalRules ? [options.approvalRules] : []),
@@ -1227,6 +1260,7 @@ function coreModules(options: DaemonCoreOptions): RuntimeModule[] {
     ...(options.orgMemoryFeedback ? [options.orgMemoryFeedback] : []),
     ...(options.pipelineShared ? [options.pipelineShared] : []),
     ...(options.automationShared ? [options.automationShared] : []),
+    ...(options.slackInterestTerms ? [options.slackInterestTerms] : []),
     ...(options.pluginReads ? [options.pluginReads] : []),
     ...(options.catalogMcpCurated ? [options.catalogMcpCurated] : []),
     ...(options.catalogSelection ? [options.catalogSelection] : []),
@@ -1258,6 +1292,7 @@ function coreModules(options: DaemonCoreOptions): RuntimeModule[] {
       : []),
     ...(options.providerAuth ? [options.providerAuth] : []),
     ...(options.automationStore ? [options.automationStore] : []),
+    ...(options.watcherStore ? [options.watcherStore] : []),
     ...(options.automationRuns ? [options.automationRuns] : []),
     ...(options.modelHarnessAssignments
       ? [options.modelHarnessAssignments]
@@ -1283,6 +1318,7 @@ function coreModules(options: DaemonCoreOptions): RuntimeModule[] {
     ...(options.skillShareNudges ? [options.skillShareNudges] : []),
     ...(options.skillSuggestions ? [options.skillSuggestions] : []),
     ...(options.githubRefreshLedger ? [options.githubRefreshLedger] : []),
+    ...(options.externalProjectLedger ? [options.externalProjectLedger] : []),
     ...(options.githubPrPoller ? [options.githubPrPoller] : []),
     ...(options.mcpAccountOps ? [options.mcpAccountOps] : []),
     ...(options.delegationControl ? [options.delegationControl] : []),
@@ -1295,10 +1331,16 @@ function coreModules(options: DaemonCoreOptions): RuntimeModule[] {
 }
 
 const GRAPH_TIMING = { phaseDeadlineMs: 5_000, shutdownTimeoutMs: 2_000 };
-// CAN-9912: a cancelled branch list answers only once its handler, and any
-// Git or remote-default write it started, has settled.
+// CAN-9912: a cancelled branch list or destructive journal inspection answers
+// only once its handler, and any probe or write it started, has settled; a
+// cancelled Cowork rollback only once its restore and store-lock release have
+// finished.
 const DAEMON_DRAINED_QUERIES: { drainedQueries: ReadonlySet<string> } = {
-  drainedQueries: new Set(['worker.git.branch.list']),
+  drainedQueries: new Set([
+    'worker.git.branch.list',
+    'core.worktree.recovery.journal.read',
+    'core.workspace.item.rollbackPromoted',
+  ]),
 };
 
 /**
@@ -1311,6 +1353,7 @@ export async function createCanopyDaemonGraph(
   const workerCaller = daemonWorkerCaller(authorityOf(options.identity), {
     terminals: options.terminals !== undefined,
     catalogCache: options.catalogCache !== undefined,
+    catalogMaterialization: options.catalogMaterialization !== undefined,
     codeGraph: options.codeGraph !== undefined,
     scripts: options.scripts !== undefined,
     pipelines: options.pipelines !== undefined,
@@ -1319,6 +1362,7 @@ export async function createCanopyDaemonGraph(
     antigravityRuntime: options.antigravityRuntime !== undefined,
     agentProviders: options.agentProviders !== undefined,
     agentProviderUsage: options.agentProviderUsage !== undefined,
+    sharedArtifactSource: options.sharedArtifactSource !== undefined,
     agentHelpers: options.agentHelpers !== undefined,
   });
   const workerBinding = await (
@@ -1340,6 +1384,9 @@ export async function createCanopyDaemonGraph(
         : []),
       ...(options.terminals ? [options.terminals] : []),
       ...(options.catalogCache ? [options.catalogCache] : []),
+      ...(options.catalogMaterialization
+        ? [options.catalogMaterialization]
+        : []),
       ...(options.codeGraph ? [options.codeGraph] : []),
       ...(options.scripts ? [options.scripts] : []),
       ...(options.worktreeSetup ? [options.worktreeSetup] : []),
@@ -1383,6 +1430,7 @@ export async function createCanopyDaemonGraph(
       ...(options.antigravityRuntime ? [options.antigravityRuntime] : []),
       ...(options.agentProviders ? [options.agentProviders] : []),
       ...(options.agentProviderUsage ? [options.agentProviderUsage] : []),
+      ...(options.sharedArtifactSource ? [options.sharedArtifactSource] : []),
       ...(options.agentHelpers ? [options.agentHelpers] : []),
       ...(options.agentSessionEvents
         ? [
@@ -1433,9 +1481,17 @@ export async function createCanopyDaemonGraph(
     },
     peerScopedIdempotency: DAEMON_PEER_SCOPED_IDEMPOTENCY,
     replayedKeyedInstructions: DAEMON_REPLAYED_KEYED_INSTRUCTIONS,
-    ...(options.instructionGuard && {
-      instructionGuard: options.instructionGuard,
-    }),
+    instructionGuard(operation, params, context) {
+      if (
+        (operation === 'worker.catalog.materialize' ||
+          operation === 'worker.catalog.materialization.release') &&
+        (daemonPrincipalFor(context) !== 'owning-core' ||
+          context.caller.interfaceKind !== 'desktop')
+      ) {
+        throw canopyPermissionDeniedError();
+      }
+      return options.instructionGuard?.(operation, params, context);
+    },
     streamGuard(operation, params, context, sink) {
       if (
         operation === 'worker.agent.session.events' &&
@@ -1478,9 +1534,17 @@ export function createCanopyDaemonSplitGraph(
     ...(options.onServiceStart && { onServiceStart: options.onServiceStart }),
     principalFor: daemonPrincipalFor,
     peerScopedIdempotency: DAEMON_PEER_SCOPED_IDEMPOTENCY,
-    ...(options.instructionGuard && {
-      instructionGuard: options.instructionGuard,
-    }),
+    instructionGuard(operation, params, context) {
+      if (
+        (operation === 'worker.catalog.materialize' ||
+          operation === 'worker.catalog.materialization.release') &&
+        (daemonPrincipalFor(context) !== 'owning-core' ||
+          context.caller.interfaceKind !== 'desktop')
+      ) {
+        throw canopyPermissionDeniedError();
+      }
+      return options.instructionGuard?.(operation, params, context);
+    },
     ...(options.streamGuard && { streamGuard: options.streamGuard }),
     operationReceipts: true,
     ...GRAPH_TIMING,

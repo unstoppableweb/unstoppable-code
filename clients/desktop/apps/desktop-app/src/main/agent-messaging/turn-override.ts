@@ -36,7 +36,10 @@ import { readWorkspaceApprovals } from '../lib/approvals-persistence';
 import { readChatTabsFile } from '../lib/chat-tabs-reader';
 import { mergePluginSelections } from '../lib/plugin-selection-utils';
 import { readPreferencesFile } from '../lib/preferences-store';
-import { resolveFreshPinHarness } from '../models/fresh-pin-harness';
+import {
+  freshPinAwaitsAssignments,
+  resolveFreshPinHarness,
+} from '../models/fresh-pin-harness';
 import { requireLaneAwareDefaultSelection } from '../lib/default-model-lane-resolver';
 import { isCoworkWorkspace } from '../lib/workspace-registry';
 import { readWorkspaceApprovalsManifest } from '../lib/workspace-approvals-manifest';
@@ -290,8 +293,23 @@ export async function resolveChatTurnOverride(
       namedModel);
   if (request.model && !model)
     throw new Error('The workflow model is unavailable.');
+  // While the assignments are unread, naming the chat's own model keeps the
+  // chat's pin, harness and provider, instead of being refused (a gateway
+  // model's provider also follows its assignment); after the read it pins
+  // as before.
+  const tabPin =
+    model !== undefined &&
+    model === tab.model &&
+    tab.executionHarness !== undefined &&
+    freshPinAwaitsAssignments(model)
+      ? {
+          harness: tab.executionHarness,
+          providerType: tab.providerType ?? requireProviderForModel(model),
+        }
+      : undefined;
   const harness = model
-    ? resolveFreshPinHarness(model, { intent: 'turn-override' })
+    ? (tabPin?.harness ??
+      resolveFreshPinHarness(model, { intent: 'turn-override' }))
     : undefined;
   if (model && !harness) throw new Error('The workflow model is unsupported.');
   const selectedModel = model ?? tab.model;
@@ -311,7 +329,9 @@ export async function resolveChatTurnOverride(
     await assertOpenCodeModelAvailable(selectedModel);
     assertOpenCodeConnectionGeneration(opencodeGeneration);
   }
-  const providerType = model ? requireProviderForModel(model) : undefined;
+  const providerType = model
+    ? (tabPin?.providerType ?? requireProviderForModel(model))
+    : undefined;
   const providerChanged =
     model !== undefined &&
     (harness !== tab.executionHarness || providerType !== tab.providerType);

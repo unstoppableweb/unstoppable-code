@@ -10,9 +10,14 @@ import {
 } from '@canopy/desktop-shared/lib/effective-plugin-selections';
 import { accountMcpAuthState } from '../mcp/connection-status';
 import {
-  readMcpAccountIndexEntry,
+  lookupMcpAccountIndexEntry,
+  mcpAccountRoutingFields,
   pluginMcpCuratedKey,
 } from '../mcp/account-routing';
+import {
+  deviceIndexOnce,
+  type McpDeviceIndex,
+} from '../lib/daemon-mcp-server-route';
 import {
   CURATED_PLUGIN_MCP_AMBIGUOUS,
   CURATED_PLUGIN_MCP_LIST_UNAVAILABLE,
@@ -214,6 +219,7 @@ async function buildStandaloneEntry(
   defaultHandler: McpHttpAuthHandler,
   warnings: string[],
   accountConnections: () => Promise<AccountMcpConnection[] | null>,
+  deviceIndex: McpDeviceIndex,
 ): Promise<DetectedMcpServerInfo | null> {
   const accountOnly =
     legacyAccountMcpConnectionId(ref.serverId) !== undefined ||
@@ -250,7 +256,10 @@ async function buildStandaloneEntry(
   }
 
   const definition = file.server.definition;
-  const indexEntry = await readMcpAccountIndexEntry(definition.id);
+  const indexEntry = mcpAccountRoutingFields(
+    lookupMcpAccountIndexEntry(await deviceIndex(), definition.id),
+    definition.id,
+  );
   const base: DetectedMcpServerInfo = {
     key: `${ref.source}:${definition.id}:${config.id}`,
     source: ref.source,
@@ -415,6 +424,7 @@ async function buildCuratedPluginEntry(args: {
   warnings: string[];
   accountConnections: () => Promise<AccountMcpConnection[] | null>;
   desktopOnlyKeys: () => Promise<ReadonlySet<string>>;
+  deviceIndex: McpDeviceIndex;
 }): Promise<DetectedMcpServerInfo> {
   const { base, curatedKey } = args;
   const unbound: DetectedMcpServerInfo = {
@@ -479,7 +489,7 @@ async function buildCuratedPluginEntry(args: {
       };
     }
   }
-  const device = await findCuratedDeviceMcpServer(curatedKey);
+  const device = await findCuratedDeviceMcpServer(curatedKey, args.deviceIndex);
   if (device) {
     const deviceEntry = await buildStandaloneEntry(
       {
@@ -491,6 +501,7 @@ async function buildCuratedPluginEntry(args: {
       args.defaultHandler,
       args.warnings,
       args.accountConnections,
+      args.deviceIndex,
     );
     if (deviceEntry) {
       return {
@@ -573,6 +584,7 @@ async function buildPluginEntry(
   accountConnections: () => Promise<AccountMcpConnection[] | null>,
   desktopOnlyKeys: () => Promise<ReadonlySet<string>>,
   catalogServers: () => Promise<readonly CuratedMcpServerEntry[] | null>,
+  deviceIndex: McpDeviceIndex,
   provider?: 'claude' | 'codex',
 ): Promise<DetectedMcpServerInfo | null> {
   const url = readString(rawValue, 'url');
@@ -634,6 +646,7 @@ async function buildPluginEntry(
       warnings,
       accountConnections,
       desktopOnlyKeys,
+      deviceIndex,
     });
   }
   // The same rule as the resolver: a third-party member whose URL names a
@@ -812,6 +825,7 @@ async function buildPluginEntries(
   accountConnections: () => Promise<AccountMcpConnection[] | null>,
   desktopOnlyKeys: () => Promise<ReadonlySet<string>>,
   catalogServers: () => Promise<readonly CuratedMcpServerEntry[] | null>,
+  deviceIndex: McpDeviceIndex,
   provider?: 'claude' | 'codex',
   primaryPluginPath?: string | null,
 ): Promise<DetectedMcpServerInfo[]> {
@@ -841,6 +855,7 @@ async function buildPluginEntries(
           accountConnections,
           desktopOnlyKeys,
           catalogServers,
+          deviceIndex,
           provider,
         ),
     ),
@@ -1005,6 +1020,8 @@ export async function listDetectedMcpServersForSelections(
   const loadCatalogServers = (): Promise<
     readonly CuratedMcpServerEntry[] | null
   > => (catalogServers ??= readCachedCuratedMcpServerEntries());
+  // One device index read for the whole list (CAN-10371).
+  const deviceIndex = deviceIndexOnce();
   const preferences = await readPreferencesFile();
   const defaultHandler = preferences.mcpHttpAuthDefaultHandler;
   const standaloneRefs = new Map<string, StandaloneInventoryRef>();
@@ -1066,6 +1083,7 @@ export async function listDetectedMcpServersForSelections(
       defaultHandler,
       warnings,
       loadAccountConnections,
+      deviceIndex,
     );
     if (entry) {
       servers.push(entry);
@@ -1125,6 +1143,7 @@ export async function listDetectedMcpServersForSelections(
         loadAccountConnections,
         loadDesktopOnlyKeys,
         loadCatalogServers,
+        deviceIndex,
         provider,
         primaryPath,
       )) {

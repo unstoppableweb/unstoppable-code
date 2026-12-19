@@ -5,7 +5,7 @@ import {
 } from '@canopy/agent-actions/families/settings/script-preferences';
 import type { AgentActionResponse, AgentJson } from '@canopy/agent-actions';
 import type { ScriptActionsSnapshot } from '@canopy/protocol/script-actions';
-import { scriptActionsService } from '../services/script-actions-host';
+import { getDaemonScriptActionsRoute } from '../canopy-runtime/daemon-script-actions-route';
 import type { AppAdvisorToolRuntime } from '../app-advisor/runtime';
 
 /** No commands, file contents or terminal output enter the advisor context. */
@@ -45,13 +45,14 @@ export function dispatchDesktopScriptPreferences(
     execute: async (input, call) => {
       if (call.signal?.aborted)
         throw new Error('Script preference request was cancelled.');
+      const route = getDaemonScriptActionsRoute();
       const context = {
         projectId: input.workspaceId,
         worktreeId: input.inWorktreeId,
       };
       if (input.type === 'script_actions.open_review') {
         // Resolve the authorized target before asking the presentation host to open it.
-        await scriptActionsService.list(context);
+        await route.list(context, call.signal);
         const result = await call.host.dispatchRendererAction(
           input,
           expectedUiRevision,
@@ -66,23 +67,32 @@ export function dispatchDesktopScriptPreferences(
       }
       const snapshot =
         input.type === 'script_actions.list'
-          ? await scriptActionsService.list({
-              ...context,
-              includeDismissed: true,
-            })
+          ? await route.list(
+              {
+                ...context,
+                includeDismissed: true,
+              },
+              call.signal,
+            )
           : input.type === 'script_actions.rescan'
-            ? await scriptActionsService.rescan(context)
+            ? await route.rescan(context, call.signal)
             : input.type === 'script_actions.set_pin'
-              ? await scriptActionsService.setPinned({
-                  ...context,
-                  id: input.id,
-                  pinned: input.pinned,
-                })
-              : await scriptActionsService.setShortcut({
-                  ...context,
-                  id: input.id,
-                  accelerator: input.accelerator,
-                });
+              ? await route.setPinned(
+                  {
+                    ...context,
+                    id: input.id,
+                    pinned: input.pinned,
+                  },
+                  call.signal,
+                )
+              : await route.setShortcut(
+                  {
+                    ...context,
+                    id: input.id,
+                    accelerator: input.accelerator,
+                  },
+                  call.signal,
+                );
       return scriptPreferencesSummary(snapshot);
     },
   };

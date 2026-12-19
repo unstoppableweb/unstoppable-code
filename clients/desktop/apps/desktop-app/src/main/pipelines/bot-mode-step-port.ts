@@ -4,12 +4,21 @@
  * app owns. The decision itself is the Bot mode gate's (`botModeStepRefusal`).
  */
 import type { PipelineBotModeStepPort } from '@canopy/execution-engine/node/pipelines/executor/types';
+import {
+  isBotModeStepBlockReason,
+  type BotModeStepBlock,
+} from '@canopy/protocol/bots/bot-mode-step-block';
 import type { WorkerPipelineBotModeStep } from '@canopy/protocol/canopy-core';
 import { parseWorkspaceContext } from '@canopy/protocol/workspace-context';
 
 export type BotModeStepAnswer =
   | { readonly allowed: true }
-  | { readonly allowed: false; readonly message: string };
+  | {
+      readonly allowed: false;
+      readonly message: string;
+      /** Why, structured, for the run's surfaces (never parsed from text). */
+      readonly block?: BotModeStepBlock;
+    };
 
 /**
  * Decides one step. `executionContext` is the run's stored owner context;
@@ -26,9 +35,23 @@ export async function answerBotModeStep(
       ? null
       : (parseWorkspaceContext(executionContext) ?? 'unreadable');
   const refusal = await botModeStepRefusal(step, origins, owner);
-  return refusal === null
-    ? { allowed: true }
-    : { allowed: false, message: refusal.error.message };
+  if (refusal === null) return { allowed: true };
+  const { reason, mode, actionClass, botId, message } = refusal.error;
+  return {
+    allowed: false,
+    message,
+    // A step's refusal only ever has these reasons; any other is no block.
+    ...(isBotModeStepBlockReason(reason)
+      ? {
+          block: {
+            reason,
+            mode,
+            botId: botId ?? null,
+            actionClass,
+          },
+        }
+      : {}),
+  };
 }
 
 /** The in-process executor's step port. */

@@ -180,10 +180,7 @@ import {
   type AppAdvisorJson,
 } from './types';
 import type { RemoteControlState } from '@canopy/desktop-shared/types/remote-control';
-import {
-  closeDockedAppAdvisorForBack,
-  useAppAdvisorStore,
-} from '@/stores/appAdvisorStore';
+import { useAppAdvisorStore } from '@/stores/appAdvisorStore';
 import {
   CLAUDE_MAX_TURNS_MIN,
   CLAUDE_MAX_TURNS_MAX,
@@ -235,7 +232,11 @@ import {
   useGitHubStore,
   type GitShippingSource,
 } from '@/stores/githubStore';
-import { useNavigationHistoryStore } from '@/stores/navigationHistoryStore';
+import {
+  backClosesDockedPage,
+  closeDockedPageForBack,
+  useNavigationHistoryStore,
+} from '@/stores/navigationHistoryStore';
 import {
   askNavigationGuard,
   runWithoutNavigationGuard,
@@ -10831,12 +10832,13 @@ async function routeAction(
     }
     case 'navigation.go_back':
     case 'navigation.go_forward': {
-      // CAN-9059: Back on the docked Orchestrator page closes it, and reports
-      // success only when main says this request closed it. CAN-9261: it
-      // steps history only when main says the page was already hidden.
+      // CAN-9059: Back on a docked Bot page that history holds no step for
+      // closes it, and reports success only when main says this request
+      // closed it. CAN-9261: it steps history only when main says the page
+      // was already hidden. History steps on and off a recorded one.
       const dockClose =
-        action.type === 'navigation.go_back'
-          ? closeDockedAppAdvisorForBack()
+        action.type === 'navigation.go_back' && backClosesDockedPage()
+          ? closeDockedPageForBack()
           : null;
       if (dockClose !== null) {
         const outcome = await dockClose;

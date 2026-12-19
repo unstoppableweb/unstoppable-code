@@ -301,6 +301,12 @@ import {
 } from '../../chat-questions/respond';
 import * as chatStateServiceModule from '../chat-state-service';
 import { buildUserMessage } from '../chat-user-prompt-record';
+import { MODEL_HARNESS_ASSIGNMENTS_UNAVAILABLE_FOR_SEND } from '../../models/fresh-pin-harness';
+import {
+  markModelHarnessAssignmentsRead,
+  markModelHarnessAssignmentsUnread,
+  resetModelHarnessReadStateForTests,
+} from '../../models/model-harness-read-state';
 import {
   CHAT_SEND_AUTHORIZATION_REVOKED_MESSAGE,
   ChatSendAuthorizationRevokedError,
@@ -32554,6 +32560,97 @@ describe('chat state service', () => {
         ).resolves.toMatchObject({ outcome: 'applied' });
         expect((await savedTab(target))?.usage?.contextWindow).toBe(400_000);
       } finally {
+        initAiGatewayModels([], []);
+      }
+    });
+
+    // CAN-4706: the fork saves its harness, so while main hasn't read the
+    // assignments a gateway target is refused before anything is saved, even
+    // when its catalog default alone couldn't continue this chat; the summary
+    // stays free, and after the read the retry pins the saved override.
+    it('refuses a gateway continuation while the harness assignments are unread, then pins it after the read', async () => {
+      initAiGatewayModels(
+        [
+          {
+            id: 'gateway-gpt',
+            label: 'Gateway GPT',
+            recommendedHarness: 'claude',
+            contextWindow: 128_000,
+            supportsPromptCaching: false,
+            supportedThinkingLevels: ['medium'],
+            toolSchemaProfile: 'standard',
+          },
+        ],
+        [
+          {
+            modelId: 'gateway-gpt',
+            gatewayId: 'openai/gateway-gpt',
+            family: 'openai',
+            recommendedHarness: 'claude',
+            gatewayOnly: true,
+            contextWindow: 128_000,
+            supportsPromptCaching: false,
+            supportedThinkingLevels: ['medium'],
+            toolSchemaProfile: 'standard',
+          },
+        ],
+      );
+      markModelHarnessAssignmentsUnread();
+      try {
+        const target = await seeded();
+        remember(target, summaryInput, 'Host summary');
+        await expect(
+          continueRemotely(
+            target,
+            'remote-continue-unread',
+            'gateway-gpt',
+            'first',
+          ),
+        ).resolves.toMatchObject({
+          outcome: 'rejected',
+          reason: MODEL_HARNESS_ASSIGNMENTS_UNAVAILABLE_FOR_SEND,
+        });
+        expect(await savedTab(target, 'first')).toBeUndefined();
+        // A native target never waits on the assignments (D1 = b).
+        await expect(
+          continueRemotely(target, 'remote-continue-unread-native'),
+        ).resolves.toMatchObject({ outcome: 'applied' });
+        expect(await savedTab(target)).toMatchObject({
+          providerType: 'codex',
+          executionHarness: 'codex',
+        });
+
+        initModelHarnessAssignments({
+          revision: 1,
+          assignments: [
+            {
+              modelId: 'gateway-gpt',
+              source: 'ai-gateway',
+              harness: 'codex',
+              defaultHarness: 'claude',
+              configurable: true,
+              overridden: true,
+              availableHarnesses: ['claude', 'codex'],
+            },
+          ],
+        });
+        markModelHarnessAssignmentsRead();
+        remember(target, summaryInput, 'Host summary');
+        await expect(
+          continueRemotely(
+            target,
+            'remote-continue-after-read',
+            'gateway-gpt',
+            'second',
+          ),
+        ).resolves.toMatchObject({ outcome: 'applied' });
+        expect(await savedTab(target, 'second')).toMatchObject({
+          model: 'gateway-gpt',
+          providerType: 'codex',
+          executionHarness: 'codex',
+        });
+      } finally {
+        resetModelHarnessReadStateForTests();
         initAiGatewayModels([], []);
       }
     });

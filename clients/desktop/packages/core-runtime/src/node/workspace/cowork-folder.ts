@@ -21,11 +21,31 @@ export class CoworkFolderMissingError
   constructor(
     readonly workspaceId: string,
     root: string,
+    resolvedDetails?: { readonly folderName: string; readonly message: string },
   ) {
-    const folderName = basename(resolve(root)) || 'root';
-    super(`Couldn't find the "${folderName}" folder.`);
+    const folderName =
+      resolvedDetails?.folderName ?? (basename(resolve(root)) || 'root');
+    super(
+      resolvedDetails?.message ?? `Couldn't find the "${folderName}" folder.`,
+    );
     this.name = 'CoworkFolderMissingError';
     this.folderName = folderName;
+  }
+
+  /**
+   * Reconstructs a `CoworkFolderMissingError` instance from validated wire
+   * details returned by `core-daemon` so callers using `instanceof` keep exact
+   * fidelity without re-deriving `folderName` from a local filesystem path.
+   */
+  static fromPayload(payload: CoworkFolderMissing): CoworkFolderMissingError {
+    return new CoworkFolderMissingError(
+      payload.workspaceId,
+      payload.folderName,
+      {
+        folderName: payload.folderName,
+        message: payload.message,
+      },
+    );
   }
 }
 

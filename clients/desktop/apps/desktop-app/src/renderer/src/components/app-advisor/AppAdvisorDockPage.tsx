@@ -66,9 +66,10 @@ import { CoworkTopBar } from '@/components/panels/CoworkTopBar';
 import { CollapsedTitlebarToggle } from '@/components/sidebar/CollapsedTitlebarToggle';
 import { OpenDropdown } from '@/components/worktree/OpenDropdown';
 import { APP_ADVISOR_DOCK_EDGE_ROOM_PX } from '@/lib/appAdvisorDockEdgeRoom';
+import { liftsOverNativePages } from '@/components/overlay-layer/overlayLayerLift';
 import {
   ABOVE_BROWSER_NATIVE_PAGE_ATTRIBUTE,
-  hasBrowserNativeViewOverlay,
+  findBrowserNativeViewOverlays,
   publishNativePageAreaState,
   subscribeBrowserOverlayTopology,
 } from '@/lib/browserNativeOverlay';
@@ -436,16 +437,19 @@ function AppAdvisorDockSlot(): JSX.Element {
       // A slot with no box is hidden: an open live share hides the pages
       // it covers, this one included (CAN-10474).
       const hasBox = box.width > 0 && box.height > 0;
+      // A toast is drawn here for a frame before its layer lifts it over
+      // the page; hiding the page for it would take the composer's keyboard
+      // focus, so only overlays that stay here cover it.
       const visible =
         hasBox &&
-        !hasBrowserNativeViewOverlay(document, {
+        !findBrowserNativeViewOverlays(document, {
           left: box.left,
           top: box.top,
           right: box.right,
           bottom: box.bottom,
           width: box.width,
           height: box.height,
-        });
+        }).some((overlay) => !liftsOverNativePages(overlay));
       // Published at once, as a Browser page does: until the page is hidden
       // behind its still frame, the above-browser mirror draws the covering
       // overlay (a sidebar menu reaching over the page) over the live page.

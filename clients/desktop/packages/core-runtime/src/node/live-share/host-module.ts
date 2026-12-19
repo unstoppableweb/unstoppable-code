@@ -6,13 +6,19 @@ import {
   type LiveShareHostScope,
   type LiveShareViewerIdentity,
 } from '@canopy/protocol/canopy-core';
-import { LIVE_SHARE_FILE_READS_PER_SECOND } from '@canopy/protocol/live-share';
+import {
+  LIVE_SHARE_FILE_READS_PER_SECOND,
+  LIVE_SHARE_RANGE_READ_BURST_BYTES,
+  LIVE_SHARE_RANGE_READ_BYTES_PER_SECOND,
+  LIVE_SHARE_RANGE_READS_PER_SECOND,
+} from '@canopy/protocol/live-share';
 import {
   defineRuntimeModule,
   type RuntimeModule,
 } from '../../kernel/runtime-profile-graph';
 import { CanopyOperationError } from '../../runtime/errors';
 import type { LiveShareFileScope } from './file-scope';
+import { createLiveShareLayoutHub, type LiveShareLayoutHub } from './layout';
 import {
   liveShareNotAdmitted,
   type LiveShareHostGrantStore,
@@ -36,6 +42,8 @@ export interface LiveShareHostModuleOptions {
   readonly now?: () => number;
   /** How often an open stream is admitted again; 15 seconds by default. */
   readonly readmitIntervalMs?: number;
+  /** The shares' followed layouts (CAN-10565); built from `files` if absent. */
+  readonly layouts?: LiveShareLayoutHub;
 }
 
 export const LIVE_SHARE_READMIT_INTERVAL_MS = 15_000;
@@ -123,6 +131,54 @@ function createReadLimiter(now: () => number): (key: string) => boolean {
   };
 }
 
+/**
+ * Range reads per viewer device (CAN-10565), apart from the 20 whole-file
+ * reads: at most 32 a second, and a byte bucket of 16 MiB that refills at
+ * 8 MiB a second, charged the asked length before the read. A video then
+ * streams at up to 8 MiB a second and never takes the reads chat and file
+ * views need.
+ */
+function createRangeLimiter(
+  now: () => number,
+): (key: string, bytes: number) => boolean {
+  const devices = new Map<
+    string,
+    { times: number[]; tokens: number; at: number }
+  >();
+  return (key, bytes) => {
+    const at = now();
+    const device = devices.get(key) ?? {
+      times: [],
+      tokens: LIVE_SHARE_RANGE_READ_BURST_BYTES,
+      at,
+    };
+    device.times = device.times.filter((t) => at - t < 1_000);
+    device.tokens = Math.min(
+      LIVE_SHARE_RANGE_READ_BURST_BYTES,
+      device.tokens +
+        ((at - device.at) / 1_000) * LIVE_SHARE_RANGE_READ_BYTES_PER_SECOND,
+    );
+    device.at = at;
+    devices.set(key, device);
+    if (
+      device.times.length >= LIVE_SHARE_RANGE_READS_PER_SECOND ||
+      device.tokens < bytes
+    )
+      return false;
+    device.times.push(at);
+    device.tokens -= bytes;
+    if (devices.size > 4_096) {
+      for (const [entry, state] of devices)
+        if (
+          state.times.every((t) => at - t >= 1_000) &&
+          state.tokens >= LIVE_SHARE_RANGE_READ_BURST_BYTES
+        )
+          devices.delete(entry);
+    }
+    return true;
+  };
+}
+
 /** Admits a viewer by the relay's attestation; refuses with `notAdmitted`. */
 export type LiveShareAdmit = (
   viewer: LiveShareViewerIdentity,
@@ -163,9 +219,14 @@ export function createLiveShareHostModule(
 ): RuntimeModule {
   const { store, files } = options;
   const allowRead = createReadLimiter(options.now ?? Date.now);
+  const allowRange = createRangeLimiter(options.now ?? Date.now);
   const admit =
     options.admit ??
     createLiveShareAdmission({ store, files, now: options.now });
+  const layouts =
+    options.layouts ?? createLiveShareLayoutHub({ files, now: options.now });
+  const readmitIntervalMs =
+    options.readmitIntervalMs ?? LIVE_SHARE_READMIT_INTERVAL_MS;
 
   const limited = (viewer: LiveShareViewerIdentity): void => {
     if (!allowRead(`${viewer.grantId}\0${viewer.deviceId}`))
@@ -218,15 +279,42 @@ export function createLiveShareHostModule(
           limited(viewer);
           return files.read(scope, fileRootId, relativePath);
         },
+        // Admitted on every chunk, so a removed viewer's next chunk fails.
+        'core.liveShareHost.files.readRange': async ({
+          viewer,
+          ...request
+        }) => {
+          const scope = await admit(viewer);
+          if (
+            !allowRange(`${viewer.grantId}\0${viewer.deviceId}`, request.length)
+          )
+            throw new CanopyOperationError({
+              kind: 'resource_exhausted',
+              code: LIVE_SHARE_HOST_ERROR_CODES.rateLimited,
+              message: 'Too many file reads. Try again in a moment.',
+              retry: { kind: 'same_request', delayMs: 250 },
+            });
+          return files.readRange(scope, request);
+        },
       },
       instructions: {
-        'core.liveShareHost.share.put': (params) => store.putShare(params),
-        'core.liveShareHost.share.remove': async ({ shareId }) => ({
-          removed: await store.removeShare(shareId),
-        }),
-        'core.liveShareHost.share.end': async (params) => ({
-          ended: [...(await store.endShare(params))],
-        }),
+        'core.liveShareHost.share.put': async (params) => {
+          const share = await store.putShare(params);
+          // A share back under an id that ended follows again (CAN-10565).
+          layouts.reviveShare(share.shareId);
+          return share;
+        },
+        'core.liveShareHost.share.remove': async ({ shareId }) => {
+          const removed = await store.removeShare(shareId);
+          // Its followed layout goes with it (CAN-10565).
+          layouts.forgetShare(shareId);
+          return { removed };
+        },
+        'core.liveShareHost.share.end': async (params) => {
+          const ended = [...(await store.endShare(params))];
+          for (const share of ended) layouts.forgetShare(share.shareId);
+          return { ended };
+        },
         'core.liveShareHost.endedShares.settle': async ({ shareId }) => ({
           settled: await store.settleEndedShare(shareId),
         }),
@@ -235,6 +323,28 @@ export function createLiveShareHostModule(
         'core.liveShareHost.viewer.remove': async ({ shareId, viewerId }) => ({
           removed: await store.removeViewer(shareId, viewerId),
         }),
+        'core.liveShareHost.layout.publish': async ({
+          projectId,
+          entryId,
+          layout,
+        }) => {
+          const { share } = await store.get(projectId, entryId);
+          if (!share) {
+            layouts.forget(projectId, entryId);
+            return { published: false };
+          }
+          await layouts.publish(
+            {
+              shareId: share.shareId,
+              kind: share.kind,
+              projectId: share.projectId,
+              entryId: share.entryId,
+              title: share.title,
+            },
+            layout,
+          );
+          return { published: true };
+        },
       },
       streams: {
         'core.liveShareHost.files.watch': async (
@@ -259,8 +369,7 @@ export function createLiveShareHostModule(
           };
           const stop = readmitWhileOpen({
             admit: () => admit(viewer),
-            intervalMs:
-              options.readmitIntervalMs ?? LIVE_SHARE_READMIT_INTERVAL_MS,
+            intervalMs: readmitIntervalMs,
             signal: context.signal,
             end: (error) => {
               closeOnce();
@@ -270,6 +379,34 @@ export function createLiveShareHostModule(
           return (): void => {
             stop();
             closeOnce();
+          };
+        },
+        'core.liveShareHost.layout.watch': async (
+          { viewer },
+          context,
+          sink,
+        ) => {
+          // Not a file read: the session's 16 streams bound it, and a
+          // refused open would leave the viewer not following.
+          const scope = await admit(viewer);
+          let ended = false;
+          const unwatch = layouts.watch(scope.shareId, (layout) => {
+            if (!ended) sink.emit({ layout });
+          });
+          const stop = readmitWhileOpen({
+            admit: () => admit(viewer),
+            intervalMs: readmitIntervalMs,
+            signal: context.signal,
+            end: (error) => {
+              ended = true;
+              unwatch();
+              sink.end('error', liveShareStreamEndError(error));
+            },
+          });
+          return (): void => {
+            ended = true;
+            stop();
+            unwatch();
           };
         },
       },

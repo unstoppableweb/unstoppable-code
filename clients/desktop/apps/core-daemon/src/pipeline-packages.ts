@@ -85,7 +85,7 @@ function readStoredPipelineTextReadOnly(
   }
 }
 
-function probeRequirementInDaemon(
+export function probeRequirementInDaemon(
   requirement: PipelinePackageEnvironmentRequirement,
   env: Readonly<Record<string, string | undefined>>,
 ): Promise<PackageRequirementAvailability> {

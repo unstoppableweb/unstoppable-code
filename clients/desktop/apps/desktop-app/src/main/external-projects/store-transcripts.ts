@@ -21,8 +21,10 @@ import type { DiscoveredSession } from './types';
  * request asked for, and later requests in the round are answered from that
  * read: each round costs at most one copy per database. A T3 thread planned
  * to import through its Codex or Claude record is not in that read unless its
- * native record already failed and {@link demote} named it before the store
- * was read; one that fails later is fetched in a read of its own. A run whose
+ * native record already failed and {@link approveText} named it before the
+ * store was read; one that fails later is fetched in a read of its own. Only
+ * the T3 threads {@link approveText} names (those whose text fits what is
+ * left of the run's budget) are in that read. A run whose
  * chats all import natively never copies the T3 store at all. Nothing the run
  * did not admit is ever requested.
  *
@@ -31,9 +33,10 @@ import type { DiscoveredSession } from './types';
  * reports it as having nothing to import instead of as a read failure.
  */
 export class StoreTranscripts {
-  private readonly admitted: DiscoveredSession[];
-  /** Backed T3 threads whose native record failed, by T3 thread id. */
-  private readonly demoted = new Set<string>();
+  /** This round's admitted sessions; earlier rounds' are settled. */
+  private admitted: DiscoveredSession[];
+  /** This round's T3 threads whose text is read, by T3 thread id. */
+  private readonly textApproved = new Set<string>();
   /** This round's reads, by database. Earlier rounds' rows are released. */
   private readonly t3Reads = new Map<
     string,
@@ -59,20 +62,45 @@ export class StoreTranscripts {
    * to each database reads only this round's planned ids.
    */
   admit(sessions: readonly DiscoveredSession[]): void {
-    this.admitted.push(...sessions);
+    this.admitted = [...sessions];
+    this.textApproved.clear();
     this.t3Reads.clear();
     this.openCodeReads.clear();
   }
 
   /**
-   * Adds backed T3 threads whose native record failed to the T3 text read,
-   * so the threads one round demotes share one copy of the store. Takes
-   * effect for the next read of the store.
+   * Forgets that `sessions` were asked for: a round admitted them but did not
+   * read them (its free slots were filled first), so the next round's first
+   * read of their database fetches them with the rest of that round's ids
+   * rather than in a read of their own.
    */
-  demote(sessions: readonly DiscoveredSession[]): void {
+  release(sessions: readonly DiscoveredSession[]): void {
     for (const session of sessions) {
       if (session.kind === 't3-thread')
-        this.demoted.add(session.storeId ?? session.id);
+        this.requested
+          .get(`t3\0${session.sourcePath}`)
+          ?.delete(session.storeId ?? session.id);
+      if (session.kind === 'opencode-session')
+        this.requested
+          .get(`opencode\0${session.sourcePath}`)
+          ?.delete(session.storeId ?? session.id);
+      if (session.backing?.kind === 'opencode-session')
+        this.requested
+          .get(`opencode\0${session.backing.sourcePath}`)
+          ?.delete(session.backing.id);
+    }
+  }
+
+  /**
+   * Names the T3 threads of this round whose text is read (unbacked, or
+   * backed by a native record that failed), so they share one copy of the
+   * store and no other thread's text is fetched with them. Takes effect for
+   * the next read of the store.
+   */
+  approveText(sessions: readonly DiscoveredSession[]): void {
+    for (const session of sessions) {
+      if (session.kind === 't3-thread')
+        this.textApproved.add(session.storeId ?? session.id);
     }
   }
 
@@ -85,7 +113,7 @@ export class StoreTranscripts {
         (entry) =>
           entry.kind === 't3-thread' &&
           entry.sourcePath === dbPath &&
-          (!entry.backing || this.demoted.has(entry.storeId ?? entry.id)),
+          this.textApproved.has(entry.storeId ?? entry.id),
       )
       .map((entry) => entry.storeId ?? entry.id);
     const details = await this.read(

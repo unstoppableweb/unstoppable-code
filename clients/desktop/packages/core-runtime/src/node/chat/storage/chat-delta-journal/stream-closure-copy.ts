@@ -326,7 +326,10 @@ export async function copyStreamClosure(options: {
       streams.map(({ entry, child }) => [entry.streamKey, child]),
     );
     for (const { parent, entries } of selected) {
-      destination.childDeleteFence.restore(parent.targetChatId);
+      created.deferFenceRestore(
+        destination.childDeleteFence,
+        parent.targetChatId,
+      );
       const registrations: TranscriptStreamRegistration[] = [];
       for (const entry of entries) {
         const target = { ...entry.target, chatId: parent.targetChatId };

@@ -376,6 +376,9 @@ jest.mock('../../lib/daemon-automation-store-route', () =>
 jest.mock('../../lib/daemon-automation-run-route', () =>
   jest.requireActual<typeof AutomationDaemon>('../helpers/automation-daemon'),
 );
+jest.mock('../../lib/daemon-watcher-store-route', () =>
+  jest.requireActual<object>('../helpers/watcher-daemon'),
+);
 
 // On macOS, Linux, and Windows, the daemon owns pipeline_definitions (CAN-9910), so
 // desktop_cli writes are refused by assertAdmittedWriter and in-process reads
@@ -12085,8 +12088,13 @@ describe('the inventory sync reads each checkout pipeline once (CAN-9395)', () =
     const cwd = checkout(fixtures);
     const texts = new Set(Object.values(fixtures));
     const parsed = new Set<unknown>();
+    // Bounded discovery reads each document through one verified file
+    // handle; any other path read would show up as a readFile. Either way a
+    // document is read exactly once.
     const read = jest.spyOn(fsPromises, 'readFile');
     spies.push(read);
+    const opened = jest.spyOn(fsPromises, 'open');
+    spies.push(opened);
     let parses = 0;
     spies.push(
       jest
@@ -12105,13 +12113,16 @@ describe('the inventory sync reads each checkout pipeline once (CAN-9395)', () =
 
     const { rows, truncated } = await listStrict(cwd);
 
-    const reads = read.mock.calls
+    // The handle is opened on the document's real path, so compare names
+    // within the checkout's pipelines folder.
+    const reads = [...read.mock.calls, ...opened.mock.calls]
       .map(([file]) => (typeof file === 'string' ? file : ''))
-      .filter((file) => file.includes('can-9395-'));
+      .filter((file) => file.includes('can-9395-'))
+      .map((file) => file.split(/[\\/]/).slice(-3).join('/'));
     expect(truncated).toBe(false);
     expect(reads.sort()).toEqual([
-      join(cwd, '.canopy', 'pipelines', 'can-9395-alpha.yaml'),
-      join(cwd, '.canopy', 'pipelines', 'can-9395-beta.yaml'),
+      '.canopy/pipelines/can-9395-alpha.yaml',
+      '.canopy/pipelines/can-9395-beta.yaml',
     ]);
     expect(parses).toBe(2);
     expect(
@@ -15809,13 +15820,14 @@ describe('bounded project pipeline file reads (CAN-9466)', () => {
       ? error.reason
       : `not a refusal: ${error.message}`;
   /**
-   * Make the second real-path read of `target` (the loader's recheck with
-   * the file held open) report `replacement`, as a swap between the
-   * containment check and the open would.
+   * Make the `onRead`th real-path read of `target` (by default the second:
+   * the loader's recheck with the file held open) report `replacement`, as
+   * a swap between the containment check and the open would.
    */
   const swapOnRecheck = (
     target: string,
     replacement: string,
+    onRead = 2,
   ): jest.SpiedFunction<FsPromises['realpath']> => {
     const original = actualFs().realpath;
     let reads = 0;
@@ -15824,7 +15836,7 @@ describe('bounded project pipeline file reads (CAN-9466)', () => {
       .mockImplementation(async (candidate, options) => {
         if (String(candidate) === target) {
           reads += 1;
-          if (reads === 2) return replacement;
+          if (reads === onRead) return replacement;
         }
         return original(candidate, options);
       });
@@ -16341,7 +16353,10 @@ describe('bounded project pipeline file reads (CAN-9466)', () => {
             .map((source) => [source.ref.pipelineId, source.pipeline !== null]),
         );
       // Bounded discovery already leaves the oversize file out, so the
-      // refusal here is a file swapped once discovery listed it.
+      // refusal here is a file swapped once discovery listed it. Discovery
+      // open-and-verifies each file itself (two real-path reads: the check
+      // and the recheck with the file open), so the loader's recheck is the
+      // fourth read of the path.
       expect(await listed()).toEqual({
         [GOLDEN_PROJECT_PIPELINE_ID]: true,
       });
@@ -16351,6 +16366,7 @@ describe('bounded project pipeline file reads (CAN-9466)', () => {
           GOLDEN_PROJECT_PIPELINE_FILE,
         ),
         write('webhook-swapped.yaml', BOUNDED_YAML),
+        4,
       );
       expect(await listed()).toEqual({
         [GOLDEN_PROJECT_PIPELINE_ID]: false,

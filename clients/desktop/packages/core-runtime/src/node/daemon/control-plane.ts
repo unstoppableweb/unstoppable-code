@@ -18,6 +18,7 @@ import {
   CORE_ERROR_REFERENCE_CAPABILITY,
   CORE_TRANSPORT_INSTRUCTION_DEFINITIONS,
   CORE_CHAT_TRANSCRIPT_SEARCH_CANCEL,
+  CORE_WORKSPACE_ITEM_ROLLBACK_PROMOTED_CANCEL,
   WORKER_GIT_BRANCH_LIST_CANCEL,
   CoreRuntimeHealthGetResultSchema,
   CoreRuntimeInitializeParamsSchema,
@@ -124,9 +125,17 @@ const CANCELLABLE_QUERIES: ReadonlyMap<string, string> = new Map([
   ['worker.git.branch.list', WORKER_GIT_BRANCH_LIST_CANCEL],
   ['core.chat.transcript.search', CORE_CHAT_TRANSCRIPT_SEARCH_CANCEL],
 ]);
-const CANCEL_NOTIFICATIONS: ReadonlySet<string> = new Set(
-  CANCELLABLE_QUERIES.values(),
-);
+/** Instructions that take a request-scoped cancel the same way (CAN-9912). */
+const CANCELLABLE_INSTRUCTIONS: ReadonlyMap<string, string> = new Map([
+  [
+    'core.workspace.item.rollbackPromoted',
+    CORE_WORKSPACE_ITEM_ROLLBACK_PROMOTED_CANCEL,
+  ],
+]);
+const CANCEL_NOTIFICATIONS: ReadonlySet<string> = new Set([
+  ...CANCELLABLE_QUERIES.values(),
+  ...CANCELLABLE_INSTRUCTIONS.values(),
+]);
 
 /** Per-connection identity handed to the host's caller policy. */
 export interface CanopyControlConnectionIdentity {
@@ -186,7 +195,11 @@ export interface CanopyDaemonControlPlaneOptions {
   ) => CanopyCallerDescriptor;
   /** Admits owner connections; without it every owner proof is refused (CAN-5771). */
   readonly ownerProof?: CanopyOwnerProofVerifier;
-  /** Lets a same-user reopened desktop take over from a dead owner (CAN-6986). */
+  /**
+   * Lets a same-user reopened desktop take over from a dead owner (CAN-6986).
+   * Each owner-proved connection holds its owner lease while open
+   * (CAN-10553), so `ownerProof` must be this handover's verifier.
+   */
   readonly ownerHandover?: CanopyOwnerHandover;
   /**
    * CAN-5865 L10: the daemon's proof of its spawn secret for a proven
@@ -1059,6 +1072,7 @@ function serveControlConnection(
   const stream = async (
     request: CanopyJsonRpcRequest,
     caller: CanopyCallerDescriptor,
+    admittedLease?: { readonly leaseId: string } | null,
   ): Promise<void> => {
     const { id, method } = request;
     const registration = registrations.beginStream(
@@ -1075,11 +1089,18 @@ function serveControlConnection(
     let dropped = false;
     let forget: (() => void) | undefined;
     try {
+      const streamCaller = options.dispatchTagPrincipalFor
+        ? withDispatchTagPrincipal(
+            caller,
+            options.dispatchTagPrincipalFor(identity()),
+          )
+        : caller;
       const handle = await options.dispatcher.openStream(
         method,
         paramsFor(request),
         {
-          caller,
+          caller: streamCaller,
+          ...(admittedLease && { lease: { leaseId: admittedLease.leaseId } }),
           metadata: request.params._meta,
           signal: AbortSignal.any([connection.signal, registration.signal]),
         },
@@ -1175,7 +1196,9 @@ function serveControlConnection(
     const { id, method } = request;
     const { [CANOPY_HOST_EXECUTION_MEMBER]: execution, ...params } =
       paramsFor(request);
-    const cancel = query ? CANCELLABLE_QUERIES.get(method) : undefined;
+    const cancel = (query ? CANCELLABLE_QUERIES : CANCELLABLE_INSTRUCTIONS).get(
+      method,
+    );
     const cancellation = cancel === undefined ? null : new AbortController();
     if (cancellation && cancellable.has(id))
       throw canopyInvalidArgumentError('Duplicate cancellable request id.');
@@ -1308,6 +1331,15 @@ function serveControlConnection(
         windowIdentity = admitted;
         endWithWindow(admitted);
       }
+      // CAN-10553: the owner lease counts this connection until it closes.
+      // Reported in the same turn as the proof, so it counts for the
+      // generation it proved and never for a later owner's.
+      if (owner && options.ownerHandover) {
+        const closed = options.ownerHandover.ownerConnected();
+        if (connection.signal.aborted) closed();
+        else
+          connection.signal.addEventListener('abort', closed, { once: true });
+      }
     }
     try {
       const caller = options.callerFor(identity());
@@ -1363,12 +1395,15 @@ function serveControlConnection(
         return await send({ jsonrpc: '2.0', id, result: unsubscribe(request) });
       if (kind !== 'stream')
         return await dispatch(request, kind === 'query', caller);
-      if (leaseBound.has(method) && !leases.lease(connection.connectionId))
+      const streamLease = leaseBound.has(method)
+        ? leases.lease(connection.connectionId)
+        : null;
+      if (leaseBound.has(method) && !streamLease)
         throw canopyNotAdmittedError(
           LEASE_REQUIRED,
           declaringNotAdmitted.has(method),
         );
-      return await stream(request, caller);
+      return await stream(request, caller, streamLease);
     } catch (error) {
       return fail(id, error);
     }

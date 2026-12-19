@@ -1,4 +1,3 @@
-import { readFile } from 'node:fs/promises';
 import {
   accountMcpConnectionForRef,
   isCustomAccountMcpServerKey,
@@ -6,7 +5,6 @@ import {
   matchAccountMcpConnection,
 } from '@canopy/desktop-shared/lib/effective-plugin-selections';
 import {
-  isMcpServersIndexFile,
   normalizeMcpServerFile,
   type AccountMcpConnection,
   type McpServerConfigData,
@@ -26,7 +24,13 @@ import {
 import { safeReadJson } from '../lib/fs-utils';
 import { declaresPluginMcpHeaders } from '../plugins/plugin-mcp-auth';
 import { accountMcpConnectionUnusableReason } from '../canopy-cloud/mcp-connection-usable';
-import { getMcpServerFilePath, getMcpServersIndexFilePath } from '../lib/paths';
+import { getMcpServerFilePath } from '../lib/paths';
+import {
+  MCP_SERVER_VIEW_READ_CONCURRENCY,
+  readMcpServerViewFromDaemon,
+  type McpDeviceIndex,
+} from '../lib/daemon-mcp-server-route';
+import { mapWithConcurrency } from '../lib/concurrency';
 import { pluginMcpCuratedKey } from './account-routing';
 
 /**
@@ -148,21 +152,23 @@ export function connectorPluginMcpMayBePicked(
  * Whether a ref names a device server on this computer as the standalone
  * pass reads it (`readStandaloneMcpServerFile` in plugin-resolver.ts): a
  * readable, well-formed server file with the ref's id. Legacy and custom
- * account refs never name one.
+ * account refs never name one. Read through the daemon (CAN-10371): a
+ * missing or malformed file is `false`, and an outage throws, since reading
+ * it as `false` would let a device ref pick an account.
  */
-async function namesDeviceMcpServer(ref: McpServerRef): Promise<boolean> {
+async function namesDeviceMcpServer(
+  ref: McpServerRef,
+  signal: AbortSignal,
+): Promise<boolean> {
   if (
     legacyAccountMcpConnectionId(ref.serverId) !== undefined ||
     isCustomAccountMcpServerKey(ref.serverId)
   )
     return false;
-  try {
-    const raw = await readFile(getMcpServerFilePath(ref.serverId), 'utf-8');
-    normalizeMcpServerFile(JSON.parse(raw), ref.serverId);
-    return true;
-  } catch {
-    return false;
-  }
+  return (
+    (await readMcpServerViewFromDaemon(ref.serverId, { signal })).kind ===
+    'found'
+  );
 }
 
 /**
@@ -179,15 +185,39 @@ export async function cloudAccountMcpRefs(
    */
   known?: ReadonlyMap<string, boolean>,
 ): Promise<McpServerRef[]> {
-  const device = await Promise.all(
-    refs.map(
-      (ref): Promise<boolean> =>
-        known?.has(ref.serverId) === true
-          ? Promise.resolve(known.get(ref.serverId) === true)
-          : namesDeviceMcpServer(ref),
-    ),
+  // One bounded read per server the standalone pass didn't already answer.
+  // The first refusal stops the other reads: it already refuses the batch.
+  const unread = new Map<string, McpServerRef>();
+  for (const ref of refs)
+    if (known?.has(ref.serverId) !== true && !unread.has(ref.serverId))
+      unread.set(ref.serverId, ref);
+  const batch = new AbortController();
+  const read = new Map(
+    (
+      await mapWithConcurrency(
+        Array.from(unread.values()),
+        MCP_SERVER_VIEW_READ_CONCURRENCY,
+        async (ref): Promise<[string, boolean] | null> => {
+          if (batch.signal.aborted) return null;
+          try {
+            return [
+              ref.serverId,
+              await namesDeviceMcpServer(ref, batch.signal),
+            ];
+          } catch (error) {
+            batch.abort();
+            throw error;
+          }
+        },
+      )
+    ).filter((entry): entry is [string, boolean] => entry !== null),
   );
-  return refs.filter((_, index): boolean => device[index] !== true);
+  return refs.filter(
+    (ref): boolean =>
+      (known?.has(ref.serverId) === true
+        ? known.get(ref.serverId)
+        : read.get(ref.serverId)) !== true,
+  );
 }
 
 /** Why a legacy ref whose connection is gone leaves the member out. */
@@ -351,20 +381,15 @@ export interface CuratedDeviceMcpServer {
   config: McpServerConfigData;
 }
 
+/** From the caller's per-invocation index; an outage throws its refusal. */
 async function readCuratedDeviceServerIds(
   curatedKey: string,
+  deviceIndex: McpDeviceIndex,
 ): Promise<string[]> {
-  try {
-    const value: unknown = JSON.parse(
-      await readFile(getMcpServersIndexFilePath(), 'utf8'),
-    );
-    if (!isMcpServersIndexFile(value)) return [];
-    return value.servers
-      .filter((entry): boolean => entry.curatedKey === curatedKey)
-      .map((entry): string => entry.id);
-  } catch {
-    return [];
-  }
+  const { index } = await deviceIndex();
+  return index.servers
+    .filter((entry): boolean => entry.curatedKey === curatedKey)
+    .map((entry): string => entry.id);
 }
 
 /**
@@ -372,11 +397,17 @@ async function readCuratedDeviceServerIds(
  * ref to it would load: the enabled default config, else the first enabled
  * one. Reads the same index and server files as the standalone pass, and
  * re-checks the key on the definition so a stale index row never binds.
+ * `deviceIndex` is the invocation's one index read (CAN-10371), so several
+ * curated members never reread it.
  */
 export async function findCuratedDeviceMcpServer(
   curatedKey: string,
+  deviceIndex: McpDeviceIndex,
 ): Promise<CuratedDeviceMcpServer | undefined> {
-  for (const serverId of await readCuratedDeviceServerIds(curatedKey)) {
+  for (const serverId of await readCuratedDeviceServerIds(
+    curatedKey,
+    deviceIndex,
+  )) {
     let serverFile: McpServerFile;
     try {
       serverFile = normalizeMcpServerFile(

@@ -170,6 +170,15 @@ export interface BotDeletionDependencies {
   readonly retentionDays: (projectId: string) => Promise<number>;
   /** Remove the Bot's folder and its memory and data directory. */
   readonly removeBotFiles: (botId: BotId) => Promise<void>;
+  /**
+   * Optional host hook that holds daemon panel-layout `dataCleanup` fences
+   * across both `removeBotFiles` and `store.purgeDeleted` so deferred purges
+   * are queued only after the Bot registry row commits its removal (CAN-9905).
+   */
+  readonly withBotPurgeLayoutHolds?: (
+    botId: BotId,
+    run: () => Promise<void>,
+  ) => Promise<void>;
   readonly isEnabled: () => boolean;
   readonly log: (message: string, error?: unknown) => void;
   readonly now?: () => number;
@@ -578,8 +587,18 @@ export function createBotDeletionService(
       if ((await dependencies.listTasks(projectId)).length > 0) return false;
       // Files first: a tombstone left by a failed record write is retried by
       // the next sweep, while a record removed first would orphan the files.
-      await dependencies.removeBotFiles(botId);
-      await dependencies.store.purgeDeleted(botId, record.deletedAt);
+      // Hold daemon panel-layout fences across both steps so deferred purges
+      // queue only once purgeDeleted commits (CAN-9905).
+      const tombstoneDeletedAt = record.deletedAt;
+      const purgeFilesAndRecord = async (): Promise<void> => {
+        await dependencies.removeBotFiles(botId);
+        await dependencies.store.purgeDeleted(botId, tombstoneDeletedAt);
+      };
+      if (dependencies.withBotPurgeLayoutHolds) {
+        await dependencies.withBotPurgeLayoutHolds(botId, purgeFilesAndRecord);
+      } else {
+        await purgeFilesAndRecord();
+      }
       return true;
     },
   };

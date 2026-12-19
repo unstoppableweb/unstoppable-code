@@ -3,7 +3,6 @@ import {
   legacyAccountMcpConnectionId,
   withoutAccountsPickedOver,
 } from '@canopy/desktop-shared/lib/effective-plugin-selections';
-import { access } from 'node:fs/promises';
 import type { BrowserWindow } from 'electron';
 import {
   automationAccountProblemText,
@@ -17,7 +16,12 @@ import type { ChatTabPluginSelections } from '@canopy/desktop-shared/types';
 import { CURATED_PLUGIN_MARKETPLACE_ID } from '@canopy/execution-engine/types/plugins';
 import { normalizePluginSelections } from '@canopy/execution-engine/lib/plugin-selections-normalization';
 import { showOsNotification } from '../ipc/os-notifications';
-import { getMcpServerFilePath } from '../lib/paths';
+import {
+  MCP_SERVER_VIEW_READ_CONCURRENCY,
+  isMcpServerReadRefusal,
+  readMcpServerViewFromDaemon,
+} from '../lib/daemon-mcp-server-route';
+import { mapWithConcurrency } from '../lib/concurrency';
 import { isSpaceNotificationDeliverable } from '../lib/space-notification-gate';
 import {
   accountMcpConnectionsAvailable,
@@ -148,19 +152,35 @@ function selectsAccountConnector(selections: ChatTabPluginSelections): boolean {
   );
 }
 
-/** Which refs name a server on this device, read once off the main thread. */
+/**
+ * Which refs name a server on this device: one lock-free daemon `get` per
+ * unique ref, a bounded number at a time, none without refs (CAN-10371). A
+ * malformed file still names a server here, as the file's presence did
+ * before. An outage throws the refusal: guessing either way could judge a
+ * device ref as an account. The first refusal stops the other reads, which
+ * can no longer change the answer.
+ */
 async function deviceServerCheck(
   refs: readonly McpServerRef[],
 ): Promise<(serverId: string) => boolean> {
+  const batch = new AbortController();
   const deviceServerIds = new Set(
     (
-      await Promise.all(
-        Array.from(new Set(refs.map((ref) => ref.serverId)), (id) =>
-          access(getMcpServerFilePath(id)).then(
-            (): string | null => id,
-            (): string | null => null,
-          ),
-        ),
+      await mapWithConcurrency(
+        Array.from(new Set(refs.map((ref) => ref.serverId))),
+        MCP_SERVER_VIEW_READ_CONCURRENCY,
+        async (id): Promise<string | null> => {
+          if (batch.signal.aborted) return null;
+          try {
+            const read = await readMcpServerViewFromDaemon(id, {
+              signal: batch.signal,
+            });
+            return read.kind === 'missing' ? null : id;
+          } catch (error) {
+            batch.abort();
+            throw error;
+          }
+        },
       )
     ).filter((id): id is string => id !== null),
   );
@@ -221,7 +241,20 @@ export async function assertAutomationAccountsReady(
     'unattended',
   );
   const directRefs = effective.mcpServerRefs;
-  const isDeviceServer = await deviceServerCheck(directRefs);
+  // Which servers are on this device can't be read in an outage, so neither
+  // can the accounts the run sends as.
+  const unlessDeviceUnreadable = async <T>(read: Promise<T>): Promise<T> => {
+    try {
+      return await read;
+    } catch (error) {
+      if (!isMcpServerReadRefusal(error)) throw error;
+      noticeOwner(run, AUTOMATION_ACCOUNTS_UNREADABLE_MESSAGE);
+      throw new Error(AUTOMATION_ACCOUNTS_UNREADABLE_MESSAGE);
+    }
+  };
+  const isDeviceServer = await unlessDeviceUnreadable(
+    deviceServerCheck(directRefs),
+  );
   const connections = await loadAccountMcpRefConnections();
   if (connections === null) {
     // Only a ref that names an account needs the list; device servers and
@@ -239,16 +272,19 @@ export async function assertAutomationAccountsReady(
   const problems = automationAccountProblems({
     connections,
     directRefs,
-    pluginCuratedKeys: await pluginCuratedKeys({
-      collectionIds: [],
-      skillRefs: [],
-      pluginRefs: effective.pluginRefs,
-      // The run's per-server sign-in choices, so a plugin set to use its
-      // provider's sign-in is not read as using an account.
-      ...(selections.mcpHttpAuthPreferences
-        ? { mcpHttpAuthPreferences: selections.mcpHttpAuthPreferences }
-        : {}),
-    }),
+    // The plugins' curated servers bind against device servers too.
+    pluginCuratedKeys: await unlessDeviceUnreadable(
+      pluginCuratedKeys({
+        collectionIds: [],
+        skillRefs: [],
+        pluginRefs: effective.pluginRefs,
+        // The run's per-server sign-in choices, so a plugin set to use its
+        // provider's sign-in is not read as using an account.
+        ...(selections.mcpHttpAuthPreferences
+          ? { mcpHttpAuthPreferences: selections.mcpHttpAuthPreferences }
+          : {}),
+      }),
+    ),
     isDeviceServer,
     desktopOnlyKeys,
     curatedConnectors: new Map(

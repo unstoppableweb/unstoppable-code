@@ -63,7 +63,8 @@ export interface WorkOwnerTarget {
  * A legacy standalone chat (`STANDALONE_CHAT_PROJECT_ID` with the Cowork
  * workspace, or its legacy chat-project id, in the worktree slot) resolves
  * through that Cowork workspace; without a worktree id it is Personal.
- * Plan and review chat scopes resolve through their registered real worktree.
+ * Review chat scopes resolve through their registered real worktree; a legacy
+ * plan chat borrows none and throws `RetiredChatScopeError`.
  *
  * Reads persisted owner authority only. Throws when that authority is
  * unreadable, so callers can omit the claim rather than guess.

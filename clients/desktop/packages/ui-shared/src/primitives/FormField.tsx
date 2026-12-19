@@ -24,6 +24,38 @@ export const FORM_FIELD_LABEL_CLASS = 'text-xs font-medium fg-primary';
 /** The help text under a form field: 13px, tertiary ink. */
 export const FORM_FIELD_DESCRIPTION_CLASS = 'text-xs text-pretty fg-tertiary';
 
+/** Inline action labels wrap and inherit the surrounding prose. */
+export function ControlLabel({
+  id,
+  htmlFor,
+  appearance,
+  children,
+  'aria-hidden': hidden,
+}: {
+  readonly id?: string;
+  readonly htmlFor?: string;
+  readonly appearance: 'field' | 'field-with-action' | 'inline';
+  readonly children: ReactNode;
+  readonly 'aria-hidden'?: boolean;
+}): JSX.Element {
+  const className =
+    appearance === 'inline'
+      ? undefined
+      : `${FORM_FIELD_LABEL_CLASS}${appearance === 'field-with-action' ? ' col-start-1' : ''}`;
+  if (htmlFor === undefined) {
+    return (
+      <span id={id} className={className} aria-hidden={hidden}>
+        {children}
+      </span>
+    );
+  }
+  return (
+    <label id={id} htmlFor={htmlFor} className={className} aria-hidden={hidden}>
+      {children}
+    </label>
+  );
+}
+
 /**
  * What `FormField` hands its control: spread it onto `TextInput`,
  * `TextArea`, or `Select` so the label, help text, and error reach assistive
@@ -155,16 +187,6 @@ export function FormField({
       {error}
     </FieldError>
   ) : null;
-  const labelClassName = `${FORM_FIELD_LABEL_CLASS}${showTrailingAction ? ' col-start-1' : ''}`;
-  const labelContent = (
-    <>
-      {label}
-      {hasActionContent(labelMeta) && (
-        <span className="pl-2 empty:pl-0">{labelMeta}</span>
-      )}
-    </>
-  );
-
   return (
     <div
       className={
@@ -174,19 +196,16 @@ export function FormField({
       }
       data-testid={dataTestId}
     >
-      {rendersControl || id !== undefined ? (
-        <label
-          id={rendersControl ? labelId : contextLabelId}
-          htmlFor={controlId}
-          className={labelClassName}
-        >
-          {labelContent}
-        </label>
-      ) : (
-        <span id={contextLabelId} className={labelClassName}>
-          {labelContent}
-        </span>
-      )}
+      <ControlLabel
+        id={rendersControl ? labelId : contextLabelId}
+        htmlFor={rendersControl ? controlId : id}
+        appearance={showTrailingAction ? 'field-with-action' : 'field'}
+      >
+        {label}
+        {hasActionContent(labelMeta) && (
+          <span className="pl-2 empty:pl-0">{labelMeta}</span>
+        )}
+      </ControlLabel>
       <div
         className={`flex min-w-0${rendersControl ? ' flex-col' : ''}${showTrailingAction ? ' col-start-1 row-start-2 self-start' : ''}`}
       >

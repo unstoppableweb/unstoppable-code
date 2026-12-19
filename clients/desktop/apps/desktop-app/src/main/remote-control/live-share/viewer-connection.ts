@@ -5,6 +5,7 @@ import {
 } from '@canopy/protocol/device-relay';
 import type { LiveShareViewerStatus } from '@canopy/protocol/live-share';
 import {
+  LIVE_SHARE_HELLO_FEATURES,
   LIVE_SHARE_SESSION_ERROR_CODES,
   LIVE_SHARE_SESSION_EVENTS,
   LIVE_SHARE_SESSION_METHODS,
@@ -13,6 +14,7 @@ import {
   LiveShareHelloResultSchema,
   type LiveShareHelloResult,
 } from '@canopy/protocol/remote-control';
+import { TUNNEL_INITIAL_WINDOW_BYTES } from '@canopy/protocol/remote-control';
 import type { DeviceKeyPair } from '../crypto/device-key';
 import type {
   RelayClientOptions,
@@ -23,6 +25,8 @@ import {
   RemoteSessionManager,
   type SecureSession,
 } from '../transport/session-manager';
+import { TunnelStreamMux } from '../tunnel/stream-mux';
+import { LIVE_SHARE_TUNNEL_MAX_STREAMS } from './host-transport';
 
 /*
  * A viewer's connection to one live share (CAN-10120): its own relay socket
@@ -41,6 +45,11 @@ const RETRY_MAX_MS = 60_000;
  * can't spin the two computers.
  */
 const STABLE_SESSION_MS = 30_000;
+/**
+ * How often a connected view asks its host's hello again (CAN-10562), so
+ * people who join later show with their names, and the count stays current.
+ */
+export const LIVE_SHARE_HELLO_REFRESH_MS = 30_000;
 
 export class LiveShareTokenMismatchError extends Error {
   constructor() {
@@ -93,7 +102,26 @@ export interface LiveShareViewerConnectionOptions {
   ) => void;
   readonly onOwnerOnline: (online: boolean) => void;
   readonly onFrame: (subscriptionId: string, frame: unknown) => void;
+  /**
+   * What this viewer's hello asks the host for (CAN-10561); every feature
+   * this version knows by default. An empty list answers as an earlier
+   * viewer's hello did.
+   */
+  readonly helloFeatures?: readonly string[];
+  /** The tunnel to the owner's dev servers opened or went (CAN-10565). */
+  readonly onTunnelsChange?: () => void;
 }
+
+/** What this version's hello asks for by default. */
+export const LIVE_SHARE_VIEWER_HELLO_FEATURES: readonly string[] = [
+  LIVE_SHARE_HELLO_FEATURES.entryName,
+  LIVE_SHARE_HELLO_FEATURES.identity,
+  LIVE_SHARE_HELLO_FEATURES.serves,
+  LIVE_SHARE_HELLO_FEATURES.layout,
+  LIVE_SHARE_HELLO_FEATURES.tunnel,
+  LIVE_SHARE_HELLO_FEATURES.byteRange,
+  LIVE_SHARE_HELLO_FEATURES.room,
+];
 
 export class LiveShareViewerConnection {
   private readonly relay: RemoteRelay;
@@ -109,10 +137,19 @@ export class LiveShareViewerConnection {
   private removed = false;
   private disposed = false;
   private everConnected = false;
+  private helloTimer: ReturnType<typeof setInterval> | null = null;
+  /** The last hello the windows were told, for the refresh to compare. */
+  private lastHello: string | null = null;
   private readonly subscriptions = new Map<
     string,
     { operation: string; params: Record<string, unknown> }
   >();
+  /** What the host serves this view, from its last hello (CAN-10565). */
+  private served: ReadonlySet<string> = new Set();
+  /** Whether this view follows the owner, sent again after a reconnect. */
+  private following: boolean | null = null;
+  /** Streams to the owner's dev servers over the open session. */
+  private tunnelMux: TunnelStreamMux | null = null;
 
   constructor(private readonly options: LiveShareViewerConnectionOptions) {
     const { grantId, hostDeviceId, identity } = options;
@@ -171,9 +208,70 @@ export class LiveShareViewerConnection {
   /** Stop watching; presence for the sidebar dot stays. */
   close(): void {
     this.wanted = false;
+    this.stopHelloRefresh();
     this.subscriptions.clear();
+    this.following = null;
+    this.dropTunnels();
     this.peer?.close('closed');
     this.peer = null;
+  }
+
+  /** The hello features the owner's computer serves this view now. */
+  serves(): ReadonlySet<string> {
+    return this.peer ? this.served : new Set();
+  }
+
+  /**
+   * Tells the owner whether this view follows them (CAN-10565), now and
+   * after each reconnect. A host that doesn't serve it is never asked.
+   */
+  async follow(following: boolean): Promise<void> {
+    this.following = following;
+    const peer = this.peer;
+    if (peer) await this.sendFollow(peer);
+  }
+
+  /** Streams to the owner's dev servers, while the session carries them. */
+  tunnels(): TunnelStreamMux | null {
+    return this.tunnelMux;
+  }
+
+  private async sendFollow(peer: RpcPeer): Promise<void> {
+    if (
+      this.following === null ||
+      !this.served.has(LIVE_SHARE_HELLO_FEATURES.layout)
+    )
+      return;
+    await peer.request(LIVE_SHARE_SESSION_METHODS.follow, {
+      following: this.following,
+    });
+  }
+
+  private dropTunnels(): void {
+    if (!this.tunnelMux) return;
+    this.tunnelMux.close();
+    this.tunnelMux = null;
+    this.options.onTunnelsChange?.();
+  }
+
+  private openTunnels(peer: RpcPeer, session: SecureSession): void {
+    this.dropTunnels();
+    if (!this.served.has(LIVE_SHARE_HELLO_FEATURES.tunnel)) return;
+    this.tunnelMux = new TunnelStreamMux({
+      role: 'controller',
+      transport: {
+        notify: (name, payload, options): boolean =>
+          peer.notify(name, payload, options),
+        request: (method, params, options): Promise<unknown> =>
+          peer.request(method, params, options),
+        heldBytes: (): number => session.heldBytes,
+        onHeldBytesReleased: (listener): (() => void) =>
+          session.onHeldBytesReleased(listener),
+      },
+      initialWindowBytes: TUNNEL_INITIAL_WINDOW_BYTES,
+      maxStreams: LIVE_SHARE_TUNNEL_MAX_STREAMS,
+    });
+    this.options.onTunnelsChange?.();
   }
 
   dispose(): void {
@@ -307,6 +405,8 @@ export class LiveShareViewerConnection {
     peer.onClose(() => {
       if (this.peer !== peer) return;
       this.peer = null;
+      this.dropTunnels();
+      this.stopHelloRefresh();
       if (this.wanted && !this.removed) {
         this.options.onStatus('reconnecting');
         if (Date.now() - this.connectedAt < STABLE_SESSION_MS) {
@@ -319,9 +419,7 @@ export class LiveShareViewerConnection {
     });
     let hello: LiveShareHelloResult;
     try {
-      hello = LiveShareHelloResultSchema.parse(
-        await peer.request(LIVE_SHARE_SESSION_METHODS.hello, {}),
-      );
+      hello = await this.hello(peer);
     } catch (error) {
       peer.close('closed');
       if (
@@ -337,15 +435,60 @@ export class LiveShareViewerConnection {
       return;
     }
     this.peer = peer;
+    this.served = new Set(hello.serves ?? []);
     this.everConnected = true;
     this.connectedAt = Date.now();
     this.clearRetry();
+    this.openTunnels(peer, session);
+    this.lastHello = JSON.stringify(hello);
     this.options.onStatus('connected', hello);
+    this.startHelloRefresh(peer);
     for (const subscriptionId of Array.from(this.subscriptions.keys()))
       await this.sendSubscribe(peer, subscriptionId).catch(() => undefined);
+    await this.sendFollow(peer).catch(() => undefined);
+  }
+
+  private async hello(peer: RpcPeer): Promise<LiveShareHelloResult> {
+    return LiveShareHelloResultSchema.parse(
+      // An earlier host ignores what this asks for and answers as before.
+      await peer.request(LIVE_SHARE_SESSION_METHODS.hello, {
+        features: [
+          ...(this.options.helloFeatures ?? LIVE_SHARE_VIEWER_HELLO_FEATURES),
+        ],
+      }),
+    );
+  }
+
+  private startHelloRefresh(peer: RpcPeer): void {
+    this.stopHelloRefresh();
+    this.helloTimer = setInterval(() => {
+      if (this.peer !== peer) {
+        this.stopHelloRefresh();
+        return;
+      }
+      // A failed refresh changes nothing: a host that's gone closes the
+      // session, which reconnects on its own.
+      void this.hello(peer).then(
+        (hello) => {
+          // Unchanged: nothing to tell the windows.
+          const seen = JSON.stringify(hello);
+          if (this.peer !== peer || seen === this.lastHello) return;
+          this.lastHello = seen;
+          this.options.onStatus('connected', hello);
+        },
+        () => undefined,
+      );
+    }, LIVE_SHARE_HELLO_REFRESH_MS);
+    this.helloTimer.unref?.();
+  }
+
+  private stopHelloRefresh(): void {
+    if (this.helloTimer) clearInterval(this.helloTimer);
+    this.helloTimer = null;
   }
 
   private handleEvent(name: string, payload: unknown): void {
+    if (this.tunnelMux?.handleEvent(name, payload)) return;
     if (name === LIVE_SHARE_SESSION_EVENTS.frame) {
       const event = LiveShareFrameEventSchema.safeParse(payload);
       if (event.success)

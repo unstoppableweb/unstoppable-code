@@ -17,6 +17,11 @@ const ADMIN_METHODS: ReadonlySet<string> = new Set([
   'worker.runtime.initialize',
   // Electron main's own provider-connector read (CAN-3166 S14).
   'core.catalog.providerConnector.list',
+  // Catalog materialization runs on core-daemon under Electron main's owner
+  // session only; a window never reads, makes or releases one (CAN-9911).
+  'worker.catalog.materialize',
+  'worker.catalog.materialization.get',
+  'worker.catalog.materialization.release',
 ]);
 const ADMIN_PREFIXES: readonly string[] = [
   'core.client.lease.',
@@ -34,6 +39,8 @@ const ADMIN_PREFIXES: readonly string[] = [
   'core.catalog.skillSuggestion.',
   // Scheduler records and unprojected run history require the verified desktop peer.
   'core.automation.',
+  // Electron main's own App Advisor watcher store port (CAN-9910 advwatch S2).
+  'core.initiatedWork.watcher.store.',
   // Electron main's own harness assignments and catalog facts (CAN-5092).
   'core.model.harnessAssignments.',
   'core.model.catalog.',
@@ -43,12 +50,16 @@ const ADMIN_PREFIXES: readonly string[] = [
   'core.providerAuth.',
   // Electron main's own Cursor connection (CAN-9909).
   'core.cursor.connection.',
+  // Electron main's own Slack interest terms and relevance reads (CAN-9910).
+  'core.slack.interestTerms.',
   // Electron main's own managed OpenCode connection (CAN-9909).
   'core.opencode.',
   // Chat scope lifecycle serves Electron main only (CAN-9176).
   'core.chat.scope.',
   // Default panel layout templates and layout modes serve Electron main only (CAN-9905).
   'core.panelLayout.',
+  // Script actions preferences and scanning serve Electron main's proven peer only (CAN-9910).
+  'core.scriptActions.',
   // Deferred tools serve desktop agent tools through Electron main only (CAN-9909).
   'core.agent.deferredTools.',
   // Electron main's own Claude CLI and Codex app-server PID records (CAN-9909).
@@ -59,6 +70,8 @@ const ADMIN_PREFIXES: readonly string[] = [
   'core.agent.claudeWorkerRuntime.',
   // Electron main's own PR watcher refresh ledger (CAN-9912).
   'core.pullRequest.watchLedger.',
+  // Electron main's own external project imports ledger (CAN-9912 L6).
+  'core.workspace.externalProjectLedger.',
   // Electron main's own plugin catalog and cache publication (CAN-9911 T03).
   'worker.catalog.cache.',
   // Only the desktop adapter can bind a request to its initiating window.
@@ -87,6 +100,8 @@ const ADMIN_PREFIXES: readonly string[] = [
   // The landing's share read acts under the daemon's Cloud account and serves
   // only main's deep-link:resolve-share handler (CAN-9913 L7).
   'core.share.',
+  // Shared artifact source reads serve Electron main's proven peer only (CAN-9907).
+  'worker.sharedArtifact.',
 ];
 
 export function isAdminMethod(method: string): boolean {

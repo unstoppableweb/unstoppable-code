@@ -62,9 +62,15 @@ export class WatcherRecipientNotReadyError extends Error {
 
 export const WATCHER_DELIVERY_ATTEMPT_LIMIT = 4;
 
-/** One nearest-deadline timer, bounded parallelism, no overlapping attempts per watcher. */
+type Tick = { status: 'done' | 'busy' | 'not_ready'; nextCheckInMs?: number };
+const BUSY: Tick = { status: 'busy', nextCheckInMs: 1_000 };
+const ab = (s: AbortSignal): Error =>
+  s.reason instanceof Error
+    ? s.reason
+    : new DOMException('Aborted', 'AbortError');
+
+/** Bounded-parallelism runner driven by `core-daemon`'s clock; holds no local timer. */
 export class LocalWatcherScheduler {
-  private timer?: ReturnType<typeof setTimeout>;
   private enabled = false;
   private scanning = false;
   private rescanRequested = false;
@@ -77,13 +83,13 @@ export class LocalWatcherScheduler {
 
   async start(): Promise<void> {
     this.enabled = true;
-    await this.rescan().catch(() => this.schedule(5000));
+    await this.rescan().catch(() => undefined);
   }
 
   stop(): void {
     this.enabled = false;
+    this.rescanRequested = false;
     this.generation++;
-    if (this.timer) clearTimeout(this.timer);
     for (const task of Array.from(this.inFlight.values()))
       task.controller.abort();
   }
@@ -112,66 +118,75 @@ export class LocalWatcherScheduler {
       );
   }
 
+  async handleClockTick(
+    _req: { watcherIds: readonly string[]; revision: string | null },
+    signal?: AbortSignal,
+  ): Promise<Tick> {
+    if (signal?.aborted) throw ab(signal);
+    if (!this.enabled) return { status: 'not_ready' };
+    const full = this.inFlight.size >= LOCAL_WATCHER_LIMITS.concurrency;
+    return this.scanning || full ? BUSY : this.scan(signal);
+  }
+
   async rescan(): Promise<void> {
     if (!this.enabled) return;
     if (this.scanning) {
       this.rescanRequested = true;
       return;
     }
+    await this.scan();
+  }
+
+  private async scan(signal?: AbortSignal): Promise<Tick> {
     this.scanning = true;
+    const generation = this.generation;
+    const live = (): boolean => this.enabled && generation === this.generation;
     try {
-      if (this.timer) clearTimeout(this.timer);
       let next = Infinity;
+      let [launched, deferred] = [0, false];
       const rows = await this.deps.list();
+      if (signal?.aborted) throw ab(signal);
+      if (!live()) return { status: 'not_ready' };
+      const [now, cap] = [Date.now(), LOCAL_WATCHER_LIMITS.concurrency];
       for (const row of rows) {
         const state = row.runtimeState;
         if (
-          !this.enabled ||
+          !live() ||
           state?.kind !== 'local_watcher' ||
           state.cancellationPending !== undefined ||
-          (row.status !== 'active' && row.status !== 'firing') ||
-          this.inFlight.has(row.id)
+          (row.status !== 'active' && row.status !== 'firing')
         )
           continue;
         const due = Date.parse(state.nextAttemptAt);
-        if (
-          due <= Date.now() &&
-          this.inFlight.size < LOCAL_WATCHER_LIMITS.concurrency
-        ) {
+        if (due <= now) {
+          if (this.inFlight.has(row.id) || this.inFlight.size >= cap) {
+            deferred = true;
+            continue;
+          }
           const controller = new AbortController();
-          const generation = this.generation;
           const done = Promise.resolve()
             .then(() => this.advance(row, controller.signal, generation))
-            .finally(() => {
-              this.inFlight.delete(row.id);
-              if (this.enabled) this.schedule(1000);
-            });
+            .finally(() => void this.inFlight.delete(row.id));
           // Keep the rejection observable for cancel()/drain() without leaving
           // background task failures as unhandled promise rejections.
           void done.catch(() => undefined);
           this.inFlight.set(row.id, { controller, done });
-        } else if (due > Date.now()) next = Math.min(next, due);
+          launched += 1;
+        } else if (due > now) next = Math.min(next, due);
       }
-      if (Number.isFinite(next)) this.schedule(Math.max(1, next - Date.now()));
+      if (!launched && deferred) return BUSY;
+      const clamped = Math.min(86_400_000, Math.max(1, next - now));
+      const fut = Number.isFinite(next) ? clamped : undefined;
+      const ms = deferred ? Math.min(fut ?? 1_000, 1_000) : fut;
+      return { status: 'done', ...(ms !== undefined && { nextCheckInMs: ms }) };
     } finally {
       this.scanning = false;
       if (this.rescanRequested) {
         this.rescanRequested = false;
-        await this.rescan();
+        if (live() && !signal) await this.rescan();
+        else if (this.enabled) void this.rescan().catch(() => undefined);
       }
     }
-  }
-
-  private schedule(delay: number): void {
-    if (!this.enabled) return;
-    if (this.timer) clearTimeout(this.timer);
-    this.timer = setTimeout(
-      () => {
-        void this.rescan().catch(() => this.schedule(5000));
-      },
-      Math.min(2_147_483_647, Math.max(1, delay)),
-    );
-    this.timer.unref?.();
   }
 
   private async advance(

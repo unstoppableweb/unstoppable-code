@@ -115,6 +115,7 @@ import { useStandaloneChatStore } from '@/stores/standaloneChatStore';
 import { APP_ADVISOR_PROJECT_ID } from '@canopy/desktop-shared/types';
 import type { BotId } from '@canopy/protocol/chat-targets';
 import { BotsSnapshotProvider } from '@canopy/app-state/bots';
+import { DesktopBotModeReviewHost } from './components/bots/DesktopBotModeReviewHost';
 import { activeBotProjectId } from '@/lib/bots/active-bot';
 import { useSeenBotChatRead } from '@/lib/bots/shown-bot-read';
 import { installOrchestratorPrimaryReads } from '@/lib/bots/orchestrator-primary';
@@ -756,6 +757,8 @@ export function AppAdvisorWindowApp(): JSX.Element {
                     onClose={(): void => setSettings(null)}
                   />
                 )}
+                {/* "Review Bot mode" from a Bot's Schedules tab. */}
+                <DesktopBotModeReviewHost />
               </BotsSnapshotProvider>
             </ClientBotIdentityDirectoryProvider>
           </AgentSentSenderOpenerProvider>

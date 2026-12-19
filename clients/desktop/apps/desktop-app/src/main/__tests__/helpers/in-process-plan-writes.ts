@@ -3,6 +3,7 @@ import type * as DaemonPlanReads from '@canopy/core-runtime/node/plans/daemon-pl
 import type * as PlanRecords from '@canopy/core-runtime/plans';
 import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import {
+  DetectedPlanClearParamsSchema,
   PlanCommentsRefreshParamsSchema,
   PlanCommentsSaveParamsSchema,
   PlanCreateParamsSchema,
@@ -11,6 +12,9 @@ import {
   PlanUpdateParamsSchema,
 } from '@canopy/protocol/canopy-core';
 import type * as PlanWriteRoute from '../../lib/daemon-plan-write-route';
+import type * as DetectedPlanWriteRoute from '../../lib/daemon-plan-detected-write-route';
+import type * as DaemonDetectedPlans from '@canopy/core-runtime/node/plans/daemon-detected-plans';
+import { getDataDir } from '../../lib/paths';
 import * as resolveWorktree from '../../lib/resolve-worktree';
 
 /**
@@ -136,5 +140,75 @@ export function inProcessPlanWriteRoute(
           },
         ),
       ),
+  };
+}
+
+/**
+ * The daemon's detected-plans clear (CAN-4494) run in process, for goldens
+ * with no daemon process: the daemon's own `core.plan.detected.clear` handler
+ * over the current data root, with `assertHeld` standing in for its fence's
+ * dataCleanup check. A refusal reaches main as the route rethrows it.
+ *
+ *   jest.mock('../daemon-plan-detected-write-route', () => ({
+ *     ...jest.requireActual('../daemon-plan-detected-write-route'),
+ *     clearDetectedPlansOnDaemon: jest
+ *       .requireActual<typeof InProcessPlanWrites>('../../__tests__/helpers/in-process-plan-writes')
+ *       .inProcessDetectedPlanClear((key) => mockAssertHeld(key)),
+ *   }));
+ */
+export function inProcessDetectedPlanClear(
+  assertHeld: (key: string) => void,
+): typeof DetectedPlanWriteRoute.clearDetectedPlansOnDaemon {
+  // Not loaded apart: the clear reads the worktree list through the row
+  // source this process installs, as the daemon reads it through its own.
+  const daemon = jest.requireActual<typeof DaemonDetectedPlans>(
+    '@canopy/core-runtime/node/plans/daemon-detected-plans',
+  );
+  const unused = (): Promise<never> =>
+    Promise.reject(new Error('Only the clear runs in this golden.'));
+  type Clear = (
+    params: unknown,
+    context: unknown,
+  ) => Promise<{ removed: boolean }>;
+  return async (params) => {
+    // Built per call: each golden case has its own data root.
+    const module = daemon.createCorePlanDetectedModule({
+      dataRoot: getDataDir(),
+      writes: { rules: unused, checkout: unused, admit: unused },
+      assertDataCleanupHeld: assertHeld,
+    });
+    const clear = Reflect.get(
+      module.handlers.instructions,
+      'core.plan.detected.clear',
+    ) as Clear;
+    try {
+      return await clear(
+        DetectedPlanClearParamsSchema.parse(JSON.parse(JSON.stringify(params))),
+        {
+          requestId: 'in-process-detected-clear',
+          caller: {
+            principalId: 'local-desktop-user',
+            clientInstanceId: 'electron-main:plan-detected-writes',
+            authorityId: 'golden-daemon',
+            interfaceKind: 'desktop',
+            grants: ['core.plan.write'],
+          },
+          metadata: { idempotencyKey: `clear-${Math.random()}` },
+          signal: new AbortController().signal,
+        },
+      );
+    } catch (error) {
+      // A golden may load the daemon's modules apart, with their own class.
+      const payload =
+        typeof error === 'object' && error !== null && 'payload' in error
+          ? error.payload
+          : undefined;
+      throw payload === undefined
+        ? error
+        : new CanopyOperationError(
+            payload as CanopyOperationError['payload'],
+            error,
+          );
+    }
   };
 }

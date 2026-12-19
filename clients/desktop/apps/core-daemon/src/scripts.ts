@@ -3,6 +3,7 @@ import { accessSync, constants, statSync } from 'node:fs';
 import { mkdir, open, readdir, rename, rm } from 'node:fs/promises';
 import { userInfo } from 'node:os';
 import { dirname, isAbsolute, join } from 'node:path';
+import { stripAmbientGitHubTokens } from './execution-hosts';
 import { withW5ProcessFileLocks } from '@canopy/core-platform/w5-process-file-lock';
 import {
   buildCmdCommandLine,
@@ -395,7 +396,7 @@ export function createDaemonScriptHost(
         cwd,
         env: execution
           ? { ...execution.childEnvironment }
-          : stringEntries(options.environment),
+          : stringEntries(stripAmbientGitHubTokens(options.environment)),
       };
     },
   };

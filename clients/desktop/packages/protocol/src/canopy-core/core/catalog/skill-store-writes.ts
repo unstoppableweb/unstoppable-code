@@ -38,6 +38,8 @@ export const CatalogSkillRawWriteParamsSchema = z.strictObject({
   /** The public share the bytes came from; ignored with a sourceRemoteId. */
   publicShare: PublicShareOriginSchema.nullable(),
   inCollection: z.boolean(),
+  /** Trusted main-only local template import without a shared skill origin. */
+  directLocal: z.boolean().optional(),
   replaceInstalled: z
     .strictObject({
       skillName: z.string().min(1).max(255),

@@ -1,4 +1,3 @@
-import { subscribeDaemonSessionEvents } from './daemon-agent-session-events';
 import { randomUUID } from 'node:crypto';
 import type { CanopyClientStreamHandle } from '@canopy/core-client';
 import { hostPlatformOperatingSystem } from '@canopy/core-platform';
@@ -71,6 +70,10 @@ import {
   WORKER_AGENT_HOST_REQUEST_INSTRUCTION_DEFINITIONS,
   WORKER_AGENT_HOST_REQUEST_STREAM_DEFINITIONS,
   WORKER_AGENT_SESSION_EVENT_STREAM_DEFINITIONS,
+  WORKER_CATALOG_GRANTS,
+  WORKER_CATALOG_INSTRUCTION_DEFINITIONS,
+  WORKER_CATALOG_QUERY_DEFINITIONS,
+  WORKER_PIPELINE_ADVISOR_INSTRUCTION_DEFINITIONS,
   WORKER_PIPELINE_GRANTS,
   WORKER_PIPELINE_INSTRUCTION_DEFINITIONS,
   WORKER_PIPELINE_STREAM_DEFINITIONS,
@@ -136,6 +139,8 @@ export const ELECTRON_DAEMON_OWNER_DEFINITIONS = {
     ...BOT_APPROVAL_QUERY_DEFINITIONS,
     // CAN-9909 H2 A: the hook queue and hook chat claims, owner only.
     ...CORE_HOOK_QUEUE_QUERY_DEFINITIONS,
+    // CAN-9911: worker catalog materialization read, owner only.
+    ...WORKER_CATALOG_QUERY_DEFINITIONS,
   },
   instructions: {
     ...CORE_TRANSPORT_INSTRUCTION_DEFINITIONS,
@@ -154,10 +159,15 @@ export const ELECTRON_DAEMON_OWNER_DEFINITIONS = {
       WORKER_PIPELINE_INSTRUCTION_DEFINITIONS[
         'worker.pipeline.hostRequest.respond'
       ],
+    // CAN-9910 run-advisor S1: Workflow Advisor's on-demand turn, owner only:
+    // it names the run's work owner.
+    ...WORKER_PIPELINE_ADVISOR_INSTRUCTION_DEFINITIONS,
     // CAN-9909 B1: the agent worker's helper requests, owner only.
     ...WORKER_AGENT_HOST_REQUEST_INSTRUCTION_DEFINITIONS,
     // CAN-9909 H: listed helper kinds, sent as portable requests, owner only.
     ...WORKER_AGENT_HELPER_REQUEST_INSTRUCTION_DEFINITIONS,
+    // CAN-9911: worker catalog materialization and release, owner only.
+    ...WORKER_CATALOG_INSTRUCTION_DEFINITIONS,
     // Only over the owner connection (CAN-7523): the daemon serves the
     // import to its proven owner alone, until E1 (CAN-4729).
     'core.pipeline.definition.import':
@@ -604,6 +614,8 @@ export async function getDaemonOwnerSession(
         MEMORY_GRANTS.learn,
         REPO_SHADOW_PIN_GRANTS.pin,
         CORE_HOOK_QUEUE_GRANTS.owner,
+        WORKER_CATALOG_GRANTS.read,
+        WORKER_CATALOG_GRANTS.write,
       ],
     },
     owner.signal,
@@ -626,8 +638,15 @@ export async function getDaemonOwnerSession(
     });
   };
   void ensureDaemonAgentOwnerSettlement().catch(warn);
+  // Loaded when the owner subscribes: session-event writers pull in
+  // observability and provider-auth modules that import back into this file.
   if (isAgentDaemonHostingRequired())
-    void subscribeDaemonSessionEvents(session.client, owner.signal).catch(warn);
+    void import('./daemon-agent-session-events')
+      .then(({ subscribeDaemonSessionEvents }) => {
+        if (owner.signal.aborted) return;
+        return subscribeDaemonSessionEvents(session.client, owner.signal);
+      })
+      .catch(warn);
   return session;
 }
 

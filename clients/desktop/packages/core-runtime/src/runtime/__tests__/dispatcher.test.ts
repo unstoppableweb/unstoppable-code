@@ -63,6 +63,7 @@ import {
   UNDECLARED_RECORD_MAX_ENTRIES,
   refuseUnboundedArrays,
 } from '../array-bounds';
+import * as autoDeleteCodecs from '../../node/work-entries/auto-delete-codecs';
 import * as canopyCore from '@canopy/protocol/canopy-core';
 
 const caller: CanopyCallerDescriptor = {
@@ -2883,5 +2884,113 @@ describe('local Collection store access checks (CAN-9911 T02)', () => {
       await dispatcher.shutdown();
       await rm(root, { recursive: true, force: true });
     }
+  });
+});
+
+describe('work entry auto-delete codecs', () => {
+  const C = autoDeleteCodecs;
+  const ISO = '2026-12-19T01:00:00.000Z';
+  const SHA1 = 'a'.repeat(40);
+  const SHA256 = '0123456789abcdef'.repeat(4);
+  const base = {
+    targetKind: 'worktree' as const,
+    mode: 'archive' as const,
+    teardown: 'error' as const,
+    unmergedLocalBranchDelete: 'ask' as const,
+    state: 'armed' as const,
+    armedAt: ISO,
+    identity: { createdAt: ISO },
+  };
+  type MA = Extract<autoDeleteCodecs.AutoDeleteArm, { mergedHead: string }>;
+  const mArm = (o: Partial<MA> = {}): MA => ({
+    ...base,
+    targetId: 'wt-1',
+    mergedHead: SHA1,
+    ...o,
+  });
+  const cArm = (targetId = 'wt-chat'): autoDeleteCodecs.AutoDeleteArm => ({
+    ...base,
+    targetId,
+    armedBy: { chatId: 'chat-1' },
+  });
+
+  it('projects v1 arms, enforces XOR origin, and preserves legacy oversize arms', () => {
+    const raw = {
+      ...cArm(),
+      extra: 1,
+      identity: { createdAt: ISO, extra: true },
+      armedBy: { chatId: 'chat-1', extra: 'x' },
+      forceBranchPins: [{ repoId: 'r1', branchName: null, extra: 2 }],
+    };
+    const pin = { repoId: 'r1', branchName: null };
+    expect(C.decodeDiskArm(raw)).toEqual({ ...cArm(), forceBranchPins: [pin] });
+    for (const bad of [
+      { ...mArm(), armedBy: { chatId: 'c1' } },
+      { ...mArm(), armedBy: 'bad' },
+      { ...mArm(), mergedHead: undefined },
+      { ...mArm(), targetId: '../bad' },
+    ]) {
+      expect(C.decodeDiskArm(bad)).toBeNull();
+      expect(C.isValidLegacyV1DiskArm(bad)).toBe(false);
+    }
+    const pins: autoDeleteCodecs.LegacyV1DiskArm = {
+      ...mArm({ targetId: 'wt-pins', mergedHead: SHA256 }),
+      forceBranchPins: Array.from({ length: 260 }, (_, i) => ({
+        repoId: `r-${i}`,
+        branchName: 'main',
+      })),
+    };
+    const longId = mArm({ targetId: `wt-${'a'.repeat(520)}` });
+    const file = C.decodeDiskArmsFile({
+      version: 1,
+      arms: [mArm(), pins, longId, { targetId: 'bad' }],
+    });
+    expect(file.arms).toEqual([mArm()]);
+    expect(C.legacyOversizeSummary(new Map())).toBeUndefined();
+    const sum = C.legacyOversizeSummary(file.preserved);
+    expect(sum).toEqual({ count: 2, targetIds: ['wt-pins'] });
+    const kept = C.mergeWithPreserved([mArm()], file.preserved, 'wt-pins');
+    expect(kept).toEqual([longId, mArm()]);
+  });
+
+  it('enforces exact 4-segment merge keys, derives legacy keys, and decodes archive records', () => {
+    const validKey = C.isValidAutoDeleteMergeKeyForTarget;
+    const decArch = C.decodeDiskArchiveOnMergeRecords;
+    const derive = C.deriveMergedArmKey;
+    const arm = mArm();
+    const key = C.formatAutoDeleteMergeKey('ws-1', 'wt-1', ISO, SHA1);
+    const parsed = C.parseAutoDeleteMergeKey(key);
+    expect(parsed).toEqual({
+      workspaceId: 'ws-1',
+      targetId: 'wt-1',
+      createdAt: ISO,
+      mergedHead: SHA1,
+    });
+    expect(validKey('ws-1', 'wt-1', key, arm)).toBe(true);
+    expect(validKey('ws-1', 'wt-1', `ws-1/wt-1/${ISO}/${SHA256}`)).toBe(true);
+    for (const [k, a] of [
+      [`ws-1/wt-1/extra/${ISO}/${SHA1}`, arm],
+      [`ws-1/wt-1/2026-12-20T01:00:00.000Z/${SHA1}`, arm],
+      [`ws-1/wt-1/2026-02-30T01:00:00.000Z/${SHA1}`, undefined],
+      [`ws-1/wt-1/${ISO}/DEAD`, undefined],
+      [key, cArm('wt-1')],
+      [key, mArm({ targetId: 'wt-other' })],
+    ] as const) {
+      expect(validKey('ws-1', 'wt-1', k, a)).toBe(false);
+    }
+    expect(derive('ws-1', cArm())).toBeNull();
+    const lid = `wt-${'b'.repeat(600)}`;
+    const lArm = mArm({ targetId: lid, mergedHead: SHA256 });
+    expect(derive('ws-1', lArm)).toBe(`ws-1/${lid}/${ISO}/${SHA256}`);
+    const oArm = mArm({ targetId: `wt-${'c'.repeat(2_048)}` });
+    expect(derive('ws-1', oArm)).toBeNull();
+    const rec = decArch({ version: 1, since: ISO, handled: [key], extra: 1 });
+    expect(rec).toEqual({ version: 1, since: ISO, handled: [key] });
+    const warnings: string[] = [];
+    const over = Array.from({ length: 50_001 }, () => key);
+    const warn = (m: string): number => warnings.push(m);
+    expect(decArch({ version: 1, since: ISO, handled: over }, warn)).toBeNull();
+    expect(warnings).toHaveLength(1);
+    expect(decArch({ version: 2, since: ISO, handled: [] })).toBeNull();
   });
 });

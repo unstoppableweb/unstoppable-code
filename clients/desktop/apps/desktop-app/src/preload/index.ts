@@ -83,7 +83,12 @@ import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
-import type { LiveShareViewerEvent } from '@canopy/protocol/live-share';
+import type {
+  LiveShareOwnerRequest,
+  LiveShareOwnerTitlesRequest,
+  LiveShareOwnerLayoutRequest,
+  LiveShareViewerEvent,
+} from '@canopy/protocol/live-share';
 import { contextBridge, webFrame, webUtils } from 'electron';
 import {
   createLocalIpcRenderer,
@@ -4773,8 +4778,13 @@ const canopyApi: CanopyApi = {
   // Live share (CAN-10120): exactly main's channels; main validates every
   // request.
   liveShare: {
-    owner: (request) =>
-      ipcRenderer.invoke(IPC_CHANNELS.liveShareOwner, request),
+    owner: (
+      request:
+        | LiveShareOwnerRequest
+        | LiveShareOwnerTitlesRequest
+        | LiveShareOwnerLayoutRequest
+        | { readonly type: 'layoutWanted' },
+    ) => ipcRenderer.invoke(IPC_CHANNELS.liveShareOwner, request),
     ownerComments: (request) =>
       ipcRenderer.invoke(IPC_CHANNELS.liveShareOwner, request),
     viewer: (request) =>

@@ -17,6 +17,7 @@ jest.mock('../../code-graph/daemon-code-graph-route', () => ({
 }));
 
 import { registerSlashCommandsRouteSuite } from './daemon-worktree-slash-commands-route-suite';
+import { registerSharedArtifactSourceRouteSuite } from './daemon-shared-artifact-source-route-suite';
 import { DESKTOP_OPERATIONS } from '@canopy/desktop-instrumentation/operations';
 import type * as CoreRuntimeTerminal from '@canopy/core-runtime/node/terminal';
 import {
@@ -13546,10 +13547,13 @@ describe('core.catalog.mcpServer.* daemon route (CAN-3166 S11a)', () => {
       expect(testResult.success).toBe(true);
       expect(testResult.tools).toEqual(['electron_cache_hit_tool']);
 
+      // CAN-10371: main reads the index routing fields through the daemon's
+      // index.list; pass the same repository's fields, as that read returns.
       const electronFingerprint = await toolDiscovery.mcpToolsSourceFingerprint(
         definition,
         config,
         'missing',
+        { indexEntry: await repo.readAccountIndexEntry(serverId) },
       );
       const cached = await toolDiscovery.getMcpToolsCacheEntry(
         serverId,
@@ -13649,6 +13653,7 @@ describe('core.catalog.mcpServer.* daemon route (CAN-3166 S11a)', () => {
             accountDef,
             accountConfig,
             'missing',
+            { indexEntry: await repo.readAccountIndexEntry(accountServerId) },
           );
         await toolDiscovery.writeMcpToolsCacheEntry(
           accountServerId,
@@ -23112,7 +23117,7 @@ describe('daemon detected-plan write route (CAN-9910)', () => {
   };
 
   function session(options: {
-    offers?: boolean;
+    offers?: boolean | ((operation: string) => boolean);
     instruction: (...args: unknown[]) => Promise<unknown>;
     aborted?: boolean;
     closesOnSend?: boolean;
@@ -23135,7 +23140,12 @@ describe('daemon detected-plan write route (CAN-9910)', () => {
       },
       client: {
         signal: controller.signal,
-        manifest: { has: (): boolean => options.offers ?? true },
+        manifest: {
+          has: (_section: string, operation: string): boolean =>
+            typeof options.offers === 'function'
+              ? options.offers(operation)
+              : (options.offers ?? true),
+        },
         instruction: (...args: unknown[]): Promise<unknown> => {
           if (options.closesOnSend) controller.abort();
           return options.instruction(...args);
@@ -23557,6 +23567,138 @@ describe('daemon detected-plan write route (CAN-9910)', () => {
     expect(close).toHaveBeenCalledTimes(1);
     expect(stale).not.toHaveBeenCalled();
     expect(fresh).toHaveBeenCalledTimes(2);
+  });
+
+  it("refuses a clear an older daemon doesn't offer as unavailable, keeping the session its other plan writes are in flight on (CAN-4494)", async () => {
+    spies.push(jest.spyOn(performance, 'now').mockReturnValue(50_000_000));
+    const close = jest.fn(() => Promise.resolve());
+    let answerScan!: (value: unknown) => void;
+    const answer = { detected: [], newlyDetected: [] };
+    const instruction = jest.fn(
+      (operation: unknown): Promise<unknown> =>
+        operation === 'core.plan.detected.scan'
+          ? new Promise<unknown>((resolve) => {
+              answerScan = resolve;
+            })
+          : Promise.reject(new Error('not offered')),
+    );
+    // A daemon from before core.plan.detected.clear: it serves the scan.
+    const older = session({
+      offers: (operation) => operation !== 'core.plan.detected.clear',
+      instruction,
+      close,
+    });
+    mockGet.mockReset();
+    mockGet.mockResolvedValue(older);
+    const scan = route.scanDetectedPlansOnDaemon(SCAN, CALLER, 'key-in-flight');
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(instruction).toHaveBeenCalledTimes(1);
+    await expect(
+      route.clearDetectedPlansOnDaemon({
+        scope: SCAN.scope,
+        storageKey: 'golden-storage-key',
+      }),
+    ).rejects.toMatchObject({
+      payload: {
+        kind: 'unavailable',
+        retry: { kind: 'never' },
+        message:
+          "Couldn't remove these detected plans because the app's background service is unavailable. They'll be removed automatically once it's back.",
+      },
+    });
+    expect(close).not.toHaveBeenCalled();
+    expect(instruction).toHaveBeenCalledTimes(1);
+    answerScan(answer);
+    await expect(scan).resolves.toBe(answer);
+  });
+
+  it('refuses a clear on a session recovering its lease, so an older daemon it recovers onto is never closed for it (CAN-4494)', async () => {
+    spies.push(jest.spyOn(performance, 'now').mockReturnValue(55_000_000));
+    const close = jest.fn(() => Promise.resolve());
+    const instruction = jest.fn(() => Promise.reject(new Error('not sent')));
+    const older = session({
+      offers: (operation) => operation !== 'core.plan.detected.clear',
+      instruction,
+      close,
+    });
+    // Recovering when the clear first reads it, then active on an older
+    // daemon's client: one that serves other plan writes but not the clear.
+    let reads = 0;
+    const recovering = {
+      signal: older.signal,
+      lease: older.lease,
+      close: older.close,
+      get client(): unknown {
+        reads += 1;
+        if (reads === 1) throw new Error('lease recovering');
+        return older.client;
+      },
+    };
+    mockGet.mockReset();
+    mockGet.mockResolvedValue(recovering);
+    await expect(
+      route.clearDetectedPlansOnDaemon({
+        scope: SCAN.scope,
+        storageKey: 'golden-storage-key',
+      }),
+    ).rejects.toMatchObject({
+      payload: { kind: 'unavailable', retry: { kind: 'never' } },
+    });
+    expect(close).not.toHaveBeenCalled();
+    expect(instruction).not.toHaveBeenCalled();
+  });
+
+  it('sends a clear to a daemon that offers it but lacks another plan write', async () => {
+    spies.push(jest.spyOn(performance, 'now').mockReturnValue(57_000_000));
+    const close = jest.fn(() => Promise.resolve());
+    const cleared = { removed: true };
+    const instruction = jest
+      .fn<Promise<unknown>, unknown[]>()
+      .mockResolvedValue(cleared);
+    mockGet.mockReset();
+    mockGet.mockResolvedValue(
+      session({
+        offers: (operation) => operation !== 'core.plan.detected.scan',
+        instruction,
+        close,
+      }),
+    );
+    await expect(
+      route.clearDetectedPlansOnDaemon({
+        scope: SCAN.scope,
+        storageKey: 'golden-storage-key',
+      }),
+    ).resolves.toBe(cleared);
+    expect(close).not.toHaveBeenCalled();
+    expect(instruction.mock.calls[0]?.[0]).toBe('core.plan.detected.clear');
+  });
+
+  it('replaces a session offering no plan writes once for a clear, and sends it on the new one', async () => {
+    spies.push(jest.spyOn(performance, 'now').mockReturnValue(60_000_000));
+    const stale = jest.fn();
+    const cleared = { removed: true };
+    const fresh = jest
+      .fn<Promise<unknown>, unknown[]>()
+      .mockResolvedValue(cleared);
+    const reclaimed = session({ instruction: fresh });
+    // As the connection cache does: the same session until it is closed.
+    let cached: unknown;
+    const close = jest.fn((): Promise<void> => {
+      cached = reclaimed;
+      return Promise.resolve();
+    });
+    cached = session({ offers: false, instruction: stale, close });
+    mockGet.mockReset();
+    mockGet.mockImplementation(() => Promise.resolve(cached));
+    await expect(
+      route.clearDetectedPlansOnDaemon({
+        scope: SCAN.scope,
+        storageKey: 'golden-storage-key',
+      }),
+    ).resolves.toBe(cleared);
+    expect(close).toHaveBeenCalledTimes(1);
+    expect(stale).not.toHaveBeenCalled();
+    expect(fresh.mock.calls[0]?.[0]).toBe('core.plan.detected.clear');
   });
 });
 
@@ -23983,6 +24125,7 @@ describe('provider-usage:load on the daemon route (CAN-9909)', () => {
     jest.doMock('../../account-proxy/service', () => ({
       getAccountProxyStatus: (): Promise<unknown> =>
         Promise.resolve(proxyStatus),
+      getAccountProxyUsageGeneration: (): number => 0,
       onAccountProxyInventoryChanged: (listener: () => void) => {
         inventoryListeners.add(listener);
         return (): boolean => inventoryListeners.delete(listener);
@@ -24790,6 +24933,7 @@ describe('provider-usage:load on the daemon route (CAN-9909)', () => {
             },
           }),
         close: () => Promise.resolve(),
+        ready: Promise.resolve(),
       },
     });
     const verification = manager.finish('success');
@@ -24822,6 +24966,89 @@ describe('provider-usage:load on the daemon route (CAN-9909)', () => {
     expect(JSON.stringify(await usageRoute.load())).toContain(
       'new@example.com',
     );
+  });
+
+  it('fences usage when a managed login is cancelled or abandoned, since the worker may already have saved the new account (CAN-9909)', async () => {
+    noteCodexAccountTransition.mockImplementation(() => {
+      codexUsagePending = true;
+      for (const listener of codexAccountListeners) listener();
+    });
+    spies.push(
+      jest
+        .spyOn(providerAuth, 'fingerprintCodexRecoveryIdentity')
+        .mockReturnValue('replacement'),
+    );
+    for (const end of ['cancel', 'abandon'] as const) {
+      codexUsagePending = false;
+      noteCodexAccountTransition.mockClear();
+      const manager = new login.CodexLoginManager();
+      const verified = Promise.withResolvers<unknown>();
+      Object.assign(manager, {
+        state: {
+          attemptId: `test-${end}`,
+          phase: 'waiting',
+          activeWorkCount: 0,
+        },
+        session: {
+          retireLogin: () => Promise.resolve(),
+          verifyAccount: () => verified.promise,
+          close: () => Promise.resolve(),
+          ready: Promise.resolve(),
+        },
+      });
+      const settled =
+        end === 'cancel' ? manager.finish('cancelled') : manager.abandon();
+      // Raised before verification reads which account the worker left.
+      expect(noteCodexAccountTransition).toHaveBeenCalledTimes(1);
+      expect(codexUsagePending).toBe(true);
+      verified.resolve({
+        account: {
+          type: 'chatgpt',
+          email: 'new@example.com',
+          planType: 'plus',
+        },
+      });
+      await expect(settled).resolves.toMatchObject({ phase: 'complete' });
+    }
+  });
+
+  it('releases the usage fence a cancel raised while a refused sign-in launch was closing (CAN-9909)', async () => {
+    const manager = new login.CodexLoginManager();
+    const closing = Promise.withResolvers<void>();
+    const session = {
+      retireLogin: (): Promise<void> => Promise.resolve(),
+      verifyAccount: (): Promise<{
+        account: { type: string; email: string; planType: string };
+      }> =>
+        closing.promise.then(() => ({
+          account: {
+            type: 'chatgpt',
+            email: 'same@example.com',
+            planType: 'plus',
+          },
+        })),
+      close: (): Promise<void> => closing.promise,
+      ready: Promise.resolve(),
+    };
+    Object.assign(manager, {
+      state: { attemptId: 'refused', phase: 'waiting', activeWorkCount: 0 },
+      session,
+    });
+    const refused = (
+      manager as unknown as {
+        closeRefusedAttempt(value: unknown): Promise<void>;
+      }
+    ).closeRefusedAttempt(session);
+    const cancelled = manager.finish('cancelled');
+    expect(noteCodexAccountTransition).toHaveBeenCalledTimes(1);
+    closing.resolve();
+    await refused;
+    await cancelled;
+    expect(noteCodexAccountTransition).toHaveBeenCalledTimes(2);
+    expect(
+      (manager as unknown as { endUsageTransition: unknown })
+        .endUsageTransition,
+    ).toBeNull();
   });
 
   it.each(['inventory', 'routing'])(
@@ -30388,6 +30615,7 @@ import type * as EntryOperationsModule from '@canopy/core-runtime/node/operation
 import type * as EntryLedgerModule from '@canopy/core-runtime/node/operations/ledger';
 import type * as EntryDaemonStoreModule from '../../../../../core-daemon/src/catalog-collections';
 import type * as EntryDaemonModule from '../../../../../core-daemon/src/catalog-collection-entries';
+import type * as EntryDaemonMcpModule from '../../../../../core-daemon/src/mcp-servers';
 
 /**
  * CAN-9911 S-E1: main's catalog adapter sends core.catalog.entry.delete
@@ -30584,6 +30812,7 @@ describe('CAN-9911 S-E1 core.catalog.entry delete and management read on core-da
     }));
     let daemonStore!: typeof EntryDaemonStoreModule;
     let daemonEntries!: typeof EntryDaemonModule;
+    let daemonMcp!: typeof EntryDaemonMcpModule;
     let runtime!: typeof MemoryReadsRuntimeModule;
     let operations!: typeof EntryOperationsModule;
     let ledger!: typeof EntryLedgerModule;
@@ -30598,6 +30827,7 @@ describe('CAN-9911 S-E1 core.catalog.entry delete and management read on core-da
         await import('../../../../../core-daemon/src/catalog-collections');
       daemonEntries =
         await import('../../../../../core-daemon/src/catalog-collection-entries');
+      daemonMcp = await import('../../../../../core-daemon/src/mcp-servers');
       adapterModule = await import('../core-catalog-adapter');
     });
     // One ledger, the daemon's, which main's catalog runs also use.
@@ -30625,9 +30855,15 @@ describe('CAN-9911 S-E1 core.catalog.entry delete and management read on core-da
           },
         } as never,
       }),
+      // CAN-10371: main's installed catalog reads the device MCP list from
+      // the daemon's index.list, never the file, as the daemon serves it.
+      daemonMcp.createDaemonMcpServersModule({ dataRoot: root }),
     ];
     const merge = (parts: object[]): object =>
       parts.reduce<object>((all, part) => ({ ...all, ...part }), {});
+    const schemaRevisions = new Map(
+      modules.flatMap((module) => Object.entries(module.schemaRevisions ?? {})),
+    );
     const daemon = runtime.createCanopyDispatcher({
       profile: 'core',
       definitions: {
@@ -30694,7 +30930,12 @@ describe('CAN-9911 S-E1 core.catalog.entry delete and management read on core-da
       get signal(): AbortSignal {
         return controller.current.signal;
       },
-      manifest: { has: (_kind: string, op: string): boolean => offered(op) },
+      manifest: {
+        has: (_kind: string, op: string): boolean => offered(op),
+        // As the daemon advertises its modules' revisions: main's MCP read
+        // seam asks for index.list revision 2 (CAN-10371).
+        schemaRevisions,
+      },
       query: wire('query', caller),
       instruction: wire('instruction', caller),
     });
@@ -34204,3 +34445,5 @@ describe('CAN-9911 L5: catalog source upsert and delete routed to the daemon', (
     expect(h.steps.prune).not.toHaveBeenCalled();
   });
 });
+
+registerSharedArtifactSourceRouteSuite();

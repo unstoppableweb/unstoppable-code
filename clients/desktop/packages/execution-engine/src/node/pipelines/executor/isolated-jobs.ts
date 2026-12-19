@@ -332,6 +332,9 @@ function moveStep(step: StepResult, pairs: readonly RootPair[]): StepResult {
     ...(isExecutionFailureCode(step.failure_code)
       ? { failure_code: step.failure_code }
       : {}),
+    ...(step.bot_mode_block === undefined
+      ? {}
+      : { bot_mode_block: step.bot_mode_block }),
     ...(step.log_file === undefined
       ? {}
       : { log_file: movePaths(step.log_file, pairs) }),

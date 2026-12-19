@@ -1,6 +1,7 @@
 import {
   LIVE_SHARE_TRANSCRIPT_GRANTS,
   LiveShareChatSummarySchema,
+  LiveShareRangeReadParamsSchema,
   type CanopyCallerDescriptor,
   type LiveShareViewerIdentity,
 } from '@canopy/protocol/canopy-core';
@@ -8,13 +9,17 @@ import { z } from 'zod';
 import {
   callLiveShareViewerCommentInDaemon,
   openLiveShareViewerCommentEventsInDaemon,
+  openLiveShareViewerHereInDaemon,
 } from '../canopy-runtime/daemon-live-share-comment-route';
 import { liveSharePrincipalId } from '@canopy/protocol/live-share';
 import {
   admitLiveShareViewerInDaemon,
   openLiveShareViewerFileWatchInDaemon,
+  openLiveShareViewerLayoutWatchInDaemon,
   queryLiveShareViewerFilesInDaemon,
+  readLiveShareViewerRangeInDaemon,
 } from '../canopy-runtime/daemon-live-share-route';
+import { filterLiveShareLayoutChats } from './layout-forwarding';
 import { getDesktopCanopyRuntime } from '../canopy-runtime/desktop-runtime-access';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from '../canopy-runtime/desktop-runtime-identity';
 import type { LiveShareHostCore } from '../remote-control/live-share/host-transport';
@@ -22,15 +27,25 @@ import {
   cachedSharedChatIds,
   filterLiveShareCommentEvents,
   forwardLiveShareCommentCall,
+  openLiveShareViewerHere,
   type LiveShareCommentForwardingPorts,
 } from './comment-forwarding';
-import { notifyOwnerCommentsChanged } from './owner-comments';
-import { LIVE_SHARE_COMMENT_ERROR_CODES } from '@canopy/protocol/canopy-core';
+import {
+  notifyOwnerCommentsChanged,
+  notifyOwnerPresenceChanged,
+} from './owner-comments';
+import { secretCheckedRange } from './range-check';
+import { secretSafeView } from '../agent-secrets/view-redaction';
+import {
+  LIVE_SHARE_COMMENT_ERROR_CODES,
+  LIVE_SHARE_HOST_ERROR_CODES,
+} from '@canopy/protocol/canopy-core';
 
 /*
  * The live-share host transport's way into core (CAN-10120): viewer
  * admission and file reads go to core-daemon's `core.liveShareHost.*`,
- * a viewer's own messages to its `core.liveShareComment.*` (CAN-10119), and
+ * a viewer's own messages and who is in which chat to its
+ * `core.liveShareComment.*` (CAN-10119, CAN-10563), and
  * transcript reads to `core.liveShareTranscript.*` on the in-process core.
  * Each call carries the relay's attestation only; the viewer's own params
  * never name who it is.
@@ -63,6 +78,10 @@ function ordinal(
 
 const ChatListSchema = z.object({ chats: z.array(LiveShareChatSummarySchema) });
 
+const RangeReadRequestSchema = LiveShareRangeReadParamsSchema.omit({
+  viewer: true,
+});
+
 const COMMENT_PORTS: LiveShareCommentForwardingPorts = {
   sharedChatIds: cachedSharedChatIds(
     async (viewer) =>
@@ -78,11 +97,14 @@ const COMMENT_PORTS: LiveShareCommentForwardingPorts = {
   ),
   call: callLiveShareViewerCommentInDaemon,
   changed: notifyOwnerCommentsChanged,
+  here: (viewer, chatId, onItem, onEnd) =>
+    openLiveShareViewerHereInDaemon({ viewer, chatId, onItem, onEnd }),
+  presenceChanged: notifyOwnerPresenceChanged,
 };
 
 export const LIVE_SHARE_HOST_CORE: LiveShareHostCore = {
   admit: (viewer) => admitLiveShareViewerInDaemon(viewer),
-  query: async (viewer, operation, params) => {
+  query: async (viewer, operation, params, features) => {
     switch (operation) {
       case 'core.liveShareHost.files.roots':
         return queryLiveShareViewerFilesInDaemon(viewer, { operation });
@@ -93,6 +115,18 @@ export const LIVE_SHARE_HOST_CORE: LiveShareHostCore = {
           fileRootId: text(params, 'fileRootId'),
           relativePath: text(params, 'relativePath'),
         });
+      case 'core.liveShareHost.files.readRange':
+        // Core validates again; the viewer's own `viewer` is never taken.
+        // The chunk's window is checked for recorded secrets, then removed.
+        return secretCheckedRange(
+          await readLiveShareViewerRangeInDaemon(
+            viewer,
+            RangeReadRequestSchema.parse(params),
+          ),
+          async (bytes) => {
+            await secretSafeView({ kind: 'bytes', bytes });
+          },
+        );
       case 'core.liveShareTranscript.chats.list':
         return getDesktopCanopyRuntime().query(
           operation,
@@ -119,15 +153,29 @@ export const LIVE_SHARE_HOST_CORE: LiveShareHostCore = {
           viewer,
           operation,
           params,
+          features,
         );
     }
   },
-  subscribe: async (viewer, operation, params, onItem, onEnd) => {
+  subscribe: async (viewer, operation, params, onItem, onEnd, features) => {
     if (operation === 'core.liveShareHost.files.watch')
       return openLiveShareViewerFileWatchInDaemon({
         viewer,
         fileRootId: text(params, 'fileRootId'),
         onItem,
+        onEnd,
+      });
+    // The owner's layout, with only the chats the share shows this viewer
+    // (CAN-10565).
+    if (operation === 'core.liveShareHost.layout.watch')
+      return openLiveShareViewerLayoutWatchInDaemon({
+        viewer,
+        onItem: filterLiveShareLayoutChats(
+          COMMENT_PORTS.sharedChatIds,
+          viewer,
+          onItem,
+          () => onEnd({ code: LIVE_SHARE_HOST_ERROR_CODES.storeUnavailable }),
+        ),
         onEnd,
       });
     if (operation === 'core.liveShareComment.viewer.events')
@@ -139,9 +187,18 @@ export const LIVE_SHARE_HOST_CORE: LiveShareHostCore = {
           onItem,
           () =>
             onEnd({ code: LIVE_SHARE_COMMENT_ERROR_CODES.storeUnavailable }),
+          features,
         ),
         onEnd,
       });
+    if (operation === 'core.liveShareComment.viewer.here')
+      return openLiveShareViewerHere(
+        COMMENT_PORTS,
+        viewer,
+        params,
+        onItem,
+        onEnd,
+      );
     // Closing the stream ends it with a cancelled frame at once; that end
     // is ours, not a failure, so it is dropped (as the daemon watch does).
     let closed = false;

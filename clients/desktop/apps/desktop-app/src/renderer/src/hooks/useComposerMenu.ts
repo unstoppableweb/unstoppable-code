@@ -29,6 +29,8 @@ export function useComposerMenu(
   editor: ChatEditor,
   options: {
     enabled: boolean;
+    /** Whether `@` opens the Add menu; off in live share room mode. */
+    at?: boolean;
     dollar: boolean;
     scopeKey: string;
     onChange: () => void;

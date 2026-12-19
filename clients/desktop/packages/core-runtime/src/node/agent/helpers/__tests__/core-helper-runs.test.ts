@@ -27,6 +27,7 @@ import {
   type CoreHelperRunRequest,
   type HelperExecutionWorker,
 } from '..';
+import { registerClaudeWorkerTranscriptRootSuite } from './claude-worker-transcript-root-suite';
 
 const caller: CanopyCallerDescriptor = {
   principalId: 'core',
@@ -361,3 +362,5 @@ describe.each(['direct', 'bundled'] as const)(
     });
   },
 );
+
+registerClaudeWorkerTranscriptRootSuite();

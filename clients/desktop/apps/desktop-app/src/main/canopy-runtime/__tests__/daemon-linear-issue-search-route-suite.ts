@@ -6,11 +6,15 @@ import { LINEAR_GRAPHQL_ENDPOINT } from '@canopy/core-runtime/node/linear';
 import {
   CORE_INTEGRATION_LINEAR_ISSUES_QUERY_DEFINITIONS,
   CORE_INTEGRATION_LINEAR_ISSUES_SEARCH_GRANT,
+  type CoreIntegrationLinearCredentialCheckParams,
+  type CoreIntegrationLinearCredentialCheckResult,
   type CoreIntegrationLinearIssuesSearchErrorCode,
   type CoreIntegrationLinearIssuesSearchParams,
   type CoreIntegrationLinearIssuesSearchResult,
 } from '@canopy/protocol/canopy-core';
 import {
+  checkStoredLinearTokenInDaemon,
+  DAEMON_LINEAR_CREDENTIAL_CHECK_DEADLINE_MS,
   DAEMON_LINEAR_ISSUE_SEARCH_DEADLINE_MS,
   DAEMON_LINEAR_ISSUE_SEARCH_PLATFORMS,
   resolveDesktopLinearSearchEndpoint,
@@ -22,8 +26,11 @@ import {
 import { createElectronDaemonConnectionService } from '../electron-daemon-connection';
 import type { ElectronDaemonClient } from '../electron-daemon-host';
 import { preservesLegacyErrorText } from '../../ipc/legacy-error-text-contracts';
+import { remoteBridgeCaller } from '../desktop-ipc-caller';
+import { validateStoredLinearTokenForIpc } from '../linear-integration-dispatch';
 
 const QUERY = 'core.integration.linear.issues.search';
+const CHECK = 'core.integration.linear.credential.check';
 
 type QueryCallOptions = {
   readonly signal?: AbortSignal;
@@ -53,6 +60,118 @@ function daemonError(code: CoreIntegrationLinearIssuesSearchErrorCode): Error {
     configurable: true,
   });
   return err;
+}
+
+function makeCheckClient(
+  onQuery: (
+    params: CoreIntegrationLinearCredentialCheckParams,
+    options?: QueryCallOptions,
+  ) => Promise<CoreIntegrationLinearCredentialCheckResult>,
+  offered = true,
+): LinearIssueSearchClient {
+  return {
+    manifest: { has: (_kind, name) => offered && name === CHECK },
+    query: ((
+      name: string,
+      params: CoreIntegrationLinearCredentialCheckParams,
+      options?: QueryCallOptions,
+    ) => {
+      if (name !== CHECK) throw new Error(`unexpected ${name}`);
+      return onQuery(params, options);
+    }) as unknown as LinearIssueSearchClient['query'],
+  };
+}
+
+const OPEN_ROUTE: LinearIssueSearchRoute = {
+  isLatched: () => false,
+  isEgressBlocked: () => Promise.resolve(false),
+  isGuardedEgress: () => false,
+  resolveEndpoint: () => LINEAR_GRAPHQL_ENDPOINT,
+  platform: () => 'darwin',
+};
+
+const POOL_CALLER = {
+  principalId: 'local-desktop-user',
+  clientInstanceId: 'electron-main:linear-issue-search',
+  authorityId: 'local',
+  interfaceKind: 'desktop' as const,
+  grants: [CORE_INTEGRATION_LINEAR_ISSUES_SEARCH_GRANT],
+};
+
+/** What one attach of a fake daemon offers and answers. */
+interface FakePooledDaemon {
+  readonly offers: (name: string) => boolean;
+  readonly query: (
+    name: string,
+    options?: QueryCallOptions,
+  ) => Promise<unknown>;
+}
+
+/** The real connection pool over fake daemons, one `attachDaemon()` per attach. */
+function createFakeDaemonPool(attachDaemon: () => FakePooledDaemon): {
+  readonly connections: ReturnType<
+    typeof createElectronDaemonConnectionService<ElectronDaemonClient>
+  >;
+  readonly attaches: () => number;
+} {
+  let attachCalls = 0;
+  const connections =
+    createElectronDaemonConnectionService<ElectronDaemonClient>({
+      enabled: true,
+      authorityId: 'local',
+      cleanupTimeoutMs: 1_000,
+      attach: (signal) => {
+        signal.throwIfAborted();
+        attachCalls += 1;
+        const daemon = attachDaemon();
+        const clientSignal = new AbortController();
+        const transportSignal = new AbortController();
+        let resolveClosed = (): void => undefined;
+        const transportClosed = new Promise<void>((resolve) => {
+          resolveClosed = resolve;
+        });
+        const close = (): Promise<void> => {
+          if (!clientSignal.signal.aborted) clientSignal.abort();
+          if (!transportSignal.signal.aborted) transportSignal.abort();
+          resolveClosed();
+          return Promise.resolve();
+        };
+        const client = {
+          identity: { authorityId: 'local', profile: 'core' as const },
+          signal: clientSignal.signal,
+          manifest: {
+            has: (_kind: string, name: string): boolean => daemon.offers(name),
+          },
+          query: (name: string, _params: unknown, options?: QueryCallOptions) =>
+            daemon.query(name, options),
+          instruction: (
+            name: string,
+            params: Record<string, unknown>,
+          ): Promise<Record<string, unknown>> => {
+            if (name === 'core.client.lease.acquire') {
+              const args: Record<string, unknown> = { ...params };
+              delete args._meta;
+              delete args.previousLeaseId;
+              return Promise.resolve({
+                ...args,
+                leaseId: `lease-${attachCalls}`,
+                expiresAt: new Date(Date.now() + 60_000).toISOString(),
+                renewAfterMs: 30_000,
+                revision: 0,
+              });
+            }
+            return Promise.resolve({});
+          },
+          connection: {
+            signal: transportSignal.signal,
+            transportClosed,
+          },
+          close,
+        } as unknown as ElectronDaemonClient;
+        return Promise.resolve(client);
+      },
+    });
+  return { connections, attaches: () => attachCalls };
 }
 
 export function registerLinearIssueSearchRouteSuite(): void {
@@ -139,6 +258,7 @@ export function registerLinearIssueSearchRouteSuite(): void {
       let observedSignalAborted: boolean | null = null;
       let observedDeadlineAt: string | undefined;
       let hangForDeadline = false;
+      let observedCheckDeadlineAt: string | undefined;
       const dispatcher = createCanopyDispatcher({
         profile: 'core',
         definitions: {
@@ -180,6 +300,15 @@ export function registerLinearIssueSearchRouteSuite(): void {
                   },
                 ],
               });
+            },
+            'core.integration.linear.credential.check': (
+              _params: CoreIntegrationLinearCredentialCheckParams,
+              context: {
+                readonly metadata: { readonly deadlineAt?: string };
+              },
+            ): Promise<CoreIntegrationLinearCredentialCheckResult> => {
+              observedCheckDeadlineAt = context.metadata.deadlineAt;
+              return Promise.resolve({ valid: true, displayName: 'Ada' });
             },
           },
           instructions: {},
@@ -226,6 +355,30 @@ export function registerLinearIssueSearchRouteSuite(): void {
       expect(parsedDeadline).toBeLessThanOrEqual(afterMs + 10_500);
       expect(issues.map((issue) => issue.id)).toEqual(['issue-real']);
 
+      // CAN-10582: the saved-key check crosses the same binding.
+      await expect(
+        checkStoredLinearTokenInDaemon({
+          ...OPEN_ROUTE,
+          client: () =>
+            Promise.resolve({
+              manifest: { has: (_kind, name) => name === CHECK },
+              query: ((
+                name: 'core.integration.linear.credential.check',
+                params: CoreIntegrationLinearCredentialCheckParams,
+                options?: QueryCallOptions,
+              ) =>
+                realClient.query(
+                  name,
+                  params,
+                  options,
+                )) as unknown as LinearIssueSearchClient['query'],
+            }),
+        }),
+      ).resolves.toEqual({ valid: true, displayName: 'Ada' });
+      expect(Number.isFinite(Date.parse(observedCheckDeadlineAt ?? ''))).toBe(
+        true,
+      );
+
       hangForDeadline = true;
       await expect(
         searchLinearIssuesInDaemon('CAN-9905', {
@@ -255,96 +408,36 @@ export function registerLinearIssueSearchRouteSuite(): void {
 
     it('replaces a cached pre-adoption shared connection in the real connection pool after owner adoption and retries busy refusals', async () => {
       let adopted = false;
-      let attachCalls = 0;
       let adoptCalls = 0;
       const poolOwner = new AbortController();
-      const connections =
-        createElectronDaemonConnectionService<ElectronDaemonClient>({
-          enabled: true,
-          authorityId: 'local',
-          cleanupTimeoutMs: 1_000,
-          attach: (signal) => {
-            signal.throwIfAborted();
-            attachCalls += 1;
-            const offered = adopted;
-            const clientSignal = new AbortController();
-            const transportSignal = new AbortController();
-            let resolveClosed = (): void => undefined;
-            const transportClosed = new Promise<void>((resolve) => {
-              resolveClosed = resolve;
+      const { connections, attaches } = createFakeDaemonPool(() => {
+        const offered = adopted;
+        return {
+          offers: (name): boolean => offered && name === QUERY,
+          query: (name): Promise<unknown> => {
+            if (!offered || name !== QUERY) {
+              return Promise.reject(
+                new Error('unoffered client should not be queried'),
+              );
+            }
+            return Promise.resolve({
+              issues: [
+                {
+                  id: 'issue-peer',
+                  identifier: 'CAN-9905',
+                  title: 'Proven peer result',
+                  description: null,
+                  url: 'https://linear.app/acme/issue/CAN-9905',
+                  priority: 1,
+                  priorityLabel: 'Urgent',
+                  branchName: 'can-9905',
+                },
+              ],
             });
-            const close = (): Promise<void> => {
-              if (!clientSignal.signal.aborted) clientSignal.abort();
-              if (!transportSignal.signal.aborted) transportSignal.abort();
-              resolveClosed();
-              return Promise.resolve();
-            };
-            const client = {
-              identity: { authorityId: 'local', profile: 'core' as const },
-              signal: clientSignal.signal,
-              manifest: {
-                has: (_kind: string, name: string): boolean =>
-                  offered && name === QUERY,
-              },
-              query: (name: string) => {
-                if (!offered || name !== QUERY) {
-                  return Promise.reject(
-                    new Error('unoffered client should not be queried'),
-                  );
-                }
-                return Promise.resolve({
-                  issues: [
-                    {
-                      id: 'issue-peer',
-                      identifier: 'CAN-9905',
-                      title: 'Proven peer result',
-                      description: null,
-                      url: 'https://linear.app/acme/issue/CAN-9905',
-                      priority: 1,
-                      priorityLabel: 'Urgent',
-                      branchName: 'can-9905',
-                    },
-                  ],
-                });
-              },
-              instruction: (
-                name: string,
-                params: Record<string, unknown>,
-              ): Promise<Record<string, unknown>> => {
-                if (name === 'core.client.lease.acquire') {
-                  const args: Record<string, unknown> = { ...params };
-                  delete args._meta;
-                  delete args.previousLeaseId;
-                  return Promise.resolve({
-                    ...args,
-                    leaseId: `lease-${attachCalls}`,
-                    expiresAt: new Date(Date.now() + 60_000).toISOString(),
-                    renewAfterMs: 30_000,
-                    revision: 0,
-                  });
-                }
-                if (name === 'core.client.lease.release') {
-                  return Promise.resolve({});
-                }
-                return Promise.resolve({});
-              },
-              connection: {
-                signal: transportSignal.signal,
-                transportClosed,
-              },
-              close,
-            } as unknown as ElectronDaemonClient;
-            return Promise.resolve(client);
           },
-        });
-
-      const caller = {
-        principalId: 'local-desktop-user',
-        clientInstanceId: 'electron-main:linear-issue-search',
-        authorityId: 'local',
-        interfaceKind: 'desktop' as const,
-        grants: [CORE_INTEGRATION_LINEAR_ISSUES_SEARCH_GRANT],
-      };
+        };
+      });
+      const caller = POOL_CALLER;
 
       try {
         const issues = await searchLinearIssuesInDaemon('CAN-9905', {
@@ -365,7 +458,7 @@ export function registerLinearIssueSearchRouteSuite(): void {
         });
 
         expect(adoptCalls).toBe(1);
-        expect(attachCalls).toBe(2);
+        expect(attaches()).toBe(2);
         expect(issues.map((issue) => issue.id)).toEqual(['issue-peer']);
       } finally {
         poolOwner.abort();
@@ -738,6 +831,407 @@ export function registerLinearIssueSearchRouteSuite(): void {
           platform: () => 'darwin',
         }),
       ).rejects.toThrow('Couldn’t reach Linear. Try again.');
+    });
+  });
+
+  describe('Saved Linear token check daemon route (CAN-10582)', () => {
+    it('sends only the endpoint guards and wire deadline, and returns the verdict', async () => {
+      const seen: {
+        params: CoreIntegrationLinearCredentialCheckParams;
+        deadlineAt: string | undefined;
+      }[] = [];
+      const client = makeCheckClient((params, options) => {
+        seen.push({ params, deadlineAt: options?.metadata?.deadlineAt });
+        return Promise.resolve({ valid: true, displayName: 'Ada' });
+      });
+      const before = Date.now();
+      await expect(
+        checkStoredLinearTokenInDaemon({
+          ...OPEN_ROUTE,
+          isGuardedEgress: () => true,
+          client: () => Promise.resolve(client),
+        }),
+      ).resolves.toEqual({ valid: true, displayName: 'Ada' });
+      expect(seen.map((entry) => entry.params)).toEqual([
+        {
+          expectedEndpoint: LINEAR_GRAPHQL_ENDPOINT,
+          requireGuardedEgress: true,
+        },
+      ]);
+      const deadline = Date.parse(seen[0]?.deadlineAt ?? '');
+      expect(deadline - before).toBeGreaterThanOrEqual(
+        DAEMON_LINEAR_CREDENTIAL_CHECK_DEADLINE_MS - 1_000,
+      );
+      expect(DAEMON_LINEAR_CREDENTIAL_CHECK_DEADLINE_MS).toBeGreaterThan(
+        20_000,
+      );
+    });
+
+    it('seeds once on a stale mirror or a restored local key, and never for a key that is not saved', async () => {
+      let attempts = 0;
+      let seeds = 0;
+      const seed = (): Promise<void> => {
+        seeds += 1;
+        return Promise.resolve();
+      };
+      const staleThenValid = makeCheckClient(() => {
+        attempts += 1;
+        return attempts === 1
+          ? Promise.reject(
+              daemonError('core.integration.linear.credentialStale'),
+            )
+          : Promise.resolve({ valid: true });
+      });
+      await expect(
+        checkStoredLinearTokenInDaemon({
+          ...OPEN_ROUTE,
+          client: () => Promise.resolve(staleThenValid),
+          seed,
+        }),
+      ).resolves.toEqual({ valid: true });
+      expect([attempts, seeds]).toEqual([2, 1]);
+
+      attempts = 0;
+      seeds = 0;
+      const alwaysStale = makeCheckClient(() => {
+        attempts += 1;
+        return Promise.reject(
+          daemonError('core.integration.linear.credentialStale'),
+        );
+      });
+      await expect(
+        checkStoredLinearTokenInDaemon({
+          ...OPEN_ROUTE,
+          client: () => Promise.resolve(alwaysStale),
+          seed,
+        }),
+      ).resolves.toEqual({ valid: false, errorKind: 'unreachable' });
+      expect([attempts, seeds]).toEqual([2, 1]);
+
+      // Nothing saved is a result: not signed in, with no seed unless main's
+      // store holds a key the mirror lacks.
+      attempts = 0;
+      seeds = 0;
+      const absent: CoreIntegrationLinearCredentialCheckResult = {
+        valid: false,
+        errorKind: 'absent',
+      };
+      const notSaved = makeCheckClient(() => {
+        attempts += 1;
+        return Promise.resolve(absent);
+      });
+      await expect(
+        checkStoredLinearTokenInDaemon({
+          ...OPEN_ROUTE,
+          client: () => Promise.resolve(notSaved),
+          hasCurrentStoredToken: () => Promise.resolve(false),
+          seed,
+        }),
+      ).resolves.toEqual(absent);
+      expect([attempts, seeds]).toEqual([1, 0]);
+
+      attempts = 0;
+      const unseeded = makeCheckClient(() => {
+        attempts += 1;
+        return Promise.resolve(
+          attempts === 1 ? absent : { valid: true, displayName: 'Ada' },
+        );
+      });
+      await expect(
+        checkStoredLinearTokenInDaemon({
+          ...OPEN_ROUTE,
+          client: () => Promise.resolve(unseeded),
+          hasCurrentStoredToken: () => Promise.resolve(true),
+          seed,
+        }),
+      ).resolves.toEqual({ valid: true, displayName: 'Ada' });
+      expect([attempts, seeds]).toEqual([2, 1]);
+
+      // Once only: still absent after the seed answers absent.
+      attempts = 0;
+      seeds = 0;
+      await expect(
+        checkStoredLinearTokenInDaemon({
+          ...OPEN_ROUTE,
+          client: () => Promise.resolve(notSaved),
+          hasCurrentStoredToken: () => Promise.resolve(true),
+          seed,
+        }),
+      ).resolves.toEqual(absent);
+      expect([attempts, seeds]).toEqual([2, 1]);
+
+      // Egress closing during the seed stops the retry.
+      attempts = 0;
+      seeds = 0;
+      let blocked = false;
+      await expect(
+        checkStoredLinearTokenInDaemon({
+          ...OPEN_ROUTE,
+          isEgressBlocked: () => Promise.resolve(blocked),
+          client: () => Promise.resolve(alwaysStale),
+          seed: () => {
+            seeds += 1;
+            blocked = true;
+            return Promise.resolve();
+          },
+        }),
+      ).resolves.toEqual({ valid: false, errorKind: 'unreachable' });
+      expect([attempts, seeds]).toEqual([1, 1]);
+    });
+
+    it('adopts the owner when the daemon lacks the check, and answers unreachable without attaching when it cannot reach the daemon', async () => {
+      let adoptions = 0;
+      let acquires = 0;
+      const old = makeCheckClient(
+        () => Promise.resolve({ valid: true }),
+        false,
+      );
+      const fresh = makeCheckClient(() =>
+        Promise.resolve({ valid: true, displayName: 'Ada' }),
+      );
+      await expect(
+        checkStoredLinearTokenInDaemon({
+          ...OPEN_ROUTE,
+          client: (options?: LinearIssueSearchAcquireOptions) => {
+            acquires += 1;
+            return Promise.resolve(options?.reprobe ? fresh : old);
+          },
+          adoptOwner: () => {
+            adoptions += 1;
+            return Promise.resolve(true);
+          },
+        }),
+      ).resolves.toEqual({ valid: true, displayName: 'Ada' });
+      expect([adoptions, acquires]).toEqual([1, 2]);
+
+      await expect(
+        checkStoredLinearTokenInDaemon({
+          ...OPEN_ROUTE,
+          client: () => Promise.resolve(old),
+          adoptOwner: () => Promise.resolve(false),
+        }),
+      ).resolves.toEqual({ valid: false, errorKind: 'unreachable' });
+
+      const refusals: LinearIssueSearchRoute[] = [
+        { ...OPEN_ROUTE, isLatched: () => true },
+        { ...OPEN_ROUTE, isEgressBlocked: () => Promise.resolve(true) },
+        { ...OPEN_ROUTE, resolveEndpoint: () => null },
+        { ...OPEN_ROUTE, platform: () => null },
+      ];
+      for (const route of refusals) {
+        let attached = 0;
+        await expect(
+          checkStoredLinearTokenInDaemon({
+            ...route,
+            client: () => {
+              attached += 1;
+              return Promise.resolve(fresh);
+            },
+          }),
+        ).resolves.toEqual({ valid: false, errorKind: 'unreachable' });
+        expect(attached).toBe(0);
+      }
+    });
+
+    it('never cancels a search in flight, or a concurrent check, on the shared session when an older daemon lacks the check', async () => {
+      let adopted = false;
+      let releaseSearch = (): void => undefined;
+      let searchStarted = (): void => undefined;
+      const searching = new Promise<void>((resolve) => {
+        searchStarted = resolve;
+      });
+      const { connections, attaches } = createFakeDaemonPool(() => {
+        // Only a daemon attached after adoption offers the check.
+        const offersCheck = adopted;
+        return {
+          offers: (name): boolean =>
+            name === QUERY || (offersCheck && name === CHECK),
+          query: (name, options): Promise<unknown> => {
+            if (name === CHECK && offersCheck) {
+              return Promise.resolve({ valid: true, displayName: 'Ada' });
+            }
+            if (name !== QUERY) {
+              return Promise.reject(new Error(`unexpected ${name}`));
+            }
+            return new Promise((resolve, reject) => {
+              options?.signal?.addEventListener(
+                'abort',
+                () => reject(new Error('search cancelled')),
+                { once: true },
+              );
+              releaseSearch = (): void =>
+                resolve({
+                  issues: [
+                    {
+                      id: 'issue-in-flight',
+                      identifier: 'CAN-9905',
+                      title: 'Search in flight',
+                      description: null,
+                      url: 'https://linear.app/acme/issue/CAN-9905',
+                      priority: 1,
+                      priorityLabel: 'Urgent',
+                      branchName: 'can-9905',
+                    },
+                  ],
+                });
+              searchStarted();
+            });
+          },
+        };
+      });
+      let idleWaits = 0;
+      let checksWaiting = (): void => undefined;
+      const waiting = new Promise<void>((resolve) => {
+        checksWaiting = resolve;
+      });
+      // Every operation reaches the pool through production's own route owners.
+      const pooled: LinearIssueSearchRoute = {
+        ...OPEN_ROUTE,
+        session: (getOptions, routeOwner) =>
+          connections.get(POOL_CALLER, routeOwner, getOptions),
+        waitIdle: (refusal, signal) => {
+          idleWaits += 1;
+          if (idleWaits === 2) checksWaiting();
+          return connections.idle?.(refusal, signal) ?? Promise.resolve(false);
+        },
+        adoptOwner: () => {
+          adopted = true;
+          return Promise.resolve(true);
+        },
+      };
+
+      try {
+        const search = searchLinearIssuesInDaemon('CAN-9905', pooled);
+        await searching;
+        // Two windows check at once, as after a key write, each holding its
+        // first session before either finds the check missing.
+        let firstSessions = 0;
+        let bothAttached = (): void => undefined;
+        const attached = new Promise<void>((resolve) => {
+          bothAttached = resolve;
+        });
+        const checkRoute: LinearIssueSearchRoute = {
+          ...pooled,
+          session: async (getOptions, routeOwner) => {
+            const session = await connections.get(
+              POOL_CALLER,
+              routeOwner,
+              getOptions,
+            );
+            if (getOptions === undefined) {
+              firstSessions += 1;
+              if (firstSessions === 2) bothAttached();
+              await attached;
+            }
+            return session;
+          },
+        };
+        const first = checkStoredLinearTokenInDaemon(checkRoute);
+        const second = checkStoredLinearTokenInDaemon(checkRoute);
+        // Both checks adopt, then wait for the busy shared session to idle;
+        // a check that settles first ends the wait instead.
+        await Promise.race([
+          waiting,
+          search.catch(() => undefined),
+          first,
+          second,
+        ]);
+        releaseSearch();
+
+        await expect(search).resolves.toEqual([
+          expect.objectContaining({ id: 'issue-in-flight' }),
+        ]);
+        // The shared session is replaced once, after the search settled.
+        await expect(Promise.all([first, second])).resolves.toEqual([
+          { valid: true, displayName: 'Ada' },
+          { valid: true, displayName: 'Ada' },
+        ]);
+        expect([idleWaits, attaches()]).toEqual([2, 2]);
+      } finally {
+        await connections.dispose();
+      }
+    });
+
+    it('projects the saved-key verdict for settings:validate-linear-token and refuses Remote Control callers', async () => {
+      const local = {
+        principalId: 'local-desktop-user',
+        clientInstanceId: 'electron-main',
+        authorityId: 'local',
+        interfaceKind: 'desktop' as const,
+        grants: [],
+      };
+      const notSignedIn = {
+        authenticated: false,
+        displayName: null,
+        error: null,
+      };
+      let checks = 0;
+      const answer =
+        (
+          verdict: CoreIntegrationLinearCredentialCheckResult,
+        ): (() => Promise<CoreIntegrationLinearCredentialCheckResult>) =>
+        () => {
+          checks += 1;
+          return Promise.resolve(verdict);
+        };
+
+      await expect(
+        validateStoredLinearTokenForIpc(
+          remoteBridgeCaller({ controllerDeviceId: 'phone', bridgeId: 3 }, []),
+          answer({ valid: true, displayName: 'Ada' }),
+        ),
+      ).resolves.toEqual(notSignedIn);
+      expect(checks).toBe(0);
+
+      await expect(
+        validateStoredLinearTokenForIpc(
+          local,
+          answer({ valid: false, errorKind: 'absent' }),
+        ),
+      ).resolves.toEqual(notSignedIn);
+      await expect(
+        validateStoredLinearTokenForIpc(
+          local,
+          answer({ valid: true, displayName: 'Ada' }),
+        ),
+      ).resolves.toEqual({
+        authenticated: true,
+        displayName: 'Ada',
+        error: null,
+      });
+      await expect(
+        validateStoredLinearTokenForIpc(local, answer({ valid: true })),
+      ).resolves.toEqual({ authenticated: true, displayName: '', error: null });
+      await expect(
+        validateStoredLinearTokenForIpc(
+          local,
+          answer({ valid: false, errorKind: 'unauthorized' }),
+        ),
+      ).resolves.toEqual({
+        authenticated: false,
+        displayName: null,
+        error: 'Invalid API key or unable to reach Linear.',
+      });
+      await expect(
+        validateStoredLinearTokenForIpc(
+          local,
+          answer({ valid: false, errorKind: 'unreachable' }),
+        ),
+      ).resolves.toEqual({
+        authenticated: false,
+        displayName: null,
+        error: 'Couldn’t reach Linear.',
+      });
+      await expect(
+        validateStoredLinearTokenForIpc(local, () =>
+          Promise.reject(new Error('lost')),
+        ),
+      ).resolves.toEqual({
+        authenticated: false,
+        displayName: null,
+        error: 'Couldn’t reach Linear.',
+      });
+      expect(checks).toBe(5);
     });
   });
 }

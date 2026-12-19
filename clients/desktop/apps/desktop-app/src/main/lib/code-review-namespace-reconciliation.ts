@@ -33,6 +33,12 @@ import {
 import { writeFileAtomically } from './atomic-file';
 import { APP_WORKSPACES_MIGRATION_KEY } from './app-managed-workspaces';
 import { logMainProcessWarn } from './main-process-logging';
+import {
+  isPanelLayoutFileName,
+  isWorktreePanelLayoutPath,
+  relocateLegacyPanelLayoutThroughDaemon,
+  treeHoldsPanelLayout,
+} from './legacy-panel-layout-relocation';
 import { hasMigrationRun, markMigrationRun } from './migrations';
 import { isErrnoException, isRecord } from './type-guards';
 
@@ -112,6 +118,10 @@ async function snapshot(
     for (const name of (await readdir(join(root, prefix))).sort())
       await snapshot(root, posix.join(prefix, name), image, publication);
   } else if (info.isFile()) {
+    // A worktree's panel-layout.json is core-daemon's alone (CAN-9905): no
+    // image carries it, so main never freezes, publishes or compares it. A
+    // predecessor's layout reaches the destination through the daemon.
+    if (isWorktreePanelLayoutPath(prefix)) return image;
     if (publication && isPublicationTemporary(prefix, publication.targets)) {
       publication.temporaries.add(prefix);
       return image;
@@ -706,8 +716,14 @@ export async function reconcileCodeReviewNamespaces(): Promise<void> {
       );
   }
   if (indexed) return; // Never relocate or republish an indexed real workspace.
-  // Nothing to add: the sources are absent or empty.
-  if (!recovering && originalSources.every((image) => image.size === 0)) return;
+  // Nothing to add: the sources are absent or empty. Images never carry
+  // layouts, so a predecessor holding only layouts still has them copied
+  // through core-daemon (CAN-9905).
+  if (!recovering && originalSources.every((image) => image.size === 0)) {
+    for (const source of sources)
+      if (await inspect(source)) await relocatePredecessorLayouts(source);
+    return;
+  }
   // Freeze preimages before publishing anything into the live namespace. A
   // directory rename publishes the intent; abandoned preparation is evidence.
   if (!recovering) {
@@ -782,6 +798,11 @@ export async function reconcileCodeReviewNamespaces(): Promise<void> {
       );
     }
   }
+  // Before retirement, while the predecessors are still live: core-daemon
+  // copies each predecessor layout into its scope (the destination's own
+  // wins). One it can't take leaves `pending`, so a later launch retries it.
+  for (const source of sources)
+    if (await inspect(source)) await relocatePredecessorLayouts(source);
   // Retain predecessor bytes only after complete, verified publication.
   for (const [i, source] of sources.entries()) {
     if (!(await inspect(source))) continue;
@@ -790,6 +811,27 @@ export async function reconcileCodeReviewNamespaces(): Promise<void> {
     await rename(source, join(pending, `retired-${i}`));
   }
   await rename(pending, join(custody, `completed-${randomUUID()}`));
+}
+
+/**
+ * Copies every `worktree-data/<scope>/panel-layout.json` of a predecessor
+ * root into the Code Review scope through core-daemon. The predecessor file
+ * is never written, moved or removed here.
+ */
+async function relocatePredecessorLayouts(root: string): Promise<void> {
+  const worktreeData = join(root, 'worktree-data');
+  if ((await entryKind(worktreeData)) !== 'directory') return;
+  for (const scope of await readdir(worktreeData)) {
+    const directory = join(worktreeData, scope);
+    if ((await entryKind(directory)) !== 'directory') continue;
+    for (const name of await readdir(directory))
+      if (isPanelLayoutFileName(name))
+        await relocateLegacyPanelLayoutThroughDaemon(
+          join(directory, name),
+          CODE_REVIEW_CHAT_PROJECT_ID,
+          scope,
+        );
+  }
 }
 
 const CODE_REVIEW_CHATS_MIGRATION_KEY = 'code_review_chats_app_workspace';
@@ -867,6 +909,10 @@ async function moveAbsent(
   } catch (error) {
     if (!isErrnoException(error) || error.code !== 'EXDEV') throw error;
   }
+  // A cross-device move copies and then removes: never for a tree holding a
+  // daemon-owned layout (CAN-9905). It stays in the source for a later launch.
+  if (await treeHoldsPanelLayout(from))
+    throw new Error('Code Review adoption keeps a panel layout in place.');
   const staging = join(destination, `.code-review-adoption-${randomUUID()}`);
   try {
     await cp(from, staging, {
@@ -1084,6 +1130,13 @@ async function adoptMissing(
       )
         throw new Error('Code Review V2 store waits for its manifest.');
     }
+    // The fallback never relocates a daemon-owned layout, even by rename
+    // (CAN-9905); qualification copies it through core-daemon instead.
+    if (
+      target.startsWith('worktree-data/') &&
+      (await treeHoldsPanelLayout(from))
+    )
+      throw new Error('Code Review adoption keeps a panel layout in place.');
     if (scope !== undefined) await record(scope);
     await moveAbsent(from, to, destination);
     result.adopted += 1;

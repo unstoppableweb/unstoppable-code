@@ -6,13 +6,13 @@ import type * as PathNs from 'node:path';
 import type * as FlushModule from '@canopy/core-platform/directory-flush';
 import type * as RenameModule from '@canopy/core-platform/rename-with-retry';
 
-// The destructive lifecycle journal's writer is the core daemon's (CAN-9912
-// D3-3a). Main's tests have no daemon, so the owner call is answered in
-// process by the daemon's own store over the test's data root, every request
-// and reply checked against the wire schemas. The daemon suite
+// The destructive lifecycle journal's store is the core daemon's (CAN-9912
+// D3-3a / inspect). Main's tests have no daemon, so the owner calls are
+// answered in process by the daemon's own store over the test's data root,
+// every request and reply checked against the wire schemas. The daemon suite
 // (apps/core-daemon/src/__tests__/w5-destructive-journal-suite.ts) covers the
-// owner grant and the lease; a suite takes the daemon away with
-// jest.spyOn(destructiveJournalTransport, 'write').
+// owner grants and the lease; a suite takes the daemon away with
+// jest.spyOn(destructiveJournalTransport, 'read' | 'write').
 jest.mock('../main/canopy-runtime/daemon-destructive-journal-client', () => {
   const actual = jest.requireActual<typeof JournalClient>(
     '../main/canopy-runtime/daemon-destructive-journal-client',
@@ -27,9 +27,9 @@ jest.mock('../main/canopy-runtime/daemon-destructive-journal-client', () => {
     string,
     ReturnType<typeof createDestructiveJournalStore>
   >();
-  actual.destructiveJournalTransport.write = async (
-    params,
-  ): Promise<Protocol.CoreWorktreeRecoveryJournalWriteResult> => {
+  const storeForCurrentRoot = (): ReturnType<
+    typeof createDestructiveJournalStore
+  > => {
     // Resolved per call, so a suite's own path mock still decides the root.
     const { getW5DestructiveLifecycleDir } =
       // eslint-disable-next-line @typescript-eslint/no-require-imports
@@ -55,8 +55,21 @@ jest.mock('../main/canopy-runtime/daemon-destructive-journal-client', () => {
       });
       stores.set(dataRoot, store);
     }
+    return store;
+  };
+  actual.destructiveJournalTransport.read = async (
+    params,
+  ): Promise<Protocol.CoreWorktreeRecoveryJournalReadResult> => {
+    protocol.CoreWorktreeRecoveryJournalReadParamsSchema.parse(params);
+    return protocol.CoreWorktreeRecoveryJournalReadResultSchema.parse(
+      await storeForCurrentRoot().inspect(),
+    );
+  };
+  actual.destructiveJournalTransport.write = async (
+    params,
+  ): Promise<Protocol.CoreWorktreeRecoveryJournalWriteResult> => {
     return protocol.CoreWorktreeRecoveryJournalWriteResultSchema.parse(
-      await store.write(
+      await storeForCurrentRoot().write(
         protocol.CoreWorktreeRecoveryJournalWriteParamsSchema.parse(params),
       ),
     );

@@ -387,9 +387,9 @@ export type BotTemplateProvenance = z.output<
 >;
 
 /**
- * CAN-10567: the template `ref` names at the version the person saw, from
- * the one source main has (the bundled list until the catalog reader lands),
- * or `undefined`. Main calls it before anything is written; core never does.
+ * CAN-10567: the bundled template `ref` names at the version the person
+ * saw, or `undefined`. Main's resolver falls back to it for a key the
+ * verified catalog doesn't have (CAN-10571); core never calls it.
  */
 export function resolveBotTemplate(ref: {
   readonly id: string;

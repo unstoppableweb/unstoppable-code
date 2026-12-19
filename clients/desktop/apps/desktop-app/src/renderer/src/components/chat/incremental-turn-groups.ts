@@ -4,19 +4,15 @@ import type { ChatMessage } from '@/stores/chatStore';
 import type { AgentUsage } from '@canopy/desktop-shared/types';
 import type { AuthDependencyFailure } from '@canopy/protocol/auth-recovery';
 import {
-  reorderMessagesForDisplay,
-  mergeToolResults,
-} from './message-transforms';
+  mergeToolResultsIncremental,
+  type DisplayMergeCache,
+} from '@canopy/agent-transcript/lib/message-transforms';
+import { reorderMessagesForDisplay } from './message-transforms';
 import {
   groupIntoTurns,
   TASK_MGMT_TOOLS,
 } from '@canopy/desktop-shared/lib/turn-utils';
-import type {
-  DisplayBlock,
-  DisplayMessage,
-  TurnGroup,
-  TurnGroupOrMessage,
-} from './types';
+import type { DisplayBlock, TurnGroup, TurnGroupOrMessage } from './types';
 import { beginTranscriptPerformanceStage } from '@/lib/transcript-performance';
 
 /**
@@ -86,16 +82,18 @@ export interface TurnGroupCache {
   /** Completed turn groups from the previous computation, keyed by user message id. */
   completedGroups: Map<string, TurnGroup>;
   /**
-   * The previous computation's merged display messages. `mergeToolResults`
-   * shares every structurally unchanged message and block with it, so a
-   * completed turn's merged tool results keep their identity (its revision)
-   * across recomputations and unchanged active-turn blocks skip `memo`.
+   * The previous computation's per-turn merge. A root turn whose rows are
+   * unchanged is not merged again and keeps its display messages, so a
+   * streaming turn costs its own rows, not the history, and a completed
+   * turn's merged tool results keep their identity (its revision). A changed
+   * turn shares its structurally unchanged messages and blocks, so unchanged
+   * active-turn blocks skip `memo`.
    */
-  displayMessages: DisplayMessage[];
+  merge: DisplayMergeCache | undefined;
 }
 
 export function createEmptyTurnGroupCache(): TurnGroupCache {
-  return { chatId: '', completedGroups: new Map(), displayMessages: [] };
+  return { chatId: '', completedGroups: new Map(), merge: undefined };
 }
 
 // ---------------------------------------------------------------------------
@@ -418,10 +416,11 @@ const pageOrder: WeakRef<ChatMessage[]>[] = [];
  * are structurally identical to their cached versions are returned by reference
  * so React.memo can skip re-rendering them.
  *
- * On any input change this processes the complete message
- * list through `mergeToolResults`, which guarantees that late-arriving
+ * On any input change this splits the complete message list into root turns
+ * and merges again only the turns whose rows changed, so late-arriving
  * background-agent sub-messages (with `parentToolUseId` pointing into
- * earlier turns) are correctly folded into their parent agent blocks.
+ * earlier turns) still fold into their parent agent blocks, and a streaming
+ * turn does not merge the history again.
  *
  * The caller owns the `cache` object (e.g. via `useRef`) and passes it in.
  * This function mutates it in-place.
@@ -449,7 +448,7 @@ export function computeIncrementalTurnGroups(
     // mutates them. Two surfaces can independently continue the same revision.
     cache.chatId = chatId;
     cache.completedGroups = previous.completedGroups;
-    cache.displayMessages = previous.displayMessages;
+    cache.merge = previous.merge;
     finishPerformanceStage({ groups: previous.groups.length });
     return previous.groups;
   }
@@ -457,21 +456,21 @@ export function computeIncrementalTurnGroups(
   if (cache.chatId !== chatId) {
     cache.chatId = chatId;
     cache.completedGroups = new Map();
-    cache.displayMessages = [];
+    cache.merge = undefined;
   }
 
-  // Always run the full pipeline — correctness first. Structural sharing
-  // against the previous run keeps unchanged messages and blocks identical.
-  const displayMessages = mergeToolResults(
+  // The merge reuses every root turn whose rows are unchanged and merges the
+  // rest again, so its output always equals a full merge of the transcript.
+  const merge = mergeToolResultsIncremental(
     reorderMessagesForDisplay(
       messages,
       compactedTurnIds === undefined ? {} : { compactedTurnIds },
     ),
     agentUsage,
-    cache.displayMessages,
+    cache.merge,
   );
-  cache.displayMessages = displayMessages;
-  const groups = groupIntoTurns(displayMessages, { trailingTurnSettled });
+  cache.merge = merge;
+  const groups = groupIntoTurns(merge.output, { trailingTurnSettled });
 
   // Preserve referential identity of completed groups
   const nextCompleted = new Map<string, TurnGroup>();

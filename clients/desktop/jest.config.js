@@ -61,6 +61,7 @@ const config = {
     '<rootDir>/apps/desktop-app/src/__tests__/jestDestructiveJournalSetup.ts',
     '<rootDir>/apps/desktop-app/src/__tests__/jestPipelineDefinitionsSetup.ts',
     '<rootDir>/apps/desktop-app/src/__tests__/jestPipelineProjectDaemonSetup.ts',
+    '<rootDir>/apps/desktop-app/src/__tests__/jestWatcherStoreDaemonSetup.ts',
     '<rootDir>/apps/desktop-app/src/__tests__/jestAgentSessionSetup.ts',
   ],
   setupFilesAfterEnv: [  ],

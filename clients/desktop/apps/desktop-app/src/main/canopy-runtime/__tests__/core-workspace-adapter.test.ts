@@ -1,32 +1,58 @@
+import { spawn } from 'node:child_process';
+import { realpathSync } from 'node:fs';
 import {
+  lstat,
   mkdtemp,
   mkdir,
   readFile,
   readdir,
+  rename,
   rm,
+  rmdir,
+  stat,
   symlink,
+  unlink,
   writeFile,
 } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type * as Electron from 'electron';
 import { createCanopyDispatcher } from '@canopy/core-runtime';
+import { CoworkFolderMissingError } from '@canopy/core-runtime/node/workspace/cowork-folder';
+import { createCoreWorkspaceItemsDaemonModule } from '@canopy/core-runtime/node/workspace/daemon-workspace-items';
+import { BRAND } from '@canopy/brand/current';
 import { orgDefaultCoworkWorkspaceId } from '@canopy/protocol/ui-labels';
 import { getCoworkManagedSubdir } from '@canopy/desktop-shared/node/lib/cowork-managed-dir';
 import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
 import { mergeWorkspaceDriftReads } from '@canopy/desktop-shared/lib/workspace-drift-reads';
 import { toAppError } from '@canopy/protocol/app-errors';
-import { restoreIpcRejection } from '@canopy/protocol/app-errors/ipc-rejection';
+import {
+  decodeIpcAppError,
+  restoreIpcRejection,
+} from '@canopy/protocol/app-errors/ipc-rejection';
 import * as appErrorPolicy from '../../ipc/app-error-policy';
 import { registerWorkspaceItemHandlers } from '../../ipc/workspace-items';
 import { registerWorktreeAttachmentHandlers } from '../../ipc/worktree-attachments';
-import { writeStagedOrPromotedAttachment } from '../../lib/standalone-workspace-files';
+import {
+  deleteAttachment,
+  promoteStagedCoworkAttachment,
+  writeStagedOrPromotedAttachment,
+} from '../../lib/standalone-workspace-files';
 import {
   beginWorkspaceRegistryRead,
   publishWorkspaceRegistry,
   resetWorkspaceRegistry,
 } from '../../lib/workspace-registry';
 import { createCoreWorkspaceItemsAdapter } from '../core-workspace-items-adapter';
+import {
+  COWORK_ATTACHMENTS_CAPABILITY_OPERATION,
+  createDaemonWorkspaceItemsRoute,
+  hasCoworkAttachmentIoCapability,
+  hasCoworkRollbackPromotedCapability,
+  type DaemonWorkspaceItemsClient,
+  type DaemonWorkspaceItemsRoute,
+} from '../daemon-workspace-items-route';
+import { preserveRuntimeCauseError } from '../runtime-cause-error';
 import { deriveDesktopIpcCaller } from '../desktop-ipc-caller';
 import type * as SidebarModule from '../../lib/sidebar-items';
 import type * as W5FileStoreModule from '../../lib/w5-commit-log-file-store';
@@ -44,8 +70,12 @@ import {
   CoreWorkspaceSchema,
   CoreWorktreeSchema,
   hasHostAbsolutePath,
+  readCoworkFolderMissing,
   type CanopyQueryParams,
+  CORE_WORKSPACE_ITEM_COWORK_ATTACHMENTS_SCHEMA_REVISION,
   CORE_WORKSPACE_ITEM_GRANTS,
+  CORE_WORKSPACE_ITEM_ROLLBACK_MAX_RECEIPTS,
+  COWORK_FOLDER_MISSING_CODE,
   CORE_WORKSPACE_ITEM_INSTRUCTIONS,
   CORE_WORKSPACE_ITEM_LIST_MAX_LIMIT,
   CORE_WORKSPACE_ITEM_QUERIES,
@@ -2931,16 +2961,185 @@ test.each([IPC_CHANNELS.workspaceNotesSave, IPC_CHANNELS.workspacePromptsSave])(
   },
 );
 
+function createInMemoryCoworkRollbackRoute(
+  dataRoot: string,
+  options?: {
+    readonly onCall?: (operation: string) => void;
+    readonly advertiseRollback?: boolean;
+    readonly omitManifest?: boolean;
+  },
+): DaemonWorkspaceItemsRoute {
+  const mod = createCoreWorkspaceItemsDaemonModule({
+    dataRoot,
+    platform: hostPlatformOperatingSystem(),
+    coworkManagedDirName: BRAND.storage.projectConfigDirNames[0],
+    coworkCommitVerified: async (operation, anchor, from, to) => {
+      const fromPath = join(anchor, ...from.components);
+      const fromFolder = join(anchor, ...from.components.slice(0, -1));
+      if (operation === 'mkdir' || operation === 'rmdir') {
+        const parentInfo = await lstat(fromFolder, { bigint: true });
+        if (`${parentInfo.dev}:${parentInfo.ino}` !== from.folder) {
+          throw Object.assign(new Error('Folder identity changed'), {
+            code: 'ERR_MEMORY_FOLDER_CHANGED',
+          });
+        }
+        if (operation === 'mkdir') {
+          await mkdir(fromPath, { mode: 0o700 });
+          return;
+        }
+        const dirInfo = await lstat(fromPath, { bigint: true });
+        if (
+          !dirInfo.isDirectory() ||
+          `${dirInfo.dev}:${dirInfo.ino}` !== from.entry
+        ) {
+          throw Object.assign(new Error('Directory identity changed'), {
+            code: 'ERR_MEMORY_FOLDER_CHANGED',
+          });
+        }
+        await rmdir(fromPath);
+        return;
+      }
+      const [fromFolderInfo, fromEntryInfo] = await Promise.all([
+        lstat(fromFolder, { bigint: true }),
+        lstat(fromPath, { bigint: true }),
+      ]);
+      if (
+        `${fromFolderInfo.dev}:${fromFolderInfo.ino}` !== from.folder ||
+        `${fromEntryInfo.dev}:${fromEntryInfo.ino}` !== from.entry
+      ) {
+        throw Object.assign(new Error('Folder or entry identity changed'), {
+          code: 'ERR_MEMORY_FOLDER_CHANGED',
+        });
+      }
+      if (operation === 'unlink') {
+        await unlink(fromPath);
+        return;
+      }
+      if (!to) throw new Error('Missing rename destination');
+      const toPath = join(anchor, ...to.components);
+      const toFolder = join(anchor, ...to.components.slice(0, -1));
+      const toFolderInfo = await lstat(toFolder, { bigint: true });
+      if (`${toFolderInfo.dev}:${toFolderInfo.ino}` !== to.folder) {
+        throw Object.assign(new Error('Destination folder changed'), {
+          code: 'ERR_MEMORY_FOLDER_CHANGED',
+        });
+      }
+      if (to.entry === 'absent') {
+        const existing = await lstat(toPath, { bigint: true }).catch(
+          () => null,
+        );
+        if (existing !== null) {
+          throw Object.assign(new Error('Destination exists'), {
+            code: 'EEXIST',
+          });
+        }
+      }
+      await rename(fromPath, toPath);
+    },
+  });
+  const daemonDispatcher = createCanopyDispatcher({
+    profile: 'core+worker',
+    definitions: mod.definitions,
+    handlers: mod.handlers,
+  });
+  const advertiseRollback = options?.advertiseRollback ?? true;
+  const toClientError = (error: unknown): never => {
+    if (error instanceof CanopyOperationError) {
+      throw new CanopyClientError(error.payload);
+    }
+    throw error;
+  };
+  return createDaemonWorkspaceItemsRoute({
+    failClosed: true,
+    platform: () => 'darwin',
+    isLatched: () => false,
+    setConsumerEnabled: () => undefined,
+    getFilesContext: () => Promise.resolve({ authorityId: 'test-authority' }),
+    getSession: (sessionCaller) => {
+      const controller = new AbortController();
+      const client: DaemonWorkspaceItemsClient = {
+        signal: controller.signal,
+        ...(options?.omitManifest
+          ? {}
+          : {
+              manifest: {
+                has: (kind, name) =>
+                  kind === 'operations' &&
+                  (name === 'core.workspace.context.get' ||
+                    (advertiseRollback &&
+                      name === COWORK_ATTACHMENTS_CAPABILITY_OPERATION)),
+              },
+            }),
+        query: (async (name: string, params: unknown) => {
+          options?.onCall?.(name);
+          try {
+            return await daemonDispatcher.query(name as never, params, {
+              caller: sessionCaller,
+            });
+          } catch (error) {
+            return toClientError(error);
+          }
+        }) as DaemonWorkspaceItemsClient['query'],
+        instruction: (async (
+          name: string,
+          params: unknown,
+          callOptions?: { metadata?: { idempotencyKey?: string } },
+        ) => {
+          options?.onCall?.(name);
+          try {
+            return await daemonDispatcher.instruction(name as never, params, {
+              caller: sessionCaller,
+              ...(callOptions?.metadata
+                ? { metadata: callOptions.metadata }
+                : {}),
+            });
+          } catch (error) {
+            return toClientError(error);
+          }
+        }) as DaemonWorkspaceItemsClient['instruction'],
+        openStream: () =>
+          Promise.reject(new Error('Streams not expected in unit test')),
+      };
+      return Promise.resolve({
+        signal: controller.signal,
+        client,
+        lease: { register: () => () => undefined },
+      });
+    },
+  });
+}
+
 test('draft attachment IPC stages, discards and rolls back only the addressed files', async () => {
   const base = await mkdtemp(join(tmpdir(), 'draft-attachment-ipc-'));
   const oldDataDir = process.env.CANOPY_DATA_DIR;
-  process.env.CANOPY_DATA_DIR = join(base, 'app-data');
+  const appDataDir = join(base, 'app-data');
+  process.env.CANOPY_DATA_DIR = appDataDir;
   try {
     const projectId = orgDefaultCoworkWorkspaceId('test-organization');
     const project = join(base, 'project');
     const attachments = getCoworkManagedSubdir(project, 'attachments');
     await mkdir(attachments, { recursive: true });
     await writeFile(join(attachments, 'shot.png'), 'existing');
+    await mkdir(join(appDataDir, 'workspaces', projectId), {
+      recursive: true,
+    });
+    await writeFile(
+      join(appDataDir, 'workspaces', 'index.json'),
+      JSON.stringify({
+        version: 1,
+        workspaces: [
+          { id: projectId, name: 'Org', type: 'cowork', color: '#000000' },
+        ],
+      }),
+    );
+    await writeFile(
+      join(appDataDir, 'workspaces', projectId, 'workspace.json'),
+      JSON.stringify({
+        version: 1,
+        type: 'cowork',
+        externalPath: project,
+      }),
+    );
     publishWorkspaceRegistry(
       beginWorkspaceRegistryRead(getWorkspacesRootDir()),
       new Map([[projectId, 'cowork']]),
@@ -2989,7 +3188,20 @@ test('draft attachment IPC stages, discards and rolls back only the addressed fi
         ],
         packagedRendererUrls: [url],
       });
-    const runtime = { dispatcher, resolveCaller };
+    const daemonCalls: string[] = [];
+    const daemonRoute = createInMemoryCoworkRollbackRoute(appDataDir, {
+      onCall: (op) => daemonCalls.push(op),
+    });
+    const runtime = {
+      dispatcher,
+      resolveCaller,
+      rollbackPromotedAttachments: (
+        params: Parameters<
+          DaemonWorkspaceItemsRoute['rollbackPromotedAttachments']
+        >[0],
+      ): ReturnType<DaemonWorkspaceItemsRoute['rollbackPromotedAttachments']> =>
+        daemonRoute.rollbackPromotedAttachments(params),
+    };
     registerWorkspaceItemHandlers(runtime);
     registerWorktreeAttachmentHandlers(runtime);
     function invoke(
@@ -3164,6 +3376,7 @@ test('draft attachment IPC stages, discards and rolls back only the addressed fi
       removed: [promotedName],
       kept: [],
     });
+    expect(daemonCalls).toContain('core.workspace.item.rollbackPromoted');
     await expect(rollback([receipt])).resolves.toEqual({
       removed: [promotedName],
       kept: [],
@@ -3205,6 +3418,473 @@ test('draft attachment IPC stages, discards and rolls back only the addressed fi
     await expect(
       readFile(join(draft, '..', 'chat-b', 'shot.png'), 'utf8'),
     ).resolves.toBe('other chat');
+  } finally {
+    if (oldDataDir === undefined) delete process.env.CANOPY_DATA_DIR;
+    else process.env.CANOPY_DATA_DIR = oldDataDir;
+    resetWorkspaceRegistry();
+    await rm(base, { recursive: true, force: true });
+  }
+});
+
+test('Cowork rollbackPromoted round-trips CoworkFolderMissingError over the daemon wire and enforces S1/S2 capability gates', async () => {
+  const base = await mkdtemp(join(tmpdir(), 'cowork-rollback-wire-'));
+  const oldDataDir = process.env.CANOPY_DATA_DIR;
+  const appDataDir = join(base, 'app-data');
+  process.env.CANOPY_DATA_DIR = appDataDir;
+  try {
+    const projectId = orgDefaultCoworkWorkspaceId('wire-organization');
+    const missingProject = join(base, 'missing-cowork-folder');
+    await mkdir(join(appDataDir, 'workspaces', projectId), {
+      recursive: true,
+    });
+    await writeFile(
+      join(appDataDir, 'workspaces', 'index.json'),
+      JSON.stringify({
+        version: 1,
+        workspaces: [
+          { id: projectId, name: 'WireOrg', type: 'cowork', color: '#000000' },
+        ],
+      }),
+    );
+    await writeFile(
+      join(appDataDir, 'workspaces', projectId, 'workspace.json'),
+      JSON.stringify({
+        version: 1,
+        type: 'cowork',
+        externalPath: missingProject,
+      }),
+    );
+    publishWorkspaceRegistry(
+      beginWorkspaceRegistryRead(getWorkspacesRootDir()),
+      new Map([[projectId, 'cowork']]),
+      new Map([[projectId, missingProject]]),
+      { completeIndex: true },
+    );
+
+    // 1. Capability gate checks for pre-S1, S1-only, missing-manifest, and S2 daemons.
+    const preS1Client = {
+      manifest: {
+        has: (kind: 'operations' | 'streams', name: string): boolean =>
+          kind === 'operations' &&
+          [
+            'core.workspace.item.get',
+            'core.workspace.item.list',
+            'core.workspace.item.import',
+            'core.workspace.item.delete',
+          ].includes(name),
+      },
+    };
+    const s1OnlyClient = {
+      manifest: {
+        has: (kind: 'operations' | 'streams', name: string): boolean =>
+          kind === 'operations' &&
+          [
+            'core.workspace.item.get',
+            'core.workspace.item.list',
+            'core.workspace.item.import',
+            'core.workspace.item.delete',
+            COWORK_ATTACHMENTS_CAPABILITY_OPERATION,
+          ].includes(name),
+      },
+    };
+    const s2Client = {
+      manifest: {
+        has: s1OnlyClient.manifest.has,
+        schemaRevisions: new Map([
+          [
+            'core.workspace.item.get',
+            CORE_WORKSPACE_ITEM_COWORK_ATTACHMENTS_SCHEMA_REVISION,
+          ],
+          [
+            'core.workspace.item.list',
+            CORE_WORKSPACE_ITEM_COWORK_ATTACHMENTS_SCHEMA_REVISION,
+          ],
+          [
+            'core.workspace.item.import',
+            CORE_WORKSPACE_ITEM_COWORK_ATTACHMENTS_SCHEMA_REVISION,
+          ],
+          [
+            'core.workspace.item.delete',
+            CORE_WORKSPACE_ITEM_COWORK_ATTACHMENTS_SCHEMA_REVISION,
+          ],
+        ]),
+      },
+    };
+    expect(hasCoworkRollbackPromotedCapability({})).toBe(false);
+    expect(hasCoworkRollbackPromotedCapability(preS1Client)).toBe(false);
+    expect(
+      hasCoworkAttachmentIoCapability(preS1Client, 'core.workspace.item.list'),
+    ).toBe(false);
+    expect(hasCoworkRollbackPromotedCapability(s1OnlyClient)).toBe(true);
+    expect(
+      hasCoworkAttachmentIoCapability(s1OnlyClient, 'core.workspace.item.list'),
+    ).toBe(false);
+    expect(hasCoworkRollbackPromotedCapability(s2Client)).toBe(true);
+    expect(
+      hasCoworkAttachmentIoCapability(s2Client, 'core.workspace.item.list'),
+    ).toBe(true);
+
+    // 2. Older daemon lacking rollbackPromoted (and missing-manifest session) refuse pre-dispatch.
+    const olderCalls: string[] = [];
+    const olderRoute = createInMemoryCoworkRollbackRoute(appDataDir, {
+      onCall: (op) => olderCalls.push(op),
+      advertiseRollback: false,
+    });
+    await expect(
+      olderRoute.rollbackPromotedAttachments({
+        workspaceId: projectId,
+        receipts: [],
+      }),
+    ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+    expect(olderCalls).toEqual([]);
+
+    const noManifestRoute = createInMemoryCoworkRollbackRoute(appDataDir, {
+      onCall: (op) => olderCalls.push(op),
+      omitManifest: true,
+    });
+    await expect(
+      noManifestRoute.rollbackPromotedAttachments({
+        workspaceId: projectId,
+        receipts: [],
+      }),
+    ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+    expect(olderCalls).toEqual([]);
+
+    // 3. Missing external root round-trips over the daemon wire as a real
+    // CoworkFolderMissingError instance AND preserves renderer IPC details.
+    const route = createInMemoryCoworkRollbackRoute(appDataDir);
+    let routeCaught: unknown;
+    try {
+      await preserveRuntimeCauseError(
+        route.rollbackPromotedAttachments({
+          workspaceId: projectId,
+          receipts: [],
+        }),
+      );
+    } catch (error) {
+      routeCaught = error;
+    }
+    expect(routeCaught).toBeInstanceOf(CoworkFolderMissingError);
+    expect(routeCaught).toMatchObject({
+      name: 'CoworkFolderMissingError',
+      code: COWORK_FOLDER_MISSING_CODE,
+      workspaceId: projectId,
+      folderName: 'missing-cowork-folder',
+    });
+
+    const url = 'file:///trusted/index.html';
+    const frame = { url, detached: false, isDestroyed: (): boolean => false };
+    const sender = {
+      id: 19,
+      mainFrame: frame,
+      getURL: (): string => url,
+      isDestroyed: (): boolean => false,
+    };
+    const event = { sender, senderFrame: frame };
+    const resolveCaller = (
+      input: Parameters<typeof deriveDesktopIpcCaller>[0],
+    ): CanopyCallerDescriptor =>
+      deriveDesktopIpcCaller(input, {
+        getAppWindows: () => [
+          { isDestroyed: (): boolean => false, webContents: sender },
+        ],
+        packagedRendererUrls: [url],
+      });
+    const dispatcher = createCanopyDispatcher({
+      profile: 'core+worker',
+      definitions: {
+        queries: CORE_WORKSPACE_ITEM_QUERIES,
+        instructions: CORE_WORKSPACE_ITEM_INSTRUCTIONS,
+        streams: {},
+      },
+      handlers: {
+        ...createCoreWorkspaceItemsAdapter(),
+        streams: {},
+      },
+    });
+    registerWorkspaceItemHandlers({
+      dispatcher,
+      resolveCaller,
+      rollbackPromotedAttachments: (params) =>
+        route.rollbackPromotedAttachments(params),
+    });
+    const handler = mockHandlers.get(
+      IPC_CHANNELS.workspaceAttachmentsRollbackPromoted,
+    );
+    if (!handler) throw new Error('Missing rollback IPC handler');
+    let caught: unknown;
+    try {
+      await handler(event, { projectId, receipts: [] });
+    } catch (error) {
+      caught = error;
+    }
+    expect(readCoworkFolderMissing(caught)).toMatchObject({
+      code: COWORK_FOLDER_MISSING_CODE,
+      workspaceId: projectId,
+      folderName: 'missing-cowork-folder',
+    });
+    const decoded = decodeIpcAppError(
+      `Error invoking remote method '${IPC_CHANNELS.workspaceAttachmentsRollbackPromoted}': ${String(caught)}`,
+    );
+    expect(decoded?.coworkFolderMissing).toMatchObject({
+      code: COWORK_FOLDER_MISSING_CODE,
+      workspaceId: projectId,
+      folderName: 'missing-cowork-folder',
+    });
+
+    // 4. IPC enforces the shared receipt count cap and timestamp length bound
+    // before forwarding to the daemon route.
+    const ipcGuardCalls: string[] = [];
+    const guardedRoute = createInMemoryCoworkRollbackRoute(appDataDir, {
+      onCall: (op) => ipcGuardCalls.push(op),
+    });
+    registerWorkspaceItemHandlers({
+      dispatcher,
+      resolveCaller,
+      rollbackPromotedAttachments: (params) =>
+        guardedRoute.rollbackPromotedAttachments(params),
+    });
+    const guardedHandler = mockHandlers.get(
+      IPC_CHANNELS.workspaceAttachmentsRollbackPromoted,
+    );
+    if (!guardedHandler) throw new Error('Missing guarded rollback handler');
+    const oversizedBatch = Array.from(
+      { length: CORE_WORKSPACE_ITEM_ROLLBACK_MAX_RECEIPTS + 1 },
+      (_, idx) => ({
+        filename: `file-${idx}.txt`,
+        sizeBytes: 1,
+        createdAt: '2026-12-18T10:00:00.000Z',
+      }),
+    );
+    await expect(
+      guardedHandler(event, { projectId, receipts: oversizedBatch }),
+    ).rejects.toThrow();
+    await expect(
+      guardedHandler(event, {
+        projectId,
+        receipts: [
+          {
+            filename: 'a.txt',
+            sizeBytes: 1,
+            createdAt: `${'2'.repeat(70)}Z`,
+          },
+        ],
+      }),
+    ).rejects.toThrow();
+    expect(ipcGuardCalls).toEqual([]);
+
+    // 5. Electron main's retained Cowork attachment mutations (deleteAttachment,
+    // promoteStagedCoworkAttachment) and core-daemon's rollbackPromoted share the
+    // exact same cross-process canonical store lockfile so rollback never unlinks
+    // a concurrently installed replacement.
+    const managedId = 'cowork-org-99999999-8888-7777-6666-555555555555';
+    const managedWsDir = join(appDataDir, 'workspaces', managedId);
+    const managedAttDir = getCoworkManagedSubdir(
+      join(managedWsDir, 'home'),
+      'attachments',
+    );
+    await mkdir(managedAttDir, { recursive: true });
+    await writeFile(
+      join(appDataDir, 'workspaces', 'index.json'),
+      JSON.stringify({
+        version: 1,
+        workspaces: [
+          { id: projectId, name: 'External', type: 'cowork', color: '#000000' },
+          { id: managedId, name: 'Managed', type: 'cowork', color: '#000000' },
+        ],
+      }),
+    );
+    await writeFile(
+      join(managedWsDir, 'workspace.json'),
+      JSON.stringify({ version: 1, type: 'cowork' }),
+    );
+    publishWorkspaceRegistry(
+      beginWorkspaceRegistryRead(getWorkspacesRootDir()),
+      new Map([
+        [projectId, 'cowork'],
+        [managedId, 'cowork'],
+      ]),
+      new Map<string, string | null>([
+        [projectId, missingProject],
+        [managedId, null],
+      ]),
+      { completeIndex: true },
+    );
+
+    const originalPath = join(managedAttDir, 'race.pdf');
+    await writeFile(originalPath, 'original-v1');
+    const originalStat = await stat(originalPath);
+    const oldReceipt = {
+      filename: 'race.pdf',
+      sizeBytes: originalStat.size,
+      createdAt: originalStat.birthtime.toISOString(),
+    };
+    const stagedSourceDir = join(base, 'staged');
+    await mkdir(stagedSourceDir, { recursive: true });
+    const replacementSource = join(stagedSourceDir, 'race.pdf');
+    await writeFile(replacementSource, 'electron-replacement-bytes-v2');
+
+    // Verify real cross-process lockfile exclusion: spawn a separate Node process
+    // holding the canonical store lockfile under `<appDataDir>/.cowork-attachment-locks/`
+    // (a distinct PID, so in-process mutexes cannot satisfy exclusion). Both
+    // Electron main's deleteAttachment + promoteStagedCoworkAttachment AND
+    // core-daemon's rollbackPromotedAttachments must wait on the on-disk lockfile
+    // and rollback must preserve the replacement installed before release.
+    const canonicalAppDataDir = realpathSync(appDataDir);
+    const canonicalManagedAttDir = realpathSync(managedAttDir);
+    const lockKey =
+      process.platform === 'win32'
+        ? canonicalManagedAttDir.toLowerCase()
+        : canonicalManagedAttDir;
+    const lockPath = join(
+      canonicalAppDataDir,
+      '.cowork-attachment-locks',
+      `${createHash('sha256').update(lockKey).digest('hex')}.lock`,
+    );
+    const spawnLockHolder = async (): Promise<{
+      release: () => Promise<void>;
+      kill: () => void;
+    }> => {
+      const child = spawn(
+        process.execPath,
+        [
+          '-e',
+          `
+            const fs = require('node:fs');
+            const path = require('node:path');
+            const lp = process.env.LOCK_PATH;
+            fs.mkdirSync(path.dirname(lp), { recursive: true, mode: 0o700 });
+            const payload = JSON.stringify({ pid: process.pid, token: 'p-' + process.pid, createdAt: Date.now() });
+            fs.writeFileSync(lp, payload, { flag: 'wx', mode: 0o600 });
+            process.stdout.write('READY\\n');
+            process.stdin.once('data', () => {
+              try {
+                if (fs.readFileSync(lp, 'utf8') === payload) fs.unlinkSync(lp);
+              } catch {}
+              process.exit(0);
+            });
+          `,
+        ],
+        {
+          stdio: ['pipe', 'pipe', 'pipe'],
+          env: { ...process.env, LOCK_PATH: lockPath },
+        },
+      );
+      await new Promise<void>((resolveReady, rejectReady) => {
+        let out = '';
+        child.stdout.setEncoding('utf8');
+        child.stdout.on('data', (chunk: string) => {
+          out += chunk;
+          if (out.includes('READY\n')) resolveReady();
+        });
+        child.once('exit', (code) => {
+          if (!out.includes('READY\n')) {
+            rejectReady(new Error(`Lock holder exited (${String(code)})`));
+          }
+        });
+      });
+      return {
+        release: (): Promise<void> =>
+          new Promise<void>((resolveExit) => {
+            if (child.exitCode !== null) {
+              resolveExit();
+              return;
+            }
+            child.once('exit', () => resolveExit());
+            child.stdin.write('GO\n');
+          }),
+        kill: (): void => {
+          if (child.exitCode === null) child.kill('SIGKILL');
+        },
+      };
+    };
+
+    const events: string[] = [];
+    const holder = await spawnLockHolder();
+    try {
+      // Launch BOTH Electron main's delete+promote AND daemon's rollback while the
+      // separate OS process holds the on-disk lockfile.
+      const electronDeleteAndPromote = (async (): Promise<void> => {
+        await deleteAttachment(managedId, 'race.pdf');
+        events.push('electron:deleted');
+        await promoteStagedCoworkAttachment(managedId, replacementSource);
+        events.push('electron:promoted');
+      })();
+      await new Promise((resolveTick) => setTimeout(resolveTick, 60));
+      expect(events).toEqual([]);
+
+      await holder.release();
+      await electronDeleteAndPromote;
+      expect(events).toEqual(['electron:deleted', 'electron:promoted']);
+    } finally {
+      holder.kill();
+    }
+
+    // Now verify daemon rollback ALSO blocks on a separate-process lockfile holder
+    // and keeps the replacement after release.
+    const holder2 = await spawnLockHolder();
+    try {
+      let rollbackDone = false;
+      const rollbackPromise = route
+        .rollbackPromotedAttachments({
+          workspaceId: managedId,
+          receipts: [oldReceipt],
+        })
+        .then((res) => {
+          rollbackDone = true;
+          return res;
+        });
+      await new Promise((resolveTick) => setTimeout(resolveTick, 60));
+      expect(rollbackDone).toBe(false);
+
+      await holder2.release();
+      const rollbackResult = await rollbackPromise;
+      expect(rollbackResult).toEqual({ removed: [], kept: ['race.pdf'] });
+      await expect(readFile(originalPath, 'utf8')).resolves.toBe(
+        'electron-replacement-bytes-v2',
+      );
+    } finally {
+      holder2.kill();
+    }
+
+    // CAN-9912 S1 closer fix 4a: a retained Electron writer is bound to the
+    // folder whose lock it holds. A project rebound to another folder while
+    // the write waits for the lock is refused, and nothing is written into
+    // the new folder under the old folder's lock.
+    const reboundRoot = join(base, 'rebound-cowork-folder');
+    await mkdir(reboundRoot, { recursive: true });
+    const holder3 = await spawnLockHolder();
+    try {
+      const promoted = promoteStagedCoworkAttachment(
+        managedId,
+        replacementSource,
+      ).then(
+        () => 'written',
+        (error: unknown) => error,
+      );
+      await new Promise((resolveTick) => setTimeout(resolveTick, 60));
+      publishWorkspaceRegistry(
+        beginWorkspaceRegistryRead(getWorkspacesRootDir()),
+        new Map([
+          [projectId, 'cowork'],
+          [managedId, 'cowork'],
+        ]),
+        new Map<string, string | null>([
+          [projectId, missingProject],
+          [managedId, reboundRoot],
+        ]),
+        { completeIndex: true },
+      );
+      await holder3.release();
+      const outcome = await promoted;
+      expect(outcome).toBeInstanceOf(Error);
+      expect(String(outcome)).toMatch(/changed while waiting/);
+      await expect(
+        stat(getCoworkManagedSubdir(reboundRoot, 'attachments')),
+      ).rejects.toMatchObject({ code: 'ENOENT' });
+    } finally {
+      holder3.kill();
+    }
   } finally {
     if (oldDataDir === undefined) delete process.env.CANOPY_DATA_DIR;
     else process.env.CANOPY_DATA_DIR = oldDataDir;

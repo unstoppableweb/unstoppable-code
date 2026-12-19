@@ -324,7 +324,6 @@ import {
   type WorkerSharedArtifactSourceHost,
 } from './worker-shared-artifact-adapter';
 import { createDesktopMaterializationResolver } from './catalog-materialization-host';
-import { getDesktopExecutionSecrets } from '../execution-secrets/owner';
 import {
   DESKTOP_QUERY_DEFINITIONS,
   type DesktopQueryDefinitions,
@@ -332,7 +331,6 @@ import {
 import {
   CoreCatalogMaterializations,
   type CoreCatalogHost,
-  type WorkerCatalogMaterializationReader,
 } from '@canopy/core-runtime/node/catalog';
 import { createCoreObservabilityAdapter } from './core-observability-adapter';
 import type { CoreHookSourceHost } from '@canopy/core-runtime/node/initiated-work/hook-sources';
@@ -1194,10 +1192,8 @@ export interface DesktopCanopyDispatcher extends CanopyDispatcher<
   readonly structuredHelpers: StructuredHelperService;
   /** Provider sign-in attempts (CAN-5070): each a core.signIn.run operation whose worker.agent.signIn.run dispatch runs on the local worker. */
   readonly signInRuns: CoreSignInRuns;
-  /** Catalog materialization (CAN-4123): the core resolves a chat's selection and the local worker materializes it under an immutable id. */
+  /** Catalog materialization (CAN-4123): the core resolves a chat's selection and the daemon worker materializes it under an immutable id (CAN-9911). */
   readonly catalogMaterializations: CoreCatalogMaterializations;
-  /** Worker-local materialized bundles (CAN-4123); CAN-4115 reads them at session start. */
-  readonly catalogMaterializationReader: WorkerCatalogMaterializationReader;
   /** App Advisor writes as keyed operations (CAN-4133). */
   readonly appAdvisorActions: AdvisorActionRuns;
   /**
@@ -2754,11 +2750,17 @@ export function createDesktopRuntime(
     operations: operationAdapter.service,
     localWorker,
   });
+  // CAN-9911: core-daemon owns worker.catalog.materialize grant staging and
+  // in-process MCP secret redemption; main never stages materialization secrets.
   const catalogMaterializations = new CoreCatalogMaterializations({
     operations: operationAdapter.service,
     localWorker,
     resolver: createDesktopMaterializationResolver(),
-    secrets: getDesktopExecutionSecrets(),
+    secrets: {
+      stage: (): { revoke: () => void } => ({
+        revoke: (): void => undefined,
+      }),
+    },
   });
   const appAdvisorActions = new AdvisorActionRuns({
     operations: operationAdapter.service,
@@ -3700,7 +3702,6 @@ export function createDesktopRuntime(
     structuredHelpers: structuredHelperHost.service,
     signInRuns,
     catalogMaterializations,
-    catalogMaterializationReader: workerCatalogAdapter.reader,
     appAdvisorActions,
     waitForOperation: (operationId: string, signal?: AbortSignal) =>
       operationAdapter.service.waitForTerminal(operationId, signal),

@@ -14,6 +14,8 @@ import {
 } from '../remote-control/host/terminal-input-origin';
 import { serializeVisibleReadMessage } from '@canopy/desktop-shared/lib/chat-history-serialization';
 import { chatAddressPrompt } from '@canopy/desktop-shared/lib/chat-address-prompt';
+import { isRetiredPlanChatScope } from '@canopy/desktop-shared/lib/retired-chat-scopes';
+import { RetiredChatScopeError } from '../lib/retired-chat-scope-guard';
 import {
   APP_ADVISOR_BOT_ID,
   botIdForProjectId,
@@ -1356,6 +1358,10 @@ export class DefaultClaudeTerminalSessionService implements ClaudeTerminalSessio
       throw new Error(
         'Application is stopping. Resume this chat after restart.',
       );
+    // A legacy plan chat borrows no worktree to launch in; refuse before any
+    // tab, session id or plan-implementation outcome is saved.
+    if (isRetiredPlanChatScope(request.projectId))
+      throw new RetiredChatScopeError();
     const key = runtimeKey(
       request.projectId,
       request.worktreeId,

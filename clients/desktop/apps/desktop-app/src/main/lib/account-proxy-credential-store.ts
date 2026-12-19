@@ -178,6 +178,33 @@ export async function saveAccountProxyCredentials(
 }
 
 /**
+ * Puts back a record exactly as it was loaded, rejection included, in one
+ * write: a cancelled reconnect undoes the save it staged this way, so a key
+ * the server refused is not sent again (CAN-9909).
+ */
+export async function restoreAccountProxyCredentials(
+  connectionId: string,
+  credentials: AccountProxyCredentials,
+): Promise<void> {
+  const storage = availableStorage();
+  storage.assertCanWrite();
+  const encrypt = (value: string): string =>
+    storage.encrypt(value).toString('base64');
+  await queueMutation((records) => {
+    records[connectionId] = {
+      encryptedManagementKeyBase64: encrypt(credentials.managementKey),
+      ...(credentials.clientKey
+        ? { encryptedClientKeyBase64: encrypt(credentials.clientKey) }
+        : {}),
+      ...(credentials.keyRejection
+        ? { keyRejection: credentials.keyRejection }
+        : {}),
+      updatedAt: new Date().toISOString(),
+    };
+  }, true);
+}
+
+/**
  * Records that the server refused `rejectedKey`. Nothing changes when the
  * stored key is a different one, such as a replacement saved while the
  * refusal was on its way. Saving a key clears the rejection.

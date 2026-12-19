@@ -107,6 +107,7 @@ const DAEMON_OUTAGE_PRESENTATIONS: Readonly<
     | 'core.worktree.branchRename.daemonUnavailable'
     | 'core.workspace.metadata.daemonUnavailable'
     | 'core.panelLayout.daemonUnavailable'
+    | 'core.scriptActions.unavailable'
     | 'core.worktree.settings.daemonUnavailable'
     | 'worker.terminal.daemonUnavailable'
     | 'worker.terminal.daemonOutcomeUnknown'
@@ -129,6 +130,7 @@ const DAEMON_OUTAGE_PRESENTATIONS: Readonly<
     'same_idempotency_key',
   ),
   'core.panelLayout.daemonUnavailable': daemonOutage('same_request', 'unknown'),
+  'core.scriptActions.unavailable': daemonOutage('same_request', 'unknown'),
   'core.worktree.settings.daemonUnavailable': daemonOutage('same_request'),
   'worker.terminal.daemonUnavailable': daemonOutage('same_request'),
   // A terminal start sent before the connection was lost (CAN-10135): the
@@ -323,6 +325,37 @@ export const OPERATION_CODE_PRESENTATIONS: ReadonlyMap<
       effects: 'unknown',
       retry: 'never',
       appErrorCode: 'input.remote_sidebar_change_refused',
+    },
+  ],
+  // A desktop host step of Agent sharing refused by an outage, or by a
+  // background service that doesn't offer it (CAN-10577), as main's own
+  // seam refusals present: the outage as Try again, not offered as Restart.
+  // The daemon claims no effects; each code carries one retry directive.
+  [
+    'core.agentSharing.hostServiceUnavailable',
+    {
+      status: 'unavailable',
+      effects: 'none',
+      retry: 'same_request',
+      appErrorCode: 'external.service_unavailable',
+    },
+  ],
+  [
+    'core.agentSharing.hostServiceUnavailableNotRetried',
+    {
+      status: 'unavailable',
+      effects: 'none',
+      retry: 'never',
+      appErrorCode: 'external.service_unavailable',
+    },
+  ],
+  [
+    'core.agentSharing.hostServiceNotOffered',
+    {
+      status: 'capability_unavailable',
+      effects: 'none',
+      retry: 'never',
+      appErrorCode: 'external.background_service_unavailable',
     },
   ],
   [

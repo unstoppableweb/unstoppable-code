@@ -1,7 +1,12 @@
-import { chmod, lstat, readdir, rm } from 'node:fs/promises';
+import { chmod, lstat, readdir, rm, rmdir, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import { SHARED_CONTAINER_VIEWER_PROJECT_ID } from '@canopy/desktop-shared/types';
 import { hasMigrationRun, markMigrationRun } from './migrations';
+import { isErrnoException } from './type-guards';
+import {
+  acquireWorkspacePanelLayoutCleanupHolds,
+  removeWorkspaceWorktreeDataPreservingPanelLayout,
+} from './w5-workspace-directory-removal';
 import {
   getAppManagedChatWorkspaceDir,
   getSharedContainerAcceptanceFilePath,
@@ -58,6 +63,60 @@ async function removeLeftover(path: string): Promise<void> {
   });
 }
 
+async function removeSharedContainerViewerWorkspace(
+  viewerDir: string,
+): Promise<void> {
+  let stats;
+  try {
+    stats = await lstat(viewerDir);
+  } catch (error) {
+    if (isErrnoException(error) && error.code === 'ENOENT') return;
+    throw error;
+  }
+  if (stats.isSymbolicLink()) {
+    await unlink(viewerDir);
+    return;
+  }
+  if (!stats.isDirectory()) {
+    await removeLeftover(viewerDir);
+    return;
+  }
+  // Delegate daemon-owned panel-layout.json removal under per-scope
+  // dataCleanup holds so Electron main never unlinks panel-layout.json
+  // directly (CAN-9905). Leaving a layout behind on daemon failure causes
+  // `rmdir(viewerDir)` to throw ENOTEMPTY so the migration stays unmarked and
+  // retries cleanly.
+  const layoutHolds = await acquireWorkspacePanelLayoutCleanupHolds(
+    SHARED_CONTAINER_VIEWER_PROJECT_ID,
+    { workspaceDirectory: viewerDir },
+  );
+  try {
+    const children = await readdir(viewerDir);
+    for (const child of children) {
+      const childPath = join(viewerDir, child);
+      if (child.toLowerCase() === 'worktree-data') {
+        await removeWorkspaceWorktreeDataPreservingPanelLayout(
+          SHARED_CONTAINER_VIEWER_PROJECT_ID,
+          viewerDir,
+          childPath,
+        );
+        continue;
+      }
+      await removeLeftover(childPath);
+    }
+    try {
+      await rmdir(viewerDir);
+    } catch (error) {
+      if (!(isErrnoException(error) && error.code === 'ENOENT')) {
+        throw error;
+      }
+    }
+  } finally {
+    await layoutHolds.queueFailedForPostCommit();
+    layoutHolds.releaseAll();
+  }
+}
+
 /**
  * Removes what the retired sharing feature left on this computer, once.
  * Each removal is idempotent and independent: a path that fails is retried
@@ -66,9 +125,16 @@ async function removeLeftover(path: string): Promise<void> {
  */
 export async function removeSharedContainerLeftovers(): Promise<void> {
   if (await hasMigrationRun(MIGRATION_KEY)) return;
+  const viewerWorkspaceDir = getAppManagedChatWorkspaceDir(
+    SHARED_CONTAINER_VIEWER_PROJECT_ID,
+  );
   const failures: unknown[] = [];
   for (const path of leftoverPaths()) {
-    await removeLeftover(path).catch((error: unknown) => {
+    const removal =
+      path === viewerWorkspaceDir
+        ? removeSharedContainerViewerWorkspace(path)
+        : removeLeftover(path);
+    await removal.catch((error: unknown) => {
       failures.push(error);
     });
   }

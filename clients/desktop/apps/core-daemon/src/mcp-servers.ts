@@ -18,17 +18,27 @@ import type { CoreMcpCuratedCatalogService } from '@canopy/core-runtime/node/cat
 import { createMcpRemovalEvidenceDiskHost } from '@canopy/core-runtime/node/catalog/mcp-removal-evidence-disk';
 import {
   createCoreMcpServerHandlers,
+  McpConfigStateError,
+  McpRemovalRefusedError,
   McpServerDiskRepository,
+  McpServerUnlinkError,
   McpServerProbeService,
   SAFE_MCP_SERVER_ID_RE,
   type FindMcpAccountConnection,
+  type McpDeleteScopeGate,
 } from '@canopy/core-runtime/node/catalog/mcp-servers';
+import type {
+  DaemonWorkspaceContextHeld,
+  DaemonWorkspaceContextStore,
+} from '@canopy/core-runtime/node/workspace/daemon-workspace-context';
 import type { McpServerData } from '@canopy/protocol/mcp-servers';
 import {
   CATALOG_GRANTS,
   CORE_CATALOG_MCP_SERVER_INSTRUCTION_DEFINITIONS,
   CORE_CATALOG_MCP_SERVER_QUERY_DEFINITIONS,
+  CORE_CATALOG_MCP_SERVER_SCHEMA_REVISIONS,
   type CanopyCallerDescriptor,
+  type CatalogMcpServerDeleteScopeFence,
 } from '@canopy/protocol/canopy-core';
 
 /**
@@ -59,6 +69,24 @@ function daemonWarn(message: string, error: unknown): void {
   process.stderr.write(
     `${JSON.stringify({ level: 'warn', message, error: String(error) })}\n`,
   );
+}
+
+/**
+ * Logs a delete or plan failure that is not a refusal (CAN-10242): its reply
+ * carries a fixed message, so the filesystem error is kept only here.
+ */
+function logDeleteFailure(message: string): (error: unknown) => never {
+  return (error: unknown): never => {
+    if (
+      !(error instanceof McpRemovalRefusedError) &&
+      !(error instanceof McpConfigStateError)
+    )
+      daemonWarn(
+        message,
+        error instanceof McpServerUnlinkError ? error.cause : error,
+      );
+    throw error;
+  };
 }
 
 /**
@@ -124,6 +152,56 @@ export function readDaemonMcpServerForCopy(
   };
 }
 
+/**
+ * Whether a workspace context still holds the scope a delete was admitted
+ * under (CAN-10242): the same context instance, account, account epoch and
+ * context revision, and the requested scope still current (a membership, or
+ * scoping still off).
+ */
+function fenceHolds(
+  current: DaemonWorkspaceContextHeld,
+  fence: CatalogMcpServerDeleteScopeFence,
+): boolean {
+  const { snapshot } = current;
+  if (
+    current.instanceId !== fence.instanceId ||
+    current.accountId !== fence.accountId ||
+    snapshot.accountEpoch !== fence.accountEpoch ||
+    snapshot.revision !== fence.revision
+  )
+    return false;
+  const requested = fence.context;
+  if (requested === null) return !current.organizationProjectsAvailable;
+  return (
+    current.organizationProjectsAvailable &&
+    (requested.kind === 'personal' ||
+      snapshot.organizations.some(
+        (organization) => organization.id === requested.organizationId,
+      ))
+  );
+}
+
+/**
+ * A delete's scope gate over this core's workspace context (CAN-10242): the
+ * fence check and the writes run in one turn of the context's queue, so no
+ * sync or switch lands between them. Main is the context's only writer and
+ * syncs every account or workspace change here. No store holds no scope.
+ */
+function workspaceScopeGate(
+  store: Pick<DaemonWorkspaceContextStore, 'hold'> | undefined,
+  fence: CatalogMcpServerDeleteScopeFence,
+): McpDeleteScopeGate {
+  return (commit) => {
+    if (!store)
+      return Promise.reject(new McpRemovalRefusedError('scope_changed'));
+    return store.hold((current) => {
+      if (!fenceHolds(current, fence))
+        throw new McpRemovalRefusedError('scope_changed');
+      return commit();
+    });
+  };
+}
+
 export interface DaemonMcpServers {
   readonly module: RuntimeModule;
   /** The module's repository, shared with forced removal (CAN-10223). */
@@ -162,6 +240,8 @@ export function createDaemonMcpServers(options: {
    * server lease and one disk lock.
    */
   repository?: McpServerDiskRepository;
+  /** The scope a delete's `scopeFence` is checked against at its commit. */
+  workspaceContext?: DaemonWorkspaceContextStore;
 }): DaemonMcpServers {
   const withProcessFileLock = daemonProcessFileLock(options.dataRoot);
   const repository =
@@ -191,10 +271,22 @@ export function createDaemonMcpServers(options: {
     loadIndex: () => repository.loadIndexWithUrlBackfill(),
     loadServer: (serverId) => repository.loadServerView(serverId),
     saveServer: (params, signal) => repository.saveServer(params, signal),
-    deleteServer: async (serverId, signal) => {
-      await repository.deleteServer(serverId, signal);
+    deleteServer: async (serverId, signal, precondition, scopeFence) => {
+      const workspaceContext = options.workspaceContext;
+      await repository
+        .deleteServer(
+          serverId,
+          signal,
+          precondition,
+          scopeFence && workspaceScopeGate(workspaceContext, scopeFence),
+        )
+        .catch(logDeleteFailure('MCP server delete failed'));
       probe.clearHealthForServer(serverId);
     },
+    planDelete: (serverId, signal) =>
+      repository
+        .planDelete(serverId, signal)
+        .catch(logDeleteFailure('MCP server delete plan failed')),
     setConfigEnabled: (serverId, configId, enabled, signal) =>
       repository.setConfigEnabled(serverId, configId, enabled, signal),
     checkHealth: (serverId, configId, signal) =>
@@ -219,6 +311,9 @@ export function createDaemonMcpServers(options: {
       instructions: handlers.instructions,
       streams: {},
     },
+    // Revision 2: `index.list` and `get` carry every stored value (CAN-10371);
+    // `delete` takes a precondition and scope fence (CAN-10242).
+    schemaRevisions: CORE_CATALOG_MCP_SERVER_SCHEMA_REVISIONS,
     services: [
       {
         name: 'core.catalog.mcpServer.publicationRecovery',

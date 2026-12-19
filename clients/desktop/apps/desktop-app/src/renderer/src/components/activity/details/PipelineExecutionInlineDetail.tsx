@@ -1,3 +1,5 @@
+import { parseBotModeStepBlock } from '@canopy/protocol/bots/bot-mode-step-block';
+import { DesktopBotModeBlockNotice } from '@/components/bots/DesktopBotModeBlockNotice';
 import { REPLAY_BLOCK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
 import { ControlButton } from '@canopy/ui-shared/components';
 import { AttachedNotice } from '@canopy/ui-shared/components';
@@ -18,6 +20,7 @@ import {
 import type {
   ExecutionState,
   ExecutionSummary,
+  StepResult,
 } from '@canopy/execution-engine/types/pipeline';
 import {
   useStepLogInterest,
@@ -126,6 +129,11 @@ function InlineStepDetail({
   );
 
   if (!resolved) return <></>;
+  // CAN-10162 R5: a step a Bot's mode stopped waits on the person.
+  const stepBlock =
+    resolved.stepResult?.status === 'failure'
+      ? parseBotModeStepBlock(resolved.stepResult.bot_mode_block)
+      : undefined;
 
   const logMessage = archivedStepLogMessage(archivedLog);
   const footer = archivedStepLogFooter(archivedLog);
@@ -148,17 +156,26 @@ function InlineStepDetail({
         </Surface>
       )}
 
-      {resolved.stepResult?.error && (
-        <AttachedNotice variant="workflow-error">
-          <div className="mb-0.5 text-2xs font-medium fg-destructive-strong">
-            Error
-          </div>
-          <div
-            className={`font-mono text-2xs fg-destructive-strong ${REPLAY_BLOCK_CLASS}`}
-          >
-            {resolved.stepResult.error}
-          </div>
-        </AttachedNotice>
+      {resolved.stepResult?.error && stepBlock !== undefined ? (
+        <Surface variant="section" boundary="bottom" padding="section-compact">
+          <DesktopBotModeBlockNotice
+            block={stepBlock}
+            details={resolved.stepResult.error}
+          />
+        </Surface>
+      ) : (
+        resolved.stepResult?.error && (
+          <AttachedNotice variant="workflow-error">
+            <div className="mb-0.5 text-2xs font-medium fg-destructive-strong">
+              Error
+            </div>
+            <div
+              className={`font-mono text-2xs fg-destructive-strong ${REPLAY_BLOCK_CLASS}`}
+            >
+              {resolved.stepResult.error}
+            </div>
+          </AttachedNotice>
+        )
       )}
 
       {hasConfig && (
@@ -657,9 +674,9 @@ export function PipelineExecutionInlineDetail({
                                         </div>
                                         <div className="flex items-center gap-2">
                                           {stepResult?.error && (
-                                            <span className="text-2xs fg-destructive-strong">
-                                              Error
-                                            </span>
+                                            <StepErrorLabel
+                                              stepResult={stepResult}
+                                            />
                                           )}
                                           <Badge
                                             {...pipelineStatusBadge(
@@ -714,5 +731,28 @@ export function PipelineExecutionInlineDetail({
         </Stack>
       )}
     </Surface>
+  );
+}
+
+/**
+ * A step row's error label: a step a Bot's mode stopped says so (Needs
+ * approval, or Stopped when there is nothing to approve); any other failure,
+ * or a block that doesn't parse, stays an error.
+ */
+function StepErrorLabel({
+  stepResult,
+}: {
+  readonly stepResult: StepResult;
+}): JSX.Element {
+  const block =
+    stepResult.status === 'failure'
+      ? parseBotModeStepBlock(stepResult.bot_mode_block)
+      : undefined;
+  return block === undefined ? (
+    <span className="text-2xs fg-destructive-strong">Error</span>
+  ) : (
+    <span className="text-2xs fg-warning">
+      {block.reason === 'needs_approval' ? 'Needs approval' : 'Stopped'}
+    </span>
   );
 }

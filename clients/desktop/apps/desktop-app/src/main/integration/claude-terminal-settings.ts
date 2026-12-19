@@ -15,15 +15,20 @@ import {
   brandEnvCandidates,
 } from '@canopy/execution-engine/brand/env';
 import {
+  assembleInteractiveClaudeTerminalLaunch,
+  CLAUDE_APPROVAL_HOOK_TIMEOUT_SECONDS,
+  type ClaudeLaunchBrand,
+  type ClaudeLaunchFileRole,
+  type ClaudeLaunchPlatform,
+  type StagedClaudeLaunchFile,
+} from '@canopy/core-runtime/node/agent/claude-worker-launch';
+import {
   getBundledClaudeBinaryPath,
   getBundledRgBinaryPath,
   getBundledRtkBinaryPath,
   getRtkManagedEnv,
 } from '../pipelines/config-paths';
-import {
-  DESKTOP_INTEGRATION_HOOK_SCRIPT_FILENAME,
-  DESKTOP_INTEGRATION_TOKEN_ENV_VAR,
-} from '@canopy/desktop-shared/lib/desktop-integration-transport';
+import { DESKTOP_INTEGRATION_TOKEN_ENV_VAR } from '@canopy/desktop-shared/lib/desktop-integration-transport';
 import { resolvePlugins } from '../plugins/plugin-resolver';
 import { resolveEffectiveChatPluginContext } from '../plugins/global-plugin-overlay';
 import { getDesktopIntegrationServer } from './desktop-integration-server';
@@ -34,22 +39,13 @@ import {
 } from '../lib/model-policy-state';
 import { nativeMemorySettingsOverride } from '@canopy/execution-engine/node/lib/native-memory';
 import { readLocalMemoryEnabledPreference } from '../lib/preferences-store';
-import {
-  buildClaudeTerminalHookCallbackScript,
-  buildPosixNodeStub,
-  buildWindowsNodeStub,
-} from './claude-terminal-hooks';
-import { buildRtkHookWrapperScript } from './rtk-hook-wrapper';
 import { resolveSessionWorkOwner } from '../agents/work-owner';
-import { claudeManagedSettingsGuard } from '@canopy/desktop-shared/node/claude/claude-managed-settings';
 import { resolveClaudeModAdmissionContext } from '@canopy/desktop-shared/node/claude/claude-mod-admission-launch';
 import { desktopTerminalEnvironmentFor } from '../terminal/worker-terminal';
 import { mergeClaudeModAdmissionSettings } from '@canopy/execution-engine/node/plugins/claude-mod-admission';
 import type {
   ClaudeTerminalLaunchConfig,
   ClaudeTerminalLaunchConfigInput,
-  ClaudeTerminalPermission,
-  ClaudeTerminalRuntimeFile,
 } from '@canopy/desktop-shared/node/claude/claude-worker/claude-terminal-launch-config';
 
 /**
@@ -69,10 +65,18 @@ const CLAUDE_TERMINAL_MODEL_POLICY_REFUSAL =
 const RUNTIME_DIR_MODE = 0o700;
 const TOKEN_FILE_MODE = 0o600;
 const TERMINAL_MCP_ENTRY_NAME = BRAND.tools.namespace;
-const TERMINAL_MCP_CONFLICT_SUFFIX = 'resolved';
-export const CLAUDE_TERMINAL_APPROVAL_HOOK_TIMEOUT_SECONDS = 600;
+export const CLAUDE_TERMINAL_APPROVAL_HOOK_TIMEOUT_SECONDS =
+  CLAUDE_APPROVAL_HOOK_TIMEOUT_SECONDS;
 export const CLAUDE_TERMINAL_APPROVAL_PROMPT_TIMEOUT_MS =
   (CLAUDE_TERMINAL_APPROVAL_HOOK_TIMEOUT_SECONDS - 10) * 1000;
+
+const CLAUDE_TERMINAL_BRAND: ClaudeLaunchBrand = {
+  internalName: BRAND.internalName,
+  displayName: BRAND.displayName,
+  integrationTokenEnvVar: DESKTOP_INTEGRATION_TOKEN_ENV_VAR,
+  envName: brandEnvName,
+  envCandidates: brandEnvCandidates,
+};
 
 export type {
   ClaudeTerminalLaunchConfig,
@@ -80,60 +84,27 @@ export type {
   ClaudeTerminalPermission,
 } from '@canopy/desktop-shared/node/claude/claude-worker/claude-terminal-launch-config';
 
-function quotePosixShellArg(value: string): string {
-  return `'${value.replace(/'/g, "'\\''")}'`;
-}
-
-function quoteCommandPath(filePath: string): string {
-  return process.platform === 'win32'
-    ? `"${filePath}"`
-    : quotePosixShellArg(filePath);
-}
-
-function stubNames(base: string): { js: string; stub: string } {
-  return {
-    js: `${base}.js`,
-    stub: process.platform === 'win32' ? `${base}.cmd` : `${base}.sh`,
-  };
-}
-
 /**
- * One launch file, staged before any write. `legacyMode` is the mode the
- * builder's own writer gives it (unset keeps the umask default), so a session
- * whose host owns its runtime folder writes exactly what it wrote before.
+ * The file mode Electron main's own writer gives a staged file (unset keeps
+ * the umask default), so an interactive terminal writes exactly what it wrote
+ * before the assembly moved to core-runtime. `strict`: a failed chmod fails the
+ * launch, as a hook stub's always did.
  */
-interface StagedRuntimeFile extends ClaudeTerminalRuntimeFile {
-  legacyMode?: number;
-  /** A failed chmod fails the launch, as a hook stub's always did. */
-  strictMode?: true;
-}
-
-function stageHookScriptPair(
-  files: StagedRuntimeFile[],
-  input: {
-    runtimeDir: string;
-    baseName: string;
-    jsSource: string;
-    nodePath: string;
-  },
-): string {
-  const names = stubNames(input.baseName);
-  files.push(
-    { path: names.js, content: input.jsSource, mode: 'private' },
-    {
-      path: names.stub,
-      content:
-        hostOperatingSystem() === 'win32'
-          ? buildWindowsNodeStub(names.js, input.nodePath)
-          : buildPosixNodeStub(names.js, input.nodePath),
-      mode: 'executable',
-      ...(hostOperatingSystem() !== 'win32' && {
-        legacyMode: 0o755,
-        strictMode: true,
-      }),
-    },
-  );
-  return path.join(input.runtimeDir, names.stub);
+function legacyMode(
+  role: ClaudeLaunchFileRole,
+  platform: ClaudeLaunchPlatform,
+): { mode: number; strict?: true } | undefined {
+  switch (role) {
+    case 'hook-callback-stub':
+    case 'rtk-hook-stub':
+      return platform === 'win32' ? undefined : { mode: 0o755, strict: true };
+    case 'caffeinate-shim':
+      return { mode: 0o755 };
+    case 'mcp-config':
+      return { mode: TOKEN_FILE_MODE };
+    default:
+      return undefined;
+  }
 }
 
 async function chmodIfSupported(filePath: string, mode: number): Promise<void> {
@@ -147,29 +118,14 @@ async function chmodIfSupported(filePath: string, mode: number): Promise<void> {
   }
 }
 
-function stageNoopCaffeinateShim(
-  files: StagedRuntimeFile[],
-  runtimeDir: string,
-): string[] {
-  if (hostOperatingSystem() !== 'darwin') {
-    return [];
-  }
-  files.push({
-    path: 'bin/caffeinate',
-    content: '#!/bin/sh\nexit 0\n',
-    mode: 'executable',
-    legacyMode: 0o755,
-  });
-  return [path.join(runtimeDir, 'bin')];
-}
-
 /**
  * The builder's own writer, for a session whose host owns its runtime folder
  * (an interactive Claude terminal): the folder it created, files in order.
  */
 async function writeStagedRuntimeFiles(
   runtimeDir: string,
-  files: readonly StagedRuntimeFile[],
+  files: readonly StagedClaudeLaunchFile[],
+  platform: ClaudeLaunchPlatform,
 ): Promise<void> {
   for (const file of files) {
     const target = path.join(runtimeDir, ...file.path.split('/'));
@@ -178,220 +134,16 @@ async function writeStagedRuntimeFiles(
         recursive: true,
         mode: RUNTIME_DIR_MODE,
       });
+    const legacy = legacyMode(file.role, platform);
     await writeFile(target, file.content, {
       encoding: 'utf8',
-      ...(file.legacyMode === TOKEN_FILE_MODE && { mode: TOKEN_FILE_MODE }),
+      ...(legacy?.mode === TOKEN_FILE_MODE && { mode: TOKEN_FILE_MODE }),
     });
-    if (file.legacyMode !== undefined)
-      await (file.strictMode
-        ? chmod(target, file.legacyMode)
-        : chmodIfSupported(target, file.legacyMode));
+    if (legacy !== undefined)
+      await (legacy.strict
+        ? chmod(target, legacy.mode)
+        : chmodIfSupported(target, legacy.mode));
   }
-}
-
-function buildSettings(
-  callbackStub: string,
-  rtkStub: string,
-  requireNativeApprovalFallback: boolean,
-  approvalHookEnabled: boolean,
-  localMemoryEnabled: boolean,
-): Record<string, unknown> {
-  const callback = (event: string): string =>
-    `${quoteCommandPath(callbackStub)} ${event}`;
-  return {
-    // Suppresses harness-native auto-memory only while the opt-in local
-    // memory preference is enabled (CAN-1969).
-    ...nativeMemorySettingsOverride(localMemoryEnabled),
-    permissions: {
-      // This flag-tier rule outranks repository permission allowlists. It is a
-      // fail-closed fallback if repository settings disable the Canopy hook.
-      ...(requireNativeApprovalFallback ? { ask: ['*'] } : {}),
-      skipDangerousModePermissionPrompt: true,
-    },
-    hooks: {
-      SessionStart: [
-        {
-          matcher: '*',
-          hooks: [
-            { type: 'command', command: callback('SessionStart'), timeout: 5 },
-          ],
-        },
-      ],
-      UserPromptSubmit: [
-        {
-          matcher: '*',
-          hooks: [
-            {
-              type: 'command',
-              command: callback('UserPromptSubmit'),
-              timeout: 5,
-            },
-          ],
-        },
-      ],
-      PreToolUse: [
-        {
-          matcher: 'Bash',
-          hooks: [
-            { type: 'command', command: quoteCommandPath(rtkStub), timeout: 2 },
-          ],
-        },
-        ...(approvalHookEnabled
-          ? [
-              {
-                matcher: '*',
-                hooks: [
-                  {
-                    type: 'command',
-                    command: callback('PreToolUse'),
-                    timeout: CLAUDE_TERMINAL_APPROVAL_HOOK_TIMEOUT_SECONDS,
-                  },
-                ],
-              },
-            ]
-          : []),
-      ],
-      PostToolUse: [
-        {
-          matcher: '*',
-          hooks: [
-            { type: 'command', command: callback('PostToolUse'), timeout: 5 },
-          ],
-        },
-      ],
-      Stop: [
-        {
-          matcher: '*',
-          hooks: [{ type: 'command', command: callback('Stop'), timeout: 10 }],
-        },
-      ],
-      StopFailure: [
-        {
-          matcher: '*',
-          hooks: [
-            { type: 'command', command: callback('StopFailure'), timeout: 10 },
-          ],
-        },
-      ],
-      SubagentStart: [
-        {
-          matcher: '*',
-          hooks: [
-            { type: 'command', command: callback('SubagentStart'), timeout: 5 },
-          ],
-        },
-      ],
-      SubagentStop: [
-        {
-          matcher: '*',
-          hooks: [
-            { type: 'command', command: callback('SubagentStop'), timeout: 10 },
-          ],
-        },
-      ],
-      Notification: [
-        {
-          matcher: '*',
-          hooks: [
-            { type: 'command', command: callback('Notification'), timeout: 5 },
-          ],
-        },
-      ],
-      SessionEnd: [
-        {
-          matcher: '*',
-          hooks: [
-            { type: 'command', command: callback('SessionEnd'), timeout: 10 },
-          ],
-        },
-      ],
-      PostCompact: [
-        {
-          matcher: '*',
-          hooks: [
-            { type: 'command', command: callback('PostCompact'), timeout: 10 },
-          ],
-        },
-      ],
-    },
-    sandbox: {
-      ripgrep: {
-        command: getBundledRgBinaryPath(),
-      },
-    },
-  };
-}
-
-function resolvePermission(
-  input: ClaudeTerminalLaunchConfigInput,
-): Required<Pick<ClaudeTerminalPermission, 'allowDangerouslySkipPermissions'>> &
-  Omit<ClaudeTerminalPermission, 'allowDangerouslySkipPermissions'> {
-  if (input.permission) {
-    return {
-      allowDangerouslySkipPermissions: false,
-      ...input.permission,
-    };
-  }
-  const approvalMode = input.approvalMode ?? 'ask';
-  if (input.planMode) {
-    return {
-      permissionMode: 'plan',
-      allowDangerouslySkipPermissions: false,
-    };
-  }
-  // Terminal tool decisions are returned by the Canopy PreToolUse hook.
-  // Keep Claude's native bypass/accept modes disabled so they cannot skip the
-  // application policy session.
-  void approvalMode;
-  return { allowDangerouslySkipPermissions: false };
-}
-
-function buildMcpConfig(input: {
-  appMcpUrl: string;
-  authToken: string;
-  resolvedMcpServers: Record<string, unknown>;
-  canopyServerName?: string;
-}): Record<string, unknown> {
-  const canopyServerName = input.canopyServerName ?? TERMINAL_MCP_ENTRY_NAME;
-  const mcpServers: Record<string, unknown> = {
-    [canopyServerName]: {
-      type: 'http',
-      url: input.appMcpUrl,
-      headers: {
-        Authorization: `Bearer ${input.authToken}`,
-      },
-    },
-  };
-  for (const [name, server] of Object.entries(input.resolvedMcpServers)) {
-    const targetName =
-      name === canopyServerName
-        ? `${canopyServerName}_${TERMINAL_MCP_CONFLICT_SUFFIX}`
-        : name;
-    if (targetName !== name) {
-      // eslint-disable-next-line no-console
-      console.warn(
-        '[claude-terminal-settings]',
-        `Resolved MCP server "${name}" conflicts with the reserved terminal ${BRAND.displayName} entry; renamed to "${targetName}".`,
-      );
-    }
-    mcpServers[targetName] = server;
-  }
-  return { mcpServers };
-}
-
-function compactEnv(
-  env: Record<string, string | undefined>,
-): Record<string, string> {
-  const result: Record<string, string> = {};
-  for (const [key, value] of Object.entries(env)) {
-    if (key === 'ELECTRON_RUN_AS_NODE') {
-      continue;
-    }
-    if (typeof value === 'string') {
-      result[key] = value;
-    }
-  }
-  return result;
 }
 
 export async function buildClaudeTerminalLaunchConfig(
@@ -399,8 +151,8 @@ export async function buildClaudeTerminalLaunchConfig(
 ): Promise<ClaudeTerminalLaunchConfig> {
   const workOwner = await resolveSessionWorkOwner(input);
   // `input.model` is optional and `--model` is simply omitted when it is
-  // absent (see the arg build below), so the CLI would pick its own implicit
-  // default — which no policy check ever sees, because
+  // absent (see assembleInteractiveClaudeTerminalLaunch), so the CLI would
+  // pick its own implicit default — which no policy check ever sees, because
   // `isModelBlockedByStoredPolicy(undefined)` answers `false`. Unlike an SDK
   // turn, nothing downstream re-checks: a managed terminal never reaches
   // `getOrCreateSession`, so this function is the last gate.
@@ -440,31 +192,13 @@ export async function buildClaudeTerminalLaunchConfig(
     await mkdir(input.runtimeDir, { recursive: true, mode: RUNTIME_DIR_MODE });
     await chmodIfSupported(input.runtimeDir, RUNTIME_DIR_MODE);
   }
-  const runtimeFiles: StagedRuntimeFile[] = [];
+  const host = hostOperatingSystem();
+  const platform: ClaudeLaunchPlatform =
+    host === 'win32' || host === 'darwin' ? host : 'linux';
   const nodePath = (await getDesktopNodeRuntime()).nodeProcess.command;
   const server = getDesktopIntegrationServer();
   const appMcpUrl = server.getCanopyWorktreeMcpUrl(input.sessionKey);
   const hookUrl = server.getClaudeTerminalHookUrl(input.sessionKey);
-  const baseUrl = new URL(appMcpUrl).origin;
-
-  const callbackStub = stageHookScriptPair(runtimeFiles, {
-    nodePath,
-    runtimeDir: input.runtimeDir,
-    baseName: DESKTOP_INTEGRATION_HOOK_SCRIPT_FILENAME.replace(/\.js$/, ''),
-    jsSource: buildClaudeTerminalHookCallbackScript({
-      hookUrl,
-    }),
-  });
-  const rtkStub = stageHookScriptPair(runtimeFiles, {
-    nodePath,
-    runtimeDir: input.runtimeDir,
-    baseName: 'rtk-hook-wrapper',
-    jsSource: buildRtkHookWrapperScript(),
-  });
-  const pathPrepend =
-    input.preventClaudeNativeCaffeinate === false
-      ? []
-      : stageNoopCaffeinateShim(runtimeFiles, input.runtimeDir);
 
   // Managed terminals for regular worktree/cowork chats participate in the
   // global default-plugin overlay; purpose-built surfaces keep only their
@@ -532,15 +266,7 @@ export async function buildClaudeTerminalLaunchConfig(
       console.warn('[claude-terminal-settings]', warning);
     }
   }
-  resolvedMcpServers = {
-    ...resolvedMcpServers,
-    ...(input.mcpServers ?? {}),
-  };
 
-  const settingsName = `${BRAND.internalName}-settings.json`;
-  const mcpConfigName = `${BRAND.internalName}-mcp.json`;
-  const settingsPath = path.join(input.runtimeDir, settingsName);
-  const mcpConfigPath = path.join(input.runtimeDir, mcpConfigName);
   // Clamp to the model's supported tiers, then merge thinking-derived session
   // settings (currently only `ultracode` for the Ultra tier) into the settings
   // file passed via `--settings`.
@@ -552,175 +278,102 @@ export async function buildClaudeTerminalLaunchConfig(
     ),
   );
   const localMemoryEnabled = await readLocalMemoryEnabledPreference();
-  const terminalSettings = {
-    ...buildSettings(
-      callbackStub,
-      rtkStub,
-      input.approvalMode !== 'full-access',
-      input.approvalHookEnabled !== false,
-      localMemoryEnabled,
-    ),
-    ...(thinking.settings ?? {}),
-  };
-  const settings = mergeClaudeModAdmissionSettings(
-    terminalSettings,
-    claudeModAdmission?.settings,
-  );
-  runtimeFiles.push(
-    {
-      path: settingsName,
-      content: JSON.stringify(settings, null, 2),
-      mode: 'private',
+  const assembly = assembleInteractiveClaudeTerminalLaunch({
+    platform,
+    brand: CLAUDE_TERMINAL_BRAND,
+    binaries: {
+      ripgrepBinaryPath: getBundledRgBinaryPath(),
+      nodeExecutablePath: nodePath,
     },
-    {
-      path: mcpConfigName,
-      content: JSON.stringify(
-        buildMcpConfig({
-          appMcpUrl,
-          authToken: input.authToken,
-          resolvedMcpServers,
-          canopyServerName: input.canopyMcpServerName,
-        }),
-        null,
-        2,
-      ),
-      mode: 'private',
-      legacyMode: TOKEN_FILE_MODE,
+    endpoint: { mcpUrl: appMcpUrl, hookUrl },
+    // Interactive terminals and Electron main's workers keep the token in the
+    // terminal env; core-daemon's workers read it from the 0600 MCP config.
+    tokenTransport: 'env',
+    projectId: input.projectId,
+    worktreeId: input.worktreeId,
+    chatId: input.chatId,
+    cwd: input.cwd,
+    runtimeDir: input.runtimeDir,
+    sessionKey: input.sessionKey,
+    authToken: input.authToken,
+    sdkSessionId: input.sdkSessionId,
+    resumeExistingSession: input.resumeExistingSession,
+    ...(input.planMode !== undefined && { planMode: input.planMode }),
+    ...(input.approvalMode !== undefined && {
+      approvalMode: input.approvalMode,
+    }),
+    ...(input.permission && { permission: input.permission }),
+    settingSources: requestedSettingSources,
+    ...(input.maxTurns !== undefined && { maxTurns: input.maxTurns }),
+    // `effectiveModel`, not `input.model`: a policy-pinned default has to
+    // actually reach the CLI, or the check above would have validated a model
+    // the session does not run.
+    ...(effectiveModel && { model: effectiveModel }),
+    thinking: {
+      ...(thinking.effort !== undefined && { effort: thinking.effort }),
+      ...(thinking.settings?.ultracode !== undefined && {
+        ultracode: thinking.settings.ultracode,
+      }),
     },
-    {
-      path: 'runtime.json',
-      content: JSON.stringify(
-        {
-          version: 1,
-          projectId: input.projectId,
-          worktreeId: input.worktreeId,
-          chatId: input.chatId,
-          sessionKey: input.sessionKey,
-          sdkSessionId: input.sdkSessionId,
-          createdAt: Date.now(),
-        },
-        null,
-        2,
-      ),
-      mode: 'private',
+    ...(input.systemPromptAppend !== undefined && {
+      systemPromptAppend: input.systemPromptAppend,
+    }),
+    ...(input.initialPrompt !== undefined && {
+      initialPrompt: input.initialPrompt,
+    }),
+    ...(input.rtkEnabled !== undefined && { rtkEnabled: input.rtkEnabled }),
+    ...(input.preventClaudeNativeCaffeinate !== undefined && {
+      preventClaudeNativeCaffeinate: input.preventClaudeNativeCaffeinate,
+    }),
+    canopyMcpServerName: input.canopyMcpServerName ?? TERMINAL_MCP_ENTRY_NAME,
+    mcpServers: { ...resolvedMcpServers, ...(input.mcpServers ?? {}) },
+    ...(input.claudeEnvOverride && {
+      claudeEnvOverride: input.claudeEnvOverride,
+    }),
+    ...(input.approvalHookEnabled !== undefined && {
+      approvalHookEnabled: input.approvalHookEnabled,
+    }),
+    suppressNativeAutoMemory:
+      nativeMemorySettingsOverride(localMemoryEnabled).autoMemoryEnabled ===
+      false,
+    extendSettings: (settings) =>
+      mergeClaudeModAdmissionSettings(settings, claudeModAdmission?.settings),
+    now: Date.now,
+    warn: (message) => {
+      // eslint-disable-next-line no-console
+      console.warn('[claude-terminal-settings]', message);
     },
-    {
-      path: `${BRAND.internalName}-env.json`,
-      content: JSON.stringify(
-        {
-          [brandEnvName('CLAUDE_TERMINAL_MODE')]: '1',
-          [brandEnvName('PROJECT_ID')]: input.projectId,
-          [brandEnvName('WORKTREE_ID')]: input.worktreeId,
-          [brandEnvName('CHAT_ID')]: input.chatId,
-          [brandEnvName('CLAUDE_SESSION_ID')]: input.sdkSessionId,
-        },
-        null,
-        2,
-      ),
-      mode: 'private',
-    },
-  );
+  });
   if (writeRuntimeFiles)
     await writeRuntimeFiles(
-      runtimeFiles.map(({ path: name, content, mode }) => ({
+      assembly.files.map(({ path: name, content, mode }) => ({
         path: name,
         content,
         mode,
       })),
     );
-  else await writeStagedRuntimeFiles(input.runtimeDir, runtimeFiles);
+  else
+    await writeStagedRuntimeFiles(input.runtimeDir, assembly.files, platform);
 
-  const permission = resolvePermission(input);
-  const args = [
-    '--settings',
-    settingsPath,
-    '--mcp-config',
-    mcpConfigPath,
-    '--strict-mcp-config',
-    '--setting-sources',
-    requestedSettingSources.join(','),
-    '--managed-settings',
-    JSON.stringify(claudeManagedSettingsGuard()),
-  ];
-  if (permission.allowDangerouslySkipPermissions) {
-    args.push('--allow-dangerously-skip-permissions');
-  }
-  if (permission.permissionMode) {
-    args.push('--permission-mode', permission.permissionMode);
-  }
-  if (permission.tools !== undefined) {
-    // Pass even when empty: `--tools ""` disables all built-in tools, which is
-    // how a read-only/no-tools posture is enforced.
-    args.push('--tools', permission.tools.join(','));
-  }
-  if (permission.allowedTools && permission.allowedTools.length > 0) {
-    args.push('--allowedTools', permission.allowedTools.join(','));
-  }
-  args.push(
-    '--disallowedTools',
-    Array.from(
-      new Set([...(permission.disallowedTools ?? []), 'ScheduleWakeup']),
-    ).join(','),
-  );
-  if (input.maxTurns && input.maxTurns > 0) {
-    args.push('--max-turns', String(input.maxTurns));
-  }
-  if (input.resumeExistingSession) {
-    args.push('--resume', input.sdkSessionId);
-  } else {
-    args.push('--session-id', input.sdkSessionId);
-  }
-  if (effectiveModel) {
-    // `effectiveModel`, not `input.model`: a policy-pinned default has to
-    // actually reach the CLI, or the check above would have validated a model
-    // the session does not run.
-    args.push('--model', effectiveModel);
-  }
-  if (thinking.effort) {
-    args.push('--effort', thinking.effort);
-  }
-  if (input.systemPromptAppend) {
-    args.push('--append-system-prompt', input.systemPromptAppend);
-  }
-  if (input.initialPrompt) {
-    args.push('--', input.initialPrompt);
-  }
-
-  const environmentOverride = { ...input.claudeEnvOverride };
-  const runtimeAliases = brandEnvCandidates('ELECTRON_NODE_PATH').map((name) =>
-    name.toUpperCase(),
-  );
-  for (const name of Object.keys(environmentOverride))
-    if (runtimeAliases.includes(name.toUpperCase()))
-      delete environmentOverride[name];
-
+  // Resolved after the write, as before: a development host's login-shell
+  // PATH refresh may land meanwhile.
+  const command = assembly.command({
+    claudeBinaryPath: getBundledClaudeBinaryPath(),
+    rtkBinaryPath: getBundledRtkBinaryPath(),
+    rtkManagedEnv: getRtkManagedEnv(),
+  });
   return {
-    executable: getBundledClaudeBinaryPath(),
-    args,
+    executable: command.executable,
+    args: assembly.args,
     cwd: input.cwd,
     runtimeDir: input.runtimeDir,
-    settingsPath,
-    mcpConfigPath,
-    pathPrepend,
+    settingsPath: assembly.settingsPath,
+    mcpConfigPath: assembly.mcpConfigPath,
+    pathPrepend: assembly.pathPrepend,
     sessionKey: input.sessionKey,
     authToken: input.authToken,
     sdkSessionId: input.sdkSessionId,
     ...(claudeModAdmission ? { claudeModAdmission } : {}),
-    env: compactEnv({
-      [brandEnvName('CLAUDE_TERMINAL_MODE')]: '1',
-      [brandEnvName('PROJECT_ID')]: input.projectId,
-      [brandEnvName('WORKTREE_ID')]: input.worktreeId,
-      [brandEnvName('CHAT_ID')]: input.chatId,
-      [brandEnvName('CLAUDE_SESSION_ID')]: input.sdkSessionId,
-      [brandEnvName('DESKTOP_INTEGRATION_BASE_URL')]: baseUrl,
-      [brandEnvName('DESKTOP_INTEGRATION_SESSION_KEY')]: input.sessionKey,
-      [DESKTOP_INTEGRATION_TOKEN_ENV_VAR]: input.authToken,
-      [brandEnvName('RTK_BINARY_PATH')]: getBundledRtkBinaryPath(),
-      [brandEnvName('PREF_RTK_ENABLED')]:
-        input.rtkEnabled === false ? 'false' : 'true',
-      ...getRtkManagedEnv(),
-      ...environmentOverride,
-      [brandEnvName('ELECTRON_NODE_PATH')]: nodePath,
-    }),
+    env: command.env,
   };
 }

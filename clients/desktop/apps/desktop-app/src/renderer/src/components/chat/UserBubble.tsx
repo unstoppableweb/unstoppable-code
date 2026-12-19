@@ -1,4 +1,7 @@
-import { LiveShareQuoteReference } from '@canopy/ui-app/sharing';
+import {
+  LiveShareQuoteReference,
+  LiveShareRoomAttachedReference,
+} from '@canopy/ui-app/sharing';
 import { useLiveShareCommentActions } from '@/live-share/live-share-comments';
 import { autoResumeIsMarkerOnly } from '@canopy/ui-shared/components/chat';
 import { useSentAttachments } from '@/hooks/useSentAttachments';
@@ -327,14 +330,21 @@ export const UserBubble = memo(function UserBubble({
         <SubagentReferenceAttachment title={attachedSubagentReference.title} />
       ) : null}
       {attachedLiveShareQuote ? (
-        <div className="flex justify-end px-1 pb-1">
-          <LiveShareQuoteReference
-            authorName={
-              liveShareActions?.quotedAuthor?.(
-                attachedLiveShareQuote.commentId,
-              ) ?? null
-            }
-          />
+        <div className="flex justify-end gap-1.5 px-1 pb-1">
+          {attachedLiveShareQuote.quotedCommentId !== null && (
+            <LiveShareQuoteReference
+              authorName={
+                liveShareActions?.quotedAuthor?.(
+                  attachedLiveShareQuote.quotedCommentId,
+                ) ?? null
+              }
+            />
+          )}
+          {attachedLiveShareQuote.roomCount > 0 && (
+            <LiveShareRoomAttachedReference
+              count={attachedLiveShareQuote.roomCount}
+            />
+          )}
         </div>
       ) : null}
       {agentSent ? (

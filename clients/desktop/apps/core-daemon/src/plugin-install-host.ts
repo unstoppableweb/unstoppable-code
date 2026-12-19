@@ -162,6 +162,7 @@ export function createDaemonPluginInstallHost(options: {
       const git = (...args: string[]): Promise<string> =>
         run(['-C', stage, ...config, ...args], strict);
       let commit: string;
+      let failed = false;
       try {
         await mkdir(cacheRoot, { recursive: true });
         await run(['init', '-q', '--', stage]);
@@ -214,7 +215,12 @@ export function createDaemonPluginInstallHost(options: {
         if (folder !== root)
           await rename(join(root, '.git'), join(cachePath, '.git'));
       } catch (error) {
-        await rm(cachePath, { recursive: true, force: true });
+        failed = true;
+        await rm(cachePath, {
+          recursive: true,
+          force: true,
+          maxRetries: 3,
+        }).catch(() => undefined);
         // TRANSITIONAL (S1 Q1): nothing is published yet; main reruns this
         // install with its own secrets once the stage below is removed.
         throw isCredentialRefusal(
@@ -223,7 +229,13 @@ export function createDaemonPluginInstallHost(options: {
           ? credentialsRequired()
           : error;
       } finally {
-        await rm(stage, { recursive: true, force: true });
+        const cleanup = rm(stage, {
+          recursive: true,
+          force: true,
+          maxRetries: 3,
+        });
+        if (failed) await cleanup.catch(() => undefined);
+        else await cleanup;
       }
       const read: unknown = await readFile(
         join(cachePath, '.claude-plugin', 'plugin.json'),

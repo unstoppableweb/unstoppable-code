@@ -11,15 +11,16 @@
  *   (Activity, File explorer, terminals, usage, …) never do and always show.
  * - The selected chat is the active chat tab of the most recently focused
  *   group showing one. Focusing a non-chat tab keeps the previous chat.
- * - A scoped tab is hidden while another chat of the same window is
- *   selected. A tab whose chat is absent from this window shows for every
+ * - Pinned files and browser pages stay available across chats. Other
+ *   scoped tabs hide while another chat of the same window is selected.
+ *   A tab whose chat is absent from this window shows for every
  *   chat, so closing or popping out a chat never strands its tabs. A group
  *   that holds chat tabs hides nothing: tabs beside the chats themselves are
  *   their peers, not a side view.
  * - Each group remembers its active tab per chat and restores it when that
- *   chat is selected again. A group whose active tab becomes hidden falls
- *   back to that memory, then the chat's own last tab, then the first shown
- *   tab.
+ *   chat is selected again. Without memory, prefer the chat's own last
+ *   tab over another chat's pin. Keep that pin active if the chat has no
+ *   tabs of its own.
  */
 import type { PanelKind } from '@canopy/protocol';
 
@@ -46,6 +47,7 @@ interface ChatScopeTab {
   readonly kind: PanelKind;
   readonly instance?: Readonly<Record<string, string>>;
   readonly chatScope?: string;
+  readonly pinned?: boolean;
 }
 
 interface ChatScopeGroup {
@@ -121,12 +123,19 @@ export function resolveChatScope(
   return null;
 }
 
-/** Whether `tab` belongs to a chat other than the selected one. */
+export function isPinnedReference(tab: ChatScopeTab): boolean {
+  return (
+    tab.pinned === true && (tab.kind === 'file-diff' || tab.kind === 'browser')
+  );
+}
+
+/** Whether the selected chat should hide this side tab. */
 export function isTabScopedOut(
   tab: ChatScopeTab,
   scope: PanelChatScope | null,
 ): boolean {
   return (
+    !isPinnedReference(tab) &&
     scope !== null &&
     tab.chatScope !== undefined &&
     tab.chatScope !== scope.activeChatTabId &&
@@ -170,6 +179,7 @@ function pickFallbackPanelId(
   shownTabs: readonly ChatScopeTab[],
   activeChatTabId: string,
   remembered: string | undefined,
+  visiblePin: string | null,
 ): string | null {
   if (
     remembered !== undefined &&
@@ -178,7 +188,12 @@ function pickFallbackPanelId(
     return remembered;
   }
   const ownTabs = shownTabs.filter((tab) => tab.chatScope === activeChatTabId);
-  return ownTabs[ownTabs.length - 1]?.panelId ?? shownTabs[0]?.panelId ?? null;
+  return (
+    ownTabs[ownTabs.length - 1]?.panelId ??
+    visiblePin ??
+    shownTabs[0]?.panelId ??
+    null
+  );
 }
 
 /**
@@ -207,11 +222,19 @@ export function applyChatScopeToGroups<G extends ChatScopeGroup>(
     );
     const activeShown = activeTab !== undefined && !isHidden(activeTab);
     let activePanelId = group.activePanelId;
-    if (!activeShown) {
+    // A pin keeps the tab visible, but should not select it over the
+    // destination chat's own tab after a restart clears selection memory.
+    if (
+      !activeShown ||
+      (switched &&
+        activeTab.pinned &&
+        isHidden({ ...activeTab, pinned: false }))
+    ) {
       activePanelId = pickFallbackPanelId(
         shownTabs,
         activeChatTabId,
         remembered,
+        activeShown ? group.activePanelId : null,
       );
     } else if (
       switched &&

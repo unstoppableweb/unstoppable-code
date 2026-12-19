@@ -7,6 +7,7 @@ import {
   type AutomationCuratedListParams,
   type AutomationSharedListParams,
   type AutomationSharedCreateParams,
+  type AutomationSharedPackageReadinessGetResult,
   type AutomationSharedUpdateParams,
 } from '@canopy/protocol/canopy-core';
 import type {
@@ -22,6 +23,7 @@ import {
 import { assertResourceContextSnapshot } from '../lib/resource-context';
 import {
   route,
+  routePublicRead,
   type CapturedCredential,
   type CloudShareRouteFamily,
   type Input,
@@ -237,6 +239,21 @@ export const sharedAutomationDaemon = {
         ),
       AUTOMATIONS,
     ),
+  /** CAN-10571: the Bot template catalog page; main verifies each entry. */
+  curatedBotTemplateList: (credential: CapturedCredential): Promise<unknown> =>
+    route(
+      undefined,
+      { write: false, credential },
+      (client, binding, signal) =>
+        invalidAsNull(
+          client.query(
+            'core.automation.curated.botTemplates.list',
+            { limit: 100, ...binding },
+            { signal },
+          ),
+        ),
+      AUTOMATIONS,
+    ),
   revoke: async (remoteId: string): Promise<void> => {
     await route(
       undefined,
@@ -245,6 +262,55 @@ export const sharedAutomationDaemon = {
         client.instruction(
           'core.automation.shared.revokePublic',
           { remoteId, ...binding },
+          { signal },
+        ),
+      AUTOMATIONS,
+    );
+  },
+  /**
+   * Downloads and validates a shared, curated, or public automation capability
+   * package manifest on core-daemon and evaluates its PATH requirements.
+   */
+  packageReadiness: (
+    params: {
+      source: 'shared' | 'curated' | 'public';
+      remoteId: string;
+      expectedPackageDigest: string;
+    },
+    options?: { snapshot?: string; credential?: CapturedCredential },
+  ): Promise<AutomationSharedPackageReadinessGetResult> => {
+    if (params.source === 'public') {
+      return routePublicRead(
+        (client, signal) =>
+          client.query(
+            'core.automation.shared.packageReadiness.get',
+            {
+              source: 'public',
+              remoteId: params.remoteId,
+              expectedPackageDigest: params.expectedPackageDigest,
+            },
+            { signal },
+          ),
+        AUTOMATIONS,
+        CORE_AUTOMATION_SHARED_READ_GRANT.read,
+      );
+    }
+    const authenticatedSource = params.source;
+    return route(
+      options?.snapshot,
+      {
+        write: false,
+        ...(options?.credential ? { credential: options.credential } : {}),
+      },
+      (client, binding, signal) =>
+        client.query(
+          'core.automation.shared.packageReadiness.get',
+          {
+            source: authenticatedSource,
+            remoteId: params.remoteId,
+            expectedPackageDigest: params.expectedPackageDigest,
+            ...binding,
+          },
           { signal },
         ),
       AUTOMATIONS,

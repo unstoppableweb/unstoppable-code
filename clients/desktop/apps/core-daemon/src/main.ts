@@ -40,6 +40,7 @@ import {
   parseCanopyDaemonArguments,
 } from './arguments';
 import { consumeDaemonHandoff } from './claim-handoff';
+import { consumeAmbientGitHubTokens } from './execution-hosts';
 import { daemonOwnedChildAddon } from './companion-paths';
 import { readDaemonCloudEndpoint } from './cloud-account';
 import { startCanopyDaemon } from './daemon';
@@ -371,6 +372,10 @@ async function main(lifetime: DaemonLifetime): Promise<DaemonOutcome> {
     env: process.env,
     openStream: () => process.stdin,
   });
+  // CAN-9911 M8: remove ambient GITHUB_TOKEN/GH_TOKEN from process.env before
+  // snapshotting `options.environment`, so scripts, hooks, Git commands, and
+  // execution hosts never inherit them (skill store binding stays unrouted until S-b).
+  consumeAmbientGitHubTokens(process.env);
   const { claimHandle, ownerSecret, ownerProcess, migrationAuth } = handoff;
   startupTiming.mark('handoff_consumed');
   const buildVersion =

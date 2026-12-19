@@ -1748,6 +1748,11 @@ export function getCuratedAutomationsCatalogFilePath(): string {
   return join(getDataDir(), 'curated-automations', 'catalog.json');
 }
 
+/** CAN-10571: the verified curated Bot template catalog page cache. */
+export function getCuratedBotTemplatesCatalogFilePath(): string {
+  return join(getDataDir(), 'curated-bot-templates', 'pages.json');
+}
+
 /** Lock file guarding concurrent curated plugin sync runs. */
 export function getCuratedPluginsSyncLockFilePath(): string {
   return join(getCuratedPluginsRootDir(), 'sync-lock.json');

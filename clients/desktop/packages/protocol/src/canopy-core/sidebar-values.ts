@@ -1,4 +1,4 @@
-/** Sidebar group colors, shared by sidebar contracts and pipeline host requests. */
+/** Sidebar group colors and bounds, shared by sidebar contracts and core protocol. */
 export const SIDEBAR_ITEM_GROUP_COLORS = [
   'neutral',
   'categorical-1',
@@ -8,3 +8,5 @@ export const SIDEBAR_ITEM_GROUP_COLORS = [
   'categorical-5',
   'categorical-6',
 ] as const;
+
+export const SIDEBAR_ITEM_GROUP_LIMIT = 100;

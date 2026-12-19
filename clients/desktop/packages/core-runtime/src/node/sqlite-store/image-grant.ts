@@ -11,6 +11,7 @@ interface ImageGrantWaiter {
   readonly worker: object;
   readonly id: number;
   readonly grant: () => void;
+  readonly live: () => boolean;
 }
 
 export type ImageGrantErrorObserver = (
@@ -46,7 +47,12 @@ export class ImageGrantOwner {
    * duplicate active/queued `(worker, id)` pair are dropped immediately before
    * enqueueing.
    */
-  public request(worker: object, id: number, grant: () => void): void {
+  public request(
+    worker: object,
+    id: number,
+    grant: () => void,
+    live: () => boolean = (): boolean => true,
+  ): void {
     if (
       this.retiredWorkers.has(worker) ||
       this.retiredCalls.get(worker)?.has(id) === true ||
@@ -57,7 +63,7 @@ export class ImageGrantOwner {
     ) {
       return;
     }
-    this.waiters.push({ worker, id, grant });
+    this.waiters.push({ worker, id, grant, live });
     this.next();
   }
 
@@ -123,8 +129,9 @@ export class ImageGrantOwner {
     while (this.holder === undefined) {
       const first = this.waiters.shift();
       if (first === undefined) return;
-      this.holder = { worker: first.worker, id: first.id };
       try {
+        if (!first.live()) continue;
+        this.holder = { worker: first.worker, id: first.id };
         first.grant();
       } catch (error) {
         try {

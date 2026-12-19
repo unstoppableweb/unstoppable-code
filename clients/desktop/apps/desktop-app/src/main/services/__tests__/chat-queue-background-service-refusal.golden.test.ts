@@ -20,6 +20,16 @@ import {
   type QueueHarness,
 } from './helpers/queue-harness';
 import type * as SenderContext from '../../agent-messaging/sender-context';
+import {
+  MODEL_HARNESS_ASSIGNMENTS_UNAVAILABLE_FOR_SEND,
+  MODEL_HARNESS_ASSIGNMENTS_UNAVAILABLE_REPAIR,
+  ModelHarnessAssignmentsRefusedBeforeSaveError,
+} from '../../models/fresh-pin-harness';
+import {
+  markModelHarnessAssignmentsRead,
+  markModelHarnessAssignmentsUnread,
+  resetModelHarnessReadStateForTests,
+} from '../../models/model-harness-read-state';
 
 // An agent's retained terminal input is withdrawn through the chat state
 // service; its other members aren't reached here (CAN-8900).
@@ -259,6 +269,69 @@ describe("a queued row whose chat's settings another host serves (CAN-10147)", (
     expect(harness.dispatches).toEqual([]);
     expect(queuedRowIds(harness)).toEqual(['queued']);
   });
+});
+
+// CAN-4706: a row refused because main hasn't read the model harness
+// assignments is retired at once with the refusal, never parked, so later
+// sends to the chat are not held behind it. Its prompt stays as a failed turn
+// (CAN-10446), for the user to resend after the read.
+describe('a queued row refused while main has not read the harness assignments (CAN-4706)', () => {
+  afterEach(() => {
+    resetModelHarnessReadStateForTests();
+  });
+
+  it.each([
+    ['a transient', false, MODEL_HARNESS_ASSIGNMENTS_UNAVAILABLE_FOR_SEND],
+    ['a persistent', true, MODEL_HARNESS_ASSIGNMENTS_UNAVAILABLE_REPAIR],
+  ] as const)(
+    'retires the row at once under %s unread, keeping its prompt, and sends the row behind it',
+    async (_label, persistent, message) => {
+      markModelHarnessAssignmentsUnread();
+      const attempts: string[] = [];
+      const delivered: string[] = [];
+      const harness = createQueueHarness({
+        dispatch: (request) => {
+          attempts.push(request.userMessageId);
+          if (request.userMessageId === 'gateway')
+            return Promise.reject(
+              new Error('send failed', {
+                cause: new ModelHarnessAssignmentsRefusedBeforeSaveError(
+                  persistent,
+                ),
+              }),
+            );
+          delivered.push(request.userMessageId);
+          return Promise.resolve();
+        },
+      });
+      for (const id of ['gateway', 'native'])
+        harness.service.hydratePersistedInput(
+          queuedRequest(target, id),
+          id,
+          'desktop',
+          1,
+        );
+      harness.service.releaseInputOwnership(target);
+      await harness.flush();
+      expect(attempts).toEqual(['gateway', 'native']);
+      expect(delivered).toEqual(['native']);
+      expect(queuedRowIds(harness)).toEqual([]);
+      expect(
+        harness.persisted.some(
+          ({ mutation }) =>
+            mutation?.type === 'cancel' &&
+            mutation.request.userMessageId === 'gateway' &&
+            mutation.keepPromptAsFailed === true &&
+            mutation.lastErrorMessage === message,
+        ),
+      ).toBe(true);
+
+      // Never parked: the first read retries nothing.
+      markModelHarnessAssignmentsRead();
+      await harness.flush();
+      expect(attempts).toEqual(['gateway', 'native']);
+    },
+  );
 });
 
 it.each(['accepted', 'unpaired', 'refused', 'save failed', 'stopped'] as const)(

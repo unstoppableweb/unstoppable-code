@@ -1,9 +1,16 @@
 import { normalizeSidebarItemGroupName } from '@canopy/protocol/sidebar';
-import type {
-  CoreSidebarGroupAssignParams,
-  SidebarGroupScope,
+import {
+  CoreSidebarGroupListResultSchema,
+  type CoreSidebarGroupAssignParams,
+  type CoreSidebarGroupListParams,
+  type CoreSidebarGroupListResult,
+  type SidebarGroupScope,
 } from '@canopy/protocol/canopy-core';
-import { isBotProjectId } from '@canopy/protocol/chat-targets';
+import {
+  APP_ADVISOR_PROJECT_ID,
+  isBotProjectId,
+} from '@canopy/protocol/chat-targets';
+import { CanopyOperationError } from '../../runtime/errors';
 import { W5CommitRefusedError } from '../w5/commit-log/errors';
 import type { W5CommitLogFileStore } from '../w5/commit-log-file-store';
 import { withW5RepositoryLock } from '../w5/repository-locks';
@@ -26,8 +33,17 @@ import {
   SidebarItemGroupRefusalError,
   type SidebarGroupRegistryState,
 } from './operations';
-import { requireAppliedWorktreeInventory } from './registry-reconcile';
 import {
+  requireAppliedWorktreeInventory,
+  sidebarGroupItemId,
+  sidebarGroupRegistryItems,
+  type SidebarGroupWorkEntryRow,
+} from './registry-reconcile';
+import {
+  MAX_SIDEBAR_GROUPS_FILE_BYTES,
+  readSidebarItemGroupsViews,
+  sidebarGroupInventory,
+  SidebarItemGroupsFileTooLargeError,
   SidebarItemGroupsVersionError,
   withSidebarItemGroupsLock,
 } from './sidecar-store';
@@ -53,14 +69,29 @@ export interface W5SidebarGroupLifecycleHostOptions<R extends Row> extends Pick<
   W5WorktreeSidebarGroupHost,
   'readGroupChildBranchesWithBase' | 'orderGroups'
 > {
+  /**
+   * Non-latching read-only grouping preference projection for
+   * `core.sidebar.group.list` (CAN-9905): returns the served value (primary,
+   * else last-good, else default) without writing or latching recovery, or
+   * `undefined` when unavailable.
+   */
+  readGroupChildBranchesWithBaseForList?: (
+    signal?: AbortSignal,
+  ) => Promise<boolean | undefined>;
   stackUnits: (rows: readonly R[], grouped: boolean) => string[][];
   readManifest(
     workspaceId: string,
+    signal?: AbortSignal,
   ): Promise<
     | { authority: 'ok'; document: Record<string, unknown> }
     | { authority: string }
   >;
   worktreeList: Pick<WorktreeListRepository<R>, 'read' | 'replace'>;
+  /** Read-only Work Entry rows, for Cowork and Default Bot listings (CAN-9905). */
+  readWorkEntries?: (
+    workspaceId: string,
+    signal?: AbortSignal,
+  ) => Promise<readonly SidebarGroupWorkEntryRow[]>;
   /** The worktree list's lock path. */
   listPath(workspaceId: string): string;
   store: W5CommitLogFileStore;
@@ -97,9 +128,247 @@ export function createW5SidebarGroupLifecycleHost<R extends Row>(
   options: W5SidebarGroupLifecycleHostOptions<R>,
 ): SidebarGroupLifecycleHost & {
   assign: (params: CoreSidebarGroupAssignParams) => Promise<unknown>;
+  list: (
+    params: CoreSidebarGroupListParams,
+    signal?: AbortSignal,
+  ) => Promise<CoreSidebarGroupListResult>;
 } {
   const unavailable = (): never =>
     refused('workspaceUnavailable', 'Sidebar group project is unavailable');
+
+  function throwIfAborted(signal: AbortSignal | undefined): void {
+    if (signal?.aborted) {
+      throw new CanopyOperationError({
+        kind: 'cancelled',
+        message: 'Sidebar group list was cancelled.',
+        retry: { kind: 'same_request' },
+      });
+    }
+  }
+
+  function isAbortError(error: unknown): boolean {
+    return error instanceof Error && error.name === 'AbortError';
+  }
+
+  function listUnavailable(message: string, cause?: unknown): never {
+    throw new CanopyOperationError(
+      {
+        kind: 'unavailable',
+        code: 'core.sidebar.workspaceUnavailable',
+        message,
+        retry: { kind: 'same_request' },
+      },
+      cause,
+    );
+  }
+
+  async function readGroupsReadOnly(
+    workspaceId: string,
+    items: readonly (R | SidebarGroupWorkEntryRow)[],
+    childIds: readonly string[],
+    savedReferenceWorkspaceId?: string,
+    signal?: AbortSignal,
+  ): Promise<CoreSidebarGroupListResult> {
+    throwIfAborted(signal);
+    const inventory = sidebarGroupInventory(
+      sidebarGroupRegistryItems(items),
+      childIds,
+      savedReferenceWorkspaceId,
+    );
+    let views;
+    try {
+      views = await readSidebarItemGroupsViews(workspaceId, inventory, {
+        readOnly: true,
+        maxBytes: MAX_SIDEBAR_GROUPS_FILE_BYTES,
+        ...(signal ? { signal } : {}),
+      });
+    } catch (error) {
+      if (signal?.aborted || isAbortError(error)) {
+        throw new CanopyOperationError(
+          {
+            kind: 'cancelled',
+            message: 'Sidebar group list was cancelled.',
+            retry: { kind: 'same_request' },
+          },
+          error,
+        );
+      }
+      if (error instanceof SidebarItemGroupsFileTooLargeError) {
+        // Terminal refusal: main's list path enforces the same sidecar cap so
+        // oversized sidecars never bypass bounds onto synchronous main parsing.
+        throw new CanopyOperationError(
+          {
+            kind: 'resource_exhausted',
+            code: 'core.sidebar.workspaceUnavailable',
+            message: error.message,
+            details: { reason: 'fileTooLarge', maxBytes: error.maxBytes },
+            retry: { kind: 'never' },
+          },
+          error,
+        );
+      }
+      if (error instanceof SidebarItemGroupsVersionError) {
+        throw new CanopyOperationError(
+          {
+            kind: 'failed_precondition',
+            code: 'core.sidebar.unsupportedVersion',
+            message: error.message,
+            details: { version: error.version },
+            retry: { kind: 'never' },
+          },
+          error,
+        );
+      }
+      return listUnavailable('Sidebar group project is unavailable', error);
+    }
+    throwIfAborted(signal);
+    const groups = options.orderGroups({
+      groups: views.groups,
+      order: items.map(sidebarGroupItemId),
+    });
+    return CoreSidebarGroupListResultSchema.parse({ groups });
+  }
+
+  async function list(
+    { scope }: CoreSidebarGroupListParams,
+    signal?: AbortSignal,
+  ): Promise<CoreSidebarGroupListResult> {
+    throwIfAborted(signal);
+    if ('appAdvisor' in scope) {
+      if (!options.readWorkEntries)
+        listUnavailable('Sidebar group project is unavailable');
+      let entries: readonly SidebarGroupWorkEntryRow[];
+      try {
+        entries = await options.readWorkEntries(APP_ADVISOR_PROJECT_ID, signal);
+      } catch (error) {
+        if (signal?.aborted || isAbortError(error)) {
+          throw new CanopyOperationError(
+            {
+              kind: 'cancelled',
+              message: 'Sidebar group list was cancelled.',
+              retry: { kind: 'same_request' },
+            },
+            error,
+          );
+        }
+        return listUnavailable('Sidebar group project is unavailable', error);
+      }
+      return readGroupsReadOnly(
+        APP_ADVISOR_PROJECT_ID,
+        entries,
+        [],
+        undefined,
+        signal,
+      );
+    }
+    const { workspaceId } = scope;
+    if (!options.isWritableScope(workspaceId)) {
+      throw new CanopyOperationError({
+        kind: 'failed_precondition',
+        code: 'core.sidebar.readOnlyScope',
+        message: options.readOnlyScopeMessage,
+        retry: { kind: 'never' },
+      });
+    }
+    if (isBotProjectId(workspaceId))
+      listUnavailable('Sidebar group project is unavailable');
+    let manifest: Awaited<ReturnType<typeof options.readManifest>>;
+    try {
+      manifest = await options.readManifest(workspaceId, signal);
+    } catch (error) {
+      if (signal?.aborted || isAbortError(error)) {
+        throw new CanopyOperationError(
+          {
+            kind: 'cancelled',
+            message: 'Sidebar group list was cancelled.',
+            retry: { kind: 'same_request' },
+          },
+          error,
+        );
+      }
+      throw error;
+    }
+    throwIfAborted(signal);
+    if (manifest.authority !== 'ok' || !('document' in manifest))
+      listUnavailable('Sidebar group project is unavailable');
+    if (manifest.document.type === 'cowork') {
+      if (!options.readWorkEntries)
+        listUnavailable('Sidebar group project is unavailable');
+      let entries: readonly SidebarGroupWorkEntryRow[];
+      try {
+        entries = await options.readWorkEntries(workspaceId, signal);
+      } catch (error) {
+        if (signal?.aborted || isAbortError(error)) {
+          throw new CanopyOperationError(
+            {
+              kind: 'cancelled',
+              message: 'Sidebar group list was cancelled.',
+              retry: { kind: 'same_request' },
+            },
+            error,
+          );
+        }
+        return listUnavailable('Sidebar group project is unavailable', error);
+      }
+      return readGroupsReadOnly(workspaceId, entries, [], undefined, signal);
+    }
+    const readGroupingPreference =
+      options.readGroupChildBranchesWithBaseForList ??
+      options.readGroupChildBranchesWithBase;
+    let worktreesRead: WorktreeListRead<R>;
+    let grouped: boolean | undefined;
+    try {
+      [worktreesRead, grouped] = await Promise.all([
+        options.worktreeList.read(workspaceId, signal),
+        readGroupingPreference(signal),
+      ]);
+    } catch (error) {
+      if (signal?.aborted || isAbortError(error)) {
+        throw new CanopyOperationError(
+          {
+            kind: 'cancelled',
+            message: 'Sidebar group list was cancelled.',
+            retry: { kind: 'same_request' },
+          },
+          error,
+        );
+      }
+      throw error;
+    }
+    throwIfAborted(signal);
+    if (
+      worktreesRead.authority === 'unreadable' ||
+      (worktreesRead.authority === 'ok' && !worktreesRead.complete)
+    ) {
+      throw new CanopyOperationError({
+        kind: 'unavailable',
+        code: 'core.sidebar.workspaceUnavailable',
+        message: 'Worktree registry is unavailable',
+        details: { reason: 'worktreesUnavailable' },
+        retry: { kind: 'same_request' },
+      });
+    }
+    if (grouped === undefined) {
+      // Plain unavailable (without `core.sidebar.workspaceUnavailable`) lets
+      // Electron main fall back to its read-only preference projection when
+      // daemon preferences recovery cannot supply a value.
+      throw new CanopyOperationError({
+        kind: 'unavailable',
+        message: 'Grouping preference is unavailable',
+        retry: { kind: 'same_request' },
+      });
+    }
+    const worktrees =
+      worktreesRead.authority === 'ok' ? worktreesRead.worktrees : [];
+    const units = options.stackUnits(worktrees, grouped);
+    return readGroupsReadOnly(
+      workspaceId,
+      worktrees,
+      units.flatMap((unit) => unit.slice(1)),
+      workspaceId,
+      signal,
+    );
+  }
 
   async function write<T>(
     scope: SidebarGroupScope,
@@ -187,6 +456,7 @@ export function createW5SidebarGroupLifecycleHost<R extends Row>(
   }
 
   return {
+    list,
     assign: ({ scope, ...request }) => {
       const name = normalizeSidebarItemGroupName(request.name);
       if (!name)

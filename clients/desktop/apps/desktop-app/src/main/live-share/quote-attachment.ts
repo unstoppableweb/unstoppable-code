@@ -5,6 +5,8 @@ import type {
 import { LIVE_SHARE_COMMENT_ERROR_CODES } from '@canopy/protocol/canopy-core';
 import {
   LIVE_SHARE_QUOTE_REFUSED_MESSAGE,
+  LIVE_SHARE_ROOM_ATTACH_MAX_MESSAGES,
+  joinLiveShareAttached,
   liveShareQuoteUnavailableNotice,
   parseLiveShareQuoteMarker,
 } from '@canopy/protocol/untrusted-quote';
@@ -25,6 +27,12 @@ import { quoteLiveShareCommentInDaemon } from '../canopy-runtime/daemon-live-sha
  *   core returns it wrapped as attributed, untrusted data, which joins the
  *   turn's hidden context. Only a person's own send resolves a marker: an
  *   agent's message, a hook or an automation never does.
+ *
+ * Room mode (CAN-10563): an `@agent` send attaches room messages the same
+ * way, one `room_message` marker each after any quote marker. Each resolves
+ * by id from this chat's store: a viewer's wrapped as untrusted data, the
+ * owner's own as part of their request. At most 20, and messages past 32 KiB
+ * of text in all are left out with a notice.
  *
  * Under the daemon send route (CAN-10172) main only refuses a send that
  * isn't a person's own: core-daemon's `core.chat.message.send` checks the
@@ -61,7 +69,7 @@ function quote(
   request: QuoteRequest,
   commentId: string,
   timeoutMs = QUOTE_TIMEOUT_MS,
-): Promise<{ text: string }> {
+): Promise<{ text: string; bodyBytes?: number }> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   return Promise.race([
     quoteLiveShareCommentInDaemon(
@@ -106,9 +114,17 @@ export async function assertLiveShareQuoteAvailable(
     throw new LiveShareQuoteUnavailableError(
       'Only your own message can quote a message. Remove it and send again.',
     );
+  if (marker.roomCommentIds.length > LIVE_SHARE_ROOM_ATTACH_MAX_MESSAGES)
+    throw new LiveShareQuoteUnavailableError(
+      `A message can attach at most ${LIVE_SHARE_ROOM_ATTACH_MAX_MESSAGES} room messages. Remove some and send again.`,
+    );
   if (options.daemonRoute === true || options.alreadyAccepted === true) return;
   try {
-    await quote(request, marker.commentId, options.timeoutMs);
+    await Promise.all(
+      marker.commentIds.map((commentId) =>
+        quote(request, commentId, options.timeoutMs),
+      ),
+    );
   } catch {
     throw new LiveShareQuoteUnavailableError();
   }
@@ -155,23 +171,32 @@ export async function resolveLiveShareQuoteContext(
 ): Promise<LiveShareQuoteHiddenContext | null> {
   const marker = parseLiveShareQuoteMarker(request.text);
   if (!marker || !personSent(request)) return null;
-  try {
-    return {
-      kind: 'live-share-quote',
-      text: (await quote(request, marker.commentId, options.timeoutMs)).text,
-    };
-  } catch (error) {
-    // Deleted since the send (a queued message), or unreadable now: the
-    // agent learns only that the quote isn't available, and which.
-    return {
-      kind: 'live-share-quote',
-      text: liveShareQuoteUnavailableNotice(
-        errorCode(error) === LIVE_SHARE_COMMENT_ERROR_CODES.notFound
-          ? 'deleted'
-          : 'unavailable',
-      ),
-    };
-  }
+  const resolved = await Promise.all(
+    marker.commentIds
+      .slice(0, LIVE_SHARE_ROOM_ATTACH_MAX_MESSAGES + 1)
+      .map(async (commentId) => {
+        const quoted = commentId === marker.quotedCommentId;
+        try {
+          return {
+            ...(await quote(request, commentId, options.timeoutMs)),
+            quoted,
+          };
+        } catch (error) {
+          // Deleted since the send (a queued message), or unreadable now:
+          // the agent learns only that it isn't available, and which.
+          return {
+            text: liveShareQuoteUnavailableNotice(
+              errorCode(error) === LIVE_SHARE_COMMENT_ERROR_CODES.notFound
+                ? 'deleted'
+                : 'unavailable',
+            ),
+            bodyBytes: 0,
+            quoted,
+          };
+        }
+      }),
+  );
+  return { kind: 'live-share-quote', text: joinLiveShareAttached(resolved) };
 }
 
 /** Whether the turn's text names an attached message to resolve. */

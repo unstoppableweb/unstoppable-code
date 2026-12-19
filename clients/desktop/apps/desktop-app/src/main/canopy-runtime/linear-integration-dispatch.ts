@@ -3,6 +3,7 @@ import {
   CORE_INTEGRATION_GRANTS,
   LINEAR_INTEGRATION_ID,
   type CanopyCallerDescriptor,
+  type CoreIntegrationLinearCredentialCheckResult,
 } from '@canopy/protocol/canopy-core';
 import type {
   LinearIssuePreviewRequest,
@@ -14,6 +15,8 @@ import {
   INVALID_LINEAR_TOKEN,
   type CoreIntegrationDispatcher,
 } from './core-integration-adapter';
+import { checkStoredLinearTokenInDaemon } from './daemon-linear-issue-search-route';
+import { remoteBridgeOfCaller } from './desktop-ipc-caller';
 import { preserveRuntimeCauseError } from './runtime-cause-error';
 
 /*
@@ -23,6 +26,8 @@ import { preserveRuntimeCauseError } from './runtime-cause-error';
  */
 
 const LINEAR_SECRET_MAX_LENGTH = 16384;
+// The saved key's check could not reach Linear; the row offers Check again.
+const LINEAR_UNREACHABLE = 'Couldn’t reach Linear.';
 
 /** `settings:validate-linear-token`: probes the candidate, storing nothing. */
 export async function validateLinearTokenForIpc(
@@ -49,6 +54,45 @@ export async function validateLinearTokenForIpc(
       ),
     ),
   );
+}
+
+const LINEAR_NOT_SIGNED_IN: LinearStatus = {
+  authenticated: false,
+  displayName: null,
+  error: null,
+};
+
+/**
+ * `settings:validate-linear-token` with no token (CAN-10582): the saved key's
+ * verdict from core-daemon. A paired Remote Control device may not use the
+ * saved key, so it reads as not signed in, as before.
+ */
+export async function validateStoredLinearTokenForIpc(
+  caller: CanopyCallerDescriptor,
+  check: () => Promise<CoreIntegrationLinearCredentialCheckResult> = checkStoredLinearTokenInDaemon,
+): Promise<LinearStatus> {
+  if (remoteBridgeOfCaller(caller) !== null) return LINEAR_NOT_SIGNED_IN;
+  const verdict = await check().catch(
+    (): CoreIntegrationLinearCredentialCheckResult => ({
+      valid: false,
+      errorKind: 'unreachable',
+    }),
+  );
+  if (verdict.valid)
+    return {
+      authenticated: true,
+      displayName: verdict.displayName ?? '',
+      error: null,
+    };
+  if (verdict.errorKind === 'absent') return LINEAR_NOT_SIGNED_IN;
+  return {
+    authenticated: false,
+    displayName: null,
+    error:
+      verdict.errorKind === 'unreachable'
+        ? LINEAR_UNREACHABLE
+        : INVALID_LINEAR_TOKEN,
+  };
 }
 
 /** `reference-preview:linear-issue`: one issue through `resource.get`. */

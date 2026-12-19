@@ -1,0 +1,18 @@
+import {
+  CORE_MODEL_GATEWAY_CATALOG_OPERATIONS,
+  CORE_MODEL_HARNESS_ASSIGNMENTS_OPERATIONS,
+  CORE_OLLAMA_OPERATIONS,
+  CORE_OPENCODE_OPERATIONS,
+} from '@canopy/protocol/canopy-core';
+import { DAEMON_SPEECH_MODEL_OPERATIONS } from '../speech-models';
+import type { DaemonRouteRegistryDomain } from './types';
+
+export const MODELS_ROUTE_REGISTRY: DaemonRouteRegistryDomain = {
+  leaseBoundOperations: [
+    ...CORE_MODEL_HARNESS_ASSIGNMENTS_OPERATIONS,
+    ...CORE_MODEL_GATEWAY_CATALOG_OPERATIONS,
+    ...CORE_OLLAMA_OPERATIONS,
+    ...CORE_OPENCODE_OPERATIONS,
+    ...DAEMON_SPEECH_MODEL_OPERATIONS,
+  ],
+};

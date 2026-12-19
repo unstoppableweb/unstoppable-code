@@ -269,6 +269,7 @@ export * from './PlanSourceMark';
 export * from './PlanProvenance';
 export * from './HighlightedSegments';
 export * from './Markdown';
+export * from './TranscriptFileLink';
 export { useTranscriptBlockWindow } from './use-transcript-block-window';
 export { MarkdownCodeBlock } from './MarkdownCodeBlock';
 export * from './SkillFilePreview';

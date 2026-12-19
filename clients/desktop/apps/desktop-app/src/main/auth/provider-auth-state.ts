@@ -62,7 +62,12 @@ import {
   readProviderAuthStateOnDaemon,
   selectDaemonProviderAuth,
 } from './daemon-provider-auth-route';
-import { beginCodexAccountTransition } from './codex-account-transition';
+import {
+  beginCodexAccountCutover,
+  beginCodexAccountTransition,
+  isCodexAccountCutoverPending,
+  nextCodexAccountCutoverGeneration,
+} from './codex-account-transition';
 
 const execFileAsync = promisify(execFile);
 
@@ -918,29 +923,38 @@ async function enqueueProviderInvalidation(
   // still answer for it while they drain (CAN-9909).
   const endCodexTransition =
     provider === 'codex' ? beginCodexAccountTransition() : null;
-  if (endCodexTransition) {
-    peekObservabilityService()?.noteCodexAccountTransition();
-  }
-  const previous = invalidationInFlight.get(provider) ?? Promise.resolve();
-  const next = previous
-    .catch(() => undefined)
-    .then(async () => {
-      return agentSessionRuntime().invalidateProviderAuthSessions(
-        provider,
-        reason,
-        // A passive identity confirmation can fire from the turn's own
-        // start-up (the audit entry warms the account cache); keep that turn.
-        activeTurnPolicy === 'preserve'
-          ? { activeTurnPolicy, preservePreparingTurns: true }
-          : { activeTurnPolicy },
-      );
-    });
-  invalidationInFlight.set(provider, next);
-
+  let next: Promise<void> | undefined;
   try {
+    if (endCodexTransition) {
+      // Fence immediately; while `draining > 0`, ObservabilityService suppresses
+      // any read against the still-draining app-server (CAN-9909).
+      try {
+        peekObservabilityService()?.noteCodexAccountTransition();
+      } catch (error) {
+        logMainProcessWarn(
+          'provider-auth: codex pre-invalidation fence failed',
+          error instanceof Error ? error.message : String(error),
+        );
+      }
+    }
+    const previous = invalidationInFlight.get(provider) ?? Promise.resolve();
+    next = previous
+      .catch(() => undefined)
+      .then(async () => {
+        return agentSessionRuntime().invalidateProviderAuthSessions(
+          provider,
+          reason,
+          // A passive identity confirmation can fire from the turn's own
+          // start-up (the audit entry warms the account cache); keep that turn.
+          activeTurnPolicy === 'preserve'
+            ? { activeTurnPolicy, preservePreparingTurns: true }
+            : { activeTurnPolicy },
+        );
+      });
+    invalidationInFlight.set(provider, next);
     await next;
   } finally {
-    if (invalidationInFlight.get(provider) === next) {
+    if (next && invalidationInFlight.get(provider) === next) {
       invalidationInFlight.delete(provider);
     }
     // Models and speeds are per account: the old account's Codex catalog
@@ -950,7 +964,18 @@ async function enqueueProviderInvalidation(
       endCodexTransition();
       // A read made while the old sessions drained may still describe the
       // previous account: fence again and read the new one after cutover.
-      peekObservabilityService()?.noteCodexAccountTransition();
+      // While a terminal sign-in cutover holds the transition until its
+      // app-server suspend settles, let that cutover emit the final fence.
+      if (!isCodexAccountCutoverPending()) {
+        try {
+          peekObservabilityService()?.noteCodexAccountTransition();
+        } catch (error) {
+          logMainProcessWarn(
+            'provider-auth: codex post-invalidation transition notice failed',
+            error instanceof Error ? error.message : String(error),
+          );
+        }
+      }
     }
   }
 }
@@ -1559,9 +1584,22 @@ export function verifiedCodexAccountStatus(
  */
 export async function commitVerifiedCodexAccount(
   verified: AgentProviderAuthStatus,
+  options?: { readonly cutoverConfirmed?: boolean },
 ): Promise<AgentProviderAuthStatus> {
-  // Withhold the old account's cached usage before anything awaits.
-  peekObservabilityService()?.noteCodexAccountTransition();
+  // Confirm cutover only when the managed login lease actually retired the
+  // shared app-server (`session.ready` fulfilled). If lease suspension failed,
+  // keep the cutover unconfirmed so shared usage stays fenced (CAN-9909).
+  try {
+    peekObservabilityService()?.noteCodexAccountTransition({
+      cutoverConfirmed: options?.cutoverConfirmed !== false,
+      cutoverGeneration: nextCodexAccountCutoverGeneration(),
+    });
+  } catch (error) {
+    logMainProcessWarn(
+      'provider-auth: codex cutover transition notification failed',
+      error instanceof Error ? error.message : String(error),
+    );
+  }
   const fingerprint =
     verified.authFingerprint ?? fingerprintCodexAuthStatus(verified);
   try {
@@ -1611,15 +1649,33 @@ export async function checkCodexAuthStatusObserved(
       options.prepareExplicitTransitionBeforeProbe === true &&
       options.forceAuthenticatedInvalidation === true
     ) {
-      await enqueueProviderInvalidation('codex', reason, 'interrupt');
-      explicitInvalidationApplied = true;
-      await getCodexRuntimeService()
-        .admin()
-        .suspendWorkersForExternalAuthChange();
-      // A catalog refetched while old workers drained could still describe
-      // the previous account; start over now that they are gone.
-      invalidateCodexSpeedCatalog('auth-transition');
-      peekObservabilityService()?.noteCodexAccountTransition();
+      // Hold the transition until the shared app-server is suspended too:
+      // between session retirement and the suspend it still answers for the
+      // old account, so no usage read may end the fence in that gap.
+      const cutover = beginCodexAccountCutover();
+      let cutOver = false;
+      try {
+        await enqueueProviderInvalidation('codex', reason, 'interrupt');
+        explicitInvalidationApplied = true;
+        await getCodexRuntimeService()
+          .admin()
+          .suspendWorkersForExternalAuthChange();
+        cutOver = true;
+        // A catalog refetched while old workers drained could still describe
+        // the previous account; start over now that they are gone.
+        invalidateCodexSpeedCatalog('auth-transition');
+      } finally {
+        // Release the active hold first (so a confirmed cutover can start a
+        // post-cutover read and a throwing fence listener can never leave the
+        // hold stuck), then fence with the cutover outcome: a failed or
+        // skipped suspend latches the fence unconfirmed until a later cutover
+        // succeeds.
+        cutover.end();
+        peekObservabilityService()?.noteCodexAccountTransition({
+          cutoverConfirmed: cutOver,
+          cutoverGeneration: cutover.generation,
+        });
+      }
     }
     // With no owner to record it, a routine check answers unknown unprobed.
     if (

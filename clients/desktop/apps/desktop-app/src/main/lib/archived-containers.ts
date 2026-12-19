@@ -1,4 +1,10 @@
+import type { ArchiveChatCapture } from '../canopy-runtime/daemon-chat-scope-route';
 import { ChatStorageV2 } from './chat-storage-v2';
+// The desktop shim loads the chat storage host ports first (CAN-9199 S6b-2).
+import {
+  waitForActiveArchiveCaptureWriters,
+  withArchiveCaptureReservation,
+} from './chat-delta-journal/writer-lock';
 import {
   captureArchivedWorkspaceRootPayload,
   restoreArchivedWorkspaceRootPayload,
@@ -12,18 +18,20 @@ import {
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
+import { z } from 'zod';
 import {
   access,
   lstat,
   mkdir,
+  open,
   readFile,
   readdir,
   rm,
   stat,
-  writeFile,
 } from 'node:fs/promises';
 import type { Dirent } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
+import { flushDirectory } from '@canopy/core-platform/directory-flush';
 import {
   IPC_CHANNELS,
   type ArchivedChatsFile,
@@ -261,6 +269,192 @@ export async function restoreArchivedContainerWorkspaceRootFiles(
   });
 }
 
+const APPEND_INTENT_FILENAME = '.append-intent.json';
+
+const ArchivedContainerAppendIntentSchema = z.object({
+  version: z.literal(1),
+  createdAt: z.string().min(1),
+  projectMcpServers: z
+    .array(
+      z.object({
+        serverId: z.string().min(1),
+        configId: z.string().min(1),
+        connectionId: z.string().min(1).optional(),
+      }),
+    )
+    .optional(),
+});
+
+function getArchivedContainerAppendIntentPath(
+  projectId: string,
+  containerId: string,
+): string {
+  return join(
+    getArchivedContainerDir(projectId, containerId),
+    APPEND_INTENT_FILENAME,
+  );
+}
+
+interface CommittedArchiveCounts {
+  readonly chatCount: number;
+  readonly archivedChatCount: number;
+  readonly chatIds: readonly string[];
+  readonly archiveIds: readonly string[];
+}
+
+function reconcileManifestCounts(
+  manifest: ArchivedContainerManifest,
+  counts: CommittedArchiveCounts,
+  nextProjectMcpServers: ArchivedProjectMcpServer[] | undefined,
+  beforeCounts?: CommittedArchiveCounts,
+): { changed: boolean; manifest: ArchivedContainerManifest } {
+  const countsChanged =
+    counts.chatCount !== manifest.chatCount ||
+    counts.archivedChatCount !== manifest.archivedChatCount;
+  const idsChanged =
+    beforeCounts !== undefined &&
+    (!isDeepStrictEqual(counts.chatIds, beforeCounts.chatIds) ||
+      !isDeepStrictEqual(counts.archiveIds, beforeCounts.archiveIds));
+  if (!countsChanged && !idsChanged) {
+    return { changed: false, manifest };
+  }
+  const sameMcp = isDeepStrictEqual(
+    manifest.projectMcpServers,
+    nextProjectMcpServers,
+  );
+  const { projectMcpServers: _dropped, ...base } = manifest;
+  void _dropped;
+  const nextManifest: ArchivedContainerManifest = {
+    ...base,
+    ...(sameMcp && manifest.projectMcpServers
+      ? { projectMcpServers: manifest.projectMcpServers }
+      : {}),
+    chatCount: counts.chatCount,
+    archivedChatCount: counts.archivedChatCount,
+  };
+  return { changed: true, manifest: nextManifest };
+}
+
+async function writeSyncedFileAtomic(
+  tempPath: string,
+  targetPath: string,
+  content: string,
+): Promise<void> {
+  let renamed = false;
+  try {
+    const handle = await open(tempPath, 'wx');
+    try {
+      await handle.writeFile(content, 'utf8');
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+    await renameWithRetry(tempPath, targetPath);
+    renamed = true;
+    await flushDirectory(dirname(targetPath));
+  } finally {
+    if (!renamed) await rm(tempPath, { force: true }).catch(() => undefined);
+  }
+}
+
+async function writeAppendIntentLocked(
+  projectId: string,
+  containerId: string,
+  createdAt: string,
+  projectMcpServers: ArchivedProjectMcpServer[] | undefined,
+): Promise<void> {
+  const intentPath = getArchivedContainerAppendIntentPath(
+    projectId,
+    containerId,
+  );
+  await guardBotStorage(projectId, [intentPath]);
+  const tempPath = join(
+    dirname(intentPath),
+    `.append-intent-${randomUUID()}.tmp`,
+  );
+  await writeSyncedFileAtomic(
+    tempPath,
+    intentPath,
+    `${JSON.stringify({
+      version: 1,
+      createdAt,
+      ...(projectMcpServers ? { projectMcpServers } : {}),
+    })}\n`,
+  );
+}
+
+async function clearAppendIntent(
+  projectId: string,
+  containerId: string,
+): Promise<void> {
+  await rm(getArchivedContainerAppendIntentPath(projectId, containerId), {
+    force: true,
+  }).catch(() => undefined);
+}
+
+async function writeManifestFileLocked(
+  manifest: ArchivedContainerManifest,
+): Promise<void> {
+  if (!isArchivedContainerManifest(manifest)) {
+    throw new Error('Invalid archived container manifest');
+  }
+  const filePath = getArchivedContainerManifestPath(
+    manifest.projectId,
+    manifest.id,
+  );
+  // A custom Bot's archives sit in its folder (CAN-7448): every manifest
+  // write (capture, lock, recovery, disk usage) runs the Bot storage guard.
+  await guardBotStorage(manifest.projectId, [filePath]);
+  const containerDir = dirname(filePath);
+  const containersRoot = dirname(containerDir);
+  const containerExisted = await stat(containerDir).then(
+    () => true,
+    () => false,
+  );
+  const rootExisted = await stat(containersRoot).then(
+    () => true,
+    () => false,
+  );
+  const tempPath = join(containerDir, `.container-${randomUUID()}.tmp`);
+  await mkdir(containerDir, { recursive: true });
+  // A Windows confined read holds the manifest without delete sharing.
+  // Keep the mutation lock and staged file through bounded sharing retries.
+  await writeSyncedFileAtomic(
+    tempPath,
+    filePath,
+    `${JSON.stringify(manifest, null, 2)}\n`,
+  );
+  if (!containerExisted) {
+    await flushDirectory(containersRoot);
+  }
+  if (!rootExisted) {
+    await flushDirectory(dirname(containersRoot));
+  }
+}
+
+async function reconcileCommittedAppendLocked(options: {
+  projectId: string;
+  containerId: string;
+  committed: ArchivedContainerManifest;
+  captured: ChatStorageV2;
+  projectMcpServers: ArchivedProjectMcpServer[] | undefined;
+  beforeCounts: CommittedArchiveCounts;
+}): Promise<void> {
+  const afterCounts = await new ChatStateV2Backend(
+    options.captured,
+  ).committedManifestCounts();
+  const reconciled = reconcileManifestCounts(
+    options.committed,
+    afterCounts,
+    options.projectMcpServers,
+    options.beforeCounts,
+  );
+  if (reconciled.changed) {
+    await writeManifestFileLocked(reconciled.manifest);
+  }
+  await clearAppendIntent(options.projectId, options.containerId);
+}
+
 /**
  * Stages a capture directory and copies the required chat payloads.
  *
@@ -284,6 +478,7 @@ export async function beginArchivedContainerCapture(
     captureWorkspaceRootFiles?: boolean;
     managedRepoIds?: readonly string[];
     allowDuringScopeDeletion?: boolean;
+    captureChats?: ArchiveChatCapture;
     expectedCreatedAt?: string;
     appendToCommittedCapture?: boolean;
     /**
@@ -331,9 +526,31 @@ export async function beginArchivedContainerCapture(
     // pre-flush would reject retries after source deletion, even when a durable
     // capture already holds the complete transcript.
     return await withWorkspaceMutationLock(projectId, async () => {
+      await waitForActiveArchiveCaptureWriters(directory, {
+        cancelUnclaimed: true,
+      });
       let committed: ArchivedContainerManifest | undefined;
       try {
-        committed = await readManifestFile(projectId, containerId);
+        const rawCommitted = await readManifestFileRaw(projectId, containerId);
+        // If an earlier append left .append-intent.json behind (crash or
+        // sharing error on container.json), persist its reconciliation to
+        // container.json BEFORE replacing or clearing the intent so a refused
+        // or no-op retry can never lose the earlier append's metadata.
+        const prior = await reconcileManifestWithPendingIntent(
+          projectId,
+          containerId,
+          rawCommitted,
+          { strict: true },
+        );
+        if (prior.hasIntent) {
+          if (prior.changed) {
+            await writeManifestFileLocked(prior.manifest);
+          }
+          await clearAppendIntent(projectId, containerId);
+          committed = prior.manifest;
+        } else {
+          committed = rawCommitted;
+        }
       } catch (error) {
         if (!isErrnoException(error) || error.code !== 'ENOENT') throw error;
       }
@@ -350,28 +567,85 @@ export async function beginArchivedContainerCapture(
       await mkdir(directory, { recursive: true });
 
       const captured = archivedChatStorage(projectId, containerId);
-      await getChatStateService().captureStorageScope(
-        { projectId, worktreeId: sourceWorktreeId },
-        captured,
-        options?.allowDuringScopeDeletion === true,
-        async (source, destination) => {
-          await runArchiveIoRequest({
-            version: 1,
-            type: 'copy-chat-storage',
-            requestId: randomUUID(),
-            operationId: `archive:${projectId}:${containerId}:copy-chat-storage`,
-            projectId,
-            containerId,
-            expectedCreatedAt,
-            input: {
-              source: source.descriptor(),
-              destination: destination.descriptor(),
-            },
-          });
-        },
-        append,
-      );
-      const capturedState = await new ChatStateV2Backend(captured).state();
+      if (options?.captureChats && committed && !append)
+        throw new Error('The archived Work Entry has changed.');
+      const captureChats = options?.captureChats;
+      const key = randomUUID();
+      let beforeCounts: CommittedArchiveCounts | undefined;
+      if (captureChats && append && committed) {
+        beforeCounts = await new ChatStateV2Backend(
+          captured,
+        ).committedManifestCounts();
+        await writeAppendIntentLocked(
+          projectId,
+          containerId,
+          committed.createdAt,
+          projectMcpServers,
+        );
+      }
+      let receipt: Awaited<ReturnType<ArchiveChatCapture>> | undefined;
+      if (captureChats) {
+        try {
+          receipt = await withArchiveCaptureReservation(directory, key, () =>
+            captureChats(projectId, containerId, key),
+          );
+        } catch (error) {
+          if (append && committed && beforeCounts) {
+            try {
+              await reconcileCommittedAppendLocked({
+                projectId,
+                containerId,
+                committed,
+                captured,
+                projectMcpServers,
+                beforeCounts,
+              });
+            } catch {
+              // Keep .append-intent.json on disk so readers still reconcile
+              // counts and MCP defaults, and preserve the capture failure.
+            }
+          }
+          throw error;
+        }
+      }
+      if (!options?.captureChats)
+        await getChatStateService().captureStorageScope(
+          { projectId, worktreeId: sourceWorktreeId },
+          captured,
+          options?.allowDuringScopeDeletion === true,
+          async (source, destination) => {
+            await runArchiveIoRequest({
+              version: 1,
+              type: 'copy-chat-storage',
+              requestId: randomUUID(),
+              operationId: `archive:${projectId}:${containerId}:copy-chat-storage`,
+              projectId,
+              containerId,
+              expectedCreatedAt,
+              input: {
+                source: source.descriptor(),
+                destination: destination.descriptor(),
+              },
+            });
+          },
+          append,
+        );
+      const backend = new ChatStateV2Backend(captured);
+      const capturedState = receipt
+        ? await backend.committedState()
+        : await backend.state();
+      if (
+        receipt &&
+        (!isDeepStrictEqual(
+          receipt.capturedChatIds,
+          capturedState.tabsFile.tabs.map((tab) => tab.id),
+        ) ||
+          !isDeepStrictEqual(
+            receipt.capturedArchiveIds,
+            capturedState.archivesFile.archived.map((entry) => entry.tab.id),
+          ))
+      )
+        throw new Error('The archived chats do not match the capture receipt.');
       // Chats a retry adds over a committed capture saw these defaults; the
       // chats already there saw the committed ones. A retry that added none
       // keeps the committed record; otherwise only a record both saw stays,
@@ -390,6 +664,16 @@ export async function beginArchivedContainerCapture(
           : addedChats
             ? undefined
             : committed.projectMcpServers;
+      if (captureChats && append && committed && beforeCounts) {
+        await reconcileCommittedAppendLocked({
+          projectId,
+          containerId,
+          committed,
+          captured,
+          projectMcpServers,
+          beforeCounts,
+        });
+      }
 
       const summarySource = getWorktreeSummaryFilePath(
         projectId,
@@ -560,32 +844,51 @@ export async function commitArchivedContainer(
     throw new Error('Invalid archived container manifest');
   }
   await withWorkspaceMutationLock(manifest.projectId, async () => {
-    const filePath = getArchivedContainerManifestPath(
-      manifest.projectId,
-      manifest.id,
+    await waitForActiveArchiveCaptureWriters(
+      getArchivedContainerDir(manifest.projectId, manifest.id),
+      { cancelUnclaimed: true },
     );
-    // A custom Bot's archives sit in its folder (CAN-7448): every manifest
-    // write (capture, lock, recovery, disk usage) runs the Bot storage guard.
-    await guardBotStorage(manifest.projectId, [filePath]);
-    const tempPath = join(dirname(filePath), `.container-${randomUUID()}.tmp`);
-    await mkdir(dirname(filePath), { recursive: true });
+    let toWrite = manifest;
     try {
-      await writeFile(
-        tempPath,
-        `${JSON.stringify(manifest, null, 2)}\n`,
-        'utf8',
+      const rawExisting = await readManifestFileRaw(
+        manifest.projectId,
+        manifest.id,
       );
-      // A Windows confined read holds the manifest without delete sharing.
-      // Keep the mutation lock and staged file through bounded sharing retries.
-      await renameWithRetry(tempPath, filePath);
+      if (rawExisting.createdAt === manifest.createdAt) {
+        const prior = await reconcileManifestWithPendingIntent(
+          manifest.projectId,
+          manifest.id,
+          rawExisting,
+          { strict: true },
+        );
+        if (prior.hasIntent && prior.changed) {
+          // Preserve caller field updates (lock/unlock, diskUsage, restoreStaging)
+          // while merging the strictly reconciled counts and MCP defaults so a
+          // stale pre-wait or pre-reconciliation read can never drop an earlier
+          // committed append before clearing .append-intent.json.
+          const { projectMcpServers: _staleMcp, ...callerFields } = manifest;
+          void _staleMcp;
+          toWrite = {
+            ...callerFields,
+            chatCount: prior.manifest.chatCount,
+            archivedChatCount: prior.manifest.archivedChatCount,
+            ...(prior.manifest.projectMcpServers !== undefined
+              ? { projectMcpServers: prior.manifest.projectMcpServers }
+              : {}),
+          };
+        }
+      }
     } catch (error) {
-      await rm(tempPath, { force: true }).catch(() => undefined);
-      throw error;
+      if (!isErrnoException(error) || error.code !== 'ENOENT') {
+        throw error;
+      }
     }
+    await writeManifestFileLocked(toWrite);
+    await clearAppendIntent(manifest.projectId, manifest.id);
   });
 }
 
-async function readManifestFile(
+async function readManifestFileRaw(
   projectId: string,
   containerId: string,
 ): Promise<ArchivedContainerManifest> {
@@ -598,6 +901,77 @@ async function readManifestFile(
   // Archives made before the internal data-root migration still record the
   // old root; every reader sees their repository paths on the current root.
   return rebaseArchivedManifestRepositoryPaths(parsed);
+}
+
+async function reconcileManifestWithPendingIntent(
+  projectId: string,
+  containerId: string,
+  rawManifest: ArchivedContainerManifest,
+  options?: { readonly strict?: boolean },
+): Promise<{
+  readonly hasIntent: boolean;
+  readonly changed: boolean;
+  readonly manifest: ArchivedContainerManifest;
+}> {
+  let rawIntent: string;
+  try {
+    rawIntent = await readContainedFile(
+      getArchivedContainerDir(projectId, containerId),
+      getArchivedContainerAppendIntentPath(projectId, containerId),
+    );
+  } catch (error) {
+    if (isErrnoException(error) && error.code === 'ENOENT') {
+      return { hasIntent: false, changed: false, manifest: rawManifest };
+    }
+    if (options?.strict) throw error;
+    return { hasIntent: false, changed: false, manifest: rawManifest };
+  }
+  try {
+    const intent = ArchivedContainerAppendIntentSchema.parse(
+      JSON.parse(rawIntent),
+    );
+    if (intent.createdAt === rawManifest.createdAt) {
+      const store = archivedChatStorage(projectId, containerId);
+      if ((await store.authority()) === 'v2') {
+        const counts = await new ChatStateV2Backend(
+          store,
+        ).committedManifestCounts();
+        const reconciled = reconcileManifestCounts(
+          rawManifest,
+          counts,
+          intent.projectMcpServers,
+        );
+        return {
+          hasIntent: true,
+          changed: reconciled.changed,
+          manifest: reconciled.manifest,
+        };
+      }
+    }
+    return { hasIntent: true, changed: false, manifest: rawManifest };
+  } catch (error) {
+    if (
+      options?.strict &&
+      !(error instanceof SyntaxError) &&
+      !(error instanceof z.ZodError)
+    ) {
+      throw error;
+    }
+    return { hasIntent: false, changed: false, manifest: rawManifest };
+  }
+}
+
+async function readManifestFile(
+  projectId: string,
+  containerId: string,
+): Promise<ArchivedContainerManifest> {
+  const rebased = await readManifestFileRaw(projectId, containerId);
+  // If Electron crashed mid-append after the daemon selected a retry batch
+  // into chat-storage-v2, .append-intent.json remains and lets readers
+  // observe consistent counts and MCP defaults without mutating on read.
+  return (
+    await reconcileManifestWithPendingIntent(projectId, containerId, rebased)
+  ).manifest;
 }
 
 export async function readArchivedContainerManifest(
@@ -956,6 +1330,9 @@ export async function getArchivedContainerChatStorage(
   // by a migration recreating the removed container. This lock is reentrant
   // for restore callers that already own the workspace operation.
   return withArchivedWorkspaceOperationLock(projectId, async () => {
+    await waitForActiveArchiveCaptureWriters(
+      getArchivedContainerDir(projectId, containerId),
+    );
     const manifest = await readArchivedContainerManifest(
       projectId,
       containerId,
@@ -993,11 +1370,8 @@ export async function archivedContainerHoldsChatReadOnly(
   validateId(containerId, 'containerId');
   const store = archivedChatStorage(projectId, containerId);
   if ((await store.authority()) !== 'v2') return false;
-  const indexes = await store.indexes();
-  return (
-    indexes.live.tabs.some((tab) => tab.id === chatId) ||
-    indexes.archive.archived.some((entry) => entry.tab.id === chatId)
-  );
+  const counts = await new ChatStateV2Backend(store).committedManifestCounts();
+  return counts.chatIds.includes(chatId) || counts.archiveIds.includes(chatId);
 }
 
 /**
@@ -1022,7 +1396,8 @@ export async function readArchivedContainerChats(
   selection: ChatReadSelection = {},
 ): Promise<ChatTabsFile> {
   const store = await getArchivedContainerChatStorage(projectId, containerId);
-  return (await new ChatStateV2Backend(store).state(selection)).tabsFile;
+  return (await new ChatStateV2Backend(store).committedState(selection))
+    .tabsFile;
 }
 
 export async function readArchivedContainerChatArchives(
@@ -1031,7 +1406,8 @@ export async function readArchivedContainerChatArchives(
   selection: ChatReadSelection = {},
 ): Promise<ArchivedChatsFile> {
   const store = await getArchivedContainerChatStorage(projectId, containerId);
-  return (await new ChatStateV2Backend(store).state(selection)).archivesFile;
+  return (await new ChatStateV2Backend(store).committedState(selection))
+    .archivesFile;
 }
 
 /** Missing or corrupt captured plans degrade to an empty file, like live reads. */
@@ -1096,6 +1472,9 @@ export async function setArchivedContainerLocked(
     projectId,
     containerId,
     async () => {
+      await waitForActiveArchiveCaptureWriters(
+        getArchivedContainerDir(projectId, containerId),
+      );
       const manifest = await readArchivedContainerManifest(
         projectId,
         containerId,
@@ -1117,12 +1496,13 @@ export async function setArchivedContainerLocked(
         };
       }
       await commitArchivedContainer(updated);
+      const committed = await readManifestFile(projectId, containerId);
       // Break the archived-container ↔ chat-search initialization cycle; the
       // search service imports archive enumeration during startup.
       const { getChatSearchService } = await import('../chat-search/service');
       getChatSearchService().archivedContainerUpdated(projectId, containerId);
       broadcastArchivedContainersChanged(projectId);
-      return archivedContainerSummaryWithCost(updated);
+      return archivedContainerSummaryWithCost(committed);
     },
   );
 }
@@ -1237,6 +1617,10 @@ async function purgeArchivedContainerDirectory(
   );
   try {
     return await withWorkspaceMutationLock(projectId, async () => {
+      await waitForActiveArchiveCaptureWriters(
+        getArchivedContainerDir(projectId, containerId),
+        { cancelUnclaimed: true },
+      );
       let directoryRemovalStarted = false;
       try {
         const gitState =
@@ -1522,6 +1906,9 @@ export async function removeIncompleteArchivedContainers(
         }
         if (!mayRemove) continue;
       }
+      await waitForActiveArchiveCaptureWriters(directory, {
+        cancelUnclaimed: true,
+      });
       await rm(directory, { recursive: true, force: true });
       removed += 1;
     }
@@ -1534,6 +1921,9 @@ export async function removeArchivedContainerPayloadsAfterPartialRestore(
   containerId: string,
 ): Promise<void> {
   await assertArchivedContainerDirectoryNotLinked(projectId, containerId);
+  await waitForActiveArchiveCaptureWriters(
+    getArchivedContainerDir(projectId, containerId),
+  );
   const manifest = await readManifestFile(projectId, containerId);
   if (manifest.diskUsage !== undefined) {
     const { diskUsage: _diskUsage, ...unmeasuredManifest } = manifest;

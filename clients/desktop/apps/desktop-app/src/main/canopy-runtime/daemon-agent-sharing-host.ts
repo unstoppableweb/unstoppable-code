@@ -53,6 +53,7 @@ import {
   getMcpServerStatusByName,
 } from '../mcp/connection-status';
 import { listSharedTeams } from '../pipelines/canopy-server-client';
+import { operationHostError } from './daemon-agent-sharing-host-error';
 import {
   analyzeSubjectCapabilityPackage,
   cancelPackageAnalysis,
@@ -84,9 +85,14 @@ const PackageDownloadSchema = z.strictObject({
 function serializeHostError(
   error: unknown,
   writeSent: boolean,
+  readsOperationErrors: boolean,
 ): CoreAgentSharingSerializedHostError {
   if (error instanceof ShareStageError) {
-    const inner = serializeHostError(error.failureCause, writeSent);
+    const inner = serializeHostError(
+      error.failureCause,
+      writeSent,
+      readsOperationErrors,
+    );
     return {
       ...inner,
       shareStage: inner.shareStage ?? error.stage,
@@ -132,6 +138,12 @@ function serializeHostError(
       ...(writeSent ? { writeSent: true } : {}),
     };
   }
+  // Compatibility debt (CAN-10577): a daemon older than revision 3 gets
+  // this refusal as `plain`, and presents it as unexpected.
+  const operation = readsOperationErrors
+    ? operationHostError(error, writeSent)
+    : undefined;
+  if (operation) return operation;
   return {
     kind: 'plain',
     message:
@@ -264,6 +276,11 @@ function throwIfAborted(signal: AbortSignal | undefined): void {
 export interface AgentSharingHostExecutorOptions {
   readonly getWindow: () => BrowserWindow | null;
   readonly signal?: AbortSignal;
+  /**
+   * The daemon reads `operation` host errors (revision 3, CAN-10577); when
+   * false or absent, a typed outage is sent as `plain`.
+   */
+  readonly readsOperationErrors?: boolean;
   readonly finalizePackagedImport?: (input: {
     readonly importToken: string;
     readonly installedSkillNames: readonly string[];
@@ -660,7 +677,11 @@ export async function executeAgentSharingHostRequest(
   } catch (error) {
     return {
       ok: false,
-      error: serializeHostError(error, tracked.writeSent()),
+      error: serializeHostError(
+        error,
+        tracked.writeSent(),
+        options.readsOperationErrors === true,
+      ),
     };
   }
 }

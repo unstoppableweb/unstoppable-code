@@ -19,17 +19,27 @@ import {
   toPortableSqliteStoreError,
 } from './errors';
 import { exactPathIdentity, foldedPathIdentity } from './path-identity';
-import { checkStoreRoot, type VerifyDarwinDirectoryAcl } from './store-root';
+import {
+  listKeptCopies,
+  SQLITE_STORE_RECOVERY_FOLDER_PREFIX,
+} from './private-image-copy';
+import {
+  type CheckedRoot,
+  checkStoreRoot,
+  resolveExistingCheckedChain,
+  type VerifyDarwinDirectoryAcl,
+} from './store-root';
 import {
   executeSqliteStoreRead,
   executeSqliteStoreWrite,
 } from './transactions';
 import {
+  callTimeout,
   isSqliteStoreWorkerControl,
   isSqliteStoreWorkerData,
   isSqliteStoreWorkerRequest,
-  monotonicNow,
   readRequestId,
+  remainingCallMs,
   type SqliteStoreDatabaseInfo,
   type SqliteStoreDatabaseRef,
   type SqliteStoreDatabaseRequest,
@@ -44,6 +54,7 @@ const RECEIPT_PRUNE_INTERVAL_MS = 60 * 60_000;
 
 export interface SqliteStoreWorkerPorts {
   readonly now?: () => Date;
+  readonly copyMainFile?: SqliteStoreOpenOptions['copyMainFile'];
   readonly verifyDarwinDirectoryAcl?: VerifyDarwinDirectoryAcl;
   readonly verifyDarwinFileAcl?: SqliteStoreOpenOptions['verifyDarwinFileAcl'];
 }
@@ -75,14 +86,12 @@ interface IdentityWaiter extends GrantWaiter<void> {
   readonly claim: FileClaim;
 }
 
-function shutdown(): SqliteStoreError {
-  return new SqliteStoreError('STORE_SHUT_DOWN');
+interface ImageWaiter extends GrantWaiter<() => void> {
+  readonly id: number;
 }
 
-function timeout(): SqliteStoreError {
-  return new SqliteStoreError('STORE_UNAVAILABLE', undefined, {
-    step: 'timeout',
-  });
+function shutdown(): SqliteStoreError {
+  return new SqliteStoreError('STORE_SHUT_DOWN');
 }
 
 function sharedPath(): SqliteStoreError {
@@ -120,6 +129,12 @@ class StoreWorker {
   private readonly claims = new Map<string, FileClaim>();
   // A retired call's waiter keeps the identity until a late answer can be declined.
   private readonly identityWaiters = new Map<number, IdentityWaiter>();
+  private imageWaiter: ImageWaiter | undefined;
+  private imageHolder: number | undefined;
+  private readonly copyLocations = new Map<
+    string,
+    { root: CheckedRoot; folder: string; databaseName: string }
+  >();
   private active: Call | undefined;
   private chain = Promise.resolve();
   private checkpointIncomplete = 0;
@@ -167,7 +182,7 @@ class StoreWorker {
         this.closeAll(id);
         return;
       case 'stats':
-        this.reportStats(id);
+        void this.reportStats(id);
         return;
       case 'call':
       case 'info': {
@@ -185,7 +200,23 @@ class StoreWorker {
         const call = this.pending.get(id);
         if (call === undefined || call === 'close') return;
         call.retired = true;
-        this.rejectWaiters(id, timeout());
+        this.rejectWaiters(id, callTimeout());
+        return;
+      }
+      case 'image_grant': {
+        if (this.imageHolder === id) return;
+        const waiter = this.imageWaiter;
+        if (waiter?.id !== id || !this.grantIsLive(id)) {
+          this.post({ type: 'image_grant_released', id });
+          if (waiter?.id === id) waiter.reject(callTimeout());
+          return;
+        }
+        this.imageHolder = id;
+        waiter.resolve((): void => {
+          if (this.imageHolder !== id) return;
+          this.imageHolder = undefined;
+          this.post({ type: 'image_grant_released', id });
+        });
         return;
       }
       case 'identity_grant':
@@ -202,7 +233,7 @@ class StoreWorker {
               identity: waiter.claim.identity,
             });
           }
-          waiter.reject(this.closed ? shutdown() : timeout());
+          waiter.reject(this.closed ? shutdown() : callTimeout());
         } else if (message.type === 'identity_grant_denied') {
           waiter.reject(
             message.step === 'shared_path'
@@ -221,6 +252,7 @@ class StoreWorker {
 
   private rejectWaiters(id: number, error: SqliteStoreError): void {
     this.identityWaiters.get(id)?.reject(error);
+    if (this.imageWaiter?.id === id) this.imageWaiter.reject(error);
   }
 
   private grantIsLive(id: number): boolean {
@@ -229,14 +261,14 @@ class StoreWorker {
       call?.request.id === id &&
       !this.closed &&
       !call.retired &&
-      monotonicNow() < call.request.deadline
+      remainingCallMs(call.request.deadline) > 0
     );
   }
 
   private requireLive(call: Call): void {
     if (this.closed) throw shutdown();
-    if (call.retired || monotonicNow() >= call.request.deadline)
-      throw timeout();
+    if (call.retired || remainingCallMs(call.request.deadline) <= 0)
+      throw callTimeout();
   }
 
   private async takeIdentityGrant(
@@ -257,32 +289,51 @@ class StoreWorker {
       if (current.key !== ref.key || current.path !== file) throw sharedPath();
       return;
     }
-    await new Promise<void>((resolve, reject) => {
+    await this.waitForGrant<void>(call, (waiter): void => {
       const claim = { key: ref.key, path: file, identity };
-      // The monotonic deadline ends the wait. The waiter stays to decline a
-      // late grant.
+      this.identityWaiters.set(id, { ...waiter, claim });
+      this.post({ type: 'identity_grant_request', id, ...claim });
+    });
+    this.registrations.set(ref.key, ref);
+    this.requireLive(call);
+  }
+
+  private async takeImageGrant(call: Call): Promise<() => void> {
+    this.requireLive(call);
+    const { id } = call.request;
+    try {
+      return await this.waitForGrant<() => void>(call, (waiter): void => {
+        this.imageWaiter = { ...waiter, id };
+        this.post({ type: 'image_grant_request', id });
+      });
+    } finally {
+      this.imageWaiter = undefined;
+    }
+  }
+
+  private waitForGrant<Value>(
+    call: Call,
+    request: (waiter: GrantWaiter<Value>) => void,
+  ): Promise<Value> {
+    return new Promise<Value>((resolve, reject) => {
       let expiry: ReturnType<typeof setTimeout> | undefined;
       const checkExpiry = (): void => {
-        const remaining = call.request.deadline - monotonicNow();
-        if (remaining <= 0) reject(timeout());
+        const remaining = remainingCallMs(call.request.deadline);
+        if (remaining <= 0) reject(callTimeout());
         else expiry = setTimeout(checkExpiry, Math.ceil(remaining));
       };
       checkExpiry();
-      this.identityWaiters.set(id, {
-        claim,
-        resolve: (): void => {
+      request({
+        resolve: (value): void => {
           clearTimeout(expiry);
-          resolve();
+          resolve(value);
         },
         reject: (error): void => {
           clearTimeout(expiry);
           reject(error);
         },
       });
-      this.post({ type: 'identity_grant_request', id, ...claim });
     });
-    this.registrations.set(ref.key, ref);
-    this.requireLive(call);
   }
 
   private enqueue(run: () => Promise<void> | void): void {
@@ -326,14 +377,34 @@ class StoreWorker {
     });
   }
 
-  private reportStats(id: number): void {
+  private async countCopyFolders(): Promise<number> {
+    let count = 0;
+    for (const { root, folder, databaseName } of this.copyLocations.values()) {
+      const { complete, chain } = await resolveExistingCheckedChain(
+        root,
+        this.data.dataRoot,
+        folder,
+      );
+      if (!complete) continue;
+      const copies = await listKeptCopies(
+        root,
+        chain,
+        databaseName,
+        'stats',
+        SQLITE_STORE_RECOVERY_FOLDER_PREFIX,
+      );
+      count += copies.length;
+    }
+    return count;
+  }
+
+  private async reportStats(id: number): Promise<void> {
     try {
       const activeCalls = this.active === undefined ? 0 : 1;
       // A close id is pending only after close, when stats are refused.
       const queuedCalls = this.pending.size - activeCalls;
       const stats: SqliteStoreStats = {
-        // no recovery copy folders exist until the recovery slice
-        copyFolders: 0,
+        copyFolders: await this.countCopyFolders(),
         checkpointIncomplete: this.checkpointIncomplete,
         activeCalls,
         queuedCalls,
@@ -473,16 +544,27 @@ class StoreWorker {
         step: 'path',
       });
     }
-    const { verifyDarwinFileAcl } = this.ports;
+    const { verifyDarwinFileAcl, copyMainFile } = this.ports;
+    const fileName = basename(ref.path);
+    this.copyLocations.set(dirname(exact), {
+      root,
+      folder,
+      databaseName: fileName,
+    });
     const connection = await openSqliteStoreConnection({
       platform,
       root,
       dataRoot,
       folder,
-      fileName: basename(ref.path),
+      fileName,
       definition: this.definition,
       now: this.now,
       ...(verifyDarwinFileAcl === undefined ? {} : { verifyDarwinFileAcl }),
+      ...(copyMainFile === undefined ? {} : { copyMainFile }),
+      folderDatabaseNames: new Set(ref.folderDatabaseNames),
+      remainingMs: (): number => remainingCallMs(call.request.deadline),
+      requireCallLive: (): void => this.requireLive(call),
+      takeImageGrant: (): Promise<() => void> => this.takeImageGrant(call),
       ...(ref.claimFreshFile
         ? { createFor: { root, file: exact, storeId: this.definition.id } }
         : {}),

@@ -3830,7 +3830,6 @@ describe('the daemon pipeline definition route goldens (CAN-7524)', () => {
       // CHAT_WRITE_NAMESPACES and LOCATION_NAMESPACES name only rows without legacyPlatforms.
       'apps/core-daemon/src/chat-host-scope.ts | namespace',
       'apps/core-daemon/src/chat-host-turn-cancel.ts | namespace',
-      'apps/desktop-app/src/main/app-advisor/watchers.ts | namespace',
       // CODE_STORE names only workspace_notes and workspace_prompts.
       // Neither row has legacyPlatforms.
       'apps/desktop-app/src/main/canopy-runtime/core-workspace-note-items-host.ts | CODE_STORE[kind]',
@@ -8264,6 +8263,104 @@ describe('operation get and events on the daemon route (CAN-3166)', () => {
         }
       }
 
+      // CAN-10577: a host step's typed outage crosses as the `operation`
+      // error kind only to a daemon that advertises revision 3. An older
+      // daemon's strict respond schema would reject it and leave the request
+      // waiting out the host timeout, so it gets `plain`.
+      const { CoreAgentSharingHostRequestRespondParamsSchema } =
+        await import('@canopy/protocol/canopy-core');
+      for (const [revision, expectedKind] of [
+        [3, 'operation'],
+        [2, 'plain'],
+        [undefined, 'plain'],
+      ] as const) {
+        const outageListeners = new Set<FrameListener>();
+        const outageResponds: unknown[] = [];
+        let markResponded!: () => void;
+        const responded = new Promise<void>((resolve) => {
+          markResponded = resolve;
+        });
+        const outageRoute = createDaemonAgentSharingRoute({
+          connect: () =>
+            Promise.resolve({
+              ...fakeClient,
+              signal: new AbortController().signal,
+              instruction: jest.fn((_method: string, params: unknown) => {
+                outageResponds.push(params);
+                markResponded();
+                return Promise.resolve({
+                  requestId: 'req-outage-1',
+                  outcome: 'applied' as const,
+                });
+              }),
+              openStream: jest.fn(() =>
+                Promise.resolve({
+                  subscriptionId: 'sub-outage',
+                  acceptedCursor: null,
+                  onFrame: (listener: FrameListener) => {
+                    outageListeners.add(listener);
+                    return (): void => {
+                      outageListeners.delete(listener);
+                    };
+                  },
+                  close: (): void => outageListeners.clear(),
+                }),
+              ),
+              manifest:
+                revision === undefined
+                  ? undefined
+                  : {
+                      has: (): boolean => true,
+                      schemaRevisions: new Map([
+                        ['core.agentSharing.hostRequests', revision],
+                      ]),
+                    },
+            } as unknown as SharingClient),
+          handleHostRequest: () =>
+            Promise.reject(
+              new CanopyOperationError({
+                kind: 'unavailable',
+                message: 'Background service unavailable.',
+                retry: { kind: 'same_request' },
+              }),
+            ),
+        });
+        try {
+          await outageRoute.ensureHostBridge();
+          for (const listener of outageListeners) {
+            listener({
+              kind: 'item',
+              item: {
+                requestId: 'req-outage-1',
+                payload: {
+                  action: 'cloud.assertCapability',
+                  capability: 'agents-crud-v1',
+                },
+              },
+            });
+          }
+          await responded;
+          expect(outageResponds).toHaveLength(1);
+          const params = CoreAgentSharingHostRequestRespondParamsSchema.parse(
+            outageResponds[0],
+          );
+          expect(params.response).toEqual({
+            ok: false,
+            error:
+              expectedKind === 'operation'
+                ? {
+                    kind: 'operation',
+                    message: 'Background service unavailable.',
+                    operationKind: 'unavailable',
+                    retry: 'same_request',
+                  }
+                : { kind: 'plain', message: 'Background service unavailable.' },
+          });
+        } finally {
+          outageRoute.close();
+        }
+      }
+
       // 4. Lost daemon replies and post-publish refresh failures never downgrade
       // `agents:shared:create` or `agents:shared:update` to `not-committed`.
       const { ipcMain } = await import('electron');
@@ -8620,6 +8717,8 @@ posix(
         await import('../../lib/workspace-persistence');
 
       const checkedAt = '2026-12-10T08:00:00.000Z';
+      const s8SavedMcpId = 'aaaaaaaa-0000-4000-8000-000000000001';
+      const s8OrphanMcpId = 'bbbbbbbb-0000-4000-8000-000000000002';
       const prevDataDir = process.env.CANOPY_DATA_DIR;
       const prevBundledDir = process.env.CANOPY_BUNDLED_RESOURCES_DIR;
       const s8Root = realpathSync(mkdtempSyncOp(join(tmpdir(), 'c9911-s8-')));
@@ -8884,12 +8983,15 @@ posix(
           JSON.stringify({
             version: 1,
             servers: [
+              // updatedAt keeps the index classifiable: main now reads it
+              // through the daemon's index.list (CAN-10371).
               {
                 id: 'mcp-1',
                 name: 'Docs',
                 description: 'Docs server',
                 type: 'http',
                 configs: [{ id: 'cfg-1', name: 'Default', enabled: true }],
+                updatedAt: checkedAt,
               },
               {
                 id: 'mcp-disabled',
@@ -8897,8 +8999,58 @@ posix(
                 description: 'Listed on device without enabled configs',
                 type: 'http',
                 configs: [{ id: 'cfg-off', name: 'Off', enabled: false }],
+                updatedAt: checkedAt,
+              },
+              // A saved server, and an enabled row whose server file is gone
+              // (an index rewrite that failed after a removal).
+              {
+                id: s8SavedMcpId,
+                name: 'Saved Connector',
+                description: 'Saved on this device',
+                type: 'command',
+                configs: [{ id: 'cfg-saved', name: 'Default', enabled: true }],
+                updatedAt: checkedAt,
+              },
+              {
+                id: s8OrphanMcpId,
+                name: 'Orphaned Connector',
+                description: 'Its server file was removed',
+                type: 'command',
+                configs: [{ id: 'cfg-orphan', name: 'Default', enabled: true }],
+                updatedAt: checkedAt,
               },
             ],
+          }),
+        );
+        await writeFile(
+          join(s8Root, 'mcp-servers', `server-${s8SavedMcpId}.json`),
+          JSON.stringify({
+            version: 1,
+            server: {
+              definition: {
+                id: s8SavedMcpId,
+                name: 'Saved Connector',
+                description: 'Saved on this device',
+                type: 'command',
+                command: 'node',
+                args: [],
+                createdAt: checkedAt,
+                updatedAt: checkedAt,
+              },
+              configs: [
+                {
+                  id: 'cfg-saved',
+                  name: 'Default',
+                  description: '',
+                  enabled: true,
+                  envVars: {},
+                  extraArgs: [],
+                  extraHeaders: {},
+                  createdAt: checkedAt,
+                  updatedAt: checkedAt,
+                },
+              ],
+            },
           }),
         );
 
@@ -9205,8 +9357,99 @@ posix(
         );
         const daemonCatalog =
           await projectDaemonPluginCatalog(daemonCatalogRaw);
-        const inProcessPluginCatalog = await buildPluginCatalog();
+        // CAN-10371: main's catalog reads the device MCP index through the
+        // daemon's index.list; answer it from this daemon.
+        const mcpRoute = await import('../../lib/daemon-mcp-server-route');
+        const deviceIndex = jest
+          .spyOn(mcpRoute, 'readMcpServerIndexStrict')
+          .mockImplementation(async () => {
+            if (!peerClient) throw new Error('No daemon peer.');
+            const listed = await peerClient.query(
+              'core.catalog.mcpServer.index.list',
+              {},
+            );
+            return {
+              version: 1,
+              servers: listed.servers.map(
+                ({ id, name, description, type, configs, updatedAt }) => ({
+                  id,
+                  name,
+                  description,
+                  type,
+                  configs,
+                  updatedAt,
+                }),
+              ),
+            };
+          });
+        const inProcessPluginCatalog = await buildPluginCatalog().finally(() =>
+          deviceIndex.mockRestore(),
+        );
         expect(daemonCatalog).toEqual(inProcessPluginCatalog);
+        // Both routes keep the saved server and leave out the row whose
+        // server file is gone, as index.list does (CAN-10371).
+        for (const catalog of [daemonCatalog, inProcessPluginCatalog]) {
+          const mcpServerIds = (catalog?.mcpServers ?? []).map(
+            (row) => row.serverId,
+          );
+          expect(mcpServerIds).toContain(s8SavedMcpId);
+          expect(mcpServerIds).not.toContain(s8OrphanMcpId);
+        }
+        // The daemon's catalog classifies the index as index.list does: a
+        // bad-scope row is listed without its scope (salvaged field by
+        // field), and an unusable index refuses instead of listing no
+        // servers (CAN-10371).
+        const s8IndexPath = join(s8Root, 'mcp-servers', 'index.json');
+        const s8IndexText = await readFile(s8IndexPath, 'utf8');
+        const s8Index: unknown = JSON.parse(s8IndexText);
+        if (
+          typeof s8Index !== 'object' ||
+          s8Index === null ||
+          !('servers' in s8Index) ||
+          !Array.isArray(s8Index.servers)
+        ) {
+          throw new Error('S8 seeded an index without servers.');
+        }
+        const s8Servers: unknown[] = s8Index.servers;
+        await writeFile(
+          s8IndexPath,
+          JSON.stringify({
+            version: 1,
+            servers: [
+              ...s8Servers,
+              {
+                id: 'mcp-bad-scope',
+                name: 'Bad Scope',
+                description: '',
+                type: 'http',
+                configs: [{ id: 'cfg-bad', name: 'Default', enabled: true }],
+                scope: 'bogus',
+                updatedAt: checkedAt,
+              },
+            ],
+          }),
+        );
+        const badScopeCatalog = await peerClient.query(
+          'core.catalog.plugin.catalog.list',
+          { projectId: workspaceId },
+        );
+        const badScopeIds = badScopeCatalog.mcpServers.map(
+          (row) => row.serverId,
+        );
+        expect(badScopeIds).toContain(s8SavedMcpId);
+        expect(badScopeIds).toContain('mcp-bad-scope');
+        await writeFile(s8IndexPath, '{ not json');
+        await expect(
+          peerClient.query('core.catalog.plugin.catalog.list', {
+            projectId: workspaceId,
+          }),
+        ).rejects.toMatchObject({
+          payload: {
+            kind: 'unavailable',
+            code: 'core.catalog.pluginCatalogUnavailable',
+          },
+        });
+        await writeFile(s8IndexPath, s8IndexText);
 
         // 8. core.catalog.plugin.recommended.inspect vs inspectRecommendedPlugins
         const recommendedParams = { workspaceId, worktreeId };
@@ -9614,7 +9857,21 @@ posix(
           workspaceId,
           catalogFallback,
         );
-        expect(routedQueries.mock.calls.length).toBe(beforeFirstRoute + 1);
+        // The routed list, then the in-process fallback's device MCP index
+        // read, which goes to the daemon too (CAN-10371).
+        expect(
+          routedQueries.mock.calls
+            .slice(beforeFirstRoute)
+            .map(([operation]) => operation),
+        ).toEqual([
+          'core.catalog.plugin.catalog.list',
+          'core.catalog.mcpServer.index.list',
+        ]);
+        // Revision 2 carries the index state that main's catalog refuses an
+        // unusable index on; without it the reply has none.
+        expect(routedQueries.mock.calls[beforeFirstRoute + 1]?.[1]).toEqual({
+          revision: 2,
+        });
         expect(
           routedCatalog.plugins.some(
             (plugin) => plugin.pluginName === 'fresh-builtin',
@@ -12692,8 +12949,12 @@ describe('catalog snapshot and selection route and main facts (CAN-9911 T05)', (
     route: typeof T05Route;
     health: { noteFallback: jest.Mock; setConsumerEnabled: jest.Mock };
     dirty: jest.SpyInstance;
-    reconcile: jest.SpyInstance;
+    mark: jest.SpyInstance;
+    inlineReconcile: jest.SpyInstance;
     prepare: jest.SpyInstance;
+    /** The save's effects on main, in order, and `answered` once it settles. */
+    effects: string[];
+    answer: (save: unknown) => Promise<unknown>;
     ownerHandler: () => unknown;
     connectionsGet: jest.Mock;
   }> {
@@ -12705,6 +12966,9 @@ describe('catalog snapshot and selection route and main facts (CAN-9911 T05)', (
     const cache = await import('../w5-read-cache-server');
     const defaults = await import('../../lib/workspace-plugin-defaults');
     const persistence = await import('../../lib/workspace-persistence');
+    const structure = await import('../../services/desktop-structure-signal');
+    const layerCache =
+      await import('../../plugins/project-plugin-defaults-cache');
     const route = await import('../../lib/daemon-catalog-selection-route');
     const health = {
       isLatched: (): boolean => false,
@@ -12756,21 +13020,45 @@ describe('catalog snapshot and selection route and main facts (CAN-9911 T05)', (
       .spyOn(paths, 'isSameDataRoot')
       .mockResolvedValue(options.sameDataRoot ?? true);
     jest.spyOn(paths, 'getDataDir').mockReturnValue('/data');
+    const effects: string[] = [];
     const dirty = jest
       .spyOn(cache, 'markDesktopW5ReadCacheDirty')
-      .mockImplementation(() => undefined);
-    const reconcile = jest
-      .spyOn(defaults, 'reconcileDaemonPluginDefaults')
-      .mockResolvedValue(undefined);
+      .mockImplementation(() => {
+        effects.push('dirty');
+      });
+    // Calls through: the real mark owes a reconcile but must not start one.
+    const markLayer = defaults.markDaemonPluginDefaultsUnsettled;
+    const mark = jest
+      .spyOn(defaults, 'markDaemonPluginDefaultsUnsettled')
+      .mockImplementation((workspaceId, layerMayHaveChanged) => {
+        effects.push('unsettled');
+        markLayer(workspaceId, layerMayHaveChanged);
+      });
+    jest
+      .spyOn(structure, 'scheduleDesktopStructureChanged')
+      .mockImplementation(() => {
+        effects.push('structure');
+      });
+    // CAN-10572: no reconcile, inline or background, runs for the route; the
+    // daemon's commit event or the first chat read settles the layer.
+    const inlineReconcile = jest.spyOn(
+      layerCache,
+      'reconcileProjectPluginDefaults',
+    );
     const prepare = jest
       .spyOn(persistence, 'prepareDaemonPluginDefaultsSave')
       .mockResolvedValue(T05_PREIMAGE);
+    const answer = (save: unknown): Promise<unknown> =>
+      Promise.resolve(save).finally(() => effects.push('answered'));
     return {
       route,
       health,
       dirty,
-      reconcile,
+      mark,
+      inlineReconcile,
       prepare,
+      effects,
+      answer,
       ownerHandler: () => handler,
       connectionsGet,
     };
@@ -12867,7 +13155,7 @@ describe('catalog snapshot and selection route and main facts (CAN-9911 T05)', (
     );
   });
 
-  it('sends a workspace selection change under the scoped key, then marks the manifest dirty and reconciles the plugin layer', async () => {
+  it('sends a workspace selection change under the scoped key, then marks the manifest dirty and the plugin layer unsettled before answering, with no inline reconcile', async () => {
     const session: T05Session = {
       signal: new AbortController().signal,
       query: jest.fn(),
@@ -12879,7 +13167,8 @@ describe('catalog snapshot and selection route and main facts (CAN-9911 T05)', (
         }),
       ),
     };
-    const { route, dirty, reconcile, prepare } = await routeWith({ session });
+    const { route, dirty, mark, inlineReconcile, prepare, effects, answer } =
+      await routeWith({ session });
     const params = {
       scope: { workspaceId: 'ws-1' },
       expectedRevision: 2,
@@ -12887,13 +13176,18 @@ describe('catalog snapshot and selection route and main facts (CAN-9911 T05)', (
       _meta: { idempotencyKey: 'ws-key' },
     };
     await expect(
-      route.daemonCatalogSelectionUpdate(
-        {
-          ...params,
-          // Host-reserved: a caller's own preimage never reaches the daemon.
-          _meta: { ...params._meta, pluginDefaultsPreimage: 'cd'.repeat(32) },
-        },
-        context('principal-a') as never,
+      answer(
+        route.daemonCatalogSelectionUpdate(
+          {
+            ...params,
+            // Host-reserved: a caller's own preimage never reaches the daemon.
+            _meta: {
+              ...params._meta,
+              pluginDefaultsPreimage: 'cd'.repeat(32),
+            },
+          },
+          context('principal-a') as never,
+        ),
       ),
     ).resolves.toMatchObject({ revision: 3 });
     // CAN-9912's handshake: main normalizes the legacy chats first, for
@@ -12913,13 +13207,20 @@ describe('catalog snapshot and selection route and main facts (CAN-9911 T05)', (
         },
       },
     );
+    // CAN-10387's one rule for daemon plugin defaults saves: the defaults
+    // revision advances, and the commit event settles the layer.
     expect(dirty).toHaveBeenCalledWith([
       { kind: 'manifest', workspaceId: 'ws-1' },
     ]);
-    expect(reconcile).toHaveBeenCalledWith('ws-1');
+    expect(mark).toHaveBeenCalledWith('ws-1', true);
+    expect(effects).toEqual(['dirty', 'unsettled', 'structure', 'answered']);
+    const { getProjectPluginDefaultsRevision } =
+      await import('../../plugins/plugin-defaults-revision');
+    expect(getProjectPluginDefaultsRevision('ws-1')).toBe(1);
+    expect(inlineReconcile).not.toHaveBeenCalled();
   });
 
-  it('reconciles after a workspace change the daemon may have applied, and never after a global one', async () => {
+  it('marks after a workspace change the daemon may have applied, advancing the defaults revision, and never after a global or chat one', async () => {
     // The route loads in this case's fresh module registry, so its error
     // class must come from that registry too.
     let ClientError: typeof CanopyClientError = CanopyClientError;
@@ -12936,18 +13237,24 @@ describe('catalog snapshot and selection route and main facts (CAN-9911 T05)', (
         ),
       ),
     };
-    const { route, dirty, reconcile, prepare } = await routeWith({ session });
+    const { route, dirty, mark, inlineReconcile, prepare, effects, answer } =
+      await routeWith({ session });
     ({ CanopyClientError: ClientError } = await import('@canopy/core-client'));
+    const { getProjectPluginDefaultsRevision } =
+      await import('../../plugins/plugin-defaults-revision');
     const uncertain = {
       scope: { workspaceId: 'ws-2' },
       expectedRevision: 1,
       selectedItemIds: [],
       _meta: { idempotencyKey: 'k' },
     };
+    const before = getProjectPluginDefaultsRevision('ws-2');
     await expect(
-      route.daemonCatalogSelectionUpdate(uncertain, context() as never),
+      answer(route.daemonCatalogSelectionUpdate(uncertain, context() as never)),
     ).rejects.toMatchObject(UNAVAILABLE);
-    expect(reconcile).toHaveBeenCalledWith('ws-2');
+    expect(mark).toHaveBeenCalledWith('ws-2', true);
+    expect(effects).toEqual(['dirty', 'unsettled', 'structure', 'answered']);
+    expect(getProjectPluginDefaultsRevision('ws-2')).toBe(before + 1);
     // A retry of the uncertain key reuses its preimage and never re-prepares.
     prepare.mockResolvedValueOnce('ef'.repeat(32));
     await expect(
@@ -12962,9 +13269,12 @@ describe('catalog snapshot and selection route and main facts (CAN-9911 T05)', (
       T05_PREIMAGE,
       T05_PREIMAGE,
     ]);
+    expect(inlineReconcile).not.toHaveBeenCalled();
     prepare.mockClear();
     dirty.mockClear();
-    reconcile.mockClear();
+    mark.mockClear();
+    session.instruction.mockClear();
+    effects.length = 0;
     await expect(
       route.daemonCatalogSelectionUpdate(
         {
@@ -12976,9 +13286,208 @@ describe('catalog snapshot and selection route and main facts (CAN-9911 T05)', (
         context() as never,
       ),
     ).rejects.toMatchObject(UNAVAILABLE);
+    // A chat's selection changes through core.chat.update: the daemon
+    // refuses the full chat scope, and main marks nothing for it.
+    const chatScope = {
+      workspaceId: 'ws-2',
+      worktreeId: 'wt-1',
+      chatId: 'c-1',
+    };
+    session.instruction.mockImplementationOnce(() =>
+      Promise.reject(
+        new ClientError({
+          kind: 'capability_unavailable',
+          message: "A chat's selection changes through core.chat.update.",
+          retry: { kind: 'never' },
+        }),
+      ),
+    );
+    await expect(
+      route.daemonCatalogSelectionUpdate(
+        {
+          scope: chatScope,
+          expectedRevision: 1,
+          selectedItemIds: [],
+          _meta: { idempotencyKey: 'c' },
+        },
+        context() as never,
+      ),
+    ).rejects.toMatchObject({ payload: { kind: 'capability_unavailable' } });
+    expect(session.instruction).toHaveBeenLastCalledWith(
+      'core.catalog.selection.update',
+      expect.objectContaining({ scope: chatScope }),
+    );
     expect(dirty).not.toHaveBeenCalled();
-    expect(reconcile).not.toHaveBeenCalled();
+    expect(mark).not.toHaveBeenCalled();
+    expect(effects).toEqual([]);
+    expect(inlineReconcile).not.toHaveBeenCalled();
     expect(prepare).not.toHaveBeenCalled();
+    expect(getProjectPluginDefaultsRevision('ws-2')).toBe(before + 2);
+  });
+
+  it('marks a workspace change refused or never sent unsettled before answering, without advancing the defaults revision', async () => {
+    let ClientError: typeof CanopyClientError = CanopyClientError;
+    const session: T05Session = {
+      signal: new AbortController().signal,
+      query: jest.fn(),
+      instruction: jest.fn(() =>
+        Promise.reject(
+          new ClientError({
+            kind: 'invalid_argument',
+            message: 'The selection names an unknown entry.',
+            retry: { kind: 'never' },
+          }),
+        ),
+      ),
+    };
+    const { route, mark, inlineReconcile, prepare, effects, answer } =
+      await routeWith({ session });
+    ({ CanopyClientError: ClientError } = await import('@canopy/core-client'));
+    const { CanopyOperationError: OperationError } =
+      await import('@canopy/core-runtime/runtime/errors');
+    const { getProjectPluginDefaultsRevision } =
+      await import('../../plugins/plugin-defaults-revision');
+    const paths = await import('../../lib/paths');
+    const save = (workspaceId: string, key: string): Promise<unknown> =>
+      answer(
+        route.daemonCatalogSelectionUpdate(
+          {
+            scope: { workspaceId },
+            expectedRevision: 1,
+            selectedItemIds: [],
+            _meta: { idempotencyKey: key },
+          },
+          context() as never,
+        ),
+      );
+    const expectMarkedOnly = (workspaceId: string): void => {
+      expect(mark.mock.calls).toEqual([[workspaceId, false]]);
+      expect(effects).toEqual(['dirty', 'unsettled', 'answered']);
+      expect(getProjectPluginDefaultsRevision(workspaceId)).toBe(0);
+      mark.mockClear();
+      effects.length = 0;
+    };
+    // The daemon's final refusal decided nothing.
+    await expect(save('ws-refused', 'r')).rejects.toMatchObject({
+      payload: { kind: 'invalid_argument' },
+    });
+    expectMarkedOnly('ws-refused');
+    // Preparation refused a workspace with no manifest: nothing was sent.
+    prepare.mockRejectedValueOnce(
+      new OperationError({
+        kind: 'not_found',
+        message: 'The workspace was not found.',
+        retry: { kind: 'never' },
+      }),
+    );
+    await expect(save('ws-absent', 'a')).rejects.toMatchObject({
+      payload: { kind: 'not_found' },
+    });
+    expectMarkedOnly('ws-absent');
+    // Preparation failed: unavailable, still never sent.
+    prepare.mockRejectedValueOnce(new Error('manifest unreadable'));
+    await expect(save('ws-unprepared', 'u')).rejects.toMatchObject(UNAVAILABLE);
+    expectMarkedOnly('ws-unprepared');
+    // Another data root: no session was opened.
+    jest.spyOn(paths, 'isSameDataRoot').mockResolvedValueOnce(false);
+    await expect(save('ws-elsewhere', 'e')).rejects.toMatchObject(UNAVAILABLE);
+    expectMarkedOnly('ws-elsewhere');
+    expect(session.instruction).toHaveBeenCalledTimes(1);
+    expect(inlineReconcile).not.toHaveBeenCalled();
+  });
+
+  it('marks a workspace change the session stopped before forwarding unsettled only, and keeps the save answer when a mark throws', async () => {
+    let ClientError: typeof CanopyClientError = CanopyClientError;
+    const session: T05Session = {
+      signal: new AbortController().signal,
+      query: jest.fn(),
+      instruction: jest.fn(),
+    };
+    const { route, dirty, mark, effects, answer } = await routeWith({
+      session,
+    });
+    ({ CanopyClientError: ClientError } = await import('@canopy/core-client'));
+    const connection = await import('../electron-daemon-connection');
+    const logging = await import('../../lib/main-process-logging');
+    const { getProjectPluginDefaultsRevision } =
+      await import('../../plugins/plugin-defaults-revision');
+    // The proxy's tag is private: this registry's predicate recognizes these.
+    const preForward = new Set<unknown>();
+    jest
+      .spyOn(connection, 'isElectronDaemonPreForwardRefusal')
+      .mockImplementation((error) => preForward.has(error));
+    const warn = jest
+      .spyOn(logging, 'logMainProcessWarn')
+      .mockImplementation(() => undefined);
+    const save = (workspaceId: string, key: string): Promise<unknown> =>
+      answer(
+        route.daemonCatalogSelectionUpdate(
+          {
+            scope: { workspaceId },
+            expectedRevision: 1,
+            selectedItemIds: [],
+            _meta: { idempotencyKey: key },
+          },
+          context() as never,
+        ),
+      );
+    // An error that would read as uncertain, except the daemon never got it.
+    const stopped = new ClientError({
+      kind: 'unavailable',
+      message: 'Desktop daemon is not accepting this call now.',
+      retry: { kind: 'same_request' },
+    });
+    preForward.add(stopped);
+    session.instruction.mockRejectedValueOnce(stopped);
+    await expect(save('ws-stopped', 's')).rejects.toMatchObject(UNAVAILABLE);
+    expect(mark.mock.calls).toEqual([['ws-stopped', false]]);
+    expect(effects).toEqual(['dirty', 'unsettled', 'answered']);
+    expect(getProjectPluginDefaultsRevision('ws-stopped')).toBe(0);
+    mark.mockClear();
+    effects.length = 0;
+
+    // A mark that throws never replaces the save's own answer or error.
+    const throwOnce = (): void => {
+      dirty.mockImplementationOnce(() => {
+        throw new TypeError('Invalid workspace id');
+      });
+    };
+    throwOnce();
+    session.instruction.mockResolvedValueOnce({
+      revision: 2,
+      selectedItemIds: [],
+      materializationOperation: null,
+    });
+    await expect(save('ws-written', 'w')).resolves.toMatchObject({
+      revision: 2,
+    });
+    throwOnce();
+    session.instruction.mockRejectedValueOnce(
+      new ClientError({
+        kind: 'unavailable',
+        message: 'This change is still being saved.',
+        retry: { kind: 'same_idempotency_key' },
+      }),
+    );
+    await expect(save('ws-uncertain', 'u')).rejects.toMatchObject(UNAVAILABLE);
+    throwOnce();
+    session.instruction.mockRejectedValueOnce(
+      new ClientError({
+        kind: 'invalid_argument',
+        message: 'The selection names an unknown entry.',
+        retry: { kind: 'never' },
+      }),
+    );
+    await expect(save('ws-refused', 'r')).rejects.toMatchObject({
+      payload: { kind: 'invalid_argument' },
+    });
+    expect(
+      warn.mock.calls.filter(
+        ([message]) => message === 'Catalog selection mark failed',
+      ),
+    ).toEqual(
+      Array(3).fill(['Catalog selection mark failed', { reason: 'TypeError' }]),
+    );
   });
 
   it('releases the preimage of a change the daemon refused before writing, through its real keyed error normalization, so fresh changes resume once it recovers', async () => {
@@ -12990,7 +13499,9 @@ describe('catalog snapshot and selection route and main facts (CAN-9911 T05)', (
       // Set below, once this case's fresh registry is loaded.
       instruction: jest.fn(),
     };
-    const { route, prepare } = await routeWith({ session });
+    const { route, prepare, mark } = await routeWith({ session });
+    const { getProjectPluginDefaultsRevision } =
+      await import('../../plugins/plugin-defaults-revision');
     const { CanopyClientError: ClientError } =
       await import('@canopy/core-client');
     const {
@@ -13085,6 +13596,10 @@ describe('catalog snapshot and selection route and main facts (CAN-9911 T05)', (
       });
     expect(prepare).toHaveBeenCalledTimes(129);
     expect(written).toEqual([]);
+    // Each refusal owes a reconcile but never advances the defaults revision.
+    expect(mark).toHaveBeenCalledTimes(129);
+    expect(mark).not.toHaveBeenCalledWith('ws-3', true);
+    expect(getProjectPluginDefaultsRevision('ws-3')).toBe(0);
     catalogUp = true;
     const fresh = 'cd'.repeat(32);
     prepare.mockResolvedValue(fresh);
@@ -13096,6 +13611,7 @@ describe('catalog snapshot and selection route and main facts (CAN-9911 T05)', (
     await expect(update('refused-0')).resolves.toMatchObject({ revision: 4 });
     expect(prepare).toHaveBeenCalledTimes(131);
     expect(written).toEqual([fresh, fresh]);
+    expect(getProjectPluginDefaultsRevision('ws-3')).toBe(2);
     // An uncertain outcome keeps its preimage, even when a same-key retry is
     // then refused before writing: the first send may have written.
     const uncertain = 'ef'.repeat(32);
@@ -13544,9 +14060,7 @@ describe('catalog snapshot and selection route and main facts (CAN-9911 T05)', (
   });
 
   it("answers the daemon's snapshot facts with the fixed failure, before any defaults write, when live authorization denies a listed Collection", async () => {
-    const { route, ownerHandler, dirty, reconcile, prepare } = await routeWith(
-      {},
-    );
+    const { route, ownerHandler, dirty, mark, prepare } = await routeWith({});
     const service = await import('../../services/plugin-catalog-service');
     const plugins = await import('../../plugins/plugin-service');
     const policy = await import('../../installed-items/installed-item-policy');
@@ -13599,9 +14113,9 @@ describe('catalog snapshot and selection route and main facts (CAN-9911 T05)', (
     });
     expect(JSON.stringify(answer)).not.toContain('col-');
     expect(live).toHaveBeenCalledWith('col-denied');
-    // Main prepared no workspace defaults preimage and reconciled nothing.
+    // Main prepared no workspace defaults preimage and marked nothing.
     expect(prepare).not.toHaveBeenCalled();
-    expect(reconcile).not.toHaveBeenCalled();
+    expect(mark).not.toHaveBeenCalled();
     expect(dirty).not.toHaveBeenCalled();
   });
 
@@ -13835,6 +14349,11 @@ describe('catalog snapshot and selection route and main facts (CAN-9911 T05)', (
     jest
       .spyOn(paths, 'getMcpServersIndexFilePath')
       .mockReturnValue('/nonexistent/t05/mcp-servers/index.json');
+    // CAN-10371: the device rows come from the daemon's index.list; no index.
+    const mcpRoute = await import('../../lib/daemon-mcp-server-route');
+    jest
+      .spyOn(mcpRoute, 'readMcpServerIndexStrict')
+      .mockResolvedValue({ version: 1, servers: [] });
     jest
       .spyOn(accounts, 'accountMcpConnectionsAvailable')
       .mockReturnValue(true);
@@ -13923,6 +14442,11 @@ describe('catalog snapshot and selection route and main facts (CAN-9911 T05)', (
     jest
       .spyOn(paths, 'getMcpServersIndexFilePath')
       .mockReturnValue('/nonexistent/t05/mcp-servers/index.json');
+    // CAN-10371: the device rows come from the daemon's index.list; no index.
+    const mcpRoute = await import('../../lib/daemon-mcp-server-route');
+    jest
+      .spyOn(mcpRoute, 'readMcpServerIndexStrict')
+      .mockResolvedValue({ version: 1, servers: [] });
     jest
       .spyOn(accounts, 'accountMcpConnectionsAvailable')
       .mockReturnValue(true);

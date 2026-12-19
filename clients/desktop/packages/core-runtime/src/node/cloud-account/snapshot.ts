@@ -24,6 +24,7 @@ import {
 export const buildCloudAccountSnapshot: CloudAccountSnapshotBuilder = ({
   current,
   capabilities,
+  capabilitiesConfirmed,
   payload,
   updatedAt,
 }) => {
@@ -40,18 +41,29 @@ export const buildCloudAccountSnapshot: CloudAccountSnapshotBuilder = ({
   const modelPolicyEnforcementUnavailable = cloudModelPolicySnapshotUnavailable(
     Reflect.get(Object(payload), 'enforcedSettings'),
   );
+  const entry: Record<string, unknown> = {
+    ...base,
+    ...canopyAccountRefreshFields(snapshot),
+    // Set here, as key sign-in does, so the shared refresh fields and the
+    // desktop record stay unchanged until desktop provisioning lands.
+    organizationsVerified: snapshot.organizationsRefreshed,
+    modelPolicyVerified: !modelPolicyEnforcementUnavailable,
+    modelPolicyEnforcementUnavailable,
+    account,
+    updatedAt,
+  };
+  // An inconclusive capability probe (neither well-known nor /account
+  // returned an explicit capability array) must not persist a synthesized
+  // empty list: keep any previously stored list or leave the field absent.
+  if (capabilitiesConfirmed === false) {
+    if (Array.isArray(current.entry['capabilities'])) {
+      entry['capabilities'] = current.entry['capabilities'];
+    } else {
+      delete entry['capabilities'];
+    }
+  }
   return {
-    entry: {
-      ...base,
-      ...canopyAccountRefreshFields(snapshot),
-      // Set here, as key sign-in does, so the shared refresh fields and the
-      // desktop record stay unchanged until desktop provisioning lands.
-      organizationsVerified: snapshot.organizationsRefreshed,
-      modelPolicyVerified: !modelPolicyEnforcementUnavailable,
-      modelPolicyEnforcementUnavailable,
-      account,
-      updatedAt,
-    },
+    entry,
     organizationsRefreshed: snapshot.organizationsRefreshed,
     billingStatesRefreshed: snapshot.orgBillingStates !== undefined,
   };

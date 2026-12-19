@@ -62,7 +62,10 @@ export function changedDefaultPreset(
  * With `workEntryBaseline` (revision 3, CAN-10387) the daemon also stamps the
  * Work Entry Auto Delete baseline on `work-entries.json` before deciding.
  * Legacy-chat plugin-defaults normalization still runs in Electron main
- * before the send: no daemon operation writes those chats yet (CAN-9909).
+ * before the send: no daemon operation writes those chats yet (CAN-7085).
+ * Main's manifest preimage also binds its Cowork type check and its
+ * legacy-account `decide()` view, so removing the preimage first moves both
+ * checks into the daemon.
  */
 
 const COWORK_FIELDS: ReadonlySet<string> = new Set([

@@ -19,8 +19,8 @@ import {
 
 /*
  * The detected-plans file's writer (CAN-9910). The daemon is its only
- * writer: Electron main keeps only the whole-file removal of a deleted
- * worktree, under the fence's dataCleanup hold. Every read-modify-write in
+ * writer, including the whole-file clear of a deleted worktree under the
+ * fence's dataCleanup hold (CAN-4494). Every read-modify-write in
  * the process runs under this module's lock and replaces the file by atomic
  * rename, so a crash mid-write leaves the previous file whole.
  */

@@ -15,7 +15,10 @@ import type {
   CodexRuntimeAdmin,
   CodexRuntimeService,
 } from '../../codex-runtime/runtime-service';
-import { runCodexStructuredHelperQuery } from '../../lib/codex-structured-helper-query';
+import {
+  CODEX_STRUCTURED_OUTPUT_RETRY_ATTEMPTS,
+  runCodexStructuredHelperQuery,
+} from '../../lib/codex-structured-helper-query';
 import {
   isIsolatedHelperOmittedEnv,
   isolatedHelperClaudeModAdmission,
@@ -177,6 +180,7 @@ export function createClaudeHelperHarness(
           ...(helper.envOverride && {
             claudeEnvOverride: { ...helper.envOverride },
           }),
+          ...(helper.freshSession === true && { ephemeralSession: true }),
           omitEnv: isDaemonHelperOmittedEnv,
           ...(spawning && {
             spawnClaudeCodeProcess: (options: SpawnOptions): SpawnedProcess =>
@@ -319,6 +323,10 @@ export function createCodexHelperHarness(
           thinkingLevel: helper.thinkingLevel,
         }),
         ...(helper.codexConfig && { codexConfig: helper.codexConfig }),
+        ...(helper.codexSpeed && { speed: helper.codexSpeed }),
+        ...(helper.retryMalformedOutput === true && {
+          structuredOutputAttempts: CODEX_STRUCTURED_OUTPUT_RETRY_ATTEMPTS,
+        }),
         signal,
       });
       return {

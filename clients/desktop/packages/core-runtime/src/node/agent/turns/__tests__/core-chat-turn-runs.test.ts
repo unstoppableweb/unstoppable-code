@@ -1706,3 +1706,5 @@ it('an already aborted begin creates no operation (CAN-4115)', async () => {
     h.close();
   }
 });
+import { registerClaudeWorkerSpawnLifecycleSuite } from './claude-worker-spawn-lifecycle-suite';
+registerClaudeWorkerSpawnLifecycleSuite();

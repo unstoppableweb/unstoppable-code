@@ -61,6 +61,7 @@ export const VAULT_FAMILY_SEED_ERROR_CODES = [
   'core.vault.family.staleGeneration',
   'core.vault.family.storageUnavailable',
   'core.vault.family.seedRefused',
+  'core.vault.family.conflict',
 ] as const;
 
 // Daemon-only, like the other vault contracts. Never in the renderer relay

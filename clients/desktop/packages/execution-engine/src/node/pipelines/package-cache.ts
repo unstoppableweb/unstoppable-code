@@ -1,7 +1,10 @@
 import { createHash, randomUUID } from 'node:crypto';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
-import type { PipelinePackageManifestV1 } from '@canopy/protocol/pipelines';
+import {
+  pipelinePackageCacheSegments,
+  type PipelinePackageManifestV1,
+} from '@canopy/protocol/pipelines';
 import {
   assertValidPipelinePackage,
   PipelinePackageInvalidError,
@@ -12,10 +15,6 @@ const STAGING_PREFIX = '.staging-';
 // Far longer than any install takes, so an install still downloading in
 // another call keeps its staging directory.
 const STALE_STAGING_MS = 24 * 60 * 60 * 1000;
-
-function digestDirectoryName(digest: string): string {
-  return digest.slice('pp:v1:'.length);
-}
 
 async function exists(target: string): Promise<boolean> {
   try {
@@ -80,7 +79,8 @@ const packageLeases = new Map<string, Set<symbol>>();
 const packageQueues = new Map<string, Promise<void>>();
 
 function packageDestination(packagesRoot: string, digest: string): string {
-  return path.resolve(packagesRoot, 'packages', digestDirectoryName(digest));
+  // CAN-9911: the one cache layout its readers resolve too.
+  return path.resolve(packagesRoot, ...pipelinePackageCacheSegments(digest));
 }
 
 async function withPackageQueue<T>(

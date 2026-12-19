@@ -14,17 +14,14 @@
  *
  * Every failure resolves to `null` — search nothing — never to a default org.
  */
-import {
-  CODE_REVIEW_CHAT_PROJECT_ID,
-  PLAN_EXPLORE_CHAT_PROJECT_ID,
-} from '@canopy/desktop-shared/types';
+import { CODE_REVIEW_CHAT_PROJECT_ID } from '@canopy/desktop-shared/types';
+import { isRetiredPlanChatScope } from '@canopy/desktop-shared/lib/retired-chat-scopes';
 import { isBotProjectId } from '@canopy/protocol/chat-targets';
 import {
   parseWorkspaceContext,
   type WorkspaceContext,
 } from '@canopy/protocol/workspace-context';
 import { getCodeReviewTarget } from '../lib/code-review-registry';
-import { getPlanExploreTarget } from '../lib/plan-explore-registry';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 import { getWorkspaceContextService } from '../lib/workspace-context-service';
 import {
@@ -56,14 +53,15 @@ export interface OrgMemoryOwnerInput {
   userInitiated: boolean;
 }
 
-/** Maps plan-explore and code-review sentinels onto their real target. */
+/**
+ * Maps the code-review sentinel onto its real target. A legacy plan chat
+ * borrows no worktree, so it has none.
+ */
 async function resolveRealTarget(
   projectId: string,
   worktreeId: string,
 ): Promise<{ projectId: string; worktreeId: string } | null> {
-  if (projectId === PLAN_EXPLORE_CHAT_PROJECT_ID) {
-    return getPlanExploreTarget(worktreeId);
-  }
+  if (isRetiredPlanChatScope(projectId)) return null;
   if (projectId === CODE_REVIEW_CHAT_PROJECT_ID) {
     return getCodeReviewTarget(worktreeId);
   }

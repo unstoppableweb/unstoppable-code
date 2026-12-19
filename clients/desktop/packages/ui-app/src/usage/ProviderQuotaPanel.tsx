@@ -37,6 +37,10 @@ interface ProviderQuotaPanelProps {
   onVisible?: () => void;
   /** Receives each projection a Refresh answered, for a host that holds it. */
   onProjection?: (projection: RemoteControlProviderUsageProjection) => void;
+  /** Captures a host version token when manual Refresh starts. */
+  onRefreshStart?: () => number;
+  /** Called when a manual Refresh fails so the host can clear stale data. */
+  onRefreshFailed?: (error: unknown, refreshToken?: number) => void;
 }
 
 /** A short state beside a proxy account that cannot serve now. */
@@ -234,6 +238,8 @@ function QuotaCards({
   unavailableMessage,
   onVisible,
   onProjection,
+  onRefreshStart,
+  onRefreshFailed,
 }: Omit<ProviderQuotaPanelProps, 'isVisible'>): JSX.Element {
   const nowMs = useMinuteClock();
   // Mounted only while visible, so this runs each time the panel shows.
@@ -246,12 +252,31 @@ function QuotaCards({
   const current = refreshState?.signature === signature ? refreshState : null;
   const refreshing = current?.refreshing === true;
   const refreshFailed = current?.failed === true;
-  if (!projection)
-    return (
+  if (!projection) {
+    const message = (
       <p className="p-4 text-s fg-secondary">
         {unavailableMessage ?? 'Usage is not available from this desktop yet.'}
       </p>
     );
+    if (!onVisible) return message;
+    // A host that loads on demand keeps Refresh here too: after a failed
+    // read cleared the usage, it reads again once the host recovers, without
+    // leaving the panel (CAN-9909).
+    return (
+      <div className="flex flex-col">
+        <div className="px-4 pt-4">
+          <UsageUpdatedLine
+            updatedAt={null}
+            nowMs={nowMs}
+            refreshing={false}
+            disabled={disabled}
+            onRefresh={onVisible}
+          />
+        </div>
+        {message}
+      </div>
+    );
+  }
   if (
     projection.providers.length === 0 &&
     !projection.openCodeAccounts &&
@@ -261,21 +286,36 @@ function QuotaCards({
   // One refresh reads every group again: each provider, then OpenCode.
   const refresh = async (): Promise<void> => {
     if (disabled === true || refreshing) return;
+    const refreshToken = onRefreshStart?.();
     setRefreshState({ signature, refreshing: true, failed: false });
     const providers: Array<
       RemoteControlProviderUsageEntry['provider'] | 'opencode'
     > = projection.providers.map((entry) => entry.provider);
     if (projection.openCodeAccounts) providers.push('opencode');
     const results = await Promise.allSettled(
-      providers.map(async (provider) => {
-        const fresh = await client.command('providerUsage.refresh', {
+      providers.map((provider) =>
+        client.command('providerUsage.refresh', {
           workspaceLocalId,
           provider,
-        });
-        onProjection?.(fresh);
-      }),
+        }),
+      ),
     );
-    const failed = results.some((result) => result.status === 'rejected');
+    const rejected = results.find(
+      (result): result is PromiseRejectedResult => result.status === 'rejected',
+    );
+    const failed = rejected !== undefined;
+    // Only apply fulfilled projections when the whole refresh batch succeeded;
+    // if any sibling rejected (for example after a host cutover), skip partial
+    // projection updates so `onRefreshFailed` clears stale state cleanly.
+    if (rejected !== undefined) {
+      onRefreshFailed?.(rejected.reason, refreshToken);
+    } else {
+      for (const result of results) {
+        if (result.status === 'fulfilled') {
+          onProjection?.(result.value);
+        }
+      }
+    }
     setRefreshState((state) =>
       state?.signature === signature
         ? { signature, refreshing: false, failed }
@@ -344,6 +384,8 @@ export function ProviderQuotaPanel(
       unavailableMessage={props.unavailableMessage}
       onVisible={props.onVisible}
       onProjection={props.onProjection}
+      onRefreshStart={props.onRefreshStart}
+      onRefreshFailed={props.onRefreshFailed}
     />
   );
 }

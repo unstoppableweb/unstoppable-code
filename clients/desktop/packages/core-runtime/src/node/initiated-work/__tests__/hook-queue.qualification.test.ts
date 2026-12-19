@@ -1,15 +1,19 @@
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import {
+  link,
   mkdir,
   mkdtemp,
   readFile,
   readdir,
   rename,
   rm,
+  symlink,
   writeFile,
 } from 'node:fs/promises';
+import { Duplex, PassThrough } from 'node:stream';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { createCanopyFramedConnection } from '@canopy/core-transport';
 import {
   CORE_HOOK_QUEUE_STREAM_DEFINITIONS,
   CORE_HOOK_RUN_FIRING_REVISION,
@@ -26,7 +30,41 @@ import {
   CoreHookRunStartParamsSchema,
   type CoreHookRunStartParams,
   type CoreHookRunStartResult,
+  WATCHER_STORE_ERROR_CODES,
+  WATCHER_STORE_GRANT,
+  WATCHER_STORE_MAX_FILE_BYTES,
+  WORKER_PIPELINE_OWNER_RESULT_KIND,
+  WORKER_PIPELINE_OWNER_SCOPES,
+  WORKER_PIPELINE_OWNER_SERVED_REVISIONS,
+  WorkerPipelineOwnerRequestSchema,
+  WorkerPipelineOwnerResultSchema,
+  workerPipelineOwnerRequestRevision,
+  type CanopyCallerDescriptor,
+  type CanopyJsonValue,
+  type WatcherStoreAdmissionRequest,
+  type WatcherStoreBotFence,
 } from '@canopy/protocol/canopy-core';
+import {
+  CanopyOperationError,
+  createCanopyDispatcher,
+  createRuntimeProfileGraph,
+  DESKTOP_DISPATCH_TAG_PRINCIPAL,
+} from '../../../index';
+import {
+  BOTS_EFFECTIVE_GATE_RELATIVE_PATH,
+  createLabsChoicesBotsGate,
+} from '../../bots/labs-gate';
+import { serveCanopyDaemonControlPlane } from '../../daemon/control-plane';
+import {
+  createWatcherStoreModule,
+  dueLocalWatcherIds,
+  type WatcherBotFenceCheckResult,
+  type WatcherSchedulerTickAnswer,
+  WATCHER_CANONICAL_FILE_NAME,
+  WATCHER_LEGACY_FILE_NAME,
+  WatcherScheduler,
+  WatcherStore,
+} from '../watcher-store';
 import { OperationService } from '../../operations';
 import { OperationLedger } from '../../operations/ledger';
 import { InitiatedWorkEngine } from '../engine';
@@ -2776,5 +2814,1435 @@ describe('daemon hookRun.start firing (CAN-9909 H1)', () => {
         _meta: { idempotencyKey: 'k' },
       }).success,
     ).toBe(false);
+  });
+});
+
+describe('WatcherStore (CAN-9910 advwatch S2)', () => {
+  let root: string;
+  const signal = new AbortController().signal;
+  const flushDirectory = (): Promise<void> => Promise.resolve();
+
+  beforeEach(async () => {
+    root = await mkdtemp(join(tmpdir(), 'canopy-watcher-store-'));
+  });
+
+  afterEach(async () => {
+    await rm(root, { recursive: true, force: true });
+  });
+
+  it('commits paired + promoted writes atomically and survives restart', async () => {
+    const store = new WatcherStore({
+      dataRoot: root,
+      platform: 'linux',
+      flushDirectory,
+    });
+    const initial = await store.read('both', signal);
+    expect(initial).toEqual({
+      legacy: { revision: null, raw: null },
+      canonical: { revision: null, rows: [] },
+    });
+
+    const committed = await store.commit(
+      {
+        expectedCanonicalRevision: null,
+        expectedLegacyRevision: null,
+        canonicalRows: [
+          { id: 'c1', chatWatcherBatch: { state: 'staged', batchId: 'b1' } },
+        ],
+        legacy: {
+          version: 1,
+          updatedAt: '2026-12-18T16:00:00.000Z',
+          watchers: [{ id: 'l1', chatWatcherBatchId: 'b1' }],
+        },
+        promotedCanonicalRows: [{ id: 'c1' }],
+      },
+      signal,
+    );
+    expect(committed.legacyRevision).toMatch(/^[a-f0-9]{64}$/);
+    expect(committed.canonicalRevision).toMatch(/^[a-f0-9]{64}$/);
+    expect(committed.legacyRaw).toContain('"l1"');
+
+    // Fresh instance simulates daemon restart.
+    const restarted = new WatcherStore({
+      dataRoot: root,
+      platform: 'linux',
+      flushDirectory,
+    });
+    const afterRestart = await restarted.read('both', signal);
+    expect(afterRestart.legacy?.revision).toBe(committed.legacyRevision);
+    expect(afterRestart.canonical?.revision).toBe(committed.canonicalRevision);
+    expect(afterRestart.canonical?.rows).toEqual([{ id: 'c1' }]);
+    expect(JSON.parse(afterRestart.legacy?.raw ?? '{}')).toMatchObject({
+      version: 1,
+      watchers: [{ id: 'l1', chatWatcherBatchId: 'b1' }],
+    });
+  });
+
+  it('rejects stale CAS revisions without modifying disk', async () => {
+    const store = new WatcherStore({
+      dataRoot: root,
+      platform: 'linux',
+      flushDirectory,
+    });
+    const first = await store.commit(
+      {
+        expectedCanonicalRevision: null,
+        expectedLegacyRevision: null,
+        canonicalRows: [{ id: 'c1' }],
+        legacy: {
+          version: 1,
+          updatedAt: '2026-12-18T16:00:00.000Z',
+          watchers: [{ id: 'l1' }],
+        },
+      },
+      signal,
+    );
+    const legacyBefore = await readFile(
+      join(root, WATCHER_LEGACY_FILE_NAME),
+      'utf8',
+    );
+    await expect(
+      store.commit(
+        {
+          expectedCanonicalRevision: first.canonicalRevision,
+          expectedLegacyRevision: null,
+          canonicalRows: [{ id: 'c2' }],
+          legacy: {
+            version: 1,
+            updatedAt: '2026-12-18T16:01:00.000Z',
+            watchers: [{ id: 'l2' }],
+          },
+        },
+        signal,
+      ),
+    ).rejects.toMatchObject({
+      payload: {
+        kind: 'conflict',
+        code: WATCHER_STORE_ERROR_CODES.revisionChanged,
+      },
+    });
+    expect(await readFile(join(root, WATCHER_LEGACY_FILE_NAME), 'utf8')).toBe(
+      legacyBefore,
+    );
+  });
+
+  it('enforces Q2 Bot fences right before rename, preserving bytes and cleaning up temp files', async () => {
+    let botRevision = 3;
+    const withBotFenceLock = async <T>(
+      fences: readonly WatcherStoreBotFence[],
+      runUnderFence: (check: WatcherBotFenceCheckResult) => Promise<T>,
+    ): Promise<T> => {
+      const failed = fences.filter(
+        (fence) =>
+          fence.botId !== 'bot--alpha' ||
+          (fence.primary !== undefined &&
+            (fence.primary.chatId !== 'chat-primary' ||
+              fence.primary.revision !== botRevision)),
+      );
+      return runUnderFence(
+        failed.length > 0 ? { status: 'mismatch', failed } : { status: 'ok' },
+      );
+    };
+    const store = new WatcherStore({
+      dataRoot: root,
+      platform: 'linux',
+      flushDirectory,
+      withBotFenceLock,
+      confirmAdmission: (): Promise<{ outcome: 'admitted' }> =>
+        Promise.resolve({ outcome: 'admitted' }),
+    });
+
+    const ok = await store.commit(
+      {
+        expectedCanonicalRevision: null,
+        expectedLegacyRevision: null,
+        canonicalRows: [{ id: 'w-bot' }],
+        legacy: {
+          version: 1,
+          updatedAt: '2026-12-18T16:00:00.000Z',
+          watchers: [{ id: 'w-legacy' }],
+        },
+        canonicalBotFences: [
+          {
+            rowId: 'w-bot',
+            botId: 'bot--alpha',
+            primary: { chatId: 'chat-primary', revision: 3 },
+          },
+        ],
+        admissionToken: 'tok-q2-1',
+      },
+      signal,
+    );
+    const canonicalBefore = await readFile(
+      join(root, WATCHER_CANONICAL_FILE_NAME),
+      'utf8',
+    );
+    const legacyBefore = await readFile(
+      join(root, WATCHER_LEGACY_FILE_NAME),
+      'utf8',
+    );
+
+    // Primary revision advances before the next commit lands -> refused before rename.
+    botRevision = 4;
+    let caught: unknown;
+    try {
+      await store.commit(
+        {
+          expectedCanonicalRevision: ok.canonicalRevision,
+          expectedLegacyRevision: ok.legacyRevision,
+          canonicalRows: [{ id: 'w-bot', mutated: true }],
+          legacy: {
+            version: 1,
+            updatedAt: '2026-12-18T16:02:00.000Z',
+            watchers: [{ id: 'w-legacy', mutated: true }],
+          },
+          canonicalBotFences: [
+            {
+              rowId: 'w-bot',
+              botId: 'bot--alpha',
+              primary: { chatId: 'chat-primary', revision: 3 },
+            },
+          ],
+          admissionToken: 'tok-q2-2',
+        },
+        signal,
+      );
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(CanopyOperationError);
+    expect((caught as CanopyOperationError).payload).toMatchObject({
+      kind: 'conflict',
+      code: WATCHER_STORE_ERROR_CODES.botFenceMismatch,
+      details: {
+        stage: 'canonical',
+        canonicalPublished: false,
+        legacyPublished: false,
+        botIds: ['bot--alpha'],
+        rowIds: ['w-bot'],
+      },
+    });
+    expect(
+      await readFile(join(root, WATCHER_CANONICAL_FILE_NAME), 'utf8'),
+    ).toBe(canonicalBefore);
+    expect(await readFile(join(root, WATCHER_LEGACY_FILE_NAME), 'utf8')).toBe(
+      legacyBefore,
+    );
+    // No orphaned .tmp files remain after refused rename.
+    expect((await readdir(root)).filter((f) => f.endsWith('.tmp'))).toEqual([]);
+  });
+
+  it('rejects oversized commits before rename and bounds reads at WATCHER_STORE_MAX_FILE_BYTES', async () => {
+    const store = new WatcherStore({
+      dataRoot: root,
+      platform: 'linux',
+      flushDirectory,
+    });
+    const baseline = await store.commit(
+      {
+        expectedCanonicalRevision: null,
+        expectedLegacyRevision: null,
+        canonicalRows: [{ id: 'c-ok' }],
+        legacy: {
+          version: 1,
+          updatedAt: '2026-12-18T16:00:00.000Z',
+          watchers: [{ id: 'w-ok' }],
+        },
+      },
+      signal,
+    );
+    const legacyBefore = await readFile(
+      join(root, WATCHER_LEGACY_FILE_NAME),
+      'utf8',
+    );
+    const canonicalBefore = await readFile(
+      join(root, WATCHER_CANONICAL_FILE_NAME),
+      'utf8',
+    );
+    // Two 9 MiB rows each pass per-row limits but exceed the 16 MiB aggregate file cap.
+    const big = 'x'.repeat(9 * 1024 * 1024);
+    await expect(
+      store.commit(
+        {
+          expectedCanonicalRevision: baseline.canonicalRevision,
+          expectedLegacyRevision: baseline.legacyRevision,
+          canonicalRows: [{ id: 'c-new' }],
+          legacy: {
+            version: 1,
+            updatedAt: '2026-12-18T16:01:00.000Z',
+            watchers: [
+              { id: 'w-1', payload: big },
+              { id: 'w-2', payload: big },
+            ],
+          },
+        },
+        signal,
+      ),
+    ).rejects.toMatchObject({ payload: { kind: 'invalid_argument' } });
+
+    // Neither file changed and reads remain healthy.
+    expect(await readFile(join(root, WATCHER_LEGACY_FILE_NAME), 'utf8')).toBe(
+      legacyBefore,
+    );
+    expect(
+      await readFile(join(root, WATCHER_CANONICAL_FILE_NAME), 'utf8'),
+    ).toBe(canonicalBefore);
+    expect((await store.read('both', signal)).legacy?.revision).toBe(
+      baseline.legacyRevision,
+    );
+
+    // An oversized file written externally fails closed on read without unbounded read.
+    await writeFile(
+      join(root, WATCHER_LEGACY_FILE_NAME),
+      'a'.repeat(WATCHER_STORE_MAX_FILE_BYTES + 16),
+    );
+    await expect(store.read('legacy', signal)).rejects.toMatchObject({
+      payload: {
+        kind: 'unavailable',
+        code: WATCHER_STORE_ERROR_CODES.unreadable,
+      },
+    });
+  });
+
+  it('distinguishes unreadable Bot registry (admissionUnavailable) from verified mismatch', async () => {
+    const store = new WatcherStore({
+      dataRoot: root,
+      platform: 'linux',
+      flushDirectory,
+      withBotFenceLock: <T>(
+        _fences: readonly WatcherStoreBotFence[],
+        runUnderFence: (check: WatcherBotFenceCheckResult) => Promise<T>,
+      ): Promise<T> =>
+        runUnderFence({
+          status: 'unavailable',
+          message: 'Bot registry is unreadable.',
+        }),
+      confirmAdmission: (): Promise<{ outcome: 'admitted' }> =>
+        Promise.resolve({ outcome: 'admitted' }),
+    });
+    await expect(
+      store.commit(
+        {
+          expectedCanonicalRevision: null,
+          canonicalRows: [{ id: 'w-custom' }],
+          canonicalBotFences: [{ rowId: 'w-custom', botId: 'bot--alpha' }],
+          admissionToken: 'tok-unavail',
+        },
+        signal,
+      ),
+    ).rejects.toMatchObject({
+      payload: {
+        kind: 'unavailable',
+        code: WATCHER_STORE_ERROR_CODES.admissionUnavailable,
+      },
+    });
+    expect(await store.read('canonical', signal)).toEqual({
+      canonical: { revision: null, rows: [] },
+    });
+  });
+
+  it('re-checks Bot fences and AbortSignal on every Windows rename retry attempt', async () => {
+    let revision = 1;
+    let renameCalls = 0;
+    const store = new WatcherStore({
+      dataRoot: root,
+      platform: 'win32',
+      flushDirectory,
+      sleep: (): Promise<void> => {
+        // Primary rebinds while the Windows rename backoff is sleeping.
+        revision = 2;
+        return Promise.resolve();
+      },
+      rename: async (from: string, to: string): Promise<void> => {
+        renameCalls += 1;
+        if (renameCalls === 1) {
+          throw Object.assign(new Error('busy'), { code: 'EBUSY' });
+        }
+        await rename(from, to);
+      },
+      withBotFenceLock: <T>(
+        fences: readonly WatcherStoreBotFence[],
+        runUnderFence: (check: WatcherBotFenceCheckResult) => Promise<T>,
+      ): Promise<T> =>
+        runUnderFence(
+          fences.every((f) => f.primary?.revision === revision)
+            ? { status: 'ok' }
+            : { status: 'mismatch', failed: fences },
+        ),
+      confirmAdmission: (): Promise<{ outcome: 'admitted' }> =>
+        Promise.resolve({ outcome: 'admitted' }),
+    });
+
+    await expect(
+      store.commit(
+        {
+          expectedCanonicalRevision: null,
+          canonicalRows: [{ id: 'w-win-fence' }],
+          canonicalBotFences: [
+            {
+              rowId: 'w-win-fence',
+              botId: 'bot--alpha',
+              primary: { chatId: 'chat-p', revision: 1 },
+            },
+          ],
+          admissionToken: 'tok-win-retry',
+        },
+        signal,
+      ),
+    ).rejects.toMatchObject({
+      payload: {
+        kind: 'conflict',
+        code: WATCHER_STORE_ERROR_CODES.botFenceMismatch,
+      },
+    });
+    // Attempt 2 refused BEFORE invoking rename again.
+    expect(renameCalls).toBe(1);
+    expect(await store.read('canonical', signal)).toEqual({
+      canonical: { revision: null, rows: [] },
+    });
+
+    // Abort during Windows backoff stops attempt 2 before rename.
+    const abortController = new AbortController();
+    let abortRenameCalls = 0;
+    const abortStore = new WatcherStore({
+      dataRoot: root,
+      platform: 'win32',
+      flushDirectory,
+      sleep: (): Promise<void> => {
+        abortController.abort(new DOMException('Aborted', 'AbortError'));
+        return Promise.resolve();
+      },
+      rename: async (from: string, to: string): Promise<void> => {
+        abortRenameCalls += 1;
+        if (abortRenameCalls === 1) {
+          throw Object.assign(new Error('busy'), { code: 'EBUSY' });
+        }
+        await rename(from, to);
+      },
+    });
+    await expect(
+      abortStore.commit(
+        {
+          expectedCanonicalRevision: null,
+          canonicalRows: [{ id: 'w-win-abort' }],
+        },
+        abortController.signal,
+      ),
+    ).rejects.toThrow(/Aborted/);
+    expect(abortRenameCalls).toBe(1);
+  });
+
+  it('stops before legacy rename when aborted after canonical rename, and preserves committed outcome if stage-3 finalization fails', async () => {
+    const abortController = new AbortController();
+    let renames = 0;
+    const abortBetweenStages = new WatcherStore({
+      dataRoot: root,
+      platform: 'linux',
+      flushDirectory,
+      rename: async (from: string, to: string): Promise<void> => {
+        renames += 1;
+        await rename(from, to);
+        if (renames === 1) {
+          abortController.abort(new DOMException('Aborted', 'AbortError'));
+        }
+      },
+    });
+    await expect(
+      abortBetweenStages.commit(
+        {
+          expectedCanonicalRevision: null,
+          expectedLegacyRevision: null,
+          canonicalRows: [{ id: 'c-stage1' }],
+          legacy: {
+            version: 1,
+            updatedAt: '2026-12-18T16:00:00.000Z',
+            watchers: [{ id: 'l-stage2' }],
+          },
+        },
+        abortController.signal,
+      ),
+    ).rejects.toThrow(/Aborted/);
+    expect(renames).toBe(1);
+    expect((await abortBetweenStages.read('legacy', signal)).legacy).toEqual({
+      revision: null,
+      raw: null,
+    });
+
+    // Stage 3 failure after Stage 2 (legacy) already succeeded still resolves with committed legacy state.
+    let stageRename = 0;
+    const stage3FailStore = new WatcherStore({
+      dataRoot: root,
+      platform: 'linux',
+      flushDirectory,
+      rename: async (from: string, to: string): Promise<void> => {
+        stageRename += 1;
+        if (stageRename === 3) {
+          throw Object.assign(new Error('disk full'), { code: 'ENOSPC' });
+        }
+        await rename(from, to);
+      },
+    });
+    const current = await stage3FailStore.read('both', signal);
+    const committed = await stage3FailStore.commit(
+      {
+        expectedCanonicalRevision: current.canonical?.revision ?? null,
+        expectedLegacyRevision: current.legacy?.revision ?? null,
+        canonicalRows: [
+          {
+            id: 'c-staged',
+            chatWatcherBatch: { state: 'staged', batchId: 'b-1' },
+          },
+        ],
+        legacy: {
+          version: 1,
+          updatedAt: '2026-12-18T16:05:00.000Z',
+          watchers: [{ id: 'l-committed', chatWatcherBatchId: 'b-1' }],
+        },
+        promotedCanonicalRows: [{ id: 'c-staged' }],
+      },
+      signal,
+    );
+    expect(stageRename).toBe(3);
+    expect(committed.legacyRevision).toMatch(/^[a-f0-9]{64}$/);
+    expect(committed.legacyRaw).toContain('l-committed');
+
+    // Forged promotedCanonicalRows not derived from canonicalRows + legacy witness fail closed BEFORE Stage 1.
+    const latest = await stage3FailStore.read('both', signal);
+    await expect(
+      stage3FailStore.commit(
+        {
+          expectedCanonicalRevision: latest.canonical?.revision ?? null,
+          expectedLegacyRevision: latest.legacy?.revision ?? null,
+          canonicalRows: [{ id: 'c-admitted' }],
+          legacy: {
+            version: 1,
+            updatedAt: '2026-12-18T16:06:00.000Z',
+            watchers: [{ id: 'l-admitted' }],
+          },
+          promotedCanonicalRows: [{ id: 'c-forged' }],
+        },
+        signal,
+      ),
+    ).rejects.toMatchObject({ payload: { kind: 'invalid_argument' } });
+    expect(stageRename).toBe(3);
+
+    // Dropping an unreleased, malformed-timestamp, or non-expired retained chat_delivery_authority receipt in Stage 3 fails closed BEFORE Stage 1.
+    const nowIso = new Date().toISOString();
+    const expiredIso = new Date(
+      Date.now() - 8 * 24 * 60 * 60 * 1000,
+    ).toISOString();
+    const unreleasedReceipt = {
+      kind: 'chat_delivery_authority',
+      watcher: { id: 'w-rec-1', chatDeliveryId: 'del-1' },
+    };
+    const freshReleasedReceipt = {
+      kind: 'chat_delivery_authority',
+      watcher: { id: 'w-rec-2', chatDeliveryId: 'del-2' },
+      released: true,
+      releasedAt: nowIso,
+    };
+    const malformedReleasedReceipt = {
+      kind: 'chat_delivery_authority',
+      watcher: { id: 'w-rec-3', chatDeliveryId: 'del-3' },
+      released: true,
+      releasedAt: 'not-a-timestamp',
+    };
+    const expiredReleasedReceipt = {
+      kind: 'chat_delivery_authority',
+      watcher: { id: 'w-rec-4', chatDeliveryId: 'del-4' },
+      released: true,
+      releasedAt: expiredIso,
+    };
+    for (const retainedReceipt of [
+      unreleasedReceipt,
+      freshReleasedReceipt,
+      malformedReleasedReceipt,
+    ]) {
+      await expect(
+        stage3FailStore.commit(
+          {
+            expectedCanonicalRevision: latest.canonical?.revision ?? null,
+            expectedLegacyRevision: latest.legacy?.revision ?? null,
+            canonicalRows: [retainedReceipt, { id: 'c-keep' }],
+            legacy: {
+              version: 1,
+              updatedAt: nowIso,
+              watchers: [{ id: 'l-keep' }],
+            },
+            promotedCanonicalRows: [{ id: 'c-keep' }],
+          },
+          signal,
+        ),
+      ).rejects.toMatchObject({ payload: { kind: 'invalid_argument' } });
+    }
+    expect(stageRename).toBe(3);
+
+    // Releasing an unreleased receipt and pruning an expired already-released receipt in Stage 3 succeeds.
+    const receiptStore = new WatcherStore({
+      dataRoot: root,
+      platform: 'linux',
+      flushDirectory,
+    });
+    const beforeReceiptPromote = await receiptStore.read('both', signal);
+    await receiptStore.commit(
+      {
+        expectedCanonicalRevision:
+          beforeReceiptPromote.canonical?.revision ?? null,
+        expectedLegacyRevision: beforeReceiptPromote.legacy?.revision ?? null,
+        canonicalRows: [
+          expiredReleasedReceipt,
+          unreleasedReceipt,
+          freshReleasedReceipt,
+          {
+            id: 'c-staged-rec',
+            chatWatcherBatch: { state: 'staged', batchId: 'b-rec' },
+          },
+        ],
+        legacy: {
+          version: 1,
+          updatedAt: nowIso,
+          watchers: [{ id: 'l-rec', chatWatcherBatchId: 'b-rec' }],
+        },
+        promotedCanonicalRows: [
+          { ...unreleasedReceipt, released: true, releasedAt: nowIso },
+          freshReleasedReceipt,
+          { id: 'c-staged-rec' },
+        ],
+      },
+      signal,
+    );
+    const afterReceiptPromote = await receiptStore.read('canonical', signal);
+    expect(afterReceiptPromote.canonical?.rows).toEqual([
+      { ...unreleasedReceipt, released: true, releasedAt: nowIso },
+      freshReleasedReceipt,
+      { id: 'c-staged-rec' },
+    ]);
+
+    // Stage 3 re-checks fences + live admission; revoking between Stage 2 and Stage 3 skips the 3rd rename while preserving committed legacy state.
+    let confirmCalls = 0;
+    let guardedRenames = 0;
+    const stage3Guarded = new WatcherStore({
+      dataRoot: root,
+      platform: 'linux',
+      flushDirectory,
+      withBotFenceLock: <T>(
+        _fences: readonly WatcherStoreBotFence[],
+        runUnderFence: (check: WatcherBotFenceCheckResult) => Promise<T>,
+      ): Promise<T> => runUnderFence({ status: 'ok' }),
+      confirmAdmission: (): Promise<
+        | { readonly outcome: 'admitted' }
+        | { readonly outcome: 'refused'; readonly rowIds: readonly string[] }
+      > => {
+        confirmCalls += 1;
+        return Promise.resolve(
+          confirmCalls <= 2
+            ? { outcome: 'admitted' }
+            : { outcome: 'refused', rowIds: ['c-stage3-guard'] },
+        );
+      },
+      rename: async (from: string, to: string): Promise<void> => {
+        guardedRenames += 1;
+        await rename(from, to);
+      },
+    });
+    const beforeGuarded = await stage3Guarded.read('both', signal);
+    const guardedCommitted = await stage3Guarded.commit(
+      {
+        expectedCanonicalRevision: beforeGuarded.canonical?.revision ?? null,
+        expectedLegacyRevision: beforeGuarded.legacy?.revision ?? null,
+        canonicalRows: [
+          {
+            id: 'c-stage3-guard',
+            chatWatcherBatch: { state: 'staged', batchId: 'b-guard' },
+          },
+        ],
+        legacy: {
+          version: 1,
+          updatedAt: '2026-12-18T16:07:00.000Z',
+          watchers: [{ id: 'l-stage3-guard', chatWatcherBatchId: 'b-guard' }],
+        },
+        promotedCanonicalRows: [{ id: 'c-stage3-guard' }],
+        canonicalBotFences: [{ rowId: 'c-stage3-guard', botId: 'bot--alpha' }],
+        legacyBotFences: [{ rowId: 'l-stage3-guard', botId: 'bot--alpha' }],
+        admissionToken: 'tok-stage3',
+      },
+      signal,
+    );
+    expect(confirmCalls).toBe(3);
+    expect(guardedRenames).toBe(2);
+    expect(guardedCommitted.legacyRaw).toContain('l-stage3-guard');
+  });
+
+  it('confirms live desktop admission over admissionRequests stream before rename', async () => {
+    const { module } = createWatcherStoreModule({
+      dataRoot: root,
+      platform: 'linux',
+      flushDirectory,
+      withBotFenceLock: (_fences, runUnderFence) =>
+        runUnderFence({ status: 'ok' }),
+    });
+    const dispatcher = createCanopyDispatcher({
+      profile: 'core+worker',
+      definitions: module.definitions,
+      handlers: module.handlers,
+    });
+    const desktopPeer: CanopyCallerDescriptor = {
+      principalId: 'local-desktop-user',
+      authorityId: 'desktop',
+      clientInstanceId: 'electron-main:watcher-store',
+      interfaceKind: 'desktop',
+      dispatchTagPrincipal: DESKTOP_DISPATCH_TAG_PRINCIPAL,
+      grants: [WATCHER_STORE_GRANT],
+    };
+
+    // Without an attached owner admission stream, a Bot-fenced commit fails closed with admissionUnavailable.
+    await expect(
+      dispatcher.instruction(
+        'core.initiatedWork.watcher.store.commit',
+        {
+          expectedCanonicalRevision: null,
+          canonicalRows: [{ id: 'w-no-stream' }],
+          canonicalBotFences: [{ rowId: 'w-no-stream', botId: 'bot--alpha' }],
+          admissionToken: 'tok-no-stream',
+        },
+        { caller: desktopPeer },
+      ),
+    ).rejects.toMatchObject({
+      payload: {
+        kind: 'unavailable',
+        code: WATCHER_STORE_ERROR_CODES.admissionUnavailable,
+      },
+    });
+
+    // Attach owner admission stream and toggle refusal -> admitted.
+    let nextOutcome: 'refused' | 'admitted' = 'refused';
+    const streamAbort = new AbortController();
+    const opened = await dispatcher.openStream(
+      'core.initiatedWork.watcher.store.admissionRequests',
+      { cursor: null },
+      {
+        caller: desktopPeer,
+        signal: streamAbort.signal,
+        onFrame: (frame) => {
+          if (frame.kind !== 'item') return;
+          const req = frame.item as WatcherStoreAdmissionRequest;
+          void dispatcher.instruction(
+            'core.initiatedWork.watcher.store.admission.respond',
+            nextOutcome === 'refused'
+              ? {
+                  requestId: req.requestId,
+                  outcome: 'refused',
+                  rowIds: ['w-live'],
+                }
+              : {
+                  requestId: req.requestId,
+                  outcome: 'admitted',
+                },
+            { caller: desktopPeer },
+          );
+        },
+      },
+    );
+
+    try {
+      await expect(
+        dispatcher.instruction(
+          'core.initiatedWork.watcher.store.commit',
+          {
+            expectedCanonicalRevision: null,
+            canonicalRows: [{ id: 'w-live' }],
+            canonicalBotFences: [{ rowId: 'w-live', botId: 'bot--alpha' }],
+            admissionToken: 'tok-live-1',
+          },
+          { caller: desktopPeer },
+        ),
+      ).rejects.toMatchObject({
+        payload: {
+          kind: 'conflict',
+          code: WATCHER_STORE_ERROR_CODES.botFenceMismatch,
+          details: { rowIds: ['w-live'] },
+        },
+      });
+      // Disk remains untouched after live owner refusal.
+      expect(
+        await dispatcher.query(
+          'core.initiatedWork.watcher.store.read',
+          { scope: 'canonical' },
+          { caller: desktopPeer },
+        ),
+      ).toEqual({ canonical: { revision: null, rows: [] } });
+
+      nextOutcome = 'admitted';
+      const ok = await dispatcher.instruction(
+        'core.initiatedWork.watcher.store.commit',
+        {
+          expectedCanonicalRevision: null,
+          canonicalRows: [{ id: 'w-live' }],
+          canonicalBotFences: [{ rowId: 'w-live', botId: 'bot--alpha' }],
+          admissionToken: 'tok-live-2',
+        },
+        { caller: desktopPeer },
+      );
+      expect((ok as { canonicalRevision: string }).canonicalRevision).toMatch(
+        /^[a-f0-9]{64}$/,
+      );
+    } finally {
+      streamAbort.abort();
+      opened.close();
+    }
+  });
+
+  it('fails closed on unsupported legacy envelopes while keeping canonical-only reads and commits independent (CAN-4492)', async () => {
+    const store = new WatcherStore({
+      dataRoot: root,
+      platform: 'linux',
+      flushDirectory,
+    });
+    const unsupportedLegacy = '{"version":2,"watchers":[]}\n';
+    await writeFile(join(root, WATCHER_LEGACY_FILE_NAME), unsupportedLegacy);
+
+    await expect(store.read('both', signal)).rejects.toMatchObject({
+      payload: {
+        kind: 'unavailable',
+        code: WATCHER_STORE_ERROR_CODES.unreadable,
+      },
+    });
+    await expect(store.read('legacy', signal)).rejects.toMatchObject({
+      payload: {
+        kind: 'unavailable',
+        code: WATCHER_STORE_ERROR_CODES.unreadable,
+      },
+    });
+
+    // Canonical-only read & commit succeed without touching the legacy file.
+    const canonicalOnly = await store.read('canonical', signal);
+    expect(canonicalOnly).toEqual({ canonical: { revision: null, rows: [] } });
+    const saved = await store.commit(
+      {
+        expectedCanonicalRevision: null,
+        canonicalRows: [{ kind: 'chat_delivery_authority', id: 'r1' }],
+      },
+      signal,
+    );
+    expect(saved.canonicalRevision).toMatch(/^[a-f0-9]{64}$/);
+    expect(await readFile(join(root, WATCHER_LEGACY_FILE_NAME), 'utf8')).toBe(
+      unsupportedLegacy,
+    );
+  });
+
+  it('rejects symlinks and retries transient Windows rename sharing violations', async () => {
+    let attempts = 0;
+    const winStore = new WatcherStore({
+      dataRoot: root,
+      platform: 'win32',
+      flushDirectory,
+      sleep: (): Promise<void> => Promise.resolve(),
+      rename: async (from: string, to: string): Promise<void> => {
+        attempts += 1;
+        if (attempts === 1) {
+          const error = Object.assign(new Error('busy'), { code: 'EBUSY' });
+          throw error;
+        }
+        await rename(from, to);
+      },
+    });
+    const res = await winStore.commit(
+      {
+        expectedCanonicalRevision: null,
+        canonicalRows: [{ id: 'win-1' }],
+      },
+      signal,
+    );
+    expect(attempts).toBe(2);
+    expect(res.canonicalRevision).toMatch(/^[a-f0-9]{64}$/);
+
+    // Symlink target fails closed.
+    const target = join(root, 'elsewhere.json');
+    await writeFile(target, '{"version":1,"watchers":[]}\n');
+    await symlink(target, join(root, WATCHER_LEGACY_FILE_NAME));
+    await expect(winStore.read('legacy', signal)).rejects.toMatchObject({
+      payload: {
+        kind: 'unavailable',
+        code: WATCHER_STORE_ERROR_CODES.unreadable,
+      },
+    });
+    await rm(join(root, WATCHER_LEGACY_FILE_NAME));
+
+    // Hardlink target (nlink > 1) also fails closed through descriptor fstat.
+    await link(target, join(root, WATCHER_LEGACY_FILE_NAME));
+    await expect(winStore.read('legacy', signal)).rejects.toMatchObject({
+      payload: {
+        kind: 'unavailable',
+        code: WATCHER_STORE_ERROR_CODES.unreadable,
+      },
+    });
+  });
+
+  it('attaches desktop-peer tag on daemon control-plane streams, settles per-subscriber detach immediately, distinguishes unreadable Labs gate, and enforces pre-enqueue bounds', async () => {
+    // 1. Labs gate distinguishes enabled, disabled, and unavailable (missing/malformed).
+    const gate = createLabsChoicesBotsGate(root);
+    expect(await gate.refreshState?.()).toBe('unavailable');
+    const gatePath = join(root, ...BOTS_EFFECTIVE_GATE_RELATIVE_PATH);
+    await mkdir(join(root, BOTS_EFFECTIVE_GATE_RELATIVE_PATH[0]), {
+      recursive: true,
+    });
+    await writeFile(gatePath, '{bad json');
+    expect(await gate.refreshState?.()).toBe('unavailable');
+    await writeFile(gatePath, JSON.stringify({ version: 2, enabled: false }));
+    expect(await gate.refreshState?.()).toBe('unavailable');
+    await writeFile(gatePath, JSON.stringify({ version: 1, enabled: false }));
+    expect(await gate.refreshState?.()).toBe('disabled');
+    await writeFile(gatePath, JSON.stringify({ version: 1, enabled: true }));
+    expect(await gate.refreshState?.()).toBe('enabled');
+
+    // 2. Real daemon control-plane transport: stream path propagates dispatchTagPrincipalFor.
+    const { module } = createWatcherStoreModule({
+      dataRoot: root,
+      platform: 'linux',
+      flushDirectory,
+      withBotFenceLock: (_fences, runUnderFence) =>
+        runUnderFence({ status: 'ok' }),
+    });
+    const runtime = createRuntimeProfileGraph({
+      profile: 'core+worker',
+      identity: {
+        runtimeId: 'rt-test',
+        hostId: 'host-test',
+        authorityId: 'desktop',
+      },
+      phaseDeadlineMs: 1_000,
+      principalFor: () => 'interface',
+      modules: [module],
+    });
+    const dispatcher = runtime.dispatcher;
+    const operations = runtime.operations;
+    const acceptedStreams: Array<{
+      readonly signal: AbortSignal;
+      read: () => Promise<Uint8Array | null>;
+      write: (chunk: Uint8Array) => Promise<void>;
+      close: () => Promise<void>;
+    }> = [];
+    let listenerClosed = false;
+    let wakeAccept: (() => void) | null = null;
+    const notifyAccept = (): void => {
+      const wake = wakeAccept;
+      wakeAccept = null;
+      wake?.();
+    };
+    let allowDesktopTag = true;
+    const plane = serveCanopyDaemonControlPlane({
+      binding: {
+        listener: {
+          address: { kind: 'unix-socket', path: join(root, 'cp.sock') },
+          connections: async function* () {
+            while (!listenerClosed) {
+              if (acceptedStreams.length === 0) {
+                await new Promise<void>((resolve) => {
+                  wakeAccept = resolve;
+                });
+                continue;
+              }
+              const next = acceptedStreams.shift();
+              if (next) yield next;
+            }
+          },
+          close: (): Promise<void> => {
+            listenerClosed = true;
+            notifyAccept();
+            return Promise.resolve();
+          },
+        },
+        auth: { secret: 'test-secret', dataRootHash: '0'.repeat(64) },
+      },
+      dispatcher,
+      operations,
+      callerFor: () => ({
+        principalId: 'local-desktop-user',
+        authorityId: 'desktop',
+        clientInstanceId: 'electron-main:watcher-store',
+        interfaceKind: 'desktop',
+        grants: [
+          'core.runtime.read',
+          'core.client.manage',
+          WATCHER_STORE_GRANT,
+        ],
+      }),
+      dispatchTagPrincipalFor: () =>
+        allowDesktopTag ? DESKTOP_DISPATCH_TAG_PRINCIPAL : undefined,
+      buildVersion: 'test',
+      onIdle: () => undefined,
+    });
+
+    type RpcMethod = `core.${string}.${string}` | `worker.${string}.${string}`;
+    const connectClient = async (): Promise<{
+      conn: Awaited<ReturnType<typeof createCanopyFramedConnection>>;
+      rpc: (
+        method: RpcMethod,
+        params: Record<string, unknown>,
+      ) => Promise<unknown>;
+      onNotify: (
+        fn: (method: string, params: Record<string, unknown>) => void,
+      ) => void;
+    }> => {
+      const c2s = new PassThrough();
+      const s2c = new PassThrough();
+      const streamAbort = new AbortController();
+      const c2sIter = c2s[Symbol.asyncIterator]();
+      acceptedStreams.push({
+        signal: streamAbort.signal,
+        read: async (): Promise<Uint8Array | null> => {
+          const item = await c2sIter.next();
+          return item.done ? null : new Uint8Array(item.value as Buffer);
+        },
+        write: (chunk: Uint8Array): Promise<void> =>
+          new Promise<void>((resolve, reject) => {
+            s2c.write(Buffer.from(chunk), (err) =>
+              err ? reject(err) : resolve(),
+            );
+          }),
+        close: (): Promise<void> => {
+          streamAbort.abort();
+          c2s.end();
+          s2c.end();
+          return Promise.resolve();
+        },
+      });
+      notifyAccept();
+      const clientDuplex = new Duplex({
+        read(): void {
+          const chunk = s2c.read() as Buffer | null;
+          if (chunk !== null) this.push(chunk);
+        },
+        write(chunk: Buffer, _enc, cb): void {
+          c2s.write(chunk, cb);
+        },
+        final(cb): void {
+          c2s.end(cb);
+        },
+      });
+      s2c.on('readable', () => {
+        let chunk = s2c.read() as Buffer | null;
+        while (chunk !== null) {
+          clientDuplex.push(chunk);
+          chunk = s2c.read() as Buffer | null;
+        }
+      });
+      s2c.on('end', () => {
+        clientDuplex.push(null);
+      });
+      const conn = await createCanopyFramedConnection(clientDuplex, {
+        role: 'client',
+        auth: { secret: 'test-secret', dataRootHash: '0'.repeat(64) },
+      });
+      let nextId = 1;
+      const inflight = new Map<
+        number,
+        { resolve: (v: unknown) => void; reject: (e: unknown) => void }
+      >();
+      const listeners: Array<
+        (method: string, params: Record<string, unknown>) => void
+      > = [];
+      void (async (): Promise<void> => {
+        try {
+          while (!conn.signal.aborted) {
+            const msg = await conn.receive();
+            if ('id' in msg && typeof msg.id === 'number') {
+              const entry = inflight.get(msg.id);
+              if (!entry) continue;
+              inflight.delete(msg.id);
+              if ('error' in msg) entry.reject(msg.error);
+              else if ('result' in msg) entry.resolve(msg.result);
+            } else if ('method' in msg && typeof msg.method === 'string') {
+              const params =
+                typeof msg.params === 'object' && msg.params !== null
+                  ? (msg.params as Record<string, unknown>)
+                  : {};
+              for (const fn of listeners) fn(msg.method, params);
+            }
+          }
+        } catch {
+          // Connection closed.
+        }
+      })();
+      const rpc = (
+        method: RpcMethod,
+        params: Record<string, unknown>,
+      ): Promise<unknown> => {
+        const id = nextId++;
+        return new Promise((resolve, reject) => {
+          inflight.set(id, { resolve, reject });
+          void conn
+            .send({ jsonrpc: '2.0', id, method, params })
+            .catch((err: unknown) => {
+              inflight.delete(id);
+              reject(err instanceof Error ? err : new Error(String(err)));
+            });
+        });
+      };
+      await rpc('core.runtime.initialize', {
+        client: {
+          name: 'test-desktop',
+          version: '1.0.0',
+          protocolVersions: [1],
+          capabilities: [],
+        },
+      });
+      await rpc('core.client.lease.acquire', {
+        clientInstanceId: `electron-main:watcher-store-${Math.random().toString(36).slice(2)}`,
+        interfaceKind: 'desktop',
+        label: 'Watcher Store Test',
+        interactive: false,
+        foreground: false,
+        renewalIntervalMs: 30_000,
+        _meta: {
+          idempotencyKey: `lease-${Math.random().toString(36).slice(2)}`,
+        },
+      });
+      return {
+        conn,
+        rpc,
+        onNotify: (fn) => {
+          listeners.push(fn);
+        },
+      };
+    };
+
+    try {
+      // Desktop peer opens admissionRequests over the real control plane and completes a fenced commit.
+      const desktop = await connectClient();
+      desktop.onNotify((method, params) => {
+        if (
+          method !== 'core.initiatedWork.watcher.store.admissionRequests.item'
+        )
+          return;
+        const item = params.item as WatcherStoreAdmissionRequest;
+        void desktop.rpc('core.initiatedWork.watcher.store.admission.respond', {
+          requestId: item.requestId,
+          outcome: 'admitted',
+        });
+      });
+      await desktop.rpc('core.initiatedWork.watcher.store.admissionRequests', {
+        cursor: null,
+      });
+      const commitRes = (await desktop.rpc(
+        'core.initiatedWork.watcher.store.commit',
+        {
+          expectedCanonicalRevision: null,
+          canonicalRows: [{ id: 'w-cp-stream' }],
+          canonicalBotFences: [{ rowId: 'w-cp-stream', botId: 'bot--alpha' }],
+          admissionToken: 'tok-cp-1',
+        },
+      )) as { canonicalRevision: string };
+      expect(commitRes.canonicalRevision).toMatch(/^[a-f0-9]{64}$/);
+      desktop.conn.close();
+
+      // Non-desktop peer is rejected on admissionRequests over the control plane via an error end frame.
+      allowDesktopTag = false;
+      const untrusted = await connectClient();
+      const untrustedEnd = new Promise<Record<string, unknown>>((resolve) => {
+        untrusted.onNotify((method, params) => {
+          if (
+            method === 'core.initiatedWork.watcher.store.admissionRequests.end'
+          ) {
+            resolve(params);
+          }
+        });
+      });
+      await untrusted.rpc(
+        'core.initiatedWork.watcher.store.admissionRequests',
+        {
+          cursor: null,
+        },
+      );
+      await expect(untrustedEnd).resolves.toMatchObject({
+        outcome: 'error',
+        error: { kind: 'permission_denied' },
+      });
+      untrusted.conn.close();
+    } finally {
+      listenerClosed = true;
+      notifyAccept();
+      await plane.close();
+    }
+
+    // 3. Disconnecting the subscriber that owns a pending admission settles it immediately even when another subscriber remains.
+    const desktopPeer: CanopyCallerDescriptor = {
+      principalId: 'local-desktop-user',
+      authorityId: 'desktop',
+      clientInstanceId: 'electron-main:watcher-store',
+      interfaceKind: 'desktop',
+      dispatchTagPrincipal: DESKTOP_DISPATCH_TAG_PRINCIPAL,
+      grants: [WATCHER_STORE_GRANT],
+    };
+    const sub1Abort = new AbortController();
+    const sub2Abort = new AbortController();
+    const sub1 = await dispatcher.openStream(
+      'core.initiatedWork.watcher.store.admissionRequests',
+      { cursor: null },
+      {
+        caller: desktopPeer,
+        signal: sub1Abort.signal,
+        onFrame: () => undefined,
+      },
+    );
+    let requestArrived = (): void => undefined;
+    const arrivedPromise = new Promise<void>((resolve) => {
+      requestArrived = resolve;
+    });
+    const sub2 = await dispatcher.openStream(
+      'core.initiatedWork.watcher.store.admissionRequests',
+      { cursor: null },
+      {
+        caller: desktopPeer,
+        signal: sub2Abort.signal,
+        onFrame: (frame) => {
+          if (frame.kind === 'item') requestArrived();
+        },
+      },
+    );
+    try {
+      const startedAt = Date.now();
+      const readNow = (await dispatcher.query(
+        'core.initiatedWork.watcher.store.read',
+        { scope: 'canonical' },
+        { caller: desktopPeer },
+      )) as { canonical: { revision: string | null } };
+      const pendingCommit = dispatcher.instruction(
+        'core.initiatedWork.watcher.store.commit',
+        {
+          expectedCanonicalRevision: readNow.canonical.revision,
+          canonicalRows: [{ id: 'w-detach-fast' }],
+          admissionToken: 'tok-detach-fast',
+        },
+        { caller: desktopPeer },
+      );
+      await arrivedPromise;
+      // Detach sub2 (the active subscriber owning the pending request) while sub1 stays open.
+      sub2Abort.abort();
+      sub2.close();
+      await expect(pendingCommit).rejects.toMatchObject({
+        payload: {
+          kind: 'unavailable',
+          code: WATCHER_STORE_ERROR_CODES.admissionUnavailable,
+        },
+      });
+      expect(Date.now() - startedAt).toBeLessThan(2_000);
+    } finally {
+      sub1Abort.abort();
+      sub1.close();
+      sub2Abort.abort();
+      sub2.close();
+    }
+
+    // 4. Pre-enqueue aggregate byte cap rejects oversized commits immediately without waiting on a blocked head commit.
+    let unblockHead = (): void => undefined;
+    let markHeadEntered = (): void => undefined;
+    const headEntered = new Promise<void>((resolve) => {
+      markHeadEntered = resolve;
+    });
+    const blockedStore = new WatcherStore({
+      dataRoot: root,
+      platform: 'linux',
+      flushDirectory,
+      confirmAdmission: (): Promise<{ readonly outcome: 'admitted' }> =>
+        new Promise((resolve) => {
+          unblockHead = (): void => resolve({ outcome: 'admitted' });
+          markHeadEntered();
+        }),
+    });
+    const currentHead = await blockedStore.read('canonical', signal);
+    const headCommit = blockedStore.commit(
+      {
+        expectedCanonicalRevision: currentHead.canonical?.revision ?? null,
+        canonicalRows: [{ id: 'w-head-blocked' }],
+        admissionToken: 'tok-head-blocked',
+      },
+      signal,
+    );
+    await headEntered;
+    const oversizedRow = 'x'.repeat(WATCHER_STORE_MAX_FILE_BYTES + 128);
+    await expect(
+      blockedStore.commit(
+        {
+          expectedCanonicalRevision: null,
+          canonicalRows: [{ id: 'w-too-big', blob: oversizedRow }],
+        },
+        signal,
+      ),
+    ).rejects.toMatchObject({ payload: { kind: 'invalid_argument' } });
+    unblockHead();
+    await headCommit;
+  });
+
+  it('restricts core.initiatedWork.watcher.store.* to the launching desktop peer with WATCHER_STORE_GRANT', async () => {
+    const { module } = createWatcherStoreModule({
+      dataRoot: root,
+      platform: 'linux',
+      flushDirectory,
+    });
+    const dispatcher = createCanopyDispatcher({
+      profile: 'core+worker',
+      definitions: module.definitions,
+      handlers: module.handlers,
+    });
+    const desktopPeer: CanopyCallerDescriptor = {
+      principalId: 'local-desktop-user',
+      authorityId: 'desktop',
+      clientInstanceId: 'electron-main:watcher-store',
+      interfaceKind: 'desktop',
+      dispatchTagPrincipal: DESKTOP_DISPATCH_TAG_PRINCIPAL,
+      grants: [WATCHER_STORE_GRANT],
+    };
+    const otherPeer: CanopyCallerDescriptor = {
+      ...desktopPeer,
+      dispatchTagPrincipal: 'remote-peer',
+    };
+    const ungranted: CanopyCallerDescriptor = {
+      ...desktopPeer,
+      grants: [],
+    };
+
+    expect(
+      await dispatcher.query(
+        'core.initiatedWork.watcher.store.read',
+        { scope: 'both' },
+        { caller: desktopPeer },
+      ),
+    ).toEqual({
+      legacy: { revision: null, raw: null },
+      canonical: { revision: null, rows: [] },
+    });
+    await expect(
+      dispatcher.query(
+        'core.initiatedWork.watcher.store.read',
+        { scope: 'both' },
+        { caller: otherPeer },
+      ),
+    ).rejects.toMatchObject({ payload: { kind: 'permission_denied' } });
+    await expect(
+      dispatcher.query(
+        'core.initiatedWork.watcher.store.read',
+        { scope: 'both' },
+        { caller: ungranted },
+      ),
+    ).rejects.toMatchObject({ payload: { kind: 'permission_denied' } });
+  });
+  it('validates WatcherScheduler and tick contract (CAN-9910 S3a-1)', async () => {
+    const T0 = '2026-12-19T01:00:00Z';
+    const NOW = Date.parse(T0);
+    const k = 'owner.watcher.scheduler.tick' as const;
+    const [rk, L] = ['watcher.scheduler.tick', 'local_watcher'] as const;
+    const noop = (): void => undefined;
+    const row = (id: string, at: string, st = 'active'): CanopyJsonValue => ({
+      id,
+      status: st,
+      runtimeState: { kind: L, nextAttemptAt: at },
+    });
+    const wait = async (p: () => boolean): Promise<void> => {
+      for (let i = 0; i < 60 && !p(); i += 1)
+        await new Promise((r) => setTimeout(r, 5));
+      expect(p()).toBe(true);
+    };
+    expect(WORKER_PIPELINE_OWNER_SCOPES).toContain('core:watchers');
+    expect(WORKER_PIPELINE_OWNER_SERVED_REVISIONS[k]).toBe(1);
+    expect(workerPipelineOwnerRequestRevision({ action: k })).toBe(1);
+    expect(WORKER_PIPELINE_OWNER_RESULT_KIND[k]).toBe(rk);
+    const req = { action: k, watcherIds: ['w1'], revision: 'a'.repeat(64) };
+    expect(WorkerPipelineOwnerRequestSchema.parse(req)).toEqual(req);
+    const okRes = { kind: rk, status: 'done', nextCheckInMs: 500 };
+    expect(WorkerPipelineOwnerResultSchema.parse(okRes)).toEqual(okRes);
+    expect(dueLocalWatcherIds(null, NOW)).toEqual([]);
+    expect(dueLocalWatcherIds('{', NOW)).toEqual([]);
+    const cRs = { kind: L, nextAttemptAt: T0, cancellationPending: {} };
+    const ws = [
+      row('d2', T0),
+      row('d1', '2026-12-19T00:59:00Z', 'firing'),
+      row('fut', '2026-12-19T01:05:00Z'),
+      row('fin', T0, 'fired'),
+      { id: 'c', status: 'active', runtimeState: cRs },
+      { kind: 'admission_pending_watcher', watcher: row('w', T0) },
+    ];
+    const leg = JSON.stringify({ version: 1, updatedAt: T0, watchers: ws });
+    expect(dueLocalWatcherIds(leg, NOW)).toEqual(['d1', 'd2']);
+    let pres: 'attached' | 'detached' = 'detached';
+    let [emit, rel, to] = [noop, noop, noop];
+    let sig: AbortSignal | undefined;
+    const ts: [() => void, number][] = [];
+    const calls: string[][] = [];
+    const warns: string[] = [];
+    let next: WatcherSchedulerTickAnswer | 'hold' | 'err' | 'hang' = 'hold';
+    const base = { dataRoot: root, platform: 'linux', flushDirectory };
+    const { module, store, scheduler } = createWatcherStoreModule({
+      ...base,
+      scheduler: {
+        host: {
+          presence: () => pres,
+          onPresenceChange: (f) => ((emit = f), noop),
+          tick: (r, s) => {
+            calls.push([...r.watcherIds]);
+            sig = s;
+            if (next === 'err') return Promise.reject(new Error('boom'));
+            if (next === 'hang') return new Promise(noop);
+            if (next !== 'hold') return Promise.resolve(next);
+            const done = { status: 'done' as const };
+            return new Promise((ok) => void (rel = (): void => ok(done)));
+          },
+        },
+        options: {
+          now: () => NOW,
+          tickTimeoutMs: 999,
+          backoffMinMs: 100,
+          backoffMaxMs: 300,
+          warn: (m) => void warns.push(m),
+          setTimer: (r, ms) => (ms === 999 ? (to = r) : ts.push([r, ms]), noop),
+        },
+      },
+    });
+    const svc = module.services?.[0];
+    expect(svc?.name).toBe('core.initiatedWork.watcherScheduler');
+    expect(scheduler).toBeInstanceOf(WatcherScheduler);
+    await svc?.start?.(signal);
+    let lRev: string | null = null;
+    const put = async (w: CanopyJsonValue): Promise<void> => {
+      const legacy = { version: 1 as const, updatedAt: T0, watchers: [w] };
+      const c = { expectedLegacyRevision: lRev, legacy };
+      lRev = (await store.commit(c, signal)).legacyRevision;
+    };
+    const setPres = (p: 'attached' | 'detached'): void => ((pres = p), emit());
+    const fire = async (a?: typeof next, f = ts.at(-1)?.[0]): Promise<void> => {
+      if (a !== undefined) next = a;
+      const n = ts.length;
+      f?.();
+      await wait(() => ts.length > n);
+    };
+    await put(row('w1', '2026-12-19T00:59:00Z'));
+    expect(calls).toHaveLength(0);
+    setPres('attached');
+    await wait(() => calls.length === 1);
+    expect(calls[0]).toEqual(['w1']);
+    for (let i = 0; i < 2; i += 1) scheduler?.kick();
+    await fire({ status: 'done', nextCheckInMs: 500 }, rel);
+    await fire({ status: 'busy' });
+    await fire({ status: 'not_ready' });
+    await fire('err');
+    await fire({ status: 'done', nextCheckInMs: 250 });
+    expect(ts.map(([, ms]) => ms)).toEqual([500, 100, 200, 300, 250]);
+    await put(row('w2', '2026-12-19T01:00:05Z'));
+    await wait(() => ts.at(-1)?.[1] === 5_000);
+    next = 'hang';
+    await put(row('w3', T0));
+    await wait(() => calls.length === 7);
+    const s1 = sig;
+    setPres('detached');
+    setPres('attached');
+    await wait(() => calls.length === 8);
+    const s2 = sig;
+    await fire(undefined, to);
+    ts.at(-1)?.[0]();
+    await wait(() => calls.length === 9);
+    await svc?.stop?.[3]?.(signal);
+    scheduler?.kick();
+    expect(s1?.aborted && s2?.aborted && sig?.aborted).toBe(true);
+    expect([ts.at(-1)?.[1], warns.length, ts.length]).toEqual([100, 2, 7]);
   });
 });

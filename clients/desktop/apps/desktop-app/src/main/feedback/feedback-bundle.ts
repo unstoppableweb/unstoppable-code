@@ -4,6 +4,7 @@ import {
   FeedbackArchiveSizeLimitError,
   FeedbackBundleBuilder,
   MAX_FILE_BYTES,
+  checkFeedbackSourceFile,
   normalizeZipPath,
   isPathWithinRoot,
   safeLstat,
@@ -121,6 +122,11 @@ import { isErrnoException } from '../lib/type-guards';
 import { isSealedChatScope } from '../lib/chat-scope-file-codec';
 import { validateId } from '../lib/validation';
 import { flushMainProcessLogging } from '../lib/main-process-logging';
+import {
+  isMcpServerReadRefusal,
+  isMcpServerReplyInvalidRefusal,
+  readMcpServerIndexFromDaemon,
+} from '../lib/daemon-mcp-server-route';
 import type { MainLogFlushResult } from '../lib/async-main-log-sink';
 import { listCrashDumpFiles } from '../observability/crash-dump-sweep';
 
@@ -1539,6 +1545,69 @@ function reportOutputsHasReport(
   );
 }
 
+/**
+ * The device MCP index as the daemon lists it (CAN-10371), a subset of the
+ * raw file this used to copy. Never fails the bundle: a refused or failed
+ * read writes a marker in its place. The daemon reads the file without the
+ * archive's source checks, so its servers are attached only when the index
+ * sits in the data root with no symlink on the way, before and after the
+ * read (an index absent at either check may attach an empty list). An index
+ * file over the per-file cap is skipped as `too-large` without asking the
+ * daemon, as the copied file was.
+ */
+async function includeMcpServerIndex(
+  builder: FeedbackBundleBuilder,
+  dataDir: string,
+): Promise<void> {
+  const indexPath = getMcpServersIndexFilePath();
+  const zipPath = dataRelativeZipPath(indexPath);
+  const entry = await mcpServerIndexEntry(indexPath, dataDir);
+  if (entry === 'too-large') {
+    builder.recordSkipped(zipPath, 'too-large');
+    return;
+  }
+  // Added outside the read's catch: a size-limit error must reach the
+  // bounded build's retry, and a second add on the reserved path is a no-op.
+  // A reply over the per-file cap is skipped as `too-large` too, so no
+  // bounded attempt keeps it.
+  builder.addGeneratedJson(zipPath, entry, { maxBytes: MAX_FILE_BYTES });
+}
+
+async function mcpServerIndexEntry(
+  indexPath: string,
+  dataDir: string,
+): Promise<Record<string, unknown> | 'too-large'> {
+  const unsafeSource = { unavailable: true, reason: 'unconfirmed_source' };
+  try {
+    const before = await checkFeedbackSourceFile(indexPath, dataDir);
+    if (before === 'unsafe') return unsafeSource;
+    if (before === 'too-large') return before;
+    const read = await readMcpServerIndexFromDaemon();
+    const after = await checkFeedbackSourceFile(indexPath, dataDir);
+    if (after === 'too-large') return after;
+    if (
+      after === 'unsafe' ||
+      (after === 'absent' && read.index.servers.length > 0)
+    ) {
+      return unsafeSource;
+    }
+    return {
+      version: read.index.version,
+      ...(read.state !== undefined ? { state: read.state } : {}),
+      servers: read.index.servers,
+    };
+  } catch (error) {
+    return {
+      unavailable: true,
+      reason: isMcpServerReplyInvalidRefusal(error)
+        ? 'background_service_reply_invalid'
+        : isMcpServerReadRefusal(error)
+          ? 'background_service_unavailable'
+          : 'read_failed',
+    };
+  }
+}
+
 async function includePluginDiagnostics(
   builder: FeedbackBundleBuilder,
 ): Promise<void> {
@@ -1548,11 +1617,7 @@ async function includePluginDiagnostics(
     dataRelativeZipPath(getBundlesIndexFilePath()),
     { sourceRoot: dataDir },
   );
-  await builder.addFileIfSafe(
-    getMcpServersIndexFilePath(),
-    dataRelativeZipPath(getMcpServersIndexFilePath()),
-    { sourceRoot: dataDir },
-  );
+  await includeMcpServerIndex(builder, dataDir);
   await builder.addFileIfSafe(
     getPipelinePluginPreferencesFilePath(),
     dataRelativeZipPath(getPipelinePluginPreferencesFilePath()),

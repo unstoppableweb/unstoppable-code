@@ -1,6 +1,17 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { lstat, mkdir, readdir, realpath, rm } from 'node:fs/promises';
+import {
+  lstat,
+  mkdir,
+  open,
+  readdir,
+  readFile,
+  realpath,
+  rename,
+  rm,
+  unlink,
+} from 'node:fs/promises';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { flushDirectory } from '@canopy/core-platform/directory-flush';
 import {
   CanopyOperationError,
   defineRuntimeModule,
@@ -9,12 +20,15 @@ import {
 } from '@canopy/core-runtime';
 import { PrimaryChatProtectedError } from '@canopy/core-runtime/node/chat/host/messaging/primary-chat-protected-error';
 import { validateChatScopeIds } from '@canopy/core-runtime/node/chat/host/workspace/chat-scope-paths';
+import { parseWorkEntryRegistry } from '@canopy/core-runtime/node/work-entries/codec';
 import type { PinnedChatScopeKey } from '@canopy/core-runtime/node/chat/state/services/chat-state-contracts';
 import {
+  ChatArchiveAppendPublishedError,
   ChatScopeChatExistsError,
   type ChatStateV2Repository,
 } from '@canopy/core-runtime/node/chat/state/services/chat-state-v2-repository';
 import {
+  evaluateDaemonStorageWrite,
   evaluateStorageWrite,
   type StorageOwnershipRow,
 } from '@canopy/core-runtime/storage';
@@ -24,6 +38,7 @@ import {
   CORE_CHAT_SCOPE_INSTRUCTION_DEFINITIONS,
   CORE_CHAT_SCOPE_MAX_ENTRIES,
   CORE_CHAT_SCOPE_READ_ONLY_CODE,
+  CoreWorktreeResidueArchiveManifestSchema,
   CoreChatScopeCaptureParamsSchema,
   CoreChatScopeCopyParamsSchema,
   CoreChatScopeDeletionAbortParamsSchema,
@@ -45,10 +60,13 @@ import {
 } from '@canopy/protocol/chat-targets';
 import { stableStringify } from '@canopy/protocol/plans';
 import {
+  CHAT_SCOPE_WRITER_LOCKS_DIRECTORY,
   guardDaemonChatBotStorage,
   resolveDaemonChatStorageDirectory,
+  withArchiveCaptureWriter,
 } from './chat-host-ports';
 import {
+  assertNoSymlinkChain,
   assertDerivedChatStorageConfined,
   translateChatReadError,
 } from './chat-host-reads';
@@ -102,9 +120,9 @@ import {
  * does. Each refuses a scope below format 4 as read-only
  * (`core.chat.scopeReadOnly`), and an import's staged source must be format
  * 4. Locations: a location's project id must be the scope's project id, and
- * only host-owned import staging is resolved here; archived containers,
- * split recovery copies and standalone histories refuse while their rows
- * stay with Electron main. An import or copy never overwrites: an incoming
+ * besides host-owned staging, only capture into the matching Work Entry
+ * archive on the caller's storage fence is served (CAN-9912 S27b).
+ * Archive import, split recovery and standalone histories still refuse. An import or copy never overwrites: an incoming
  * chat or archive id the scope already holds refuses with `already_exists`.
  *
  * Grants: flush needs its own `core.chat.flush` (CAN-9176 S15; never
@@ -353,6 +371,8 @@ interface Fence {
   releaseStorage?: () => void;
   /** Settles once the storage fence's repository hold has ended. */
   storageEnded?: Promise<void>;
+  /** Keeps reads from initializing a scope this fence found without storage. */
+  releaseMissing?: () => void;
 }
 
 export interface ChatScopeFenceRegistryOptions {
@@ -494,6 +514,12 @@ export class ChatScopeFenceRegistry {
     { readonly ended: Promise<void>; readonly resolve: () => void }
   >();
   private readonly fences = new Map<string, Fence>();
+  // An ending storage fence invalidates publication immediately but keeps
+  // its holds until the archive writer has actually stopped.
+  private readonly captures = new Map<
+    string,
+    { fence: Fence; done: Promise<void> }
+  >();
   /** Live fences per scope; the scope admits commands again at zero. */
   private readonly held = new Map<string, number>();
   /** Admitted commands per scope, which a new fence waits to drain. */
@@ -770,14 +796,19 @@ export class ChatScopeFenceRegistry {
     };
     try {
       await this.waitForDrain(key);
+      await this.captures.get(key)?.done;
       stillWanted();
       // Admission is closed, so no new turn starts; one still running
       // would outlive the fence's answer.
       if ((this.liveTurns.get(key) ?? 0) > 0 || this.unresolvedTurns > 0)
         throw turnLive();
-      fence.revision = await Promise.resolve()
-        .then(() => repository.getRevision(scope))
-        .catch(() => 0);
+      // A scope without storage stays uninitialized while the fence holds,
+      // so a refresh cannot create one its retirement must then refuse.
+      const fenced = await Promise.resolve()
+        .then(() => repository.holdFencedRevision(scope))
+        .catch(() => ({ revision: 0, release: undefined }));
+      fence.revision = fenced.revision;
+      fence.releaseMissing = fenced.release;
       if (kind === 'storage') {
         let releaseStorage!: () => void;
         const released = new Promise<void>((resolve) => {
@@ -830,6 +861,7 @@ export class ChatScopeFenceRegistry {
         fence.releaseStorage?.();
         await fence.storageEnded;
       } finally {
+        fence.releaseMissing?.();
         this.release(key);
       }
       throw error;
@@ -889,6 +921,8 @@ export class ChatScopeFenceRegistry {
       this.claimed.has(fenceId)
     )
       throw fenceNotFound();
+    if (expiredCode && this.captures.has(fence.key))
+      throw chatScopeDeletingError();
     this.claimed.add(fenceId);
     let resolve!: () => void;
     const ended = new Promise<void>((done) => {
@@ -943,6 +977,56 @@ export class ChatScopeFenceRegistry {
   }
 
   /**
+   * Reserve one archive writer through abort, expiry, disconnect or stop.
+   * `check` refuses once the fence no longer holds. `beforePublish` is that
+   * check at a selecting rename: once one passes, the archive may already
+   * show the write, so a later lease loss no longer refuses the capture. Its
+   * answer then names what was committed, and the ended fence still cannot
+   * complete a wipe.
+   */
+  async withArchiveCapture<T>(
+    fence: Fence,
+    run: (guard: {
+      readonly check: () => void;
+      readonly beforePublish: () => void;
+    }) => Promise<T>,
+  ): Promise<T> {
+    let selected = false;
+    const check = (): void => {
+      if (selected) return;
+      if (
+        this.disposed ||
+        this.fences.get(fence.id) !== fence ||
+        this.claimed.has(fence.id)
+      )
+        throw fenceNotFound();
+      if (this.now() >= fence.expiresAtMs) throw leaseExpired();
+      if (this.heldByOther(fence.key, fence.holder))
+        throw chatScopeDeletingError();
+      this.assertWipeStorage(fence);
+    };
+    const beforePublish = (): void => {
+      check();
+      selected = true;
+    };
+    check();
+    if (this.captures.has(fence.key)) throw chatScopeDeletingError();
+    let release!: () => void;
+    const done = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    this.captures.set(fence.key, { fence, done });
+    try {
+      const result = await run({ check, beforePublish });
+      check();
+      return result;
+    } finally {
+      this.captures.delete(fence.key);
+      release();
+    }
+  }
+
+  /**
    * Runs a whole-scope write (capture, import, copy; CAN-9176 S15) on
    * `scope`. Its storage must resolve: an unresolved scope refuses
    * `core.chat.scope.storageUnresolved` and is never admitted (fail closed),
@@ -987,6 +1071,12 @@ export class ChatScopeFenceRegistry {
     this.claimed.delete(fenceId);
     if (fence.timer) clearTimeout(fence.timer);
     if (why === 'expired') this.rememberExpired(fence);
+    const capture = this.captures.get(fence.key);
+    if (capture?.fence === fence) {
+      this.settlings.add(capture.done);
+      await capture.done;
+      this.settlings.delete(capture.done);
+    }
     try {
       // CAN-9199 CQ-2c-0: settled while this fence still holds the scope,
       // so a committed discard reaches chat storage before any command is
@@ -998,6 +1088,7 @@ export class ChatScopeFenceRegistry {
         fence.releaseStorage?.();
         await fence.storageEnded;
       } finally {
+        fence.releaseMissing?.();
         this.release(fence.key);
         this.resolveClaim(fenceId);
       }
@@ -1188,7 +1279,7 @@ function assertLocationProject(
     );
 }
 
-/** The rows of the locations the daemon does not serve. */
+/** Locations unavailable for import and for ordinary staging capture. */
 const UNSERVED_LOCATION_NAMESPACES = {
   archivedContainer: 'archived_containers',
   splitRecovery: 'split_recovery',
@@ -1313,6 +1404,51 @@ export function daemonChatScopeRepositoryRefusal(
     current = Reflect.get(current, 'cause'), depth += 1
   ) {
     if (current instanceof CanopyOperationError) return current;
+    if (current instanceof ChatArchiveAppendPublishedError) {
+      if (current.durable) {
+        return new CanopyOperationError(
+          {
+            kind: 'unavailable',
+            message:
+              'The archived chat append was durably journaled, but finalization did not finish; refresh and retry without wiping live chats.',
+            details: {
+              reason: 'append_published_apply_incomplete',
+              published: true,
+              durable: true,
+              ...(current.counts
+                ? {
+                    chatCount: current.counts.chatCount,
+                    archivedChatCount: current.counts.archivedChatCount,
+                  }
+                : {}),
+            },
+            retry: {
+              kind: 'after_refresh',
+              resource: 'archivedContainer',
+            },
+          },
+          error,
+        );
+      }
+      return new CanopyOperationError(
+        {
+          kind: 'unavailable',
+          message:
+            'The archived chat append reached the journal rename boundary, but directory sync failed so durability is unconfirmed; refresh and retry without wiping live chats.',
+          details: {
+            reason: 'append_publication_uncertain',
+            published: false,
+            durable: false,
+            uncertain: true,
+          },
+          retry: {
+            kind: 'after_refresh',
+            resource: 'archivedContainer',
+          },
+        },
+        error,
+      );
+    }
     if (
       current instanceof ChatScopeChatExistsError ||
       current.message === 'Import would overwrite an existing chat'
@@ -1512,6 +1648,232 @@ type KeyedResult =
   | CopyResult
   | ImportTabsResult;
 
+interface WorkEntryWipeProgressRecord {
+  readonly version: 1;
+  readonly projectId: string;
+  readonly worktreeId: string;
+  readonly createdAt: string;
+}
+
+function parseWorkEntryWipeProgress(
+  value: unknown,
+): WorkEntryWipeProgressRecord {
+  if (typeof value !== 'object' || value === null)
+    throw invalid('The retired Work Entry marker changed.');
+  const version: unknown = Reflect.get(value, 'version');
+  const projectId: unknown = Reflect.get(value, 'projectId');
+  const worktreeId: unknown = Reflect.get(value, 'worktreeId');
+  const createdAt: unknown = Reflect.get(value, 'createdAt');
+  if (
+    version !== 1 ||
+    typeof projectId !== 'string' ||
+    projectId.length === 0 ||
+    typeof worktreeId !== 'string' ||
+    worktreeId.length === 0 ||
+    typeof createdAt !== 'string' ||
+    createdAt.length === 0
+  )
+    throw invalid('The retired Work Entry marker changed.');
+  return { version, projectId, worktreeId, createdAt };
+}
+
+function workEntryWipeMarkerParts(
+  workspace: readonly string[],
+  worktreeId: string,
+): readonly string[] {
+  return [
+    ...workspace,
+    CHAT_SCOPE_WRITER_LOCKS_DIRECTORY,
+    `${worktreeId}.retiring.json`,
+  ];
+}
+
+/**
+ * Records that a Work Entry generation's wipe has started, independently of
+ * archive publication. An unwiped empty capture whose lease lapses before
+ * wipe never writes this marker and stays writable; once wipe begins, this
+ * marker keeps the wiped generation read-only through interrupted removal,
+ * restarts, failed row removal, and archive retention sweeps, until a new
+ * generation reuses the id.
+ */
+async function recordWorkEntryWipeProgress(
+  dataRoot: string,
+  scope: ScopeKey,
+  botGuard: (projectId: string, paths: readonly string[]) => Promise<void>,
+  onCreated?: (createdAt: string) => void,
+): Promise<void> {
+  const { projectId, worktreeId } = scope;
+  const kind = classifyChatScopeProject(projectId);
+  if (kind !== 'workspace' && kind !== 'bot') return;
+  validateChatScopeIds(projectId, worktreeId);
+  const workspace = [
+    kind === 'bot' ? 'app-workspaces' : 'workspaces',
+    projectId,
+  ];
+  const root = await realpath(dataRoot);
+  const registry = [...workspace, 'work-entries.json'];
+  if (!(await assertNoSymlinkChain(dataRoot, registry, 'file', root))) return;
+  const rows = parseWorkEntryRegistry(
+    await readFile(join(dataRoot, ...registry), 'utf8'),
+  ).entries.filter((row) => row.id === worktreeId);
+  if (rows.length !== 1) return;
+  const createdAt = rows[0].createdAt;
+  const dirParts = [...workspace, CHAT_SCOPE_WRITER_LOCKS_DIRECTORY];
+  const dirPath = join(dataRoot, ...dirParts);
+  const markerParts = workEntryWipeMarkerParts(workspace, worktreeId);
+  const markerPath = join(dataRoot, ...markerParts);
+  await botGuard(projectId, [dirPath, markerPath]);
+  let createdDir = false;
+  if (await assertNoSymlinkChain(dataRoot, dirParts, 'directory', root)) {
+    if (await assertNoSymlinkChain(dataRoot, markerParts, 'file', root)) {
+      // Only a missing, corrupt or stale marker is replaced. A transient read
+      // failure, or a failed durability refresh of this generation's marker,
+      // propagates: replacing a prior wipe's guard would report it as fresh
+      // and let a failed retry clear it (CAN-9912 SEC-5).
+      let raw: string | undefined;
+      try {
+        raw = await readFile(markerPath, 'utf8');
+      } catch (error) {
+        if (Reflect.get(Object(error), 'code') !== 'ENOENT') throw error;
+      }
+      let existing: WorkEntryWipeProgressRecord | undefined;
+      if (raw !== undefined) {
+        try {
+          existing = parseWorkEntryWipeProgress(JSON.parse(raw));
+        } catch {
+          // Replace a corrupt marker with the current generation's record.
+        }
+      }
+      if (
+        existing?.projectId === projectId &&
+        existing.worktreeId === worktreeId &&
+        existing.createdAt === createdAt
+      ) {
+        // Ensure durability even if an earlier attempt's directory flush failed.
+        await flushDirectory(dirPath);
+        await flushDirectory(join(dataRoot, ...workspace));
+        return;
+      }
+    }
+  } else {
+    if (!(await assertNoSymlinkChain(dataRoot, workspace, 'directory', root)))
+      return;
+    await mkdir(dirPath, { recursive: true });
+    if (!(await assertNoSymlinkChain(dataRoot, dirParts, 'directory', root)))
+      throw invalid('The Work Entry wipe marker directory is invalid.');
+    createdDir = true;
+  }
+  const tmpPath = join(dirPath, `.${worktreeId}.retiring-${randomUUID()}.tmp`);
+  let renamed = false;
+  try {
+    const handle = await open(tmpPath, 'wx');
+    try {
+      await handle.writeFile(
+        `${JSON.stringify({ version: 1, projectId, worktreeId, createdAt })}\n`,
+        'utf8',
+      );
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+    await rename(tmpPath, markerPath);
+    renamed = true;
+    onCreated?.(createdAt);
+    await flushDirectory(dirPath);
+    if (createdDir) {
+      await flushDirectory(join(dataRoot, ...workspace));
+    }
+  } finally {
+    if (!renamed) await rm(tmpPath, { force: true }).catch(() => undefined);
+  }
+}
+
+/**
+ * Removes a `.retiring.json` marker created by the current wipe attempt when
+ * chat removal fails definitively before reaching its publication boundary.
+ * Never removes a marker that already existed for a prior published/uncertain
+ * wipe or belongs to a different Work Entry generation.
+ */
+async function clearWorkEntryWipeProgress(
+  dataRoot: string,
+  scope: ScopeKey,
+  expectedCreatedAt: string,
+  botGuard: (projectId: string, paths: readonly string[]) => Promise<void>,
+): Promise<void> {
+  const { projectId, worktreeId } = scope;
+  const kind = classifyChatScopeProject(projectId);
+  if (kind !== 'workspace' && kind !== 'bot') return;
+  validateChatScopeIds(projectId, worktreeId);
+  const workspace = [
+    kind === 'bot' ? 'app-workspaces' : 'workspaces',
+    projectId,
+  ];
+  const root = await realpath(dataRoot);
+  const dirParts = [...workspace, CHAT_SCOPE_WRITER_LOCKS_DIRECTORY];
+  const dirPath = join(dataRoot, ...dirParts);
+  const markerParts = workEntryWipeMarkerParts(workspace, worktreeId);
+  const markerPath = join(dataRoot, ...markerParts);
+  await botGuard(projectId, [dirPath, markerPath]);
+  if (!(await assertNoSymlinkChain(dataRoot, markerParts, 'file', root)))
+    return;
+  const existing = parseWorkEntryWipeProgress(
+    JSON.parse(await readFile(markerPath, 'utf8')),
+  );
+  if (
+    existing.projectId !== projectId ||
+    existing.worktreeId !== worktreeId ||
+    existing.createdAt !== expectedCreatedAt
+  ) {
+    return;
+  }
+  try {
+    await unlink(markerPath);
+  } catch (error) {
+    if (Reflect.get(Object(error), 'code') !== 'ENOENT') throw error;
+  }
+  await flushDirectory(dirPath);
+}
+
+/**
+ * A Work Entry generation whose live wipe has started remains read-only
+ * until its id is reused by a different generation. This is a cold
+ * absent-storage check, independent of the client lease and independent of
+ * archive publication or retention sweeps.
+ */
+export async function isRetiringWorkEntry(
+  dataRoot: string,
+  scope: ScopeKey,
+): Promise<boolean> {
+  const { projectId, worktreeId } = scope;
+  const kind = classifyChatScopeProject(projectId);
+  if (kind !== 'workspace' && kind !== 'bot') return false;
+  validateChatScopeIds(projectId, worktreeId);
+  const workspace = [
+    kind === 'bot' ? 'app-workspaces' : 'workspaces',
+    projectId,
+  ];
+  const markerParts = workEntryWipeMarkerParts(workspace, worktreeId);
+  const root = await realpath(dataRoot);
+  if (!(await assertNoSymlinkChain(dataRoot, markerParts, 'file', root)))
+    return false;
+  const markerPath = join(dataRoot, ...markerParts);
+  const marker = parseWorkEntryWipeProgress(
+    JSON.parse(await readFile(markerPath, 'utf8')),
+  );
+  if (marker.projectId !== projectId || marker.worktreeId !== worktreeId)
+    throw invalid('The retired Work Entry marker changed.');
+  const registry = [...workspace, 'work-entries.json'];
+  if (!(await assertNoSymlinkChain(dataRoot, registry, 'file', root)))
+    return true;
+  const rows = parseWorkEntryRegistry(
+    await readFile(join(dataRoot, ...registry), 'utf8'),
+  ).entries.filter((row) => row.id === worktreeId);
+  if (rows.length === 1 && rows[0].createdAt !== marker.createdAt) {
+    return false;
+  }
+  return rows.length !== 1 || rows[0].createdAt === marker.createdAt;
+}
+
 /**
  * The `core.chat.scope.*` module of the daemon chat host. Built in
  * `composeDaemonChatHost` beside the lifecycle writes; its handlers refuse
@@ -1703,6 +2065,8 @@ export function createDaemonChatScopeModule(
     assertStorage: () => void,
   ): Promise<CompleteResult> => {
     const removed: string[] = [];
+    let createdMarkerGeneration: string | undefined;
+    let removalPublished = false;
     try {
       assertStorage();
       await repository.getRevision(scope);
@@ -1725,11 +2089,6 @@ export function createDaemonChatScopeModule(
               )
             )
               throw new PrimaryChatProtectedError('delete');
-            // CAN-9199 CQ-2c-0: past its own refusals, the removal may
-            // commit whatever fails after (its checkpoint, the scope's
-            // clean-up), so the chats' queued sends go with them from here
-            // on, unless the repository refuses it below.
-            progress.chatsRemoved = true;
             for (const tab of tabs) removed.push(tab.id);
             return [
               ...tabs.map((tab) => ({
@@ -1745,25 +2104,63 @@ export function createDaemonChatScopeModule(
           },
           {
             source: 'migration',
-            mutationId: `scope-delete:${scope.projectId}:${scope.worktreeId}`,
+            mutationId: `scope-delete:${scope.projectId}:${scope.worktreeId}:${randomUUID()}`,
             checkpoint: true,
             allowDuringScopeDeletion: true,
             allowPrimaryScopeDeletion: true,
-            // A remap since the checks above refuses before publication:
+            // A remap or wipe-marker write failure refuses before publication:
             // nothing was removed, so the chats keep their queued sends.
+            preparePublish: async (): Promise<void> => {
+              assertStorage();
+              await recordWorkEntryWipeProgress(
+                options.dataRoot,
+                scope,
+                botGuard,
+                (createdAt) => {
+                  createdMarkerGeneration ??= createdAt;
+                },
+              );
+            },
             beforePublish: (): void => {
-              try {
-                assertStorage();
-              } catch (error) {
-                progress.chatsRemoved = false;
-                throw error;
-              }
+              assertStorage();
+            },
+            onPublished: (): void => {
+              // CAN-9199 CQ-2c-0: invoked only after v2 metadata-journal.jsonl
+              // rename succeeds (or delta-journal append enters its uncertain
+              // write boundary), never on a pre-publication refusal or v2
+              // journal rename failure. From here on the removal may commit
+              // whatever fails after, so the chats' queued sends go with them.
+              removalPublished = true;
+              progress.chatsRemoved = true;
             },
           },
         );
       }
-      await repository.deleteEmptyScope(scope);
+      // An empty scope never reaches preparePublish, so this write may be
+      // the fresh marker; it stays only once live storage authority may
+      // have been removed (CAN-9912-02).
+      await recordWorkEntryWipeProgress(
+        options.dataRoot,
+        scope,
+        botGuard,
+        (createdAt) => {
+          createdMarkerGeneration ??= createdAt;
+        },
+      );
+      await repository.deleteEmptyScope(scope, {
+        onAuthorityRemoved: (): void => {
+          removalPublished = true;
+        },
+      });
     } catch (error) {
+      if (!removalPublished && createdMarkerGeneration !== undefined) {
+        await clearWorkEntryWipeProgress(
+          options.dataRoot,
+          scope,
+          createdMarkerGeneration,
+          botGuard,
+        ).catch(() => undefined);
+      }
       // A refusal (the repository's Primary-chat admission, after the
       // removal was built) writes nothing: the chats and their queued sends
       // stay. Any other failure may follow the write, so it fails closed.
@@ -1898,6 +2295,148 @@ export function createDaemonChatScopeModule(
     });
   };
 
+  // CAN-9912 S27b. The launching desktop holds the archive operation and mutation locks,
+  // checks the row generation and prepares the directory. Only the V2 copy
+  // is ours. In particular we never create, replace or remove container.json.
+  const captureWorkEntry = async (
+    scope: ScopeKey,
+    destination: Extract<
+      CoreChatStorageLocation,
+      { kind: 'archivedContainer' }
+    >,
+    fenceId: string,
+    holder: string,
+    key: string,
+    markFinal: () => void,
+  ): Promise<CaptureResult> => {
+    refuseUnlessAllowed(
+      evaluateDaemonStorageWrite('archived_containers', options.ownership),
+      'archived_containers',
+    );
+    if (destination.containerId !== scope.worktreeId)
+      throw refusal(
+        'permission_denied',
+        undefined,
+        'An archive must belong to its own chat scope.',
+      );
+    const { repository, fences } = requireHost();
+    await confine(scope);
+    const fence = await fences.get(fenceId, holder, true);
+    if (
+      fence.scope.projectId !== scope.projectId ||
+      fence.scope.worktreeId !== scope.worktreeId
+    )
+      throw fenceNotFound();
+    if (fence.kind !== 'storage') throw chatScopeDeletingError();
+    const pinned = fences.pinnedScope(fence);
+    return fences.withArchiveCapture(fence, async (guard) => {
+      const { projectId, containerId } = destination;
+      const kind = classifyChatScopeProject(projectId);
+      if (kind !== 'workspace' && kind !== 'bot')
+        throw invalid('Invalid Work Entry project.');
+      const workspace = [
+        kind === 'bot' ? 'app-workspaces' : 'workspaces',
+        projectId,
+      ];
+      const registry = [...workspace, 'work-entries.json'];
+      const dataRoot = await realpath(options.dataRoot);
+      if (
+        !(await assertNoSymlinkChain(
+          options.dataRoot,
+          registry,
+          'file',
+          dataRoot,
+        ))
+      )
+        throw invalid('The Work Entry registry is missing.');
+      const rows = parseWorkEntryRegistry(
+        await readFile(join(options.dataRoot, ...registry), 'utf8'),
+      ).entries.filter((row) => row.id === containerId);
+      if (rows.length !== 1)
+        throw invalid('The Work Entry is missing or ambiguous.');
+      const parts = [...workspace, 'archived-containers', containerId];
+      const root = join(options.dataRoot, ...parts);
+      if (
+        !(await assertNoSymlinkChain(
+          options.dataRoot,
+          parts,
+          'directory',
+          dataRoot,
+        ))
+      )
+        throw refusal(
+          'not_found',
+          'core.chat.scope.locationNotFound',
+          'The archive directory is missing.',
+        );
+      await botGuard(projectId, [root]);
+      return withArchiveCaptureWriter(root, key, async () => {
+        guard.check();
+        const realRoot = await realpath(root);
+        for (const name of ['chat-storage-v2', 'chat-storage-manifests']) {
+          if (await assertNoSymlinkChain(root, [name], 'directory', realRoot))
+            await assertNoLinks(join(root, name), MAX_SOURCE_DEPTH);
+        }
+        const append = await assertNoSymlinkChain(
+          root,
+          ['container.json'],
+          'file',
+          realRoot,
+        );
+        if (append) {
+          const manifest = CoreWorktreeResidueArchiveManifestSchema.parse(
+            JSON.parse(await readFile(join(root, 'container.json'), 'utf8')),
+          );
+          if (
+            manifest.projectId !== projectId ||
+            manifest.id !== containerId ||
+            manifest.kind !== 'work-entry' ||
+            manifest.createdAt !== rows[0].createdAt ||
+            manifest.restoredTo
+          )
+            throw invalid('The archive no longer belongs to this Work Entry.');
+        }
+        const checkCount = (count: number): void => {
+          if (count > CORE_CHAT_SCOPE_MAX_ENTRIES) throw tooLarge();
+        };
+        // A new Work Entry and a retry after a wipe can both lack live
+        // storage. Neither may initialize it or treat a failed read as empty.
+        // A populated Work Entry initialized by the daemon may be below
+        // format 4 while daemon format-4 promotion is off; capture its valid
+        // storage under the storage fence and refuse only unreadable manifests.
+        const missing = await repository.scopeStorageMissing(pinned);
+        if (!missing) {
+          const reason = await repository.scopeReadOnlyReason(pinned);
+          if (reason === 'unreadable') {
+            throw new CanopyOperationError({
+              kind: 'failed_precondition',
+              code: CORE_CHAT_SCOPE_READ_ONLY_CODE,
+              message:
+                'The chat scope is read-only because its manifest cannot be read.',
+              details: { reason, retryable: false },
+              retry: { kind: 'never' },
+            });
+          }
+          const live = idsOf(await repository.getState(pinned));
+          checkCount(live.chats.length + live.archives.length);
+        }
+        const captured = idsOf(
+          await repository.captureArchivedScope(pinned, root, append, missing, {
+            check: guard.check,
+            beforePublish: guard.beforePublish,
+            onPublished: markFinal,
+            checkCount,
+          }),
+        );
+        return {
+          location: destination,
+          capturedChatIds: captured.chats,
+          capturedArchiveIds: captured.archives,
+        };
+      });
+    });
+  };
+
   /**
    * CAN-9176 S15: a capture into host-owned staging, admitted through the
    * fences; with `fenceId` it runs inside the caller's own fence.
@@ -1906,10 +2445,22 @@ export function createDaemonChatScopeModule(
     params: CaptureParams,
     context: CanopyHandlerContext,
   ): Promise<CaptureResult> =>
-    once('core.chat.scope.capture', params, context, async () => {
+    once('core.chat.scope.capture', params, context, async (markFinal) => {
       try {
         assertLocationProject(params.scope, params.destination);
         requireDaemonWriter();
+        if (
+          params.destination.kind === 'archivedContainer' &&
+          params.fenceId !== undefined
+        )
+          return await captureWorkEntry(
+            params.scope,
+            params.destination,
+            params.fenceId,
+            holderOf(context),
+            params._meta.idempotencyKey,
+            markFinal,
+          );
         requireDaemonStagingWriter(options.ownership, params.destination);
         const { repository, fences } = requireHost();
         await confine(params.scope);
@@ -2294,7 +2845,8 @@ export function createDaemonChatScopeModule(
    * import) written into a scope in one repository transaction, admitted
    * through the fences as an import is, under the same core.chat.host grant.
    * Like import and copy it never overwrites: a tab id the scope holds, live
-   * or archived, refuses `already_exists` and writes nothing. A same-key
+   * or archived, or one the user deleted there, refuses `already_exists` and
+   * writes nothing. A same-key
    * replay after a restart answers from the committed mutation id.
    */
   const importTabs = async (
@@ -2341,11 +2893,15 @@ export function createDaemonChatScopeModule(
               try {
                 await repository.transactWith(
                   params.scope,
-                  (current) => {
+                  (current, _revision, transaction) => {
                     const held = idsOf(current);
                     const existing = new Set([...held.chats, ...held.archives]);
-                    const clashes = tabIds.filter((tabId) =>
-                      existing.has(tabId),
+                    // CAN-9912: an id the user deleted counts as held too, so
+                    // a Retry under a fresh key never recreates or announces
+                    // it; the caller records its receipt instead.
+                    const clashes = tabIds.filter(
+                      (tabId) =>
+                        existing.has(tabId) || transaction.hasRemovedTab(tabId),
                     );
                     if (clashes.length > 0)
                       throw new ChatScopeChatExistsError(clashes.sort());

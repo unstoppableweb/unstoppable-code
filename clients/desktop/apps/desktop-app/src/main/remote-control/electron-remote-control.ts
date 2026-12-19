@@ -169,6 +169,10 @@ import { markAsDownloaded } from './client/downloaded-files';
 import { answerPreviewProxyLogin } from './client/web-preview/preview-session';
 import { getBrowserService } from '../browser/browser-service-registry';
 import { setRemotePreviewBrowserPort } from '../browser/remote-preview-port';
+import {
+  getLiveShareFollowedBrowsers,
+  liveSharePreviewGrant,
+} from '../live-share/followed-browser';
 import { linkUrlForLocalOpen, previewUrlForLink } from './client/local-links';
 import {
   createOneWindowSessionPolicy,
@@ -946,14 +950,32 @@ export function initializeRemoteControl(options: {
   const activeService = service;
   // A paired computer's preview tabs (CAN-8762) live in its window and close
   // with its preview.
+  // A live share's followed pages (CAN-10565) share the preview scope under
+  // their own keys: this computer's main window hosts them, and their
+  // partitions trust no extra certificate.
   setRemotePreviewBrowserPort({
-    partition: (deviceId) => activeService.openWebPreview(deviceId),
-    hostWindow: (deviceId) => windows.windowFor(deviceId),
+    partition: (deviceId) => {
+      const grantId = liveSharePreviewGrant(deviceId);
+      if (grantId === null) return activeService.openWebPreview(deviceId);
+      const followed = getLiveShareFollowedBrowsers();
+      return followed
+        ? followed.partition(grantId)
+        : Promise.reject(new Error('Live share is not available.'));
+    },
+    hostWindow: (deviceId) =>
+      liveSharePreviewGrant(deviceId) === null
+        ? windows.windowFor(deviceId)
+        : options.getMainWindow(),
     remoteSender: (sender) => windows.previewSender(sender),
     answerProxyLogin: answerPreviewProxyLogin,
-    session: (deviceId) => activeService.webPreviewSession(deviceId),
+    session: (deviceId) =>
+      liveSharePreviewGrant(deviceId) === null
+        ? activeService.webPreviewSession(deviceId)
+        : null,
     trustCertificate: (deviceId, key, session) =>
-      activeService.trustWebPreviewCertificate(deviceId, key, session),
+      liveSharePreviewGrant(deviceId) === null
+        ? activeService.trustWebPreviewCertificate(deviceId, key, session)
+        : Promise.resolve('unavailable'),
   });
   // A prompt can't be answered into a session gap (CAN-8745).
   activeService.onWebPreviewSessionLost((deviceId) => {

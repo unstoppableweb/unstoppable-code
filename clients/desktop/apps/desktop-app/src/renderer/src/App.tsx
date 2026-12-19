@@ -125,6 +125,7 @@ import {
   LoadingHandoff,
 } from '@canopy/ui-shared/components';
 import { ToastContainer } from './components/shared/ToastContainer';
+import { DesktopBotModeReviewHost } from './components/bots/DesktopBotModeReviewHost';
 import { ScriptFailureOutputModal } from './components/activity/ScriptFailureOutputModal';
 import { OverlayLayerSlot } from './components/overlay-layer/OverlayLayerSlot';
 import { installAboveBrowserMirror } from './components/above-browser/aboveBrowserMirror';
@@ -2349,6 +2350,8 @@ function App(): JSX.Element {
             </div>
           </OverlayLayerSlot>
           <ScriptFailureOutputModal />
+          {/* "Review Bot mode" from a workflow's toast, run or schedule. */}
+          <DesktopBotModeReviewHost />
         </div>
         {/*
         Persistent titlebar corner: the ONE sidebar toggle, at constant window

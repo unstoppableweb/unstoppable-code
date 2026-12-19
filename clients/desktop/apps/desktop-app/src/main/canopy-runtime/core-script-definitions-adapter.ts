@@ -49,8 +49,10 @@ function requiredKey(context: CanopyHandlerContext): string {
 
 /**
  * `core.script.definition.*` handlers over the desktop script sources. On a
- * selected host the resolved list and get of a workspace target are read by
- * the daemon, and its upsert and delete are written there (CAN-7973).
+ * selected host, daemon-routable callers (main windows and renderer relay)
+ * route all 4 operations across project, workspace-root and workspace-repo
+ * targets and both effective and local layers to core-daemon (CAN-7973 /
+ * CAN-9907). Non-window callers keep the in-process host.
  */
 export function createCoreScriptDefinitionsAdapter(
   host: CoreScriptDefinitionsHost = desktopScriptDefinitionsHost,
@@ -74,7 +76,7 @@ export function createCoreScriptDefinitionsAdapter(
         return route.readScriptDefinitionsInDaemon(
           'list',
           isDaemonRoutableCaller(context.caller) &&
-            route.selectDaemonScriptDefinitionRead(params.target, params.layer),
+            route.selectDaemonScriptDefinitionRead(),
           (session) =>
             session.query('core.script.definition.list', params, {
               signal: context.signal,
@@ -88,7 +90,7 @@ export function createCoreScriptDefinitionsAdapter(
         return route.readScriptDefinitionsInDaemon(
           'get',
           isDaemonRoutableCaller(context.caller) &&
-            route.selectDaemonScriptDefinitionRead(params.target, undefined),
+            route.selectDaemonScriptDefinitionRead(),
           (session) =>
             session.query('core.script.definition.get', params, {
               signal: context.signal,
@@ -105,12 +107,13 @@ export function createCoreScriptDefinitionsAdapter(
           return route.writeScriptDefinitionInDaemon(
             'upsert',
             isDaemonRoutableCaller(context.caller) &&
-              route.selectDaemonScriptDefinitionWrite(params.target),
+              route.selectDaemonScriptDefinitionWrite(),
             (session) =>
               session.instruction('core.script.definition.upsert', params, {
                 metadata: {
                   idempotencyKey: route.forwardedDefinitionKey(
                     'core.script.definition.upsert',
+                    params.target,
                     context.caller.principalId,
                     requiredKey(context),
                   ),
@@ -122,6 +125,7 @@ export function createCoreScriptDefinitionsAdapter(
                 params,
                 context,
               ),
+            params.target.workspaceId,
           );
         }),
       'core.script.definition.delete': (params, context) =>
@@ -130,12 +134,13 @@ export function createCoreScriptDefinitionsAdapter(
           return route.writeScriptDefinitionInDaemon(
             'delete',
             isDaemonRoutableCaller(context.caller) &&
-              route.selectDaemonScriptDefinitionWrite(params.target),
+              route.selectDaemonScriptDefinitionWrite(),
             (session) =>
               session.instruction('core.script.definition.delete', params, {
                 metadata: {
                   idempotencyKey: route.forwardedDefinitionKey(
                     'core.script.definition.delete',
+                    params.target,
                     context.caller.principalId,
                     requiredKey(context),
                   ),
@@ -147,6 +152,7 @@ export function createCoreScriptDefinitionsAdapter(
                 params,
                 context,
               ),
+            params.target.workspaceId,
           );
         }),
     },

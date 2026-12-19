@@ -1,6 +1,9 @@
+import { Buffer } from 'node:buffer';
+import { basename } from 'node:path';
 import { types } from 'node:util';
 import type { PlatformOperatingSystem } from '../../platform/platform-services';
 import {
+  SqliteStoreError,
   isPortableSqliteStoreError,
   isSqliteStoreErrorReason,
   type PortableSqliteStoreError,
@@ -12,6 +15,16 @@ import { isPlatformOperatingSystem } from './platform-gate';
 /** The host and its worker use the same monotonic deadline scale. */
 export function monotonicNow(): number {
   return performance.timeOrigin + performance.now();
+}
+
+export function remainingCallMs(deadline: number): number {
+  return deadline - monotonicNow();
+}
+
+export function callTimeout(): SqliteStoreError {
+  return new SqliteStoreError('STORE_UNAVAILABLE', undefined, {
+    step: 'timeout',
+  });
 }
 
 export interface SqliteStoreWorkerData {
@@ -34,6 +47,7 @@ export interface SqliteStoreDatabaseRef {
   readonly shared: boolean;
   /** The host admits exclusive creation for this registered key. */
   readonly claimFreshFile: boolean;
+  readonly folderDatabaseNames: readonly string[];
 }
 
 interface DatabaseRequest {
@@ -60,7 +74,7 @@ export type SqliteStoreWorkerRequest =
 /** An accepted identity grant stays held until worker exit, even if open fails. */
 export type SqliteStoreWorkerControl =
   | {
-      readonly type: 'identity_grant' | 'retire';
+      readonly type: 'identity_grant' | 'image_grant' | 'retire';
       readonly id: number;
     }
   | {
@@ -87,7 +101,7 @@ export type SqliteStoreWorkerMessage =
       readonly opened?: true;
     }
   | {
-      readonly type: 'closed';
+      readonly type: 'closed' | 'image_grant_request' | 'image_grant_released';
       readonly id: number;
     }
   | {
@@ -215,15 +229,36 @@ function isTimerDelay(value: unknown): boolean {
   return isPositiveInteger(value) && value <= 2_147_483_647;
 }
 
+function includesDatabaseName(names: unknown, expected: string): boolean {
+  if (types.isProxy(names) || !Array.isArray(names)) return false;
+  let found = false;
+  for (let index = 0; index < names.length; index += 1) {
+    const name = field(names, String(index));
+    if (
+      !isText(name) ||
+      name === '.' ||
+      name === '..' ||
+      basename(name) !== name ||
+      name.includes('\0') ||
+      Buffer.from(name).toString() !== name
+    )
+      return false;
+    if (name === expected) found = true;
+  }
+  return found;
+}
+
 function isDatabaseRef(value: unknown): value is SqliteStoreDatabaseRef {
   if (!isRecord(value)) return false;
+  const path = field(value, 'path');
   return (
     isText(field(value, 'key')) &&
-    isPath(field(value, 'path')) &&
+    isPath(path) &&
     isText(field(value, 'identity')) &&
     isPath(field(value, 'exactIdentity')) &&
     typeof field(value, 'shared') === 'boolean' &&
-    typeof field(value, 'claimFreshFile') === 'boolean'
+    typeof field(value, 'claimFreshFile') === 'boolean' &&
+    includesDatabaseName(field(value, 'folderDatabaseNames'), basename(path))
   );
 }
 
@@ -234,7 +269,7 @@ function isDeadline(value: unknown): boolean {
   return (
     typeof value === 'number' &&
     value > 0 &&
-    value - monotonicNow() <= MAX_TIMER_MS
+    remainingCallMs(value) <= MAX_TIMER_MS
   );
 }
 
@@ -274,6 +309,7 @@ export function isSqliteStoreWorkerControl(
   if (!isRecord(value) || readRequestId(value) === undefined) return false;
   switch (field(value, 'type')) {
     case 'retire':
+    case 'image_grant':
     case 'identity_grant':
       return true;
     case 'identity_grant_denied': {
@@ -297,6 +333,8 @@ export function isSqliteStoreWorkerMessage(
   if (readRequestId(value) === undefined) return false;
   switch (type) {
     case 'closed':
+    case 'image_grant_request':
+    case 'image_grant_released':
       return true;
     case 'identity_grant_request':
       return (

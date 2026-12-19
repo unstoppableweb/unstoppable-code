@@ -1,4 +1,5 @@
 import type { StoredBotModeOrigins } from '@canopy/protocol/bots/bot-mode-origins';
+import type { BotModeStepBlock } from '@canopy/protocol/bots/bot-mode-step-block';
 import type { WorkerPipelineBotModeStep } from '@canopy/protocol/canopy-core';
 import type { RepositoryPolicyScope } from '@canopy/execution-engine/node/lib/repository-policy';
 import type {
@@ -1583,10 +1584,18 @@ export interface PipelineBotModeStepRequest {
   readonly executionContext?: string;
 }
 
-/** A refusal's message is the owner's fixed text; nothing ran. */
+/**
+ * A refusal's message is the owner's fixed text; nothing ran. `block` is
+ * its structured reason, which the step result keeps for the run's
+ * surfaces; an owner that sends none leaves the step a plain failure.
+ */
 export type PipelineBotModeStepAdmission =
   | { readonly allowed: true }
-  | { readonly allowed: false; readonly message: string };
+  | {
+      readonly allowed: false;
+      readonly message: string;
+      readonly block?: BotModeStepBlock;
+    };
 
 export interface PipelineBotModeStepPort {
   /** Never resolves `allowed` on failure: a rejection refuses the step. */

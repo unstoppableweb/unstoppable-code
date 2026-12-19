@@ -804,3 +804,336 @@ test('rejects invalid viewport size options', async () => {
     'viewportSize must be null or an object with positive integer width and height',
   );
 });
+
+/**
+ * Every control in the worktree top bar's window-drag strip takes the
+ * pointer (CAN-10561): on macOS a control without `-webkit-app-region:
+ * no-drag` inside a drag region drags the window instead of clicking, which
+ * left Share dead. A synthetic click doesn't reproduce that hit test, so the
+ * test reads each control's region the way Chromium resolves it. The strip
+ * runs pins, presence and Share, Open in, Launch, then the menus, and Share
+ * opens its dialog by pointer and by keyboard.
+ */
+test('the worktree top bar takes clicks through its drag strip, Share included', async () => {
+  const { seedDemoWorkspaces } = await import('./demoWorkspaces.mjs');
+  const { CanopyAppDriver } = await import('./canopyApp.mjs');
+  const userDataDir = mkdtempSync(path.join(os.tmpdir(), 'canopy-top-bar-'));
+  const seed = seedDemoWorkspaces({ userDataDir, apps: ['ts-pnpm-vite'] });
+  const workspace = seed.workspaces[0];
+  const configPath = path.join(
+    userDataDir,
+    'workspaces',
+    workspace.id,
+    'workspace.json',
+  );
+  const config = JSON.parse(readFileSync(configPath, 'utf8'));
+  config.scripts = { ...config.scripts, launch: { command: 'echo launch' } };
+  writeFileSync(configPath, JSON.stringify(config));
+  const { electronApp } = await launchCanopy({
+    userDataDir,
+    env: {
+      CANOPY_E2E_CLIENT_FEATURE_FLAGS: JSON.stringify({
+        'canopy-live-share': 'on',
+      }),
+    },
+  });
+  try {
+    const window = await electronApp.firstWindow();
+    const app = new CanopyAppDriver(window);
+    await app.waitForShell({ timeout: 30_000 });
+    // Main's owner service answered here: four people are here now, by
+    // their registered names (CAN-10562), one from outside the
+    // organization; a fifth is still a pending invite.
+    const avatar =
+      'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+    await electronApp.evaluate(({ BrowserWindow, ipcMain }, avatar) => {
+      const people = [
+        ['sergii', 'Sergii Iurevych', true],
+        ['priya', 'Priya Patel', false],
+        ['sam', 'Sam Lee', false],
+        ['lee', 'Lee Park', false],
+      ].map(([name, display, external], index) => ({
+        viewerId: `00000000-0000-4000-8000-00000000000${index + 1}`,
+        email: `${name}@example.com`,
+        name: display,
+        ...(name === 'priya' && { image: avatar }),
+        external,
+        addedAt: '2026-12-18T00:00:00.000Z',
+        invited: false,
+        viewing: true,
+      }));
+      people.push({
+        viewerId: '00000000-0000-4000-8000-000000000005',
+        email: 'nobody@example.com',
+        addedAt: '2026-12-18T00:00:00.000Z',
+        invited: true,
+        viewing: false,
+      });
+      ipcMain.removeHandler('live-share:owner');
+      ipcMain.handle('live-share:owner', (_event, request) =>
+        request?.type === 'viewing' || request?.type === 'state'
+          ? {
+              ok: true,
+              state: {
+                canShare: true,
+                shareId: '11111111-1111-4111-8111-111111111111',
+                people,
+                maxViewers: 10,
+              },
+            }
+          : request?.type === 'titles'
+            ? { ok: true, updated: 0 }
+            : { ok: false, reason: 'unavailable' },
+      );
+      for (const window of BrowserWindow.getAllWindows())
+        window.webContents.send('live-share:event', {
+          type: 'ownerPresenceChanged',
+        });
+    }, avatar);
+    await app.openMainPage();
+    await app.selectWorktree('demo-main');
+
+    const bar = window.getByTestId('worktree-top-bar');
+    const share = bar.getByTestId('live-share-header-button');
+    await expect(share).toBeVisible({ timeout: 30_000 });
+    await expect(
+      share.getByTestId('live-share-header-viewing'),
+    ).toHaveAttribute('data-count', '4');
+    const launch = bar.getByTestId('worktree-top-launch');
+    await expect(launch).toBeVisible();
+
+    // No control in a drag region is left without its own no-drag.
+    const dragged = await bar.evaluate((root) => {
+      const region = (node) => {
+        const style = getComputedStyle(node);
+        return (
+          style.getPropertyValue('-webkit-app-region') ||
+          style.getPropertyValue('app-region')
+        );
+      };
+      const controls = root.querySelectorAll(
+        'button, a[href], [role="button"], input, select, textarea',
+      );
+      const offenders = [];
+      for (const control of controls) {
+        if (control.getClientRects().length === 0) continue;
+        for (let node = control; node && root.contains(node); ) {
+          const value = region(node);
+          if (value === 'no-drag') break;
+          if (value === 'drag') {
+            offenders.push(
+              control.getAttribute('data-testid') ??
+                control.getAttribute('aria-label') ??
+                control.outerHTML.slice(0, 80),
+            );
+            break;
+          }
+          node = node.parentElement;
+        }
+      }
+      return offenders;
+    });
+    expect(dragged).toEqual([]);
+
+    // Secondary actions first, Launch last, then the menus.
+    const order = await bar.evaluate((root) => {
+      const at = (selector) => root.querySelector(selector);
+      const before = (a, b) =>
+        a !== null &&
+        b !== null &&
+        Boolean(
+          a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING,
+        );
+      const share = at('[data-testid="live-share-header-button"]');
+      const open = at('[data-testid="worktree-open-trigger"]');
+      const launch = at('[data-testid="worktree-top-launch"]');
+      const menu = at('[data-testid^="workspace-layout-"]');
+      return {
+        shareBeforeOpen: before(share, open),
+        openBeforeLaunch: before(open, launch),
+        launchBeforeMenus: before(launch, menu),
+      };
+    });
+    expect(order).toEqual({
+      shareBeforeOpen: true,
+      openBeforeLaunch: true,
+      launchBeforeMenus: true,
+    });
+
+    // Share opens its dialog, by pointer and by keyboard.
+    const dialog = window.getByTestId('live-share-dialog');
+    await share.click();
+    await expect(dialog).toBeVisible();
+    await window.keyboard.press('Escape');
+    await expect(dialog).toHaveCount(0);
+    await share.focus();
+    await window.keyboard.press('Enter');
+    await expect(dialog).toBeVisible();
+
+    // The dialog names people as they registered (CAN-10562): a member by
+    // name and avatar, someone outside by name, email and External, and a
+    // pending invite by the email alone.
+    const person = (index) =>
+      dialog.getByTestId(
+        `live-share-person-00000000-0000-4000-8000-00000000000${index}`,
+      );
+    await expect(person(2)).toContainText('Priya Patel');
+    await expect(person(2)).not.toContainText('priya@example.com');
+    await expect(person(2).locator('img')).toHaveAttribute('src', avatar);
+    await expect(person(2).getByTestId('live-share-external')).toHaveCount(0);
+    await expect(person(1)).toContainText('Sergii Iurevych');
+    await expect(person(1)).toContainText('sergii@example.com');
+    await expect(person(1).getByTestId('live-share-external')).toHaveText(
+      'External',
+    );
+    // No avatar: initials from the name, never the email.
+    await expect(person(1)).toContainText('SI');
+    await expect(person(5)).toContainText('nobody@example.com');
+    await expect(person(5)).toContainText('Invited');
+    await expect(person(5).getByTestId('live-share-external')).toHaveCount(0);
+    await window.keyboard.press('Escape');
+    await expect(dialog).toHaveCount(0);
+
+    // The Share control's presence list names the same people.
+    await share.hover();
+    const presence = window.getByTestId('live-share-presence-list');
+    await expect(presence).toContainText(
+      'Sergii Iurevych, Priya Patel and 2 others are here',
+    );
+    await expect(presence.getByTestId('live-share-external')).toHaveCount(1);
+  } finally {
+    await closeCanopy(electronApp, userDataDir);
+  }
+});
+
+/**
+ * A live share viewer follows the owner (CAN-10565): the share opens on the
+ * real panel grid in the owner's layout, each layout the owner's computer
+ * sends replaces it, and a file with unsaved edits shows the saved file
+ * with the owner's notice. Resizing keeps following; selecting a tab stops
+ * it, tells the owner, and shows "Follow Aaron", which brings the owner's
+ * latest layout back. The owner's computer is faked behind
+ * `live-share:viewer` in main; the wire is the host golden's.
+ */
+test('a live share viewer follows the owner, breaks away by changing the layout, and follows again', async () => {
+  const { installFakeViewerHost } =
+    await import('./fixtures/live-share-viewer-host.mjs');
+  const userDataDir = mkdtempSync(path.join(os.tmpdir(), 'canopy-follow-'));
+  const { electronApp } = await launchCanopy({ userDataDir });
+  try {
+    const window = await electronApp.firstWindow();
+    const { CanopyAppDriver } = await import('./canopyApp.mjs');
+    await new CanopyAppDriver(window).waitForShell({ timeout: 30_000 });
+    await installFakeViewerHost(electronApp);
+    const leaf = (groupId, tabs, activeTabId, size) => ({
+      type: 'leaf',
+      groupId,
+      tabs,
+      activeTabId,
+      size,
+    });
+    const chat = { tabId: 't-chat', kind: 'chat', chatId: 'chat-1' };
+    const file = (tabId, relativePath, dirty = false) => ({
+      tabId,
+      kind: 'file',
+      fileRootId: 'project',
+      relativePath,
+      dirty,
+    });
+    const layout = (revision, files, activeTabId) => ({
+      revision,
+      orientation: 1,
+      activeGroupId: 'g-chat',
+      maximizedGroupId: null,
+      root: {
+        type: 'branch',
+        size: 900,
+        children: [
+          leaf('g-chat', [chat], 't-chat', 700),
+          leaf('g-files', files, activeTabId, 700),
+        ],
+      },
+    });
+    const sendLayout = (value) =>
+      electronApp.evaluate(
+        (_electron, value) =>
+          globalThis.__canopyLiveShareTest.sendLayout(value),
+        value,
+      );
+    const follows = () =>
+      electronApp.evaluate(
+        () => globalThis.__canopyLiveShareTest.state.follows,
+      );
+    await sendLayout(
+      layout(1, [file('t-retry', 'src/retry.ts', true)], 't-retry'),
+    );
+
+    await window
+      .getByTestId('live-share-shared-row-22222222-2222-4222-8222-222222222222')
+      .click();
+    const grid = window.getByTestId('live-share-follow-grid');
+    await expect(grid).toHaveAttribute('data-following', 'true', {
+      timeout: 30_000,
+    });
+    await expect(window.getByTestId('panel-tab-t-chat')).toBeVisible();
+    await expect(window.getByTestId('panel-tab-t-retry')).toBeVisible();
+    await expect(window.getByTestId('live-share-file-unsaved')).toContainText(
+      'Aaron has unsaved changes',
+    );
+    await expect.poll(follows).toEqual([true]);
+
+    // Resizing the panes keeps following.
+    const sash = grid.locator('.canopy-sash').first();
+    const box = await sash.boundingBox();
+    if (box === null) throw new Error('No sash between the groups.');
+    await window.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+    await window.mouse.down();
+    await window.mouse.move(
+      box.x + box.width / 2 - 120,
+      box.y + box.height / 2,
+      {
+        steps: 6,
+      },
+    );
+    await window.mouse.up();
+    await expect(grid).toHaveAttribute('data-following', 'true');
+
+    // The owner closes the file and opens two others: the viewer follows.
+    await sendLayout(
+      layout(
+        2,
+        [file('t-notes', 'notes.md'), file('t-readme', 'README.md')],
+        't-notes',
+      ),
+    );
+    await expect(window.getByTestId('panel-tab-t-retry')).toHaveCount(0);
+    await expect(window.getByTestId('panel-tab-t-notes')).toHaveAttribute(
+      'data-active',
+      'true',
+    );
+
+    // Selecting another tab is the viewer's own change: following stops.
+    await window.getByTestId('panel-tab-t-readme').click();
+    await expect(grid).toHaveAttribute('data-following', 'false');
+    const pill = window.getByTestId('live-share-follow-pill');
+    await expect(pill).toHaveText('Follow Aaron');
+    await expect.poll(follows).toEqual([true, false]);
+    // The owner's next layout waits.
+    await sendLayout(layout(3, [file('t-retry', 'src/retry.ts')], 't-retry'));
+    await expect(window.getByTestId('panel-tab-t-readme')).toHaveAttribute(
+      'data-active',
+      'true',
+    );
+    await expect(window.getByTestId('panel-tab-t-retry')).toHaveCount(0);
+
+    // Follow Aaron: the owner's latest layout, and following again.
+    await pill.click();
+    await expect(grid).toHaveAttribute('data-following', 'true');
+    await expect(window.getByTestId('panel-tab-t-retry')).toBeVisible();
+    await expect(window.getByTestId('panel-tab-t-readme')).toHaveCount(0);
+    await expect(pill).toHaveCount(0);
+    await expect.poll(follows).toEqual([true, false, true]);
+  } finally {
+    await closeCanopy(electronApp, userDataDir);
+  }
+});

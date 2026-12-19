@@ -1,6 +1,7 @@
 import type { Dirent } from 'node:fs';
 import { lstat, readdir, realpath, stat } from 'node:fs/promises';
 import { join, relative, resolve, sep } from 'node:path';
+import { isNativeError } from 'node:util/types';
 import type { FilesystemRoot } from './root-catalog';
 
 export interface DirectoryMatchingRules {
@@ -62,6 +63,8 @@ export function isDefaultIgnoredPath(relativePath: string): boolean {
 }
 
 export function hasGitPathSegment(pathValue: string): boolean {
+  // Walks ask this for every entry; almost none contain the substring.
+  if (!pathValue.includes('.git')) return false;
   return pathValue
     .replace(/\\/g, '/')
     .replace(/^\/+/, '')
@@ -145,35 +148,78 @@ async function ensureDirectoryResolvesInsideRoot(
   return true;
 }
 
-function shouldSkipAbsolutePath(
-  absolutePath: string,
-  excludedDescendantRoots: readonly string[],
-): boolean {
-  return excludedDescendantRoots.some(
-    (excludedRoot) => resolve(absolutePath) === resolve(excludedRoot),
-  );
+/** What every entry of one directory listing shares. */
+interface DirectoryListing {
+  readonly root: string;
+  /**
+   * `join(directory, name)` without the name, computed once: a name
+   * readdir returns has no separator and is never `.` or `..`, so appending
+   * it is the same join.
+   */
+  readonly childPathPrefix: string;
+  /** The directory's root-relative path, `''` for the root itself. */
+  readonly parentRelativePath: string;
+  readonly parentHasGitSegment: boolean;
+  /** `excludedDescendantRoots`, resolved once per listing. */
+  readonly excludedRoots: ReadonlySet<string>;
+  readonly readBoundary: FileSystemReadBoundary | undefined;
+  /** The root's real path, resolved once for the listing's symlinks. */
+  resolvedRoot: Promise<string> | undefined;
 }
 
-async function classifyDirent(
-  root: string,
-  parentAbsolutePath: string,
+function entryData(
+  listing: DirectoryListing,
   entry: Dirent,
-  excludedDescendantRoots: readonly string[],
-  readBoundary?: FileSystemReadBoundary,
-): Promise<DirectoryEntryData | null> {
+  kind: 'file' | 'directory',
+  isSymlink: boolean,
+): DirectoryEntryData {
+  return {
+    entry,
+    absolutePath: listing.childPathPrefix + entry.name,
+    relativePath: listing.parentRelativePath
+      ? `${listing.parentRelativePath}/${entry.name}`
+      : entry.name,
+    kind,
+    isSymlink,
+  };
+}
+
+/**
+ * An entry's classification from its name and Dirent type alone: `null` when
+ * it is never listed, `undefined` when only a lookup can tell. Without a read
+ * boundary, readdir's type bits already say what lstat would for a regular
+ * file or directory, so only links and unknown types need a lookup.
+ */
+function classifyKnownDirent(
+  listing: DirectoryListing,
+  entry: Dirent,
+): DirectoryEntryData | null | undefined {
   if (entry.name === '.git') {
     return null;
   }
-
-  const absolutePath = join(parentAbsolutePath, entry.name);
-  if (shouldSkipAbsolutePath(absolutePath, excludedDescendantRoots)) {
+  if (
+    listing.excludedRoots.size > 0 &&
+    listing.excludedRoots.has(resolve(listing.childPathPrefix + entry.name))
+  ) {
     return null;
   }
-  const relativePath = toRelativePath(root, absolutePath);
-  if (hasGitPathSegment(relativePath)) {
+  // The same answer as testing the joined relative path, a segment at a time.
+  if (listing.parentHasGitSegment || hasGitPathSegment(entry.name)) {
     return null;
   }
+  if (listing.readBoundary || entry.isSymbolicLink()) return undefined;
+  if (entry.isDirectory()) return entryData(listing, entry, 'directory', false);
+  if (entry.isFile()) return entryData(listing, entry, 'file', false);
+  // DT_UNKNOWN (some filesystems never fill it) or a special file.
+  return undefined;
+}
 
+async function classifyDirentByLookup(
+  listing: DirectoryListing,
+  entry: Dirent,
+): Promise<DirectoryEntryData | null> {
+  const { root, readBoundary } = listing;
+  const absolutePath = listing.childPathPrefix + entry.name;
   let entryStat = readBoundary
     ? await readBoundary.lstatEntry(root, absolutePath)
     : await lstat(absolutePath);
@@ -182,7 +228,8 @@ async function classifyDirent(
     // Sealed replicas never follow links, including links inside the root.
     if (readBoundary) return null;
     try {
-      const resolvedRoot = await realpath(root);
+      listing.resolvedRoot ??= realpath(root);
+      const resolvedRoot = await listing.resolvedRoot;
       const resolvedTarget = await realpath(absolutePath);
       if (
         hasGitPathSegment(resolvedTarget) ||
@@ -197,23 +244,11 @@ async function classifyDirent(
   }
 
   if (entryStat.isDirectory()) {
-    return {
-      entry,
-      absolutePath,
-      relativePath,
-      kind: 'directory',
-      isSymlink,
-    };
+    return entryData(listing, entry, 'directory', isSymlink);
   }
 
   if (entryStat.isFile()) {
-    return {
-      entry,
-      absolutePath,
-      relativePath,
-      kind: 'file',
-      isSymlink,
-    };
+    return entryData(listing, entry, 'file', isSymlink);
   }
 
   return null;
@@ -226,6 +261,35 @@ export async function readDirectoryEntries(
   readBoundary?: FileSystemReadBoundary,
   signal?: AbortSignal,
 ): Promise<DirectoryEntryData[]> {
+  const listed = await listDirectoryEntries(
+    root,
+    directoryAbsolutePath,
+    excludedDescendantRoots,
+    readBoundary,
+    signal,
+  );
+  return listed.entries;
+}
+
+/** A directory's classified entries, and how they were classified. */
+export interface DirectoryEntryListing {
+  entries: DirectoryEntryData[];
+  /**
+   * Some entry was classified by following a link or by a lookup of an
+   * unknown type, listed or not (a link whose target is missing is dropped):
+   * the listing depends on more than the directory itself.
+   */
+  followedLinks: boolean;
+}
+
+/** `readDirectoryEntries`, also reporting whether any entry followed a link. */
+export async function listDirectoryEntries(
+  root: string,
+  directoryAbsolutePath: string,
+  excludedDescendantRoots: readonly string[],
+  readBoundary?: FileSystemReadBoundary,
+  signal?: AbortSignal,
+): Promise<DirectoryEntryListing> {
   let entries: Dirent[];
   try {
     entries = readBoundary
@@ -233,37 +297,62 @@ export async function readDirectoryEntries(
       : await readdir(directoryAbsolutePath, { withFileTypes: true });
   } catch (error) {
     if (isMissingError(error)) {
-      return [];
+      return { entries: [], followedLinks: false };
     }
-    throw error instanceof Error ? error : new Error(String(error));
+    // An fs error from another realm keeps its code (ENOTDIR, EACCES), which
+    // callers branch on.
+    throw isNativeError(error) ? error : new Error(String(error));
   }
   signal?.throwIfAborted();
 
-  // Every started lookup settles before a failure is thrown, so a caller
-  // that ends on the error leaves no lookup running behind it.
-  const classified = await Promise.allSettled(
-    entries.map((entry) =>
-      classifyDirent(
-        root,
-        directoryAbsolutePath,
-        entry,
-        excludedDescendantRoots,
-        readBoundary,
-      ),
+  const parentRelativePath = toRelativePath(root, directoryAbsolutePath);
+  const listing: DirectoryListing = {
+    root,
+    childPathPrefix: join(directoryAbsolutePath, '_').slice(0, -1),
+    parentRelativePath,
+    parentHasGitSegment: hasGitPathSegment(parentRelativePath),
+    excludedRoots: new Set(
+      excludedDescendantRoots.map((excludedRoot) => resolve(excludedRoot)),
     ),
-  );
-  const failed = classified.find(
-    (outcome): outcome is PromiseRejectedResult =>
-      outcome.status === 'rejected',
-  );
-  if (failed)
-    throw failed.reason instanceof Error
-      ? failed.reason
-      : new Error(String(failed.reason));
-  return classified.flatMap((outcome) =>
-    outcome.status === 'fulfilled' && outcome.value ? [outcome.value] : [],
-  );
+    readBoundary,
+    resolvedRoot: undefined,
+  };
+  const classified: Array<DirectoryEntryData | null> = [];
+  const lookups: Array<Promise<void>> = [];
+  // A read boundary looks every entry up but never follows a link.
+  let followedLinks = false;
+  for (const entry of entries) {
+    const known = classifyKnownDirent(listing, entry);
+    const index = classified.push(known ?? null) - 1;
+    if (known === undefined && !readBoundary) followedLinks = true;
+    if (known === undefined)
+      lookups.push(
+        classifyDirentByLookup(listing, entry).then((value) => {
+          classified[index] = value;
+        }),
+      );
+  }
+  if (lookups.length > 0) {
+    // Every started lookup settles before a failure is thrown, so a caller
+    // that ends on the error leaves no lookup running behind it.
+    const settled = await Promise.allSettled(lookups);
+    const failed = settled.find(
+      (outcome): outcome is PromiseRejectedResult =>
+        outcome.status === 'rejected',
+    );
+    if (failed)
+      throw failed.reason instanceof Error
+        ? failed.reason
+        : new Error(String(failed.reason));
+  }
+  return {
+    entries: classified.flatMap((value) => (value ? [value] : [])),
+    followedLinks,
+  };
 }
+
+/** `localeCompare` without arguments, built once instead of per comparison. */
+const directoryNameCollator = new Intl.Collator();
 
 export function sortDirectoryEntries<
   T extends { kind: 'file' | 'directory'; name: string },
@@ -272,7 +361,7 @@ export function sortDirectoryEntries<
     if (a.kind !== b.kind) {
       return a.kind === 'directory' ? -1 : 1;
     }
-    return a.name.localeCompare(b.name);
+    return directoryNameCollator.compare(a.name, b.name);
   });
 }
 

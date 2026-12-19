@@ -99,9 +99,11 @@ import {
 import { REMOTE_CONTROL_LABEL } from '@canopy/protocol';
 import { resolvePersonalGatewaySendRoute } from '../agents/no-billing-source-refusal';
 import {
-  admitComposerFreshPin,
+  awaitAssignmentsForUnpinnedTurn,
   resolveFreshPinHarness,
+  withoutUnpinnedHarnessEcho,
 } from '../models/fresh-pin-harness';
+import { isModelHarnessAssignmentsReadJoinable } from '../models/model-harness-read-state';
 import type { RemoteControlChatScheduledMessages } from '@canopy/protocol/remote-control/shell';
 import { resolveClaudeForkResumePoint } from '@canopy/desktop-shared/lib/claude-fork-resume-point';
 import { readCodexSpeedRecord } from '@canopy/execution-engine/lib/codex-speed';
@@ -889,7 +891,6 @@ async function dispatchLocalWorktreeChatMessageNow(
     request.initiationSource === 'user' &&
     !request.turnOverride &&
     options.creditRetryAttemptId === undefined;
-  if (directLocalUserSend) admitComposerFreshPin(request);
   if (
     directLocalUserSend &&
     request.providerType === 'ollama' &&
@@ -1453,6 +1454,43 @@ async function dispatchHostQueuedWorktreeChatMessageNow(
         request.userMessageId,
       );
       return;
+    }
+  }
+  // CAN-10446: a person's turn that would take its harness from the
+  // assignments waits, bounded, for main's first read. The queue already owns
+  // this send (its gate, reservation and Stop preparation), so later sends
+  // and the chat's retries queue behind it and a chat Stop ends it.
+  if (
+    isUserInitiatedImmediateSend(request) &&
+    isModelHarnessAssignmentsReadJoinable()
+  ) {
+    const { beginChatAutoRouting } = await import('../lib/chat-turn-stop');
+    const routing = beginChatAutoRouting(request);
+    let waited: Awaited<ReturnType<typeof awaitAssignmentsForUnpinnedTurn>>;
+    try {
+      waited = await awaitAssignmentsForUnpinnedTurn(
+        request,
+        async () =>
+          (
+            await readChatTabsFile(request.projectId, request.worktreeId).catch(
+              () => undefined,
+            )
+          )?.tabs.find((tab) => tab.id === request.chatId),
+        routing.controller.signal,
+        () => queueOptions.isStopped?.() === true,
+      );
+    } finally {
+      routing.dispose();
+    }
+    if (waited) {
+      // Stopped before it was typed: the queue settles it as stopped.
+      if (queueOptions.isStopped?.())
+        throw new AutoModelRoutingInProgressError();
+      assertChatPairingAuthorized(canCommit);
+      // A restored row's echo can predate the read, as a composer send's
+      // can. Auto routing reads its echo and judges it after routing.
+      if (request.modelSelectionMode !== 'auto')
+        request = withoutUnpinnedHarnessEcho(request, waited.tab);
     }
   }
   request = await withReadmittedQueuedSendApproval(request);
@@ -3233,9 +3271,11 @@ async function withSendModelPin(
     ...request,
     model: sendModelPin,
     providerType: getProviderForModel(sendModelPin) ?? request.providerType,
+    // Before the policy and billing gates: while the assignments are unread
+    // the pin is left to the send's own pin below, which refuses after them.
     executionHarness:
       existingTab?.executionHarness === undefined
-        ? resolveFreshPinHarness(sendModelPin, { intent: 'send' })
+        ? resolveFreshPinHarness(sendModelPin, { intent: 'send-preparation' })
         : getExecutionHarnessForModel(sendModelPin),
   };
 }
@@ -4065,6 +4105,16 @@ async function sendWorktreeChatMessageNow(
       sanitized.model &&
       getProviderForModel(sanitized.model) !== requestedProviderType
     ) {
+      // A harness the send carries for the dropped model rides onto the
+      // queue row without it, so it is that model's pin.
+      if (
+        'executionHarness' in sanitized &&
+        sanitized.executionHarness !== undefined
+      )
+        sanitized.executionHarness = resolveFreshPinHarness(sanitized.model, {
+          intent: 'send',
+          resolved: sanitized.executionHarness,
+        });
       delete sanitized.model;
       delete sanitized.modelConfig;
     }

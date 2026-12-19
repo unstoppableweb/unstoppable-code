@@ -972,9 +972,8 @@ export function installSplitLockFencePublisher(): () => void {
     // Loaded on use, so the fence starts without the cleanup modules.
     afterSnapshot: () => {
       import('../lib/worktree-data-purge-queue')
-        .then(
-          ({ listWorktreePageThroughCore, sweepPendingWorktreeDataPurges }) =>
-            sweepPendingWorktreeDataPurges(listWorktreePageThroughCore),
+        .then(({ requestWorktreeDataPurgeSweep }) =>
+          requestWorktreeDataPurgeSweep(),
         )
         .catch(warnDataPurgeNotSwept);
     },

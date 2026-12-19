@@ -76,6 +76,17 @@ function generateAccountProxyClientKey(): string {
 }
 
 /**
+ * Thrown when `stillWanted` turns false between management requests, such as
+ * after a proxy opt-out: nothing more is sent with the management key.
+ */
+export class AccountProxyClientKeyCheckCancelled extends Error {
+  constructor() {
+    super('The account proxy client key check was cancelled.');
+    this.name = 'AccountProxyClientKeyCheckCancelled';
+  }
+}
+
+/**
  * Returns this device's client key, adding a new one to the server when the
  * stored key is missing or the server no longer lists it. Returns null for a
  * server with no client keys at all: it accepts every request, and adding a
@@ -85,21 +96,38 @@ export async function ensureAccountProxyClientKey(
   connection: AccountProxyConnection,
   managementKey: string,
   storedKey: string | null,
-  options: { readonly settleMs?: number } = {},
+  options: {
+    readonly settleMs?: number;
+    /**
+     * Checked before every management request; false stops the check with
+     * {@link AccountProxyClientKeyCheckCancelled} so an opt-out or connection
+     * change that lands mid-repair stops the management key being sent.
+     */
+    readonly stillWanted?: () => boolean;
+  } = {},
 ): Promise<string | null> {
+  const guard = (): void => {
+    if (options.stillWanted && !options.stillWanted()) {
+      throw new AccountProxyClientKeyCheckCancelled();
+    }
+  };
+  guard();
   const keys = await listClientKeys(connection, managementKey);
   if (keys.length === 0) return null;
   if (storedKey && keys.includes(storedKey)) return storedKey;
   const key = generateAccountProxyClientKey();
   let current = keys;
   for (let attempt = 0; attempt < KEY_WRITE_ATTEMPTS; attempt += 1) {
+    guard();
     await writeClientKeys(connection, managementKey, [...current, key]);
+    guard();
     if (!(await listClientKeys(connection, managementKey)).includes(key)) {
       throw new AccountProxyManagementError('unexpected');
     }
     // A device that read the list before this write lands its own write a
     // moment later; check again and merge this key back in if it was dropped.
     await delay(options.settleMs ?? KEY_SETTLE_MS);
+    guard();
     current = await listClientKeys(connection, managementKey);
     if (current.includes(key)) return key;
     // The server was emptied in between: it is open, so the key is not added.

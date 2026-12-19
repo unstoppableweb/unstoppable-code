@@ -1006,14 +1006,6 @@ export function markDaemonPluginDefaultsUnsettled(
   joinOwedReconcile(workspaceId, {});
 }
 
-/** A daemon save or uncertain reply invalidates the process-local layer too. */
-export async function reconcileDaemonPluginDefaults(
-  workspaceId: string,
-): Promise<void> {
-  markLayerUnsettled(workspaceId);
-  await reconcilePluginDefaultsInline(workspaceId, {});
-}
-
 /** The settings save retains its main-owned telemetry on either route. */
 export async function recordWorkspacePluginDefaultsSave(
   workspaceId: string,

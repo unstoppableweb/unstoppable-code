@@ -97,8 +97,9 @@ const CAPSULE_SIZE: Record<ComposerSendButtonTapTarget, string> = {
   touch: 'h-11 gap-1.5 px-3 lg:h-8',
 };
 
-const BASE =
-  'focus-ring inline-flex items-center justify-center rounded-full fg-emphasis transition-transform enabled:active:scale-97 disabled:cursor-not-allowed';
+const BASE_SHAPE =
+  'focus-ring inline-flex items-center justify-center rounded-full transition-transform enabled:active:scale-97 disabled:cursor-not-allowed';
+const BASE = `${BASE_SHAPE} fg-emphasis`;
 
 const MUTED_DISABLED =
   'disabled:bg-muted disabled:fg-tertiary disabled:opacity-100';
@@ -716,12 +717,18 @@ export const SHARED_CONTROL_RECIPES = {
     rowSized,
     size,
     selected,
+    twoLine = false,
   }: {
     rowSized: boolean;
     size: 'item' | 'compact' | 'row';
     selected: boolean;
+    /**
+     * A title over a second line, as a worktree row reads: the 44px row
+     * height instead of 32px ("Shared with you", CAN-10561).
+     */
+    twoLine?: boolean;
   }) =>
-    `focus-ring flex pr-1.5 ${rowSized ? 'h-8 rounded-row' : 'h-7 rounded-md'} pointer-coarse:min-h-11 w-full items-center ${SIDEBAR_ROW_GRID_CLASSNAME} text-left ${size === 'item' ? 'text-s leading-snug' : 'text-xs'} transition-colors ${
+    `focus-ring flex pr-1.5 ${twoLine ? 'min-h-11 py-1 rounded-row' : rowSized ? 'h-8 rounded-row' : 'h-7 rounded-md'} pointer-coarse:min-h-11 w-full items-center ${SIDEBAR_ROW_GRID_CLASSNAME} text-left ${size === 'item' ? 'text-s leading-snug' : 'text-xs'} transition-colors ${
       // Idle in the grey of the worktree and chat rows it sits under.
       selected
         ? SIDEBAR_ITEM_SELECTED_CLASSNAME
@@ -731,10 +738,18 @@ export const SHARED_CONTROL_RECIPES = {
     `electron-no-drag focus-ring flex h-6 w-8 items-center justify-center rounded-full transition-colors ${TONE_CLASS_NAMES[tone]}`,
   'composer-send': ({
     tapTarget,
+    tone = 'accent',
   }: {
     tapTarget: ComposerSendButtonTapTarget;
+    /**
+     * `neutral`: the message starts no turn (a live share room message,
+     * CAN-10563), so send drops the accent that marks asking the agent.
+     */
+    tone?: 'accent' | 'neutral';
   }) =>
-    `${BASE} ${ROUND_SIZE[tapTarget]} bg-accent enabled:hover:bg-accent/90 ${MUTED_DISABLED}`,
+    tone === 'neutral'
+      ? `${BASE_SHAPE} ${ROUND_SIZE[tapTarget]} bg-secondary fg-primary enabled:hover:bg-muted ${MUTED_DISABLED}`
+      : `${BASE} ${ROUND_SIZE[tapTarget]} bg-accent enabled:hover:bg-accent/90 ${MUTED_DISABLED}`,
   'composer-stop': ({
     tapTarget,
     showArmed,

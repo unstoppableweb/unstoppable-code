@@ -85,6 +85,11 @@ export interface InstalledItemStatusPort {
     pluginMutationTarget?: InstalledItemRef,
     context?: WorkspaceContext | null,
   ): Promise<InstalledItemRecord[]>;
+  /**
+   * True when `list` failed only because the device MCP inventory couldn't
+   * be read (CAN-10371), not because an item's own state is unknown.
+   */
+  inventoryUnavailable?(this: void, error: unknown): boolean;
   scopeSelections(
     this: void,
     context: WorkspaceContext | null | undefined,
@@ -1051,6 +1056,8 @@ export function createInstalledItemStatusService(
     fallback?: InstalledItemSnapshot,
     requestedContext?: WorkspaceContext | null,
     admission?: InstalledItemMutationAdmission,
+    /** Every write the change made was acknowledged by its authority. */
+    writesConfirmed = false,
   ): Promise<InstalledItemMutationResult> {
     try {
       await admission?.validateCurrent();
@@ -1075,7 +1082,7 @@ export function createInstalledItemStatusService(
       const records = await port.list(undefined, context);
       const preferences = await readCanonicalPreferences();
       current = await scopedSnapshot(records, preferences, context);
-    } catch {
+    } catch (error) {
       let authorityCurrent = true;
       try {
         await admission?.validateCurrent();
@@ -1099,14 +1106,20 @@ export function createInstalledItemStatusService(
             })),
           }
         : { items: [] };
-      for (const item of current.items)
+      // A confirmed change stays a success when only the refreshed list
+      // couldn't be read: its items carry the unavailable notice instead.
+      const staleListOnly =
+        writesConfirmed &&
+        authorityCurrent &&
+        port.inventoryUnavailable?.(error) === true;
+      for (const item of staleListOnly ? [] : current.items)
         errors.push({
           target: item.target,
           code: 'state_unavailable',
           message: 'Current installed-item state is unavailable.',
           retryable: true,
         });
-      if (!current.items.length)
+      if (!staleListOnly && !current.items.length)
         errors.push({
           target,
           code: 'state_unavailable',
@@ -1842,6 +1855,14 @@ export function createInstalledItemStatusService(
             });
           }
         }
+        // An MCP change is confirmed by its config write and selection
+        // update; listing it again only re-reads them (CAN-10371).
+        const writesConfirmed =
+          errors.length === 0 &&
+          targets.every(
+            ({ ref }) =>
+              ref.kind === 'mcp-config' || ref.kind === 'account-mcp',
+          );
         try {
           await verifyPersistedIntent(
             request.status,
@@ -1850,7 +1871,15 @@ export function createInstalledItemStatusService(
             errors,
             admission,
           );
-        } catch {
+        } catch (error) {
+          if (writesConfirmed && port.inventoryUnavailable?.(error) === true)
+            return {
+              errors,
+              target,
+              fallback,
+              requestedScope,
+              writesConfirmed,
+            };
           errors.push({
             target,
             code: 'state_unavailable',
@@ -1859,7 +1888,7 @@ export function createInstalledItemStatusService(
             retryable: true,
           });
         }
-        return { errors, target, fallback, requestedScope };
+        return { errors, target, fallback, requestedScope, writesConfirmed };
       });
       const committed = await change.catch((error: unknown) =>
         reportRefusal(request.target, error),
@@ -1873,6 +1902,7 @@ export function createInstalledItemStatusService(
         committed.fallback,
         committed.requestedScope,
         admission,
+        committed.writesConfirmed,
       );
     },
     uninstall(raw, admission): Promise<InstalledItemMutationResult> {

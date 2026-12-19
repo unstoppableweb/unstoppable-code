@@ -3,7 +3,10 @@ import { findAccountMcpConnection } from '../canopy-cloud/mcp-connections';
 import { getMcpHttpAuthDefault } from '@canopy/execution-engine/lib/mcp-http-auth';
 import {
   readMcpAccountIndexEntry,
+  readMcpAccountIndexLookup,
   withAccountMcpProxy,
+  type McpAccountIndexFields,
+  type McpAccountIndexLookup,
 } from './account-routing';
 import { getMcpHttpProxyService } from './http-proxy-service';
 import { computeMcpToolsSourceFingerprint } from '@canopy/core-runtime/node/catalog';
@@ -173,6 +176,13 @@ async function readMcpToolsCacheStrict(): Promise<McpServerToolsCacheFile> {
 
 let toolsCacheMutationQueue: Promise<void> = Promise.resolve();
 
+/** Marks a {@link mcpToolsSourceFingerprint} that is never cached. */
+const UNCACHED_SOURCE_PREFIX = 'uncached-index:';
+
+function isUncachedSource(fingerprint: string | undefined): boolean {
+  return fingerprint?.startsWith(UNCACHED_SOURCE_PREFIX) === true;
+}
+
 export async function writeMcpToolsCacheEntry(
   serverId: string,
   configId: string,
@@ -180,6 +190,7 @@ export async function writeMcpToolsCacheEntry(
   isCurrent?: () => Promise<boolean>,
   canPublish?: () => boolean,
 ): Promise<void> {
+  if (isUncachedSource(entry.sourceFingerprint)) return;
   const mutation = toolsCacheMutationQueue.then(() =>
     withMcpToolsCacheLock(async () => {
       const cache = await readMcpToolsCache();
@@ -205,6 +216,7 @@ export async function getMcpToolsCacheEntry(
   /** Throw on a cache read that fails, instead of reading it as empty. */
   options?: { readonly strict?: boolean },
 ): Promise<McpServerToolsCacheEntry | null> {
+  if (isUncachedSource(expectedSourceFingerprint)) return null;
   const cache = options?.strict
     ? await readMcpToolsCacheStrict()
     : await readMcpToolsCache();
@@ -230,8 +242,21 @@ export async function mcpToolsSourceFingerprint(
   definition: McpServerDefinitionData,
   config: McpServerConfigData,
   oauthRevision = 'missing',
+  /** The server's index row when the caller already looked it up. */
+  options?:
+    | { readonly indexEntry: McpAccountIndexFields | undefined }
+    | { readonly lookup: McpAccountIndexLookup },
 ): Promise<string> {
-  const indexEntry = await readMcpAccountIndexEntry(definition.id);
+  const indexLookup: McpAccountIndexLookup =
+    options === undefined
+      ? await readMcpAccountIndexLookup(definition.id)
+      : 'lookup' in options
+        ? options.lookup
+        : options.indexEntry
+          ? { kind: 'row', fields: options.indexEntry }
+          : { kind: 'none' };
+  const indexEntry =
+    indexLookup.kind === 'row' ? indexLookup.fields : undefined;
   const preferences = await readPreferencesFile();
   const handler = getMcpHttpAuthDefault(
     definition,
@@ -247,7 +272,7 @@ export async function mcpToolsSourceFingerprint(
         }).catch((): undefined => undefined)
       : undefined;
 
-  return computeMcpToolsSourceFingerprint({
+  const fingerprint = computeMcpToolsSourceFingerprint({
     definition,
     config,
     oauthRevision,
@@ -255,6 +280,12 @@ export async function mcpToolsSourceFingerprint(
     accountConnectionId: indexEntry?.accountConnectionId,
     connection,
   });
+  // An unknown row routes with no binding, so its source is computed that
+  // way and stays comparable, but a binding may exist: nothing is cached or
+  // served under it (CAN-10371).
+  return indexLookup.kind === 'unknown'
+    ? `${UNCACHED_SOURCE_PREFIX}${fingerprint}`
+    : fingerprint;
 }
 
 export function mergeConfigIntoDefinition(

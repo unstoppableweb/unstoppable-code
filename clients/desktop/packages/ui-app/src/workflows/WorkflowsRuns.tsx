@@ -90,6 +90,7 @@ const RUN_MENU_ROWS: Readonly<
   respond: { icon: <MessageIcon />, group: 'chat' },
   'go-to-chat': { icon: <ChatIcon />, group: 'chat' },
   'edit-limit': { icon: <SettingsIcon />, group: 'open' },
+  'review-bot-mode': { icon: <SettingsIcon />, group: 'open' },
   hide: { icon: <EyeOffIcon />, removal: true },
   cancel: { icon: <StopIcon />, destructive: true },
 };
@@ -120,18 +121,33 @@ function afterNextDraw(run: () => void): () => void {
  */
 export function WorkflowRunStatusGlyph({
   status,
+  attention,
 }: {
   readonly status: WorkflowRunStatus;
+  /** A stop that waits on the person shows as Needs you, not Failed. */
+  readonly attention?: WorkflowRunRow['attention'];
 }): JSX.Element {
-  const label = WORKFLOW_RUN_STATUS_LABELS[status];
+  const label =
+    attention?.kind !== 'bot-mode'
+      ? WORKFLOW_RUN_STATUS_LABELS[status]
+      : attention.needsApproval
+        ? 'Needs your approval'
+        : 'Stopped by Bot mode';
   return (
     <Tooltip label={label}>
       <span
         className="flex h-5 w-4 shrink-0 items-center justify-center"
         data-status={status}
+        data-attention={attention?.kind}
         data-testid="workflows-run-status"
       >
-        <StatusGlyph state={workflowRunStatusGlyphState(status)} />
+        <StatusGlyph
+          state={
+            attention?.kind === 'bot-mode'
+              ? 'needs-you'
+              : workflowRunStatusGlyphState(status)
+          }
+        />
         <span className="sr-only">{label}</span>
       </span>
     </Tooltip>
@@ -434,7 +450,10 @@ export const WorkflowsRunsTable = memo(function WorkflowsRunsTable({
               >
                 <DataTableCell tone="primary">
                   <div className="flex min-w-0 gap-2">
-                    <WorkflowRunStatusGlyph status={row.status} />
+                    <WorkflowRunStatusGlyph
+                      status={row.status}
+                      attention={row.attention}
+                    />
                     <div className="flex min-w-0 flex-col gap-1">
                       <span className="flex min-w-0 items-center gap-1.5">
                         <span

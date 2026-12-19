@@ -44,9 +44,9 @@
     "chat-search:updated": "3279b2989130ee7aeea331eebc0201da",
     "chat:cancel": "c58fe62e00cb82b567c81d8028dcd164",
     "chat:command": "1219db8a63b79a48348a03d64897ba54",
-    "chat:event": "38e5c66e1272fdaba29c620e90db1447",
-    "chat:get-state": "455bea9c17e71de91877d92f809c565b",
-    "chat:get-transcript-page": "5f6d90889d2f16f1f800dcdc19830e95",
+    "chat:event": "c590f9ad20a6c22f12251f3242d13aaa",
+    "chat:get-state": "bfe64f70261bc089d20f22dad5c2b7ee",
+    "chat:get-transcript-page": "cc85c5b25f3c9430c0ba843dc4137128",
     "chat:queue-cancel": "3dc9775b61a06dccfe4782a505486c54",
     "chat:queue-edit": "c22c0e2847bb9448733246e541f23071",
     "chat:queue-force": "9dcb651e368e01763ebb937a18e2c612",
@@ -58,10 +58,10 @@
     "chat:read-delegation-content": "c03b7f76cd15b395bf9c5b577b4e6a74",
     "chat:read-delegation-page": "c03b7f76cd15b395bf9c5b577b4e6a74",
     "chat:read-visual": "23e58d7a12b51ce12639d64678c68028",
-    "chat:send-message": "d81fcc230be39eef6a53f62a7c0a0eee",
+    "chat:send-message": "4f642f0658417ac3fd3b57433f8f7d43",
     "chat:set-interest": "ed3f4e9c7ceaefb2d01241be6f7c614a",
     "chat:set-state-scopes": "ed3f4e9c7ceaefb2d01241be6f7c614a",
-    "chat:state-changed": "75cd158e87d45d316fee82a0142347ac",
+    "chat:state-changed": "40ae693a19079b9ca987d227fff82149",
     "claude-mods:get": "b9dfb904b13996cec92989e4333b66ac",
     "claude-mods:surface-command": "ed3f4e9c7ceaefb2d01241be6f7c614a",
     "claude-mods:surface-push": "801db58eccad7202170dea67a4822b4c",
@@ -151,25 +151,25 @@
     "personal-organization-upgrade:convert": "01a9d7372d0a75773188f99621735106",
     "personal-organization-upgrade:list": "6101ed85b980baafd88363a17b99a4d0",
     "personal-organization-upgrade:status": "e30de21f6e2fab099e44c120c67c8313",
-    "pipelines:cancel-execution": "2f5cf486aa4d4e44c459a35d4ad5af30",
+    "pipelines:cancel-execution": "0b132a8d9e00d4480246ce6b6e5fa59d",
     "pipelines:curated-import": "4ca9360919d43197aa48f14e58eca3de",
     "pipelines:discover-project": "81a7f3ecb5ea5882e431fdf151eb5914",
-    "pipelines:execute": "4d99dc0c8c379d7c31e1332bc302521f",
-    "pipelines:execution-event": "9f1b72495a08280a4016168d06b308ec",
+    "pipelines:execute": "414cc84eb8f90448c416e910b2dabf0c",
+    "pipelines:execution-event": "9ccf2a7f3e02f282e34e1edc5eb1619a",
     "pipelines:get": "31c411c9f41d27ed326d0daee6e42542",
-    "pipelines:get-execution": "b75d759962e5c424eb522a7f6564d381",
+    "pipelines:get-execution": "ca91d6e34b1429f15b7859b47d07838e",
     "pipelines:get-for-worktree": "3e21e4c9d2533be8aa87cd91a9f02ba0",
     "pipelines:get-worktree-execution": "6ca33bedd588e6760f70033b10722e94",
     "pipelines:list": "f1ccd1249276b8ae503170cebe2aca17",
-    "pipelines:list-executions": "4c9cffb3d6aa29b349abe5c09e3cf958",
-    "pipelines:list-for-worktree": "33010ef767f5ad457ce527f76ae90aca",
+    "pipelines:list-executions": "63342681e0019c3be8d6efa596a013b3",
+    "pipelines:list-for-worktree": "cdd5b5d99dd5f2439585722ab8d53cdf",
     "pipelines:list-worktree-executions": "cf2da72379c87ca9dd4b871720b062ee",
     "pipelines:queue-event": "4ab9f786ec59e4a8ef8301f7f2f74ee6",
     "pipelines:read-report-file": "7c2940292a5f293d78281c491dea9425",
     "pipelines:read-step-log": "f765d57d4fc0d67b1c7ca99ba08e4a34",
-    "pipelines:rerun-execution": "96494326bda94b79727f2952beb0893b",
-    "pipelines:resume": "9623e61e5b818ddb422a105662217b7e",
-    "pipelines:retry-execution": "96494326bda94b79727f2952beb0893b",
+    "pipelines:rerun-execution": "c44a34c31059170ee5d7ebe6341277a9",
+    "pipelines:resume": "bad5e8c93d83bbfa680f180343bb0bec",
+    "pipelines:retry-execution": "c44a34c31059170ee5d7ebe6341277a9",
     "pipelines:step-output-event": "b189b6d662881260d02fa9712d7719aa",
     "plugin-catalog:list": "7c4b93036038f30ff93220271a6c9c9f",
     "plugins:install-built-in-plugin": "7956090b357220f7f4fbdfe390477f7f",
@@ -219,7 +219,7 @@
     "tracked-plans:updated": "3e0848032c8d15b37bc10ba22f5b73bd",
     "voice-call:event": "031ac267d0f823410a1950993c415587",
     "voice-call:signal": "cf60611792755900467429ab608f1237",
-    "work-entries:create": "80f645ca7180f299fb207da47d8beecd",
+    "work-entries:create": "391e597dd9a42e0a893326e275414d01",
     "work-entries:delete": "d1dbdbe5722a84488a63827f18268746",
     "work-entries:list": "dd51b6d4a92c7bdfddd52c163d260b39",
     "work-entries:list-archived": "a80b161712f7d291fae162db1f96fd80",
@@ -319,8 +319,8 @@
       },
       "approval:auto-resolved": {
         "capability": "approvals",
-        "shape": "1e3ea7a00dd03e194118e9cd4c0feae6",
-        "fingerprint": "9fa61e81451b767a7de012fef4d8d05d"
+        "shape": "1ac6ff60b456433bdb14fcdab34707d0",
+        "fingerprint": "b547b2de4a57b752eaccfe9e24b89a50"
       },
       "approval:cancelled": {
         "capability": "approvals",
@@ -390,23 +390,23 @@
       },
       "chat:event": {
         "capability": "chats",
-        "shape": "38e5c66e1272fdaba29c620e90db1447",
-        "fingerprint": "526d13acd6049c6b86fd73ab167a9cb3"
+        "shape": "c590f9ad20a6c22f12251f3242d13aaa",
+        "fingerprint": "13ba60a506575db1cd8de07bea33f07a"
       },
       "chat:get-state": {
         "capability": "chats",
-        "shape": "455bea9c17e71de91877d92f809c565b",
-        "fingerprint": "6199b508da3f573dd638d9b1b4df77dd"
+        "shape": "bfe64f70261bc089d20f22dad5c2b7ee",
+        "fingerprint": "73c335ff74de1b4a79efcac02da1e07c"
       },
       "chat:get-transcript-page": {
         "capability": "chats",
-        "shape": "5f6d90889d2f16f1f800dcdc19830e95",
-        "fingerprint": "99f454d8949cc40d5a05d8637fffa4d1"
+        "shape": "cc85c5b25f3c9430c0ba843dc4137128",
+        "fingerprint": "32eece54d0b1d7efed88858551e01fbe"
       },
       "chat:load-tabs": {
         "capability": "chats",
-        "shape": "79fa7ac28c6f912d4a43dad286aa4984",
-        "fingerprint": "81b14ba4cb8ba65982d472f878c9471d"
+        "shape": "c78425708de4c03d6b054eeb51526b61",
+        "fingerprint": "604413dfc521250f79510b14f5702e97"
       },
       "chat:model-change": {
         "capability": "settings",
@@ -481,8 +481,8 @@
       },
       "chat:state-changed": {
         "capability": "chats",
-        "shape": "75cd158e87d45d316fee82a0142347ac",
-        "fingerprint": "53f5e850226a43d98e51769381b14646"
+        "shape": "40ae693a19079b9ca987d227fff82149",
+        "fingerprint": "602856671bc5a2de723474be7d20bc18"
       },
       "desktop:session-snapshot": {
         "capability": "sidebar",
@@ -675,8 +675,8 @@
           "schemaVersion",
           "worktreeId"
         ],
-        "shape": "29f3b55d3d8ded9320503e71f0dd6568",
-        "fingerprint": "7d29273e3d08d85856b0e0a6fb0df1c2"
+        "shape": "1e1ffa6b3e55084772439082cad8962f",
+        "fingerprint": "2fbb2a118d8ddd4069841199372efef2"
       },
       "chat:command#chat.dismiss_attention": {
         "capability": "readState",
@@ -979,28 +979,28 @@
       },
       {
         "channel": "approval:auto-resolved",
-        "fingerprint": "9fa61e81451b767a7de012fef4d8d05d",
-        "reason": "Additive (CAN-10391): ChatAgentSentInfo gains an optional top-level botName, a custom Bot sender's stored name captured when the message was accepted, shown after that Bot is deleted. Older readers rebuild agentSent through parseChatAgentSentInfo and drop the key, showing \"Unknown Bot\" as before; requests from older peers are unchanged."
+        "fingerprint": "b547b2de4a57b752eaccfe9e24b89a50",
+        "reason": "Additive (CAN-10563): the transcript block union gains the display-only live_share_presence block, and live_share_comment gains optional byOwner and continued. Both exist only in the owner's renderer, merged into its list; transcript storage refuses them and no host sends them on this channel, so deployed clients never receive either."
       },
       {
         "channel": "chat:event",
-        "fingerprint": "526d13acd6049c6b86fd73ab167a9cb3",
-        "reason": "Additive (CAN-10391): ChatAgentSentInfo gains an optional top-level botName, a custom Bot sender's stored name captured when the message was accepted, shown after that Bot is deleted. Older readers rebuild agentSent through parseChatAgentSentInfo and drop the key, showing \"Unknown Bot\" as before; requests from older peers are unchanged."
+        "fingerprint": "13ba60a506575db1cd8de07bea33f07a",
+        "reason": "Additive (CAN-10563): the transcript block union gains the display-only live_share_presence block, and live_share_comment gains optional byOwner and continued. Both exist only in the owner's renderer, merged into its list; transcript storage refuses them and no host sends them on this channel, so deployed clients never receive either."
       },
       {
         "channel": "chat:get-state",
-        "fingerprint": "6199b508da3f573dd638d9b1b4df77dd",
-        "reason": "Additive (CAN-10391): ChatAgentSentInfo gains an optional top-level botName, a custom Bot sender's stored name captured when the message was accepted, shown after that Bot is deleted. Older readers rebuild agentSent through parseChatAgentSentInfo and drop the key, showing \"Unknown Bot\" as before; requests from older peers are unchanged."
+        "fingerprint": "73c335ff74de1b4a79efcac02da1e07c",
+        "reason": "Additive (CAN-10563): the transcript block union gains the display-only live_share_presence block, and live_share_comment gains optional byOwner and continued. Both exist only in the owner's renderer, merged into its list; transcript storage refuses them and no host sends them on this channel, so deployed clients never receive either."
       },
       {
         "channel": "chat:get-transcript-page",
-        "fingerprint": "99f454d8949cc40d5a05d8637fffa4d1",
-        "reason": "Additive (CAN-10391): ChatAgentSentInfo gains an optional top-level botName, a custom Bot sender's stored name captured when the message was accepted, shown after that Bot is deleted. Older readers rebuild agentSent through parseChatAgentSentInfo and drop the key, showing \"Unknown Bot\" as before; requests from older peers are unchanged."
+        "fingerprint": "32eece54d0b1d7efed88858551e01fbe",
+        "reason": "Additive (CAN-10563): the transcript block union gains the display-only live_share_presence block, and live_share_comment gains optional byOwner and continued. Both exist only in the owner's renderer, merged into its list; transcript storage refuses them and no host sends them on this channel, so deployed clients never receive either."
       },
       {
         "channel": "chat:load-tabs",
-        "fingerprint": "81b14ba4cb8ba65982d472f878c9471d",
-        "reason": "Additive (CAN-10391): ChatAgentSentInfo gains an optional top-level botName, a custom Bot sender's stored name captured when the message was accepted, shown after that Bot is deleted. Older readers rebuild agentSent through parseChatAgentSentInfo and drop the key, showing \"Unknown Bot\" as before; requests from older peers are unchanged."
+        "fingerprint": "604413dfc521250f79510b14f5702e97",
+        "reason": "Additive (CAN-10563): the transcript block union gains the display-only live_share_presence block, and live_share_comment gains optional byOwner and continued. Both exist only in the owner's renderer, merged into its list; transcript storage refuses them and no host sends them on this channel, so deployed clients never receive either."
       },
       {
         "channel": "chat:queue-get-snapshot",
@@ -1014,8 +1014,8 @@
       },
       {
         "channel": "chat:state-changed",
-        "fingerprint": "53f5e850226a43d98e51769381b14646",
-        "reason": "Additive (CAN-10391): ChatAgentSentInfo gains an optional top-level botName, a custom Bot sender's stored name captured when the message was accepted, shown after that Bot is deleted. Older readers rebuild agentSent through parseChatAgentSentInfo and drop the key, showing \"Unknown Bot\" as before; requests from older peers are unchanged."
+        "fingerprint": "602856671bc5a2de723474be7d20bc18",
+        "reason": "Additive (CAN-10563): the transcript block union gains the display-only live_share_presence block, and live_share_comment gains optional byOwner and continued. Both exist only in the owner's renderer, merged into its list; transcript storage refuses them and no host sends them on this channel, so deployed clients never receive either."
       },
       {
         "channel": "desktop:session-snapshot",
@@ -1024,8 +1024,8 @@
       },
       {
         "channel": "chat:command#chat.create_tab",
-        "fingerprint": "7d29273e3d08d85856b0e0a6fb0df1c2",
-        "reason": "Additive (CAN-10391): ChatAgentSentInfo gains an optional top-level botName, a custom Bot sender's stored name captured when the message was accepted, shown after that Bot is deleted. Older readers rebuild agentSent through parseChatAgentSentInfo and drop the key, showing \"Unknown Bot\" as before; requests from older peers are unchanged."
+        "fingerprint": "2fbb2a118d8ddd4069841199372efef2",
+        "reason": "Additive (CAN-10563): the transcript block union gains the display-only live_share_presence block, and live_share_comment gains optional byOwner and continued. Both exist only in the owner's renderer, merged into its list; transcript storage refuses them and no host sends them on this channel, so deployed clients never receive either."
       },
       {
         "channel": "chat:command#chat.send_message",

@@ -2,7 +2,12 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import * as path from 'node:path';
 import { readFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
+import { isSea } from 'node:sea';
 import { hostPlatformOperatingSystem } from '@canopy/core-platform';
+import {
+  ghChildEnvironment,
+  locateBundledGh,
+} from '@canopy/core-platform/bundled-gh';
 import {
   CanopyOperationError,
   canopyCancelledError,
@@ -29,10 +34,6 @@ import {
 } from '@canopy/core-runtime/node/operations';
 import { parseSkillLock } from '@canopy/core-runtime/node/catalog/skill-lock-read';
 import {
-  CloudCopyConsentStore,
-  type CloudCopyConsent,
-} from '@canopy/core-runtime/node/catalog/skill-store/cloud-copy-consents';
-import {
   assertStoredSkillContext,
   configureSkillStoreHost,
   configureSkillStorePeer,
@@ -46,8 +47,8 @@ import {
 import { sanitizeName } from '@canopy/core-runtime/node/catalog/skill-store/installer';
 import * as lockFile from '@canopy/core-runtime/node/catalog/skill-store/lock-file';
 import * as skillPaths from '@canopy/core-runtime/node/catalog/skill-store/paths';
-import * as skillMutations from '@canopy/core-runtime/node/catalog/skill-store/skill-mutations';
-import * as skillService from '@canopy/core-runtime/node/catalog/skill-store/skill-service';
+import * as skillService from '@canopy/core-runtime/node/catalog/skill-store/skill-writer';
+import type { CloudCopyConsent } from '@canopy/core-runtime/node/catalog/skill-store/skill-writer';
 import type { WriteRawSkillRequest } from '@canopy/core-runtime/node/catalog/skill-store/types';
 import {
   AppErrorSchema,
@@ -87,6 +88,7 @@ import {
   type AllowlistedHttpsClient,
 } from './allowlisted-https';
 import { createDaemonEgressPolicy } from './egress-policy';
+import { createGitHubCliTokenRun } from './github-cli-credential';
 import type {
   SkillHostChannel,
   SkillHostMethod,
@@ -119,14 +121,71 @@ export interface DaemonSkillStoreInputs {
   readonly logWarn: (message: string, context?: unknown) => void;
   /** Test seam: the public GitHub reads. */
   readonly github?: AllowlistedHttpsClient;
+  /**
+   * Optional GitHub token source (GITHUB_TOKEN / GH_TOKEN, else bundled `gh`
+   * login) for private-repository skill installs; absent means public reads only.
+   */
+  readonly githubToken?: () => Promise<string | null>;
+}
+
+const VALID_GITHUB_TOKEN = /^[\x21-\x7e]{1,4096}$/;
+
+/**
+ * Resolves the GitHub token for daemon skill reads: validated `GITHUB_TOKEN`
+ * or `GH_TOKEN` from the daemon environment, else the bundled `gh auth token`
+ * (no shell, launch allowlist env, bounded in time). Never logged or returned.
+ */
+export function daemonSkillGitHubToken(
+  environment: Readonly<Record<string, string | undefined>>,
+): () => Promise<string | null> {
+  let located: { readonly path: string | null } | undefined;
+  const run = createGitHubCliTokenRun({
+    ghPath: () =>
+      (located ??= {
+        path: locateBundledGh({
+          isSea: isSea(),
+          execPath: process.execPath,
+          argv1: process.argv[1],
+          platform: process.platform,
+          arch: process.arch,
+        }),
+      }).path,
+    env: ghChildEnvironment(environment),
+    platform: process.platform,
+  });
+  return async () => {
+    for (const key of ['GITHUB_TOKEN', 'GH_TOKEN'] as const) {
+      const candidate = environment[key]?.trim();
+      if (candidate && VALID_GITHUB_TOKEN.test(candidate)) return candidate;
+    }
+    const outcome = await run();
+    if (outcome.kind !== 'token') return null;
+    try {
+      const token = new TextDecoder('ascii').decode(outcome.material).trim();
+      return VALID_GITHUB_TOKEN.test(token) ? token : null;
+    } finally {
+      outcome.material.fill(0);
+    }
+  };
 }
 
 async function githubRead(
   github: AllowlistedHttpsClient,
   url: string,
   maxBytes: number,
+  options: {
+    readonly token?: string | null;
+    readonly signal?: AbortSignal;
+  } = {},
 ): Promise<Buffer> {
-  const reply = await github.get({ url, maxBytes });
+  options.signal?.throwIfAborted();
+  const reply = await github.get({
+    url,
+    maxBytes,
+    ...(options.signal && { signal: options.signal }),
+    ...(options.token && { authorization: `Bearer ${options.token}` }),
+  });
+  options.signal?.throwIfAborted();
   if (!reply.ok) throw new Error(`GitHub read refused: ${reply.reason}`);
   if (reply.status !== 200)
     throw new Error(`GitHub read failed with status ${reply.status}`);
@@ -160,18 +219,26 @@ export function daemonSkillStorePorts(
       timeoutMs: 30_000, // the client's cap; main allows 15 s per hop
     });
 
+  const githubToken = async (): Promise<string | null> =>
+    inputs.githubToken ? await inputs.githubToken().catch(() => null) : null;
+
   const fetchGitHubTree: SkillStoreHostPorts['fetchGitHubTree'] = async (
     owner,
     repo,
-    _token,
+    token,
     branch,
+    signal,
   ) => {
     let lastError: unknown = null;
     for (const candidate of branch ? [branch] : ['main', 'master']) {
+      signal?.throwIfAborted();
       try {
         // As main: a branch may hold `/`, so only the owner and repo are encoded.
         const url = `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/git/trees/${candidate}?recursive=1`;
-        const body = await githubRead(github, url, GITHUB_TREE_MAX_BYTES);
+        const body = await githubRead(github, url, GITHUB_TREE_MAX_BYTES, {
+          token,
+          ...(signal && { signal }),
+        });
         const data: unknown = JSON.parse(body.toString('utf8'));
         if (
           typeof data !== 'object' ||
@@ -190,6 +257,7 @@ export function daemonSkillStorePorts(
           treeSha: data.sha,
         };
       } catch (error) {
+        signal?.throwIfAborted();
         lastError = error;
       }
     }
@@ -211,8 +279,16 @@ export function daemonSkillStorePorts(
       atomicFile.writeFileAtomicallySync(target, data, options),
     syncDirectory: (directory) => atomicFile.syncDirectory(directory),
     syncTreeDurably: (root) => atomicFile.syncTreeDurably(root),
-    // Headers are dropped: the allowlisted client carries no credentials.
-    httpsGetBuffer: (url) => githubRead(github, url, SKILL_FILE_MAX_BYTES),
+    // Only the GitHub token the installer sets is carried, to its own host.
+    httpsGetBuffer: (url, options) => {
+      const authorization = options?.headers?.Authorization;
+      const token = authorization?.startsWith('Bearer ')
+        ? authorization.slice('Bearer '.length)
+        : authorization?.startsWith('token ')
+          ? authorization.slice('token '.length)
+          : null;
+      return githubRead(github, url, SKILL_FILE_MAX_BYTES, { token });
+    },
     parseFrontmatter: (content) => parseFrontmatter(content),
     parseFrontmatterAndBody: (raw) => parseFrontmatterAndBody(raw),
     safeReadText: (filePath) => {
@@ -227,16 +303,18 @@ export function daemonSkillStorePorts(
       getCustomSkillNameValidationError(name),
     getSkillFilePathValidationError: (filePath) =>
       getSkillFilePathValidationError(filePath),
-    getGitHubToken: () => Promise.resolve(null),
+    getGitHubToken: githubToken,
     fetchGitHubTree,
     // Main's discovery over the same tree: every SKILL.md's name and
     // description, first name wins, internal skills left out.
-    discoverSkillsFromGitHub: async (owner, repo, branch, subPath) => {
+    discoverSkillsFromGitHub: async (owner, repo, branch, subPath, signal) => {
+      const token = await githubToken();
       const { tree, resolvedBranch } = await fetchGitHubTree(
         owner,
         repo,
-        null,
+        token,
         branch,
+        signal,
       );
       const hasMarketplace = tree.some(
         (entry) =>
@@ -249,11 +327,13 @@ export function daemonSkillStorePorts(
         if (entry.type !== 'blob' || !/(^|\/)SKILL\.md$/.test(entry.path))
           continue;
         if (subPath && !entry.path.startsWith(`${subPath}/`)) continue;
+        signal?.throwIfAborted();
         try {
           const raw = await githubRead(
             github,
             `https://raw.githubusercontent.com/${owner}/${repo}/${resolvedBranch}/${entry.path}`,
             SKILL_FILE_MAX_BYTES,
+            { token, ...(signal && { signal }) },
           );
           const frontmatter = parseFrontmatter(raw.toString('utf8'));
           const { name, description, metadata } = frontmatter ?? {};
@@ -276,6 +356,7 @@ export function daemonSkillStorePorts(
           });
         } catch {
           // Main skips a skill whose SKILL.md can't be read or parsed.
+          signal?.throwIfAborted();
         }
       }
       return { skills, resolvedBranch, hasMarketplace };
@@ -1153,10 +1234,10 @@ export function createDaemonSkillCatalogWrites(options: {
   });
 
   const boundHost: SkillCatalogWriteHost = {
-    install: ({ source, skillNames }) =>
+    install: ({ source, skillNames }, abort) =>
       scoped(async () => {
         await invokeWrite('install', () =>
-          skillService.installSkills(source, [...skillNames]),
+          skillService.installSkills(source, [...skillNames], abort),
         );
         options.refreshInventory?.('skills:install');
         const parsed = parseGitHubSource(source);
@@ -1336,13 +1417,18 @@ export function createDaemonSkillCatalogWrites(options: {
     kind: DaemonSkillStoreWriteKind,
     context: CanopyHandlerContext,
     params: { _meta: { idempotencyKey: string } } & Record<string, unknown>,
-    write: (store: CloudCopyConsentStore, beforeCommit: () => void) => void,
+    write: (
+      store: skillService.CloudCopyConsentStore,
+      beforeCommit: () => void,
+    ) => void,
   ): Promise<Record<string, never>> =>
     linkRun(kind, context, params, emptyResult, (abort) =>
-      skillMutations.runSkillMutation(() => {
+      skillService.runSkillMutation(() => {
         abort.signal.throwIfAborted();
         write(
-          CloudCopyConsentStore.inSkillsRoot(skillPaths.getSkillsRootDir()),
+          skillService.CloudCopyConsentStore.inSkillsRoot(
+            skillPaths.getSkillsRootDir(),
+          ),
           abort.beforeCommit,
         );
         return Promise.resolve({});
@@ -1385,6 +1471,15 @@ export function createDaemonSkillCatalogWrites(options: {
           const { publicShare: pub, replaceInstalled: rep } = params;
           if (params.sourceRemoteId !== null && !params.sourceRemoteId.trim())
             throw buildStoreError(undefined, INVALID_ERR);
+          if (
+            params.directLocal === true &&
+            (params.sourceRemoteId !== null ||
+              pub !== null ||
+              rep !== null ||
+              params.inCollection)
+          ) {
+            throw buildStoreError(undefined, INVALID_ERR);
+          }
           throwIfAborted(context);
           const input: WriteRawSkillRequest = {
             skillName: params.skillName,
@@ -1439,10 +1534,23 @@ export function createDaemonSkillCatalogWrites(options: {
               try {
                 const written = await scoped(
                   () =>
-                    skillService.writeRawSkillForContext(input, {
-                      signal: stop.signal,
-                      beforeCommit,
-                    }),
+                    params.directLocal === true
+                      ? skillService.runSkillMutation(async () => {
+                          checkAbort();
+                          await skillService.assertNoPendingUninstall({
+                            signal: stop.signal,
+                            beforeCommit,
+                          });
+                          checkAbort();
+                          return {
+                            ...skillService.writeRawSkill(input, beforeCommit),
+                            subscriptionWarning: undefined,
+                          };
+                        })
+                      : skillService.writeRawSkillForContext(input, {
+                          signal: stop.signal,
+                          beforeCommit,
+                        }),
                   stop.signal,
                   checkAbort,
                 );

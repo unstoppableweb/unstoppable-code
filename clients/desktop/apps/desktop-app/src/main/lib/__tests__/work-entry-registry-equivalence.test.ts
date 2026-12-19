@@ -8,6 +8,7 @@ import { dataRoot, previousDataDir } from './fixtures/work-entry-registry-root';
  * these assertions.
  */
 import { randomUUID } from 'node:crypto';
+import type * as NodeFsPromises from 'node:fs/promises';
 import {
   access,
   cp,
@@ -181,6 +182,7 @@ import type { CoreWorkEntryUpdateParams } from '@canopy/protocol/canopy-core';
 import { DESKTOP_WORK_ENTRY_HOST } from '../../canopy-runtime/core-work-entry-adapter';
 import { createRemoteControlCaller } from '../../remote-projection/remote-control-caller';
 import { registerSidebarItemGroupHandlers } from '../../ipc/sidebar-item-groups';
+import { registerDaemonSidebarGroupListRouteSuite } from '../../canopy-runtime/__tests__/daemon-sidebar-group-list-route-suite';
 import { initializeSidebarItemGroups } from '../../services/sidebar-item-groups-service';
 import {
   SIDEBAR_ITEM_GROUP_COLORS,
@@ -215,6 +217,20 @@ import {
 import { createDesktopPipelineHostActions } from '../../pipelines/host-actions';
 import { W5CommitRefusedError } from '@canopy/core-runtime/node/w5/commit-log/errors';
 import { createW5WorkEntryHost } from '@canopy/core-runtime/node/work-entries/daemon-host';
+import { removeWorkspaceTarget } from '../auto-archive';
+import { MAIN_BOT_DELETION_HOST } from '../../bots/deletion-host';
+import * as PipelineOwner from '../../pipelines/daemon-pipeline-owner';
+import {
+  registerDaemonBotOwnerHandler,
+  resetDaemonBotsRouteForTesting,
+} from '../daemon-bots-route';
+import {
+  traceWorkEntryRemoval,
+  type RemovalDisk,
+  type RemovalFaults,
+  type RemovalOutcome,
+  type RemovalRoute,
+} from './fixtures/work-entry-removal-trace';
 
 // Workspace creation for import only: W5 rows on the historical Electron writer.
 jest.mock('@canopy/core-runtime/storage', () =>
@@ -229,6 +245,7 @@ jest.mock('../../observability', () => ({
   }),
 }));
 jest.mock('electron', () => ({
+  app: { isPackaged: false },
   BrowserWindow: { getAllWindows: (): never[] => [] },
   dialog: { showOpenDialog: jest.fn() },
 }));
@@ -2463,6 +2480,979 @@ describe('CAN-4727: work-entries:delete through the desktop dispatcher', () => {
   });
 });
 
+describe('CAN-9998: the automatic Work Entry archive, traced before it moves into core', () => {
+  // Pinned before `archiveWorkEntry`'s body moves into core-runtime, and left
+  // unchanged by the move. Each row pins the chat scope route and records
+  // the ordered effects, the result or error, and what stays on disk. The
+  // persisted-data cleanup is the trace's stand-in, which records every
+  // option the archive passes it.
+  interface Row {
+    readonly name: string;
+    readonly route: RemovalRoute;
+    readonly kind: Kind;
+    readonly entryId?: string;
+    readonly lastTouchedAt?: string;
+    readonly faults?: RemovalFaults;
+    readonly mainQueue?: boolean;
+    readonly sessions?: readonly string[];
+    /** False for a refusal before the teardown: no live chats to keep. */
+    readonly chats?: false;
+    readonly setup?: () => void;
+    readonly run: (
+      ws: Workspace,
+      entryId: string,
+      record: (effect: string) => void,
+    ) => Promise<unknown>;
+    /** One trace per attempt: a second one retries after the first. */
+    readonly expected: readonly Trace[];
+  }
+  interface Trace {
+    effects: readonly string[];
+    outcome: RemovalOutcome;
+    disk: RemovalDisk;
+  }
+
+  const LEGACY_BOT = 'bot_01m8s1g2qf0nex3ns0tne8ac24';
+  const CAUSE = 'cause(<ws>/a/chat-1,archive)';
+  const STRUCTURE = 'structure(structural.work-entry-archive)';
+  const CLEANUP_WARNING = 'Failed to remove attachments for this worktree';
+  const capture = (lock: boolean, routed: boolean): string =>
+    `capture(retention=7,lock=${String(lock)},routed=${String(routed)})`;
+  const PREFLIGHT = ['activeWork.check', 'retention.read'];
+  // In process: the body's own lifecycle, then the scope deletion, which
+  // holds the service's lifecycle once more inside it.
+  const LOCAL_TEARDOWN = [
+    'local.lifecycle{',
+    'queue.begin',
+    CAUSE,
+    'sessions.destroy',
+    'local.scopeDeletion{',
+    'local.lifecycle{',
+    'mode.suspend',
+  ];
+  const LOCAL_SCOPE_END = ['local.lifecycle}', 'local.scopeDeletion}'];
+  // The daemon route: a service fence per lifecycle; the scope deletion
+  // passes through and the storage fence opens at publication.
+  const DAEMON_TEARDOWN = [
+    'daemon.begin(service)',
+    'queue.begin',
+    CAUSE,
+    'sessions.destroy',
+    'mode.suspend',
+  ];
+  const daemonPublish = (lock: boolean): string[] => [
+    'daemon.begin(storage)',
+    capture(lock, true),
+    'watcher.cancel',
+    'daemon.capture',
+    'capture.committed',
+    'daemon.complete(wipe=true)',
+  ];
+  const cleanup = (wiped: boolean): string[] => [
+    'mode.discard',
+    'telemetry.drain',
+    'data.hold',
+    `cleanup(archivedChatsWiped=${String(wiped)},chatSearchDisposition=container-archived,deferLocalWatcherCancellationCommit=true,modeWriteHoldHeld=true,worktreeDataHoldHeld=true)`,
+  ];
+  const COMMITTED = [
+    'row.remove',
+    'data.release',
+    'mode.release',
+    'ledger(retained=true)',
+    'liveShare.end',
+    'watcher.commit',
+  ];
+  const localSuccess = (options: {
+    preflight: readonly string[];
+    lock: boolean;
+    standalone: boolean;
+  }): string[] => [
+    'local.lifecycle{',
+    ...options.preflight,
+    ...LOCAL_TEARDOWN,
+    capture(options.lock, false),
+    'watcher.cancel',
+    'capture.committed',
+    ...cleanup(false),
+    ...COMMITTED,
+    STRUCTURE,
+    ...LOCAL_SCOPE_END,
+    'queue.commit',
+    'local.lifecycle}',
+    ...(options.standalone ? ['standalone.emit'] : []),
+    'archived.broadcast',
+    'local.lifecycle}',
+  ];
+  const untouched = (entryId = 'a', liveChats = true): RemovalDisk => ({
+    rows: [entryId, 'b'],
+    archive: 'none',
+    entryData: true,
+    liveChats,
+  });
+  const archive = (
+    locked: boolean,
+  ): { locked: boolean; chatCount: number; archivedChatCount: number } => ({
+    locked,
+    chatCount: 1,
+    archivedChatCount: 0,
+  });
+  const removed = (locked: boolean): RemovalDisk => ({
+    rows: ['b'],
+    archive: archive(locked),
+    entryData: false,
+    liveChats: false,
+  });
+  const refused = (
+    effects: readonly string[],
+    error: { class: string; message: string },
+    disk: RemovalDisk = untouched(),
+  ): Trace[] => [{ effects, outcome: { error }, disk }];
+  // Refused before the teardown: the trace seeds no live chats.
+  const early = (
+    effects: readonly string[],
+    error: { class: string; message: string },
+    entryId = 'a',
+  ): Trace[] => refused(effects, error, untouched(entryId, false));
+  const retained = { result: { retained: true, warnings: [] } };
+
+  const autoDelete =
+    (mode: 'delete' | 'archive', trigger: 'auto-delete' | 'agent') =>
+    (
+      ws: Workspace,
+      entryId: string,
+      record: (effect: string) => void,
+    ): Promise<unknown> =>
+      removeWorkspaceTarget(
+        {
+          surface: 'cowork',
+          workspaceId: ws.id,
+          workspaceName: ws.id,
+          targetId: entryId,
+          targetName: entryId,
+          createdAt: T0,
+          lastTouchedAt: T0,
+          inactivityDays: 7,
+        },
+        { mode, teardown: 'error', branch: { kind: 'preference' } },
+        trigger,
+        trigger === 'auto-delete'
+          ? (): Promise<object> => {
+              record('revalidate');
+              return Promise.resolve({});
+            }
+          : undefined,
+      );
+  const direct =
+    (options: Partial<Parameters<typeof archiveWorkEntry>[0]> = {}) =>
+    (ws: Workspace, entryId: string): Promise<unknown> =>
+      archiveWorkEntry({ workspaceId: ws.id, entryId, ...options });
+
+  // The legacy migration's owner request, through main's real Bot owner
+  // handler, captured as it registers.
+  type OwnerHandler = NonNullable<
+    Parameters<typeof PipelineOwner.setDaemonPipelineOwnerScopeHandler>[1]
+  >;
+  let ownerHandler: OwnerHandler | undefined;
+  beforeAll(() => {
+    const spy = jest
+      .spyOn(PipelineOwner, 'setDaemonPipelineOwnerScopeHandler')
+      .mockImplementation((_scope, handler) => {
+        if (handler) ownerHandler = handler;
+      });
+    registerDaemonBotOwnerHandler();
+    spy.mockRestore();
+  });
+  // Its Labs, health and owner-closed listeners must not reach later blocks.
+  afterAll(() => {
+    resetDaemonBotsRouteForTesting();
+  });
+  const legacyMigration = (
+    _ws: Workspace,
+    taskId: string,
+  ): Promise<unknown> => {
+    if (!ownerHandler) throw new Error('No Bot owner handler');
+    return ownerHandler(
+      {
+        requestId: 'request-1',
+        executionId: 'execution-1',
+        jobId: 'job-1',
+        stepId: 'step-1',
+        childExecutionId: null,
+        attempt: 0,
+        iteration: 0,
+        owner: null,
+        deadlineAt: T1,
+        request: {
+          action: 'owner.bots.legacyMigration.archiveWorkEntry',
+          botId: LEGACY_BOT,
+          taskId,
+        },
+      },
+      new AbortController().signal,
+    );
+  };
+  const legacyRefusal = (refusal: string): RemovalOutcome => ({
+    result: {
+      result: {
+        status: 'owner',
+        value: {
+          kind: 'bots.legacyMigration.archiveWorkEntry',
+          outcome: { kind: 'failed', refusal },
+        },
+      },
+    },
+  });
+  /** The Bot registry's factory mock, which its importers share. */
+  const botRegistryMock = (): typeof BotRegistryStore =>
+    jest.requireMock<typeof BotRegistryStore>('../../bots/store-runtime');
+  const activeLegacyBot = (): void => {
+    jest
+      .spyOn(botRegistryMock(), 'readBotRegistryLoadState')
+      .mockResolvedValue({
+        status: 'ready',
+        record: { botId: LEGACY_BOT, deletedAt: null },
+      } as never);
+  };
+
+  const rows: Row[] = [
+    {
+      // The cleanup's warnings reach the Auto Delete outcome.
+      name: 'Auto Delete in delete mode',
+      route: 'in_process',
+      kind: 'cowork',
+      lastTouchedAt: T0,
+      faults: { cleanupWarnings: [CLEANUP_WARNING] },
+      run: autoDelete('delete', 'auto-delete'),
+      expected: [
+        {
+          effects: localSuccess({
+            preflight: ['activeWork.check', 'revalidate', 'retention.read'],
+            lock: false,
+            standalone: true,
+          }),
+          outcome: {
+            result: { status: 'success', warnings: [CLEANUP_WARNING] },
+          },
+          disk: removed(false),
+        },
+      ],
+    },
+    {
+      name: 'Auto Delete in archive mode',
+      route: 'in_process',
+      kind: 'cowork',
+      lastTouchedAt: T0,
+      run: autoDelete('archive', 'auto-delete'),
+      expected: [
+        {
+          effects: localSuccess({
+            preflight: ['activeWork.check', 'revalidate', 'retention.read'],
+            lock: true,
+            standalone: true,
+          }),
+          outcome: { result: { status: 'success', warnings: [] } },
+          disk: removed(true),
+        },
+      ],
+    },
+    {
+      // Its entry was touched after the candidate was read: no watermark.
+      name: 'agent-armed removal, with no watermark',
+      route: 'in_process',
+      kind: 'cowork',
+      lastTouchedAt: T1,
+      run: autoDelete('delete', 'agent'),
+      expected: [
+        {
+          effects: localSuccess({
+            preflight: PREFLIGHT,
+            lock: false,
+            standalone: true,
+          }),
+          outcome: { result: { status: 'success', warnings: [] } },
+          disk: removed(false),
+        },
+      ],
+    },
+    {
+      name: 'Bot deletion (a Bot project: no standalone emit)',
+      route: 'in_process',
+      kind: 'bot',
+      run: (ws, entryId) => MAIN_BOT_DELETION_HOST.archiveTask(ws.id, entryId),
+      expected: [
+        {
+          effects: localSuccess({
+            preflight: PREFLIGHT,
+            lock: false,
+            standalone: false,
+          }),
+          outcome: { result: undefined },
+          disk: removed(false),
+        },
+      ],
+    },
+    {
+      name: 'legacy migration refused at the first admission',
+      route: 'in_process',
+      chats: false,
+      kind: 'app-advisor',
+      faults: { activeWorkOnCall: 2 },
+      run: legacyMigration,
+      expected: [
+        {
+          effects: [
+            'local.lifecycle{',
+            ...PREFLIGHT,
+            'activeWork.check',
+            'local.lifecycle}',
+          ],
+          outcome: legacyRefusal('task_busy'),
+          disk: untouched('a', false),
+        },
+      ],
+    },
+    {
+      // The second admission runs after the session teardown: only the
+      // sessions have stopped.
+      name: 'legacy migration refused at the second admission',
+      route: 'in_process',
+      kind: 'app-advisor',
+      faults: { activeWorkOnCall: 3 },
+      setup: activeLegacyBot,
+      run: legacyMigration,
+      expected: [
+        {
+          effects: [
+            'local.lifecycle{',
+            ...PREFLIGHT,
+            'activeWork.check',
+            ...LOCAL_TEARDOWN,
+            'activeWork.check',
+            'mode.release',
+            ...LOCAL_SCOPE_END,
+            'watcher.release',
+            'queue.rollback(sessionsDestroyed=true)',
+            'local.lifecycle}',
+            'local.lifecycle}',
+          ],
+          outcome: legacyRefusal('task_busy'),
+          disk: untouched(),
+        },
+      ],
+    },
+    {
+      // The body's own Primary check is unreachable through archiveWorkEntry:
+      // this outer one, which stays in Electron, refuses first.
+      name: 'the protected Bot Primary',
+      route: 'in_process',
+      chats: false,
+      kind: 'bot',
+      entryId: BOT_PRIMARY_SCOPE_ID,
+      run: direct(),
+      expected: early(
+        [],
+        {
+          class: 'PrimaryChatProtectedError',
+          message: new PrimaryChatProtectedError('archive').message,
+        },
+        BOT_PRIMARY_SCOPE_ID,
+      ),
+    },
+    {
+      name: 'the legacy App Advisor slot',
+      route: 'in_process',
+      chats: false,
+      kind: 'app-advisor',
+      entryId: APP_ADVISOR_WORKTREE_ID,
+      run: direct(),
+      expected: early(
+        ['local.lifecycle{', 'local.lifecycle}'],
+        {
+          class: 'Error',
+          message: 'The legacy App Advisor global slot cannot be deleted',
+        },
+        APP_ADVISOR_WORKTREE_ID,
+      ),
+    },
+    {
+      name: 'an unknown entry',
+      route: 'in_process',
+      chats: false,
+      kind: 'cowork',
+      run: (ws) => archiveWorkEntry({ workspaceId: ws.id, entryId: 'missing' }),
+      expected: early(['local.lifecycle{', 'local.lifecycle}'], {
+        class: 'Error',
+        message: 'Unknown work entry missing',
+      }),
+    },
+    {
+      name: 'a changed expectedCreatedAt',
+      route: 'in_process',
+      chats: false,
+      kind: 'cowork',
+      run: direct({ expectedCreatedAt: T1 }),
+      expected: early(['local.lifecycle{', 'local.lifecycle}'], {
+        class: 'WorkspaceTargetAutoArchiveExcludedError',
+        message: 'The work entry identity changed before deletion',
+      }),
+    },
+    {
+      name: 'active work',
+      route: 'in_process',
+      chats: false,
+      kind: 'cowork',
+      faults: { activeWorkOnCall: 1 },
+      run: direct(),
+      expected: early(
+        ['local.lifecycle{', 'activeWork.check', 'local.lifecycle}'],
+        {
+          class: 'LiveDelegationsError',
+          message: BACKGROUND_WORK_REMOVAL_REFUSAL,
+        },
+      ),
+    },
+    {
+      name: 'a changed watermark',
+      route: 'in_process',
+      chats: false,
+      kind: 'cowork',
+      lastTouchedAt: T0,
+      run: direct({ expectedLastTouchedAt: T1 }),
+      expected: early(
+        ['local.lifecycle{', 'activeWork.check', 'local.lifecycle}'],
+        {
+          class: 'WorkspaceTargetAutoArchiveExcludedError',
+          message: 'Auto Delete eligibility changed before deletion',
+        },
+      ),
+    },
+    {
+      // A revalidator pins the watermark even with no expectedLastTouchedAt.
+      name: 'a revalidator with a touched entry and no watermark',
+      route: 'in_process',
+      chats: false,
+      kind: 'cowork',
+      lastTouchedAt: T0,
+      run: (ws, entryId, record) =>
+        archiveWorkEntry({
+          workspaceId: ws.id,
+          entryId,
+          revalidateAutoArchivePolicy: () => {
+            record('revalidate');
+            return Promise.resolve({});
+          },
+        }),
+      expected: early(
+        ['local.lifecycle{', 'activeWork.check', 'local.lifecycle}'],
+        {
+          class: 'WorkspaceTargetAutoArchiveExcludedError',
+          message: 'Auto Delete eligibility changed before deletion',
+        },
+      ),
+    },
+    {
+      name: 'a policy revalidation that throws',
+      route: 'in_process',
+      chats: false,
+      kind: 'cowork',
+      lastTouchedAt: T0,
+      run: (ws, entryId, record) =>
+        archiveWorkEntry({
+          workspaceId: ws.id,
+          entryId,
+          expectedLastTouchedAt: T0,
+          revalidateAutoArchivePolicy: () => {
+            record('revalidate');
+            return Promise.reject(new Error('Auto Delete is off'));
+          },
+        }),
+      expected: early(
+        [
+          'local.lifecycle{',
+          'activeWork.check',
+          'revalidate',
+          'local.lifecycle}',
+        ],
+        { class: 'Error', message: 'Auto Delete is off' },
+      ),
+    },
+    {
+      name: 'a retention read that throws',
+      route: 'in_process',
+      chats: false,
+      kind: 'cowork',
+      faults: { retention: new Error('Retention unreadable') },
+      run: direct(),
+      expected: early(['local.lifecycle{', ...PREFLIGHT, 'local.lifecycle}'], {
+        class: 'Error',
+        message: 'Retention unreadable',
+      }),
+    },
+    {
+      name: 'an admission refused at the first call, then at the second',
+      route: 'in_process',
+      kind: 'cowork',
+      run: async (ws, entryId, record) => {
+        let calls = 0;
+        const admit = (refuseOn: number) => (): void => {
+          calls += 1;
+          record(`admit#${String(calls)}`);
+          if (calls === refuseOn)
+            throw new Error(`Refused at ${String(calls)}`);
+        };
+        await archiveWorkEntry({
+          workspaceId: ws.id,
+          entryId,
+          admit: admit(1),
+        }).catch(() => undefined);
+        calls = 0;
+        return archiveWorkEntry({
+          workspaceId: ws.id,
+          entryId,
+          admit: admit(2),
+        });
+      },
+      expected: refused(
+        [
+          'local.lifecycle{',
+          ...PREFLIGHT,
+          'admit#1',
+          'local.lifecycle}',
+          'local.lifecycle{',
+          ...PREFLIGHT,
+          'admit#1',
+          ...LOCAL_TEARDOWN,
+          'admit#2',
+          'mode.release',
+          ...LOCAL_SCOPE_END,
+          'watcher.release',
+          'queue.rollback(sessionsDestroyed=true)',
+          'local.lifecycle}',
+          'local.lifecycle}',
+        ],
+        { class: 'Error', message: 'Refused at 2' },
+      ),
+    },
+    {
+      // Cause bookkeeping is best effort, per session and as a whole.
+      name: 'cause marks that throw, for two sessions',
+      route: 'in_process',
+      kind: 'cowork',
+      sessions: ['chat-1', 'chat-2'],
+      faults: { causeMark: new Error('Cause mark failed') },
+      run: direct(),
+      expected: [
+        {
+          effects: localSuccess({
+            preflight: PREFLIGHT,
+            lock: false,
+            standalone: true,
+          }).flatMap((effect) =>
+            effect === CAUSE
+              ? [CAUSE, 'cause(<ws>/a/chat-2,archive)']
+              : [effect],
+          ),
+          outcome: retained,
+          disk: removed(false),
+        },
+      ],
+    },
+    {
+      name: 'a session list that throws',
+      route: 'in_process',
+      kind: 'cowork',
+      faults: { sessionList: new Error('Sessions unreadable') },
+      run: direct(),
+      expected: [
+        {
+          effects: localSuccess({
+            preflight: PREFLIGHT,
+            lock: false,
+            standalone: true,
+          }).filter((effect) => effect !== CAUSE),
+          outcome: retained,
+          disk: removed(false),
+        },
+      ],
+    },
+    {
+      // Before any session is known destroyed: the queue rollback says so.
+      name: 'a session teardown that fails',
+      route: 'in_process',
+      kind: 'cowork',
+      faults: { sessionDestroy: new Error('Session teardown failed') },
+      run: direct(),
+      expected: refused(
+        [
+          'local.lifecycle{',
+          ...PREFLIGHT,
+          'local.lifecycle{',
+          'queue.begin',
+          CAUSE,
+          'sessions.destroy',
+          'watcher.release',
+          'queue.rollback(sessionsDestroyed=false)',
+          'local.lifecycle}',
+          'local.lifecycle}',
+        ],
+        { class: 'Error', message: 'Session teardown failed' },
+      ),
+    },
+    {
+      // Capture releases its own watcher fence, then the archive releases it.
+      name: 'a capture failure',
+      route: 'in_process',
+      kind: 'cowork',
+      faults: { capture: new Error('Capture failed') },
+      run: direct(),
+      expected: refused(
+        [
+          'local.lifecycle{',
+          ...PREFLIGHT,
+          ...LOCAL_TEARDOWN,
+          capture(false, false),
+          'watcher.cancel',
+          'watcher.release',
+          'mode.release',
+          ...LOCAL_SCOPE_END,
+          'watcher.release',
+          'queue.rollback(sessionsDestroyed=true)',
+          'local.lifecycle}',
+          'local.lifecycle}',
+        ],
+        { class: 'Error', message: 'Capture failed' },
+      ),
+    },
+    {
+      // The manifest stays; the retry appends to it and removes the row.
+      name: 'a failure after the capture, before row removal, then a retry',
+      route: 'in_process',
+      kind: 'cowork',
+      faults: { cleanupOnce: new Error('Cleanup failed') },
+      run: direct(),
+      expected: [
+        {
+          effects: [
+            'local.lifecycle{',
+            ...PREFLIGHT,
+            ...LOCAL_TEARDOWN,
+            capture(false, false),
+            'watcher.cancel',
+            'capture.committed',
+            ...cleanup(false),
+            'data.release',
+            'mode.release',
+            ...LOCAL_SCOPE_END,
+            'watcher.release',
+            'queue.rollback(sessionsDestroyed=true)',
+            'local.lifecycle}',
+            'local.lifecycle}',
+          ],
+          outcome: { error: { class: 'Error', message: 'Cleanup failed' } },
+          disk: { ...untouched(), archive: archive(false) },
+        },
+        {
+          effects: localSuccess({
+            preflight: PREFLIGHT,
+            lock: false,
+            standalone: true,
+          }),
+          outcome: retained,
+          disk: removed(false),
+        },
+      ],
+    },
+    {
+      // Today's quirk: past row removal the error still propagates and the
+      // queue deletion rolls back, with no emit and no broadcast.
+      name: 'a watcher commit failure after row removal',
+      route: 'in_process',
+      kind: 'cowork',
+      faults: { watcherCommit: new Error('Watcher commit failed') },
+      run: direct(),
+      expected: refused(
+        [
+          'local.lifecycle{',
+          ...PREFLIGHT,
+          ...LOCAL_TEARDOWN,
+          capture(false, false),
+          'watcher.cancel',
+          'capture.committed',
+          ...cleanup(false),
+          ...COMMITTED,
+          ...LOCAL_SCOPE_END,
+          'queue.rollback(sessionsDestroyed=true)',
+          'local.lifecycle}',
+          'local.lifecycle}',
+        ],
+        { class: 'Error', message: 'Watcher commit failed' },
+        removed(false),
+      ),
+    },
+    {
+      name: 'a Default Bot entry, locked',
+      route: 'in_process',
+      kind: 'app-advisor',
+      run: direct({ lockAfterArchive: true }),
+      expected: [
+        {
+          effects: localSuccess({
+            preflight: PREFLIGHT,
+            lock: true,
+            standalone: false,
+          }),
+          outcome: retained,
+          disk: removed(true),
+        },
+      ],
+    },
+    {
+      // The wipe is confirmed before the discard, the drain and the hold;
+      // the cleanup's warnings reach the result.
+      name: 'the daemon route',
+      route: 'daemon',
+      kind: 'cowork',
+      faults: { cleanupWarnings: [CLEANUP_WARNING] },
+      run: direct(),
+      expected: [
+        {
+          effects: [
+            'daemon.begin(service)',
+            ...PREFLIGHT,
+            ...DAEMON_TEARDOWN,
+            ...daemonPublish(false),
+            'secrets.revoke',
+            ...cleanup(true),
+            ...COMMITTED,
+            STRUCTURE,
+            'queue.commit',
+            'daemon.complete(wipe=false)',
+            'standalone.emit',
+            'archived.broadcast',
+            'daemon.complete(wipe=false)',
+          ],
+          outcome: {
+            result: { retained: true, warnings: [CLEANUP_WARNING] },
+          },
+          disk: removed(false),
+        },
+      ],
+    },
+    {
+      // The storage fence aborts and nothing is wiped or captured.
+      name: 'the daemon route, a capture the daemon refuses',
+      route: 'daemon',
+      kind: 'cowork',
+      faults: { daemonCapture: 'refused' },
+      run: direct(),
+      expected: refused(
+        [
+          'daemon.begin(service)',
+          ...PREFLIGHT,
+          ...DAEMON_TEARDOWN,
+          'daemon.begin(storage)',
+          capture(false, true),
+          'watcher.cancel',
+          'daemon.capture',
+          'watcher.release',
+          'daemon.abort',
+          'mode.release',
+          'watcher.release',
+          'queue.rollback(sessionsDestroyed=true)',
+          'daemon.abort',
+          'daemon.abort',
+        ],
+        {
+          class: 'CanopyOperationError',
+          message: 'The capture was refused',
+        },
+      ),
+    },
+    {
+      name: 'the daemon route, a wipe that fails after the capture',
+      route: 'daemon',
+      kind: 'cowork',
+      faults: { daemonWipe: 'fails' },
+      run: direct(),
+      expected: refused(
+        [
+          'daemon.begin(service)',
+          ...PREFLIGHT,
+          ...DAEMON_TEARDOWN,
+          ...daemonPublish(false),
+          'daemon.abort',
+          'mode.release',
+          'watcher.release',
+          'queue.rollback(sessionsDestroyed=true)',
+          'daemon.abort',
+          'daemon.abort',
+        ],
+        {
+          class: 'CanopyOperationError',
+          message: 'The wipe failed after the capture',
+        },
+        { ...untouched(), archive: archive(false) },
+      ),
+    },
+    {
+      name: 'the daemon route, a wipe the daemon rejects',
+      route: 'daemon',
+      kind: 'cowork',
+      faults: { daemonWipe: 'rejected' },
+      run: direct(),
+      expected: refused(
+        [
+          'daemon.begin(service)',
+          ...PREFLIGHT,
+          ...DAEMON_TEARDOWN,
+          ...daemonPublish(false),
+          'daemon.abort',
+          'mode.release',
+          'watcher.release',
+          'queue.rollback(sessionsDestroyed=true)',
+          'daemon.abort',
+          'daemon.abort',
+        ],
+        {
+          class: 'PrimaryChatProtectedError',
+          message: new PrimaryChatProtectedError('archive').message,
+        },
+        { ...untouched(), archive: archive(false) },
+      ),
+    },
+    {
+      // The quirk on the daemon route: both service fences abort.
+      name: 'the daemon route, a watcher commit failure after row removal',
+      route: 'daemon',
+      kind: 'cowork',
+      faults: { watcherCommit: new Error('Watcher commit failed') },
+      run: direct(),
+      expected: refused(
+        [
+          'daemon.begin(service)',
+          ...PREFLIGHT,
+          ...DAEMON_TEARDOWN,
+          ...daemonPublish(false),
+          'secrets.revoke',
+          ...cleanup(true),
+          ...COMMITTED,
+          'queue.rollback(sessionsDestroyed=true)',
+          'daemon.abort',
+          'daemon.abort',
+        ],
+        { class: 'Error', message: 'Watcher commit failed' },
+        removed(false),
+      ),
+    },
+    {
+      // A lost complete is retried once; past a committed wipe its failure
+      // is only warned about.
+      name: 'the daemon route, a service fence that fails to end after row removal',
+      route: 'daemon',
+      kind: 'cowork',
+      faults: { daemonServiceComplete: new Error('Service fence lost') },
+      run: direct(),
+      expected: [
+        {
+          effects: [
+            'daemon.begin(service)',
+            ...PREFLIGHT,
+            ...DAEMON_TEARDOWN,
+            ...daemonPublish(false),
+            'secrets.revoke',
+            ...cleanup(true),
+            ...COMMITTED,
+            STRUCTURE,
+            'queue.commit',
+            'daemon.complete(wipe=false)',
+            'daemon.complete(wipe=false)',
+            'daemon.abort',
+            'standalone.emit',
+            'archived.broadcast',
+            'daemon.complete(wipe=false)',
+            'daemon.complete(wipe=false)',
+            'daemon.abort',
+          ],
+          outcome: retained,
+          disk: removed(false),
+        },
+      ],
+    },
+    {
+      // Refused at the queue half, outside the teardown's try.
+      name: 'a scope no chat queue serves',
+      route: 'in_process',
+      chats: false,
+      kind: 'unregistered',
+      mainQueue: false,
+      run: direct(),
+      expected: early(
+        [
+          'local.lifecycle{',
+          ...PREFLIGHT,
+          'local.lifecycle{',
+          'queue.begin',
+          'local.lifecycle}',
+          'local.lifecycle}',
+        ],
+        {
+          class: 'CanopyOperationError',
+          message:
+            'Removing these chats is not available from the background service yet.',
+        },
+      ),
+    },
+  ];
+
+  test.each(rows.map((row) => [row.name, row] as const))(
+    '%s',
+    async (_name, row) => {
+      const ws = workspace(row.kind);
+      const entryId = row.entryId ?? 'a';
+      await seed(
+        ws,
+        `${bytes(
+          [entryId, 'b'].map((id) => ({
+            id,
+            title: id,
+            createdAt: T0,
+            ...(id === entryId && row.lastTouchedAt
+              ? { lastTouchedAt: row.lastTouchedAt }
+              : {}),
+            summary: MISSING_SUMMARY,
+          })),
+        )}\n`,
+      );
+      const recorder = await traceWorkEntryRemoval({
+        route: row.route,
+        workspace: ws,
+        entryId,
+        faults: row.faults,
+        mainQueue: row.mainQueue,
+        sessions: row.sessions,
+        chats: row.chats,
+      });
+      row.setup?.();
+      try {
+        const traces: Trace[] = [];
+        while (traces.length < row.expected.length) {
+          const outcome = await recorder.outcome(() =>
+            row.run(ws, entryId, recorder.record),
+          );
+          traces.push({
+            effects: recorder.effects.splice(0),
+            outcome,
+            disk: await recorder.disk(),
+          });
+        }
+        expect(traces).toEqual(row.expected);
+      } finally {
+        await recorder.dispose();
+      }
+    },
+  );
+});
+
 describe('CAN-4727: sidebar group writes through the desktop dispatcher', () => {
   // Migration golden for the four group-write channels, captured on develop
   // before they moved onto the desktop dispatcher: each answer, the group
@@ -3984,6 +4974,1533 @@ describe('CAN-4727: sidebar group writes through the desktop dispatcher', () => 
       } finally {
         unregister();
       }
+    });
+  });
+});
+
+describe('deleteWorkEntry, traced before its body moves into core (CAN-10574)', () => {
+  // Captured on the pre-move bodies. Delete and Archive from the app, Remote
+  // Control and the Portal hooks all end in deleteWorkEntry. Each row records
+  // the effects at the module exports work-entry-delete.ts and the archive
+  // capture call, the result or error, and what is left, so moving the body
+  // must leave every row as it is. Each row pins its chat route, so a new
+  // default rewrites none.
+  type ChatRoute = 'in_process' | 'daemon';
+  type Fault =
+    | 'capture'
+    | 'cleanup'
+    | 'rowRemoval'
+    | 'wipe'
+    | 'wipeRejected'
+    | 'serviceComplete'
+    | 'scopeDeletionExit'
+    | 'queueCommit'
+    | 'ledger'
+    | 'structure'
+    | 'standalone'
+    | 'broadcast'
+    | 'browserCommit'
+    | 'watcherCommit';
+  interface Failure {
+    class: string;
+    message: string;
+    /** WorkEntryRemovalRefusedError: the adapter's refusal and its cause. */
+    refusal?: string;
+    cause?: string;
+    /** A typed core error. */
+    kind?: string;
+    code?: string;
+  }
+  interface Outcome {
+    result?: unknown;
+    error?: Failure;
+  }
+  const rows = ['a', 'b'].map((id) => ({
+    id,
+    title: id,
+    createdAt: T0,
+    summary: MISSING_SUMMARY,
+  }));
+  const trace: string[] = [];
+  const faults = new Set<Fault>();
+  /** Which `assertWorktreeCanBeRemoved` call finds active work; 0 is none. */
+  let activeWorkAtCheck = 0;
+  let browserCleanupPending = false;
+  /** What the browser prepare answers: null when the entry has no browser. */
+  let browserOperation: string | null = 'browser-op';
+  let queueAdmitted = true;
+  /** Runs inside the browser retirement's prepare, after the preflight. */
+  let duringPrepare: (() => Promise<void>) | undefined;
+  let chatFixture: ReturnType<typeof createChatStateServiceFixture> | undefined;
+  let daemonRoute = false;
+  let daemonWiping = false;
+
+  const errorOf = (error: unknown): Failure => {
+    if (!(error instanceof Error))
+      return { class: typeof error, message: JSON.stringify(error) };
+    const failure: Failure = {
+      class: error.constructor.name,
+      message: error.message,
+    };
+    if (error instanceof WorkEntryRemovalRefusedError) {
+      failure.refusal = error.refusal;
+      failure.cause = error.hostError.constructor.name;
+    }
+    if (error instanceof CanopyOperationError) {
+      failure.kind = error.payload.kind;
+      if (error.payload.code !== undefined) failure.code = error.payload.code;
+    }
+    return failure;
+  };
+  const describeError = (error: unknown): string => {
+    const { class: name, message, kind, code } = errorOf(error);
+    // A typed error names its kind and code, so a trace tells them apart.
+    const typed =
+      kind === undefined
+        ? ''
+        : `(${kind}${code === undefined ? '' : ` ${code}`})`;
+    return `${name}${typed}: ${message}`;
+  };
+  const failure = (fault: Fault): Error => new Error(`${fault} failed`);
+  const fail = (fault: Fault): void => {
+    if (faults.has(fault)) throw failure(fault);
+  };
+  const field = (params: object, key: string): string => {
+    const value: unknown = Reflect.get(params, key);
+    return typeof value === 'string' ? value : JSON.stringify(value);
+  };
+  async function outcome(promise: Promise<unknown>): Promise<Outcome> {
+    try {
+      return { result: await promise };
+    } catch (error) {
+      return { error: errorOf(error) };
+    }
+  }
+
+  /** The prototype every FileHandle shares, `sync` among its methods. */
+  let fileHandleMethods: NodeFsPromises.FileHandle | undefined;
+  const sharesSync = (value: unknown): value is NodeFsPromises.FileHandle =>
+    typeof value === 'object' &&
+    value !== null &&
+    typeof Reflect.get(value, 'sync') === 'function';
+  beforeAll(async () => {
+    const { open } = await import('node:fs/promises');
+    const probe = await open(__filename, 'r');
+    const methods: unknown = Object.getPrototypeOf(probe);
+    await probe.close();
+    if (sharesSync(methods)) fileHandleMethods = methods;
+  });
+
+  beforeEach(async () => {
+    // Rows pin effects, not durability: skip the ~120 fsyncs a row makes
+    // (~700 ms on a loaded host). The file's afterEach restores them.
+    if (!fileHandleMethods) throw new Error('No FileHandle methods to stub');
+    jest.spyOn(fileHandleMethods, 'sync').mockResolvedValue(undefined);
+    trace.length = 0;
+    faults.clear();
+    activeWorkAtCheck = 0;
+    browserCleanupPending = false;
+    browserOperation = 'browser-op';
+    queueAdmitted = true;
+    duringPrepare = undefined;
+    chatFixture = undefined;
+    daemonRoute = false;
+
+    const list = CoworkWorkEntries.listWorkEntries;
+    jest
+      .spyOn(CoworkWorkEntries, 'listWorkEntries')
+      .mockImplementation((workspaceId, options) => {
+        trace.push(
+          `registry.read${options?.strictRead === true ? ' strict' : ''}`,
+        );
+        return list(workspaceId, options);
+      });
+    const exists = CoworkWorkEntries.workEntryRegistryExists;
+    jest
+      .spyOn(CoworkWorkEntries, 'workEntryRegistryExists')
+      .mockImplementation(async (workspaceId) => {
+        const found = await exists(workspaceId);
+        trace.push(`registry.exists ${String(found)}`);
+        return found;
+      });
+    const removeRow = CoworkWorkEntries.removeWorkEntryRow;
+    jest
+      .spyOn(CoworkWorkEntries, 'removeWorkEntryRow')
+      .mockImplementation((workspaceId, entryId) => {
+        trace.push(`registry.removeRow ${entryId}`);
+        return faults.has('rowRemoval')
+          ? Promise.reject(failure('rowRemoval'))
+          : removeRow(workspaceId, entryId);
+      });
+    let removableChecks = 0;
+    jest
+      .spyOn(SessionManager, 'assertWorktreeCanBeRemoved')
+      .mockImplementation(() => {
+        removableChecks += 1;
+        trace.push('sessions.assertRemovable');
+        if (removableChecks === activeWorkAtCheck)
+          throw new LiveDelegationsError(BACKGROUND_WORK_REMOVAL_REFUSAL);
+      });
+    jest
+      .spyOn(SessionManager, 'destroyWorktreeSessions')
+      .mockImplementation(() => {
+        trace.push('sessions.destroy');
+        return Promise.resolve();
+      });
+    jest
+      .spyOn(ArchiveRetention, 'resolveContainerRetentionDays')
+      .mockImplementation(() => {
+        trace.push('retention.read');
+        return Promise.resolve(7);
+      });
+
+    jest
+      .spyOn(ChatQueue, 'isMainChatQueueAdmitted')
+      .mockImplementation(() => queueAdmitted);
+    const QueueDeletion =
+      await import('../../canopy-runtime/daemon-chat-scope-queue-deletion');
+    const assertDeletable = QueueDeletion.assertChatQueueScopeDeletable;
+    jest
+      .spyOn(QueueDeletion, 'assertChatQueueScopeDeletable')
+      .mockImplementation((scope) => {
+        trace.push('queue.assertDeletable');
+        assertDeletable(scope);
+      });
+    const beginQueueDeletion = QueueDeletion.beginChatQueueScopeDeletion;
+    jest
+      .spyOn(QueueDeletion, 'beginChatQueueScopeDeletion')
+      .mockImplementation((scope) => {
+        trace.push('queue.begin');
+        const deletion = beginQueueDeletion(scope);
+        return {
+          commit: (): void => {
+            trace.push('queue.commit');
+            fail('queueCommit');
+            deletion.commit();
+          },
+          rollback: (options): void => {
+            trace.push(`queue.rollback ${JSON.stringify(options)}`);
+            deletion.rollback(options);
+          },
+        };
+      });
+
+    // The chat handle the body drives, as the deletion lifecycle hands it on.
+    const ChatArchive = await import('../../services/work-entry-chat-archive');
+    const chatArchive = ChatArchive.workEntryChatArchive;
+    jest
+      .spyOn(ChatArchive, 'workEntryChatArchive')
+      .mockImplementation((scope, local) => {
+        const chats = chatArchive(scope, local);
+        return {
+          async runWithScopeDeletionLifecycle<T>(
+            run: () => Promise<T>,
+          ): Promise<T> {
+            trace.push('chats.lifecycle.enter');
+            try {
+              return await chats.runWithScopeDeletionLifecycle(run);
+            } finally {
+              trace.push('chats.lifecycle.exit');
+            }
+          },
+          async runWithScopeDeletion(run): Promise<void> {
+            trace.push('chats.scopeDeletion.enter');
+            await chats.runWithScopeDeletion(run);
+            trace.push('chats.scopeDeletion.exit');
+            fail('scopeDeletionExit');
+          },
+          async publish(run): Promise<void> {
+            trace.push('chats.publish.enter');
+            await chats.publish(run);
+            trace.push(`chats.publish.exit wiped=${String(chats.wiped)}`);
+          },
+          get wiped(): boolean {
+            return chats.wiped;
+          },
+        };
+      });
+
+    jest
+      .spyOn(
+        TelemetrySync.getTelemetrySyncService(),
+        'drainWorktreeForDeletion',
+      )
+      .mockImplementation(() => {
+        trace.push('telemetry.drain');
+        return Promise.resolve();
+      });
+    const { panelLayoutModePersistenceStore } =
+      await import('../../panels/layout-mode-persistence');
+    jest
+      .spyOn(panelLayoutModePersistenceStore, 'suspendForCleanup')
+      .mockImplementation(() => {
+        trace.push('modeHold.suspend');
+        return Promise.resolve({
+          commitDiscard: (): Promise<void> => {
+            trace.push('modeHold.discard');
+            return Promise.resolve();
+          },
+          release: (): void => {
+            trace.push('modeHold.release');
+          },
+        });
+      });
+    const DataPurge = await import('../worktree-data-purge-queue');
+    jest
+      .spyOn(DataPurge, 'holdWorktreeDataForCleanup')
+      .mockImplementation(() => {
+        trace.push('dataHold.take');
+        return Promise.resolve((): void => {
+          trace.push('dataHold.release');
+        });
+      });
+    jest
+      .spyOn(WorktreeDataCleanup, 'cleanupPersistedWorktreeData')
+      .mockImplementation((_workspaceId, _entryId, options) => {
+        trace.push(`data.cleanup ${JSON.stringify(options)}`);
+        return faults.has('cleanup')
+          ? Promise.reject(failure('cleanup'))
+          : Promise.resolve([]);
+      });
+
+    // The real capture, run as S27b runs it: archive IO in process, the cost
+    // index stubbed. Its watcher cancel, and its own fence release when it
+    // fails, are recorded; it fails at the provider-state copy.
+    const capture = ArchiveCapture.captureWorkEntryArchivedContainer;
+    jest
+      .spyOn(ArchiveCapture, 'captureWorkEntryArchivedContainer')
+      .mockImplementation((options) => {
+        trace.push(
+          `archive.capture${
+            options.lockAfterArchive === undefined
+              ? ''
+              : ` lockAfterArchive=${String(options.lockAfterArchive)}`
+          }`,
+        );
+        return capture(options);
+      });
+    const ProviderState = await import('../archived-container-provider-state');
+    const providerState = ProviderState.captureArchivedContainerProviderState;
+    jest
+      .spyOn(ProviderState, 'captureArchivedContainerProviderState')
+      .mockImplementation((args) =>
+        faults.has('capture')
+          ? Promise.reject(failure('capture'))
+          : providerState(args),
+      );
+    const DiskUsage = await import('../archived-container-disk-usage');
+    jest
+      .spyOn(DiskUsage, 'scheduleArchivedContainerDiskUsage')
+      .mockImplementation(() => undefined);
+    const cost = await import('../../cost-index/lifecycle');
+    jest.spyOn(cost, 'prepareEntryCostArchive').mockResolvedValue(undefined);
+    jest.spyOn(cost, 'finishEntryCostArchive').mockResolvedValue(undefined);
+    jest.spyOn(cost, 'captureEntryCostArchive').mockResolvedValue(undefined);
+    const io = await import('../../archive/archive-io-runner');
+    const { executeArchiveIoRequest } =
+      await import('../../archive/archive-io-engine');
+    jest.spyOn(io, 'runArchiveIoRequest').mockImplementation((request) =>
+      executeArchiveIoRequest(request, new AbortController().signal, {
+        progress: () => {},
+        child: { started: () => {}, exited: () => {} },
+      }),
+    );
+
+    jest
+      .spyOn(LedgerLifecycle, 'notifyLedgerContainerArchived')
+      .mockImplementation((_incarnation, options) => {
+        trace.push(`ledger.archived ${JSON.stringify(options)}`);
+        fail('ledger');
+      });
+    const LiveShare = await import('../../live-share/entry-removal');
+    jest
+      .spyOn(LiveShare, 'endLiveShareOfRemovedEntry')
+      .mockImplementation((params) => {
+        trace.push(`liveShare.end ${params.entryId ?? 'project'}`);
+      });
+    // This file mocks the module, so spy on the mock itself; an import()
+    // hands back a copy the body never calls.
+    const Structure = jest.requireMock<{
+      scheduleDesktopStructureChanged: (source: string) => void;
+    }>('../../services/desktop-structure-signal');
+    jest
+      .spyOn(Structure, 'scheduleDesktopStructureChanged')
+      .mockImplementation((source) => {
+        trace.push(`structure.changed ${source}`);
+        fail('structure');
+      });
+    jest
+      .spyOn(StandaloneChatService, 'emitStandaloneChatRemovals')
+      .mockImplementation(() => {
+        trace.push('standalone.removals');
+        fail('standalone');
+      });
+    const Archived = await import('../archived-containers');
+    jest
+      .spyOn(Archived, 'broadcastArchivedContainersChanged')
+      .mockImplementation(() => {
+        trace.push('archived.broadcast');
+        fail('broadcast');
+      });
+
+    // As the real prepare (browser-profile-lifecycle.ts): for an entry with a
+    // browser task, the hook runs before the views close and again as the
+    // browser service disposes them (no live views); a throw aborts this
+    // retirement inside prepare, through a call the export spy can't see, so
+    // it is recorded here. With no browser task it answers null, no hook.
+    jest
+      .spyOn(BrowserLifecycle, 'prepareTaskBrowserRetirement')
+      .mockImplementation(
+        async (_projectId, _worktreeId, createdAt, beforeDispose) => {
+          trace.push(`browser.prepare ${String(createdAt)}`);
+          await duringPrepare?.();
+          const id = browserOperation;
+          if (!id) return null;
+          try {
+            beforeDispose?.();
+            trace.push('browser.disposeViews');
+            beforeDispose?.();
+          } catch (error) {
+            trace.push(`browser.prepare aborts ${id}`);
+            throw error;
+          }
+          return id;
+        },
+      );
+    jest
+      .spyOn(BrowserLifecycle, 'abortTaskBrowserRetirement')
+      .mockImplementation((operationId) => {
+        trace.push(`browser.abort ${String(operationId)}`);
+        return Promise.resolve();
+      });
+    jest
+      .spyOn(BrowserLifecycle, 'commitTaskBrowserRetirement')
+      .mockImplementation((_projectId, _worktreeId, kind, operationId) => {
+        trace.push(`browser.commit ${String(kind)} ${String(operationId)}`);
+        return faults.has('browserCommit')
+          ? Promise.reject(failure('browserCommit'))
+          : Promise.resolve(browserCleanupPending);
+      });
+    jest.spyOn(Watchers, 'getAppAdvisorWatcherService').mockReturnValue({
+      cancelLocalScope: (): Promise<void> => {
+        trace.push('watchers.cancelScope');
+        return Promise.resolve();
+      },
+      releaseLocalScopeFence: (): Promise<void> => {
+        trace.push('watchers.releaseFence');
+        return Promise.resolve();
+      },
+      commitLocalScopeCancellation: (): Promise<void> => {
+        trace.push('watchers.commitCancellation');
+        return faults.has('watcherCommit')
+          ? Promise.reject(failure('watcherCommit'))
+          : Promise.resolve();
+      },
+    } as unknown as ReturnType<typeof Watchers.getAppAdvisorWatcherService>);
+    // The host call, its keyed-replay mark (the onArchiveCommitted the body
+    // runs) and how the adapter maps a failure, before core types it.
+    const served = DESKTOP_WORK_ENTRY_HOST.delete.bind(DESKTOP_WORK_ENTRY_HOST);
+    jest
+      .spyOn(DESKTOP_WORK_ENTRY_HOST, 'delete')
+      .mockImplementation((workspaceId, entryId, options) => {
+        trace.push(
+          `host.delete lockAfterArchive=${String(options.lockAfterArchive)}`,
+        );
+        return served(workspaceId, entryId, {
+          ...options,
+          onArchiveCommitted: (): void => {
+            trace.push('core.markPersisted');
+            options.onArchiveCommitted();
+          },
+        }).catch((error: unknown) => {
+          const { refusal, cause } = errorOf(error);
+          trace.push(
+            `host.error ${describeError(error)}${refusal === undefined ? '' : ` [${refusal}, from ${String(cause)}]`}`,
+          );
+          throw error;
+        });
+      });
+    const Secrets = await import('../../agent-secrets/lifecycle');
+    jest.spyOn(Secrets, 'revokeScopeChatSecrets').mockImplementation(() => {
+      // The scripted daemon's own wipe revokes too; only main's call counts.
+      if (!daemonWiping) trace.push('secrets.revoke');
+      return Promise.resolve();
+    });
+    const Logging = await import('../main-process-logging');
+    jest
+      .spyOn(Logging, 'logMainProcessError')
+      .mockImplementation((message, error) => {
+        trace.push(`log.error ${message}: ${describeError(error)}`);
+      });
+    jest
+      .spyOn(Logging, 'logMainProcessWarn')
+      .mockImplementation((message, context) => {
+        trace.push(
+          `log.warn ${message}${context === undefined ? '' : `: ${describeError(context)}`}`,
+        );
+      });
+  });
+  afterEach(async () => {
+    await chatFixture?.dispose();
+    chatFixture = undefined;
+  });
+
+  /**
+   * A workspace with rows a and b, a with a chat, on a pinned chat route:
+   * main's own chat state, or a scripted daemon over the same repository.
+   */
+  async function setup(
+    kind: 'cowork' | 'bot' | 'unregistered',
+    route: ChatRoute,
+  ): Promise<Workspace> {
+    const ws = workspace(kind);
+    await seed(ws, `${bytes(rows)}\n`);
+    const routes = await import('../../canopy-runtime/daemon-chat-scope-route');
+    if (route === 'in_process') {
+      const inProcess = routes.createChatScopeRoute({
+        route: () => 'in_process',
+      });
+      jest.spyOn(routes, 'createChatScopeRoute').mockReturnValue(inProcess);
+      // A Bot's chats must sit inside its folder.
+      const chats = createChatStateServiceFixture({
+        ...(kind === 'bot' ? { canonicalPaths: true } : {}),
+        scopeRoute: inProcess,
+      });
+      chatFixture = chats;
+      await chats.createChat({ projectId: ws.id, worktreeId: 'a' });
+      jest
+        .spyOn(ChatState, 'getChatStateService')
+        .mockReturnValue(chats.service);
+      jest.spyOn(ChatQueue, 'getChatQueueService').mockReturnValue({
+        beginWorktreeDeletion: () => ({
+          commit: (): void => undefined,
+          rollback: (): void => undefined,
+        }),
+        resetForTests: (): void => undefined,
+      } as unknown as ReturnType<typeof ChatQueue.getChatQueueService>);
+      return ws;
+    }
+    daemonRoute = true;
+    queueAdmitted = false;
+    jest.spyOn(ChatState, 'getChatStateService').mockImplementation(() => {
+      throw new Error('Main cannot open chat state');
+    });
+    const chats = createChatStateServiceFixture();
+    chatFixture = chats;
+    await chats.createChat({ projectId: ws.id, worktreeId: 'a' });
+    // The daemon's own answer to a complete or abort whose fence it no longer
+    // holds (chat-host-scope.ts fenceNotFound). Parsed against both routes'
+    // declared errors, so an undeclared payload fails setup, never a row.
+    const { CORE_CHAT_SCOPE_INSTRUCTION_DEFINITIONS: scopeDefinitions } =
+      await import('@canopy/protocol/canopy-core');
+    const fenceNotFound = scopeDefinitions[
+      'core.chat.scope.deletion.complete'
+    ].error.parse({
+      kind: 'not_found',
+      code: 'core.chat.scope.fenceNotFound',
+      message: 'No such deletion fence is held.',
+      retry: { kind: 'never' },
+    });
+    scopeDefinitions['core.chat.scope.deletion.abort'].error.parse(
+      fenceNotFound,
+    );
+    /** Thrown as the daemon client throws a declared error reply. */
+    const noFence = (): CanopyClientError =>
+      markCanopyAnswer(new CanopyClientError(fenceNotFound));
+    /** Fences a failed complete ended; the daemon holds none of them. */
+    const ended = new Set<string>();
+    let captures = 0;
+    const daemon = routes.createChatScopeRoute({
+      route: () => 'daemon',
+      platform: () => 'darwin',
+      daemon: async (name, params, attempt) => {
+        attempt.markReached();
+        attempt.markDispatched();
+        if (name === 'core.chat.scope.deletion.begin') {
+          const fence = field(params, 'fence');
+          trace.push(`daemon.begin ${fence}`);
+          return { fenceId: fence, expiresAt: T1 } as never;
+        }
+        if (name === 'core.chat.scope.capture') {
+          trace.push(`daemon.capture ${field(params, 'fenceId')}`);
+          const scope = { projectId: ws.id, worktreeId: 'a' };
+          await chats.repository.captureArchivedScope(
+            scope,
+            join(ws.root, 'archived-containers', 'a'),
+            captures > 0,
+            await chats.repository.scopeStorageMissing(scope),
+            { check: () => {}, beforePublish: () => {}, checkCount: () => {} },
+          );
+          captures += 1;
+          return {
+            location: Reflect.get(params, 'destination'),
+            capturedChatIds: ['chat-1'],
+            capturedArchiveIds: [],
+          } as never;
+        }
+        if (name === 'core.chat.scope.deletion.complete') {
+          const fenceId = field(params, 'fenceId');
+          const wipe = Reflect.get(params, 'wipe') === true;
+          trace.push(`daemon.complete ${fenceId} wipe=${String(wipe)}`);
+          if (wipe ? faults.has('wipe') : faults.has('serviceComplete')) {
+            ended.add(fenceId);
+            throw noFence();
+          }
+          if (wipe && faults.has('wipeRejected'))
+            return { outcome: 'rejected', removedChatIds: [] } as never;
+          if (wipe) {
+            daemonWiping = true;
+            try {
+              await chats.service.deleteScope({
+                projectId: ws.id,
+                worktreeId: 'a',
+              });
+            } finally {
+              daemonWiping = false;
+            }
+          }
+          return {
+            outcome: 'applied',
+            removedChatIds: wipe ? ['chat-1'] : [],
+          } as never;
+        }
+        if (name === 'core.chat.scope.deletion.abort') {
+          const fenceId = field(params, 'fenceId');
+          trace.push(`daemon.abort ${fenceId}`);
+          if (ended.delete(fenceId)) throw noFence();
+          return { released: true } as never;
+        }
+        throw new Error(`The trace daemon has no ${name}`);
+      },
+    });
+    jest.spyOn(routes, 'createChatScopeRoute').mockReturnValue(daemon);
+    return ws;
+  }
+
+  /**
+   * The registry rows, entry a's archive (its lock and captured chats) and,
+   * on the daemon route, whether a's chat is still live. Cleanup is stubbed,
+   * so main's own chat files are not a delete's effect here.
+   */
+  async function left(ws: Workspace): Promise<Record<string, unknown>> {
+    const registry = await readFile(registryPath(ws), 'utf8').then(
+      (text) =>
+        z
+          .object({
+            entries: z.array(
+              z.object({ id: z.string(), createdAt: z.string() }),
+            ),
+          })
+          .parse(JSON.parse(text))
+          .entries.map((row) => `${row.id}@${row.createdAt}`),
+      () => 'missing',
+    );
+    const archive = await readFile(
+      join(ws.root, 'archived-containers', 'a', 'container.json'),
+      'utf8',
+    ).then(
+      (text) => {
+        const manifest = z
+          .object({ lockedAt: z.string().optional(), chatCount: z.number() })
+          .parse(JSON.parse(text));
+        return `${manifest.lockedAt === undefined ? 'unlocked' : 'locked'}, ${String(manifest.chatCount)} chat`;
+      },
+      () => 'none',
+    );
+    const chats = chatFixture;
+    if (!daemonRoute || !chats) return { registry, archive };
+    return {
+      registry,
+      archive,
+      liveChat: !(await chats.repository.scopeStorageMissing({
+        projectId: ws.id,
+        worktreeId: 'a',
+      })),
+    };
+  }
+
+  /** core.workEntry.delete on the desktop host, as Delete and Archive call it. */
+  const coreDelete = createCanopyDispatcher({
+    profile: 'core',
+    definitions: {
+      queries: {},
+      instructions: {
+        'core.workEntry.delete':
+          CORE_WORK_ENTRY_INSTRUCTION_DEFINITIONS['core.workEntry.delete'],
+      },
+      streams: {},
+    },
+    handlers: {
+      queries: {},
+      instructions: {
+        'core.workEntry.delete': createWorkEntryLifecycleHandlers(
+          DESKTOP_WORK_ENTRY_HOST,
+        )['core.workEntry.delete'],
+      },
+      streams: {},
+    },
+  });
+  /** Delete or Archive through core.workEntry.delete on the desktop host. */
+  function viaCore(
+    ws: Workspace,
+    lockAfterArchive?: boolean,
+  ): Promise<unknown> {
+    return coreDelete.instruction(
+      'core.workEntry.delete',
+      {
+        workspaceId: ws.id,
+        entryId: 'a',
+        ...(lockAfterArchive === undefined ? {} : { lockAfterArchive }),
+      },
+      {
+        caller: {
+          principalId: 'local-desktop-user',
+          clientInstanceId: 'work-entry-delete-trace',
+          authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+          interfaceKind: 'desktop',
+          grants: ['core.workEntry.write'],
+        },
+        metadata: { idempotencyKey: randomUUID() },
+      },
+    );
+  }
+
+  /** The Portal's three hooks; `refuse` names the call that throws. */
+  function portalHooks(
+    refuse: { beforeTeardown?: number; confirm?: boolean } = {},
+  ): {
+    beforeTeardown: () => void;
+    confirmBeforeCommit: () => Promise<void>;
+    onArchiveCommitted: () => void;
+  } {
+    let checks = 0;
+    return {
+      beforeTeardown: (): void => {
+        checks += 1;
+        trace.push(`hook.beforeTeardown ${String(checks)}`);
+        if (checks === refuse.beforeTeardown)
+          throw new Error('The pairing was revoked.');
+      },
+      confirmBeforeCommit: (): Promise<void> => {
+        trace.push('hook.confirmBeforeCommit');
+        return refuse.confirm === true
+          ? Promise.reject(new Error('The server did not confirm the pairing.'))
+          : Promise.resolve();
+      },
+      onArchiveCommitted: (): void => {
+        trace.push('hook.onArchiveCommitted');
+      },
+    };
+  }
+
+  const PREFLIGHT = [
+    'registry.read strict',
+    'sessions.assertRemovable',
+    'retention.read',
+    'queue.assertDeletable',
+  ];
+  /** The browser prepare for an entry with a browser task. */
+  const PREPARE = [`browser.prepare ${T0}`, 'browser.disposeViews'];
+  /** At the archive lock, up to the session drain. */
+  const AT_LOCK = [
+    'registry.read strict',
+    'sessions.assertRemovable',
+    'queue.begin',
+    'sessions.destroy',
+  ];
+  const cleanup = (archivedChatsWiped: boolean): string =>
+    `data.cleanup ${JSON.stringify({
+      chatSearchDisposition: 'container-archived',
+      deferLocalWatcherCancellationCommit: true,
+      worktreeDataHoldHeld: true,
+      archivedChatsWiped,
+      modeWriteHoldHeld: true,
+    })}`;
+  /** From the mode-hold discard to the row removal and both releases. */
+  const REMOVAL = (archivedChatsWiped: boolean): string[] => [
+    'modeHold.discard',
+    'telemetry.drain',
+    'dataHold.take',
+    cleanup(archivedChatsWiped),
+    'registry.removeRow a',
+    'dataHold.release',
+    'modeHold.release',
+  ];
+  /** The participants after the commit point, in delete's order. */
+  const PARTICIPANTS = [
+    'queue.commit',
+    'ledger.archived {"retained":true}',
+    'liveShare.end a',
+    'structure.changed structural.work-entry-delete',
+    'standalone.removals',
+    'archived.broadcast',
+    'browser.commit owner_removed browser-op',
+    'watchers.commitCancellation',
+  ];
+  /** The retirement's settlement when the row is still the captured one. */
+  const ABORTED = [
+    'registry.exists true',
+    'registry.read strict',
+    'browser.abort browser-op',
+    'watchers.releaseFence',
+  ];
+  /** A delete that commits; `mark` is the caller's onArchiveCommitted. */
+  function committed(
+    route: ChatRoute,
+    capture: string,
+    mark = 'core.markPersisted',
+  ): string[] {
+    return route === 'in_process'
+      ? [
+          ...PREFLIGHT,
+          'chats.lifecycle.enter',
+          ...PREPARE,
+          ...AT_LOCK,
+          'chats.scopeDeletion.enter',
+          'modeHold.suspend',
+          'chats.publish.enter',
+          capture,
+          'watchers.cancelScope',
+          mark,
+          'chats.publish.exit wiped=false',
+          ...REMOVAL(false),
+          'chats.scopeDeletion.exit',
+          ...PARTICIPANTS,
+          'chats.lifecycle.exit',
+        ]
+      : [
+          ...PREFLIGHT,
+          'chats.lifecycle.enter',
+          'daemon.begin service',
+          ...PREPARE,
+          ...AT_LOCK,
+          'chats.scopeDeletion.enter',
+          'modeHold.suspend',
+          'chats.publish.enter',
+          'daemon.begin storage',
+          capture,
+          'watchers.cancelScope',
+          'daemon.capture storage',
+          // Inside publish, so before the daemon confirms the wipe.
+          mark,
+          'daemon.complete storage wipe=true',
+          'secrets.revoke',
+          'chats.publish.exit wiped=true',
+          // The wipe lands before the discard, drain and hold.
+          ...REMOVAL(true),
+          'chats.scopeDeletion.exit',
+          ...PARTICIPANTS,
+          'daemon.complete service wipe=false',
+          'chats.lifecycle.exit',
+        ];
+  }
+  const KEPT = [`a@${T0}`, `b@${T0}`];
+  const REMOVED = [`b@${T0}`];
+  const DONE: Outcome = { result: { browserCleanupPending: false } };
+  /** core.workEntry.delete's answer to a failure the adapter doesn't map. */
+  const INTERNAL: Outcome = {
+    error: {
+      class: 'CanopyOperationError',
+      message: 'The operation failed.',
+      kind: 'internal',
+    },
+  };
+  const refused = (message: string, name = 'Error'): Outcome => ({
+    error: { class: name, message },
+  });
+
+  test.each<[string, ChatRoute, boolean | undefined, string, string]>([
+    ['delete', 'in_process', undefined, 'archive.capture', 'unlocked, 1 chat'],
+    [
+      'archive',
+      'in_process',
+      true,
+      'archive.capture lockAfterArchive=true',
+      'locked, 1 chat',
+    ],
+    ['delete', 'daemon', undefined, 'archive.capture', 'unlocked, 1 chat'],
+    [
+      'archive',
+      'daemon',
+      true,
+      'archive.capture lockAfterArchive=true',
+      'locked, 1 chat',
+    ],
+  ])(
+    'manual %s on the %s chat route',
+    async (_name, route, lockAfterArchive, capture, archive) => {
+      const ws = await setup('cowork', route);
+      expect(await outcome(viaCore(ws, lockAfterArchive))).toEqual(DONE);
+      // core.workEntry.delete passes false for a plain delete; the capture
+      // gets no lock option at all then.
+      expect(trace).toEqual([
+        `host.delete lockAfterArchive=${String(lockAfterArchive === true)}`,
+        ...committed(route, capture),
+      ]);
+      expect(await left(ws)).toEqual(
+        route === 'in_process'
+          ? { registry: REMOVED, archive }
+          : {
+              registry: REMOVED,
+              archive,
+              liveChat: false,
+            },
+      );
+    },
+  );
+
+  test("a Bot's entry skips the standalone chat removal", async () => {
+    const ws = await setup('bot', 'in_process');
+    expect(await outcome(viaCore(ws))).toEqual(DONE);
+    expect(trace).toEqual([
+      'host.delete lockAfterArchive=false',
+      ...committed('in_process', 'archive.capture').filter(
+        (step) => step !== 'standalone.removals',
+      ),
+    ]);
+    expect(await left(ws)).toEqual({
+      registry: REMOVED,
+      archive: 'unlocked, 1 chat',
+    });
+  });
+
+  test.each([true, false])(
+    'answers browserCleanupPending %s from the browser commit',
+    async (pending) => {
+      browserCleanupPending = pending;
+      const ws = await setup('cowork', 'in_process');
+      expect(await outcome(viaCore(ws))).toEqual({
+        result: { browserCleanupPending: pending },
+      });
+      expect(trace).toEqual([
+        'host.delete lockAfterArchive=false',
+        ...committed('in_process', 'archive.capture'),
+      ]);
+    },
+  );
+
+  test('an entry with no browser task commits a null browser operation', async () => {
+    browserOperation = null;
+    const ws = await setup('cowork', 'in_process');
+    expect(await outcome(viaCore(ws))).toEqual(DONE);
+    expect(trace).toEqual([
+      'host.delete lockAfterArchive=false',
+      ...committed('in_process', 'archive.capture')
+        .filter((step) => step !== 'browser.disposeViews')
+        .map((step) =>
+          step === 'browser.commit owner_removed browser-op'
+            ? 'browser.commit owner_removed null'
+            : step,
+        ),
+    ]);
+  });
+
+  test('an entry with no browser task refused at the lock aborts nothing but releases the fence', async () => {
+    browserOperation = null;
+    activeWorkAtCheck = 2;
+    const ws = await setup('cowork', 'in_process');
+    expect(
+      await outcome(deleteWorkEntry({ workspaceId: ws.id, entryId: 'a' })),
+    ).toEqual(refused(BACKGROUND_WORK_REMOVAL_REFUSAL, 'LiveDelegationsError'));
+    expect(trace).toEqual([
+      ...PREFLIGHT,
+      'chats.lifecycle.enter',
+      `browser.prepare ${T0}`,
+      'registry.read strict',
+      'sessions.assertRemovable',
+      'registry.exists true',
+      'registry.read strict',
+      'watchers.releaseFence',
+      'chats.lifecycle.exit',
+    ]);
+  });
+
+  test.each<[ChatRoute]>([['in_process'], ['daemon']])(
+    'runs the Portal hooks at their points on the %s chat route',
+    async (route) => {
+      const ws = await setup('cowork', route);
+      expect(
+        await outcome(
+          deleteWorkEntry({
+            workspaceId: ws.id,
+            entryId: 'a',
+            ...portalHooks(),
+          }),
+        ),
+      ).toEqual(DONE);
+      // The dispose point's two checks, the lock's, then the capture's.
+      const steps = committed(
+        route,
+        'archive.capture',
+        'hook.onArchiveCommitted',
+      );
+      steps.splice(
+        steps.indexOf('browser.disposeViews'),
+        1,
+        'hook.beforeTeardown 1',
+        'browser.disposeViews',
+        'hook.beforeTeardown 2',
+      );
+      steps.splice(
+        steps.indexOf('sessions.assertRemovable', PREFLIGHT.length),
+        0,
+        'hook.beforeTeardown 3',
+      );
+      steps.splice(
+        steps.indexOf('chats.publish.enter'),
+        0,
+        'hook.confirmBeforeCommit',
+        'hook.beforeTeardown 4',
+      );
+      expect(trace).toEqual(steps);
+    },
+  );
+
+  const DISPOSE = [
+    `browser.prepare ${T0}`,
+    'hook.beforeTeardown 1',
+    'browser.disposeViews',
+    'hook.beforeTeardown 2',
+  ];
+  test.each<
+    [string, { beforeTeardown?: number; confirm?: boolean }, string, string[]]
+  >([
+    [
+      'beforeTeardown before the browser views close',
+      { beforeTeardown: 1 },
+      'The pairing was revoked.',
+      [
+        ...PREFLIGHT,
+        'chats.lifecycle.enter',
+        `browser.prepare ${T0}`,
+        'hook.beforeTeardown 1',
+        'browser.prepare aborts browser-op',
+        // Never prepared: no registry read and no abort of delete's own.
+        'watchers.releaseFence',
+        'chats.lifecycle.exit',
+      ],
+    ],
+    [
+      'beforeTeardown as the browser service disposes the views',
+      { beforeTeardown: 2 },
+      'The pairing was revoked.',
+      [
+        ...PREFLIGHT,
+        'chats.lifecycle.enter',
+        ...DISPOSE,
+        'browser.prepare aborts browser-op',
+        'watchers.releaseFence',
+        'chats.lifecycle.exit',
+      ],
+    ],
+    [
+      'beforeTeardown at the archive lock',
+      { beforeTeardown: 3 },
+      'The pairing was revoked.',
+      [
+        ...PREFLIGHT,
+        'chats.lifecycle.enter',
+        ...DISPOSE,
+        'registry.read strict',
+        'hook.beforeTeardown 3',
+        ...ABORTED,
+        'chats.lifecycle.exit',
+      ],
+    ],
+    [
+      'beforeTeardown before the capture',
+      { beforeTeardown: 4 },
+      'The pairing was revoked.',
+      [
+        ...PREFLIGHT,
+        'chats.lifecycle.enter',
+        ...DISPOSE,
+        'registry.read strict',
+        'hook.beforeTeardown 3',
+        'sessions.assertRemovable',
+        'queue.begin',
+        'sessions.destroy',
+        'chats.scopeDeletion.enter',
+        'modeHold.suspend',
+        'hook.confirmBeforeCommit',
+        'hook.beforeTeardown 4',
+        'modeHold.release',
+        'queue.rollback {"sessionsDestroyed":true}',
+        ...ABORTED,
+        'chats.lifecycle.exit',
+      ],
+    ],
+    [
+      'confirmBeforeCommit',
+      { confirm: true },
+      'The server did not confirm the pairing.',
+      [
+        ...PREFLIGHT,
+        'chats.lifecycle.enter',
+        ...DISPOSE,
+        'registry.read strict',
+        'hook.beforeTeardown 3',
+        'sessions.assertRemovable',
+        'queue.begin',
+        'sessions.destroy',
+        'chats.scopeDeletion.enter',
+        'modeHold.suspend',
+        'hook.confirmBeforeCommit',
+        'modeHold.release',
+        'queue.rollback {"sessionsDestroyed":true}',
+        ...ABORTED,
+        'chats.lifecycle.exit',
+      ],
+    ],
+  ])(
+    'a Portal refusal by %s writes nothing',
+    async (_name, refuse, message, steps) => {
+      const ws = await setup('cowork', 'in_process');
+      expect(
+        await outcome(
+          deleteWorkEntry({
+            workspaceId: ws.id,
+            entryId: 'a',
+            ...portalHooks(refuse),
+          }),
+        ),
+      ).toEqual(refused(message));
+      expect(trace).toEqual(steps);
+      expect(await left(ws)).toEqual({ registry: KEPT, archive: 'none' });
+    },
+  );
+
+  const INCARNATION_CHANGED: Outcome = {
+    error: {
+      class: 'CanopyOperationError',
+      message: 'The Work Entry changed before deletion.',
+      kind: 'conflict',
+      code: 'core.workEntry.incarnationChanged',
+    },
+  };
+  test.each<[string, string[] | 'missing', string[]]>([
+    // Another incarnation or no row: the retirement commits, never aborts.
+    [
+      'replaced',
+      [`a@${T1}`, `b@${T0}`],
+      [
+        'registry.exists true',
+        'registry.read strict',
+        'browser.commit owner_removed browser-op',
+      ],
+    ],
+    [
+      'removed',
+      REMOVED,
+      [
+        'registry.exists true',
+        'registry.read strict',
+        'browser.commit owner_removed browser-op',
+      ],
+    ],
+    // An unreadable registry proves nothing: no commit, abort or release.
+    ['gone with its registry', 'missing', ['registry.exists false']],
+  ])(
+    'an entry %s between the preflight and the archive lock is refused',
+    async (change, registry, settlement) => {
+      const ws = await setup('cowork', 'in_process');
+      // Replaced by rename, as the registry writer publishes: a journal
+      // checkpoint's summary-stamp refresh can read it meanwhile.
+      duringPrepare = async (): Promise<void> => {
+        if (registry === 'missing') {
+          await rm(registryPath(ws));
+          return;
+        }
+        const next = `${registryPath(ws)}.next`;
+        await writeFile(
+          next,
+          `${bytes(change === 'replaced' ? [{ ...rows[0], createdAt: T1 }, rows[1]] : [rows[1]])}\n`,
+          'utf8',
+        );
+        await rename(next, registryPath(ws));
+      };
+      expect(await outcome(viaCore(ws))).toEqual(INCARNATION_CHANGED);
+      expect(trace).toEqual([
+        'host.delete lockAfterArchive=false',
+        ...PREFLIGHT,
+        'chats.lifecycle.enter',
+        ...PREPARE,
+        'registry.read strict',
+        ...settlement,
+        'chats.lifecycle.exit',
+        'host.error WorkEntryRemovalRefusedError: The Work Entry changed before deletion. [incarnationChanged, from Error]',
+      ]);
+      expect(await left(ws)).toEqual({ registry, archive: 'none' });
+    },
+  );
+
+  test('active work found at the archive lock refuses before teardown', async () => {
+    activeWorkAtCheck = 2;
+    const ws = await setup('cowork', 'in_process');
+    expect(await outcome(viaCore(ws))).toEqual({
+      error: {
+        class: 'CanopyOperationError',
+        message: BACKGROUND_WORK_REMOVAL_REFUSAL,
+        kind: 'failed_precondition',
+        code: 'core.workEntry.activeWork',
+      },
+    });
+    expect(trace).toEqual([
+      'host.delete lockAfterArchive=false',
+      ...PREFLIGHT,
+      'chats.lifecycle.enter',
+      ...PREPARE,
+      'registry.read strict',
+      'sessions.assertRemovable',
+      ...ABORTED,
+      'chats.lifecycle.exit',
+      `host.error WorkEntryRemovalRefusedError: ${BACKGROUND_WORK_REMOVAL_REFUSAL} [activeWork, from LiveDelegationsError]`,
+    ]);
+    expect(await left(ws)).toEqual({ registry: KEPT, archive: 'none' });
+  });
+
+  const UNSERVED: Outcome = {
+    error: {
+      class: 'CanopyOperationError',
+      message:
+        'Removing these chats is not available from the background service yet.',
+      kind: 'capability_unavailable',
+    },
+  };
+  test('a scope no chat queue serves is refused before the browser retirement', async () => {
+    const ws = await setup('unregistered', 'in_process');
+    queueAdmitted = false;
+    expect(
+      await outcome(deleteWorkEntry({ workspaceId: ws.id, entryId: 'a' })),
+    ).toEqual(UNSERVED);
+    // No browser prepare, fence release or queue rollback.
+    expect(trace).toEqual(PREFLIGHT);
+    expect(await left(ws)).toEqual({ registry: KEPT, archive: 'none' });
+  });
+
+  test('a queue refusal at the archive lock rolls nothing back', async () => {
+    const ws = await setup('unregistered', 'in_process');
+    // Admitted at the retirement, then not when the deletion begins.
+    duringPrepare = (): Promise<void> => {
+      queueAdmitted = false;
+      return Promise.resolve();
+    };
+    expect(
+      await outcome(deleteWorkEntry({ workspaceId: ws.id, entryId: 'a' })),
+    ).toEqual(UNSERVED);
+    expect(trace).toEqual([
+      ...PREFLIGHT,
+      'chats.lifecycle.enter',
+      ...PREPARE,
+      'registry.read strict',
+      'sessions.assertRemovable',
+      'queue.begin',
+      ...ABORTED,
+      'chats.lifecycle.exit',
+    ]);
+    expect(await left(ws)).toEqual({ registry: KEPT, archive: 'none' });
+  });
+
+  test('a retirement is single-use and bound to its entry', async () => {
+    const ws = await setup('cowork', 'in_process');
+    const [entry] = await CoworkWorkEntries.listWorkEntries(ws.id, {
+      strictRead: true,
+    });
+    trace.length = 0;
+    const invalid = refused(
+      'Invalid or already consumed Work Entry retirement.',
+    );
+    expect(
+      await outcome(
+        deleteWorkEntry({
+          workspaceId: ws.id,
+          entryId: 'a',
+          retirement: {
+            workspaceId: ws.id,
+            entryId: 'a',
+            entry,
+            retentionDays: 7,
+          },
+        }),
+      ),
+    ).toEqual(invalid);
+    expect(trace).toEqual([]);
+    const { withWorkEntryDeletionRetirement } =
+      await import('../work-entry-delete');
+    const runs = await withWorkEntryDeletionRetirement(
+      { workspaceId: ws.id, entryId: 'a' },
+      async (retirement) => {
+        if (!retirement) throw new Error('Expected a retirement');
+        const other = await outcome(
+          deleteWorkEntry({ workspaceId: ws.id, entryId: 'b', retirement }),
+        );
+        const first = await outcome(
+          deleteWorkEntry({ workspaceId: ws.id, entryId: 'a', retirement }),
+        );
+        const again = await outcome(
+          deleteWorkEntry({ workspaceId: ws.id, entryId: 'a', retirement }),
+        );
+        return { other, first, again };
+      },
+    );
+    // Another entry's call leaves the retirement unspent.
+    expect(runs).toEqual({ other: invalid, first: DONE, again: invalid });
+    expect(trace).toEqual(
+      committed('in_process', 'archive.capture').filter(
+        (step) => step !== 'core.markPersisted',
+      ),
+    );
+    expect(await left(ws)).toEqual({
+      registry: REMOVED,
+      archive: 'unlocked, 1 chat',
+    });
+  });
+
+  test('a capture failure rolls back, keeps no archive, and capture and the retirement each release the watcher fence', async () => {
+    faults.add('capture');
+    const ws = await setup('cowork', 'in_process');
+    expect(await outcome(viaCore(ws))).toEqual(INTERNAL);
+    expect(trace).toEqual([
+      'host.delete lockAfterArchive=false',
+      ...PREFLIGHT,
+      'chats.lifecycle.enter',
+      ...PREPARE,
+      ...AT_LOCK,
+      'chats.scopeDeletion.enter',
+      'modeHold.suspend',
+      'chats.publish.enter',
+      'archive.capture',
+      'watchers.cancelScope',
+      // Capture's own release, before delete rolls back.
+      'watchers.releaseFence',
+      'modeHold.release',
+      'queue.rollback {"sessionsDestroyed":true}',
+      ...ABORTED,
+      'chats.lifecycle.exit',
+      'host.error Error: capture failed',
+    ]);
+    expect(await left(ws)).toEqual({ registry: KEPT, archive: 'none' });
+  });
+
+  test.each<[Fault, string[]]>([
+    [
+      'cleanup',
+      [
+        'modeHold.discard',
+        'telemetry.drain',
+        'dataHold.take',
+        cleanup(false),
+        'dataHold.release',
+        'modeHold.release',
+      ],
+    ],
+    ['rowRemoval', REMOVAL(false)],
+  ])(
+    'a %s failure before the row is removed rolls back and keeps the archive',
+    async (fault, removal) => {
+      faults.add(fault);
+      const ws = await setup('cowork', 'in_process');
+      expect(await outcome(viaCore(ws))).toEqual(INTERNAL);
+      expect(trace).toEqual([
+        'host.delete lockAfterArchive=false',
+        ...PREFLIGHT,
+        'chats.lifecycle.enter',
+        ...PREPARE,
+        ...AT_LOCK,
+        'chats.scopeDeletion.enter',
+        'modeHold.suspend',
+        'chats.publish.enter',
+        'archive.capture',
+        'watchers.cancelScope',
+        'core.markPersisted',
+        'chats.publish.exit wiped=false',
+        ...removal,
+        'queue.rollback {"sessionsDestroyed":true}',
+        ...ABORTED,
+        'chats.lifecycle.exit',
+        `host.error Error: ${fault} failed`,
+      ]);
+      expect(await left(ws)).toEqual({
+        registry: KEPT,
+        archive: 'unlocked, 1 chat',
+      });
+    },
+  );
+
+  test.each<[Fault, string, string]>([
+    [
+      'scopeDeletionExit',
+      'chats.scopeDeletion.exit',
+      'Work Entry scope cleanup failed after removal',
+    ],
+    [
+      'queueCommit',
+      'queue.commit',
+      'Could not settle the removed Work Entry queue',
+    ],
+    [
+      'ledger',
+      'ledger.archived {"retained":true}',
+      'Could not notify Ledger of Work Entry removal',
+    ],
+    [
+      'structure',
+      'structure.changed structural.work-entry-delete',
+      'Could not schedule the Work Entry removal sync',
+    ],
+    [
+      'standalone',
+      'standalone.removals',
+      'Could not publish standalone chat removal',
+    ],
+    [
+      'broadcast',
+      'archived.broadcast',
+      'Could not publish Archived list changes',
+    ],
+    [
+      'browserCommit',
+      'browser.commit owner_removed browser-op',
+      'Work Entry browser retirement remains pending',
+    ],
+    [
+      'watcherCommit',
+      'watchers.commitCancellation',
+      'Could not finish Work Entry watcher cancellation',
+    ],
+  ])(
+    'after the row is removed, a %s failure is logged and the rest still run',
+    async (fault, failedStep, message) => {
+      faults.add(fault);
+      const ws = await setup('cowork', 'in_process');
+      expect(await outcome(viaCore(ws, true))).toEqual({
+        // A failed browser commit leaves the cleanup pending.
+        result: { browserCleanupPending: fault === 'browserCommit' },
+      });
+      const steps = [
+        'host.delete lockAfterArchive=true',
+        ...committed('in_process', 'archive.capture lockAfterArchive=true'),
+      ];
+      steps.splice(
+        steps.indexOf(failedStep) + 1,
+        0,
+        `log.error ${message}: Error: ${fault} failed`,
+      );
+      expect(trace).toEqual(steps);
+      expect(await left(ws)).toEqual({
+        registry: REMOVED,
+        archive: 'locked, 1 chat',
+      });
+    },
+  );
+
+  /** How a trace line shows the scripted daemon's fenceNotFound. */
+  const FENCE_NOT_FOUND =
+    'CanopyOperationError(not_found core.chat.scope.fenceNotFound): No such deletion fence is held.';
+  /** A daemon delete that stops at the wipe, after the published capture. */
+  const STOPPED_AT_WIPE = [
+    'host.delete lockAfterArchive=false',
+    ...PREFLIGHT,
+    'chats.lifecycle.enter',
+    'daemon.begin service',
+    ...PREPARE,
+    ...AT_LOCK,
+    'chats.scopeDeletion.enter',
+    'modeHold.suspend',
+    'chats.publish.enter',
+    'daemon.begin storage',
+    'archive.capture',
+    'watchers.cancelScope',
+    'daemon.capture storage',
+    'core.markPersisted',
+    'daemon.complete storage wipe=true',
+    'daemon.abort storage',
+    // No discard, drain or data hold before the daemon confirms the wipe.
+    'modeHold.release',
+    'queue.rollback {"sessionsDestroyed":true}',
+    ...ABORTED,
+    'daemon.abort service',
+    'chats.lifecycle.exit',
+  ];
+
+  test('a failed daemon wipe keeps the row, the chats and the published archive; a retry removes them', async () => {
+    faults.add('wipe');
+    const ws = await setup('cowork', 'daemon');
+    // The daemon's own error reaches the host as it sent it; its scope code
+    // is not one core.workEntry.delete declares, so core answers internal.
+    expect(await outcome(viaCore(ws))).toEqual({
+      error: {
+        class: 'CanopyOperationError',
+        message: 'The operation returned an invalid error.',
+        kind: 'internal',
+      },
+    });
+    expect(trace).toEqual([
+      ...STOPPED_AT_WIPE,
+      `host.error ${FENCE_NOT_FOUND}`,
+    ]);
+    expect(await left(ws)).toEqual({
+      registry: KEPT,
+      archive: 'unlocked, 1 chat',
+      liveChat: true,
+    });
+    trace.length = 0;
+    faults.clear();
+    expect(await outcome(viaCore(ws))).toEqual(DONE);
+    expect(trace).toEqual([
+      'host.delete lockAfterArchive=false',
+      ...committed('daemon', 'archive.capture'),
+    ]);
+    expect(await left(ws)).toEqual({
+      registry: REMOVED,
+      archive: 'unlocked, 1 chat',
+      liveChat: false,
+    });
+  });
+
+  test('a daemon wipe it rejects is refused as protected through core.workEntry.delete', async () => {
+    faults.add('wipeRejected');
+    const ws = await setup('cowork', 'daemon');
+    // The route's refusal names a Bot's Primary chat even for a Cowork entry.
+    const protectedMessage = "A Bot's Primary chat cannot be deleted.";
+    expect(await outcome(viaCore(ws))).toEqual({
+      error: {
+        class: 'CanopyOperationError',
+        message: protectedMessage,
+        kind: 'failed_precondition',
+        code: 'core.workEntry.protected',
+      },
+    });
+    expect(trace).toEqual([
+      ...STOPPED_AT_WIPE,
+      `host.error WorkEntryRemovalRefusedError: ${protectedMessage} [protected, from PrimaryChatProtectedError]`,
+    ]);
+    expect(await left(ws)).toEqual({
+      registry: KEPT,
+      archive: 'unlocked, 1 chat',
+      liveChat: true,
+    });
+  });
+
+  test("a daemon service fence that won't complete after the removal is logged, not thrown", async () => {
+    faults.add('serviceComplete');
+    const ws = await setup('cowork', 'daemon');
+    expect(await outcome(viaCore(ws))).toEqual(DONE);
+    const steps = [
+      'host.delete lockAfterArchive=false',
+      ...committed('daemon', 'archive.capture'),
+    ];
+    steps.splice(
+      steps.indexOf('daemon.complete service wipe=false') + 1,
+      0,
+      'daemon.abort service',
+      `log.warn Ending the service fence after Work Entry removal failed: ${FENCE_NOT_FOUND}`,
+    );
+    expect(trace).toEqual(steps);
+    expect(await left(ws)).toEqual({
+      registry: REMOVED,
+      archive: 'unlocked, 1 chat',
+      liveChat: false,
     });
   });
 });
@@ -6926,4 +9443,861 @@ describe('core-daemon Auto Delete stamp (core.workspace.cowork.update revision 3
     await expect(daemonHost(true).touchAll(gone.id, T2)).rejects.toThrow();
     await expect(access(gone.root)).rejects.toThrow();
   });
+});
+
+registerDaemonSidebarGroupListRouteSuite();
+
+describe('Work Entry archived chat capture (CAN-9912 S27b)', () => {
+  test.each(['archive', 'delete'] as const)(
+    'captures before %s and keeps the entry on refusal',
+    async (operation) => {
+      for (const scenario of [
+        'refuse',
+        'success',
+        'service-lost',
+        'row-retry',
+      ]) {
+        const refuse = scenario === 'refuse';
+        const rows = ['a', 'b'].map((id) => ({
+          id,
+          title: id,
+          createdAt: T0,
+          summary: MISSING_SUMMARY,
+        }));
+        const steps: string[] = [];
+        jest
+          .spyOn(SessionManager, 'destroyWorktreeSessions')
+          .mockImplementation(() => {
+            steps.push('sessions');
+            return Promise.resolve();
+          });
+        jest
+          .spyOn(ArchiveRetention, 'resolveContainerRetentionDays')
+          .mockResolvedValue(7);
+        jest
+          .spyOn(WorktreeDataCleanup, 'cleanupPersistedWorktreeData')
+          .mockImplementation((_project, _entry, options) => {
+            expect(options?.archivedChatsWiped).toBe(true);
+            steps.push('cleanup');
+            return Promise.resolve([]);
+          });
+        jest
+          .spyOn(LedgerLifecycle, 'notifyLedgerContainerArchived')
+          .mockImplementation(() => undefined);
+        jest
+          .spyOn(StandaloneChatService, 'emitStandaloneChatRemovals')
+          .mockImplementation(() => undefined);
+        jest
+          .spyOn(BrowserLifecycle, 'prepareTaskBrowserRetirement')
+          .mockResolvedValue('prepared');
+        jest
+          .spyOn(BrowserLifecycle, 'commitTaskBrowserRetirement')
+          .mockResolvedValue(false);
+        jest
+          .spyOn(BrowserLifecycle, 'abortTaskBrowserRetirement')
+          .mockResolvedValue(undefined);
+        const cost = await import('../../cost-index/lifecycle');
+        jest
+          .spyOn(cost, 'prepareEntryCostArchive')
+          .mockResolvedValue(undefined);
+        jest.spyOn(cost, 'finishEntryCostArchive').mockResolvedValue(undefined);
+        jest
+          .spyOn(cost, 'captureEntryCostArchive')
+          .mockResolvedValue(undefined);
+        jest
+          .spyOn(
+            TelemetrySync.getTelemetrySyncService(),
+            'drainWorktreeForDeletion',
+          )
+          .mockResolvedValue(undefined);
+
+        const ws = workspace('cowork');
+        await seed(ws, `${bytes(rows)}\n`);
+        const scope = { projectId: ws.id, worktreeId: 'a' };
+        const destination = {
+          kind: 'archivedContainer',
+          projectId: ws.id,
+          containerId: 'a',
+        };
+        const root = join(ws.root, 'archived-containers', 'a');
+        const host = createChatStateServiceFixture();
+        await host.createChat(scope);
+        const calls: string[] = [];
+        const denied = new CanopyOperationError({
+          kind: 'permission_denied',
+          message: 'Capture refused',
+          retry: { kind: 'never' },
+        });
+        const route = createChatScopeRoute({
+          route: () => 'daemon',
+          platform: () => 'win32',
+          daemon: async (name, params, attempt) => {
+            attempt.markReached();
+            calls.push(name);
+            if (name === 'core.chat.scope.deletion.begin' && 'fence' in params)
+              return { fenceId: params.fence, expiresAt: T1 } as never;
+            if (name === 'core.chat.scope.capture') {
+              expect(params).toMatchObject({
+                scope,
+                destination,
+                fenceId: 'storage',
+              });
+              expect(params._meta?.idempotencyKey).toEqual(expect.any(String));
+              if (refuse) throw denied;
+              await host.repository.captureArchivedScope(
+                scope,
+                root,
+                calls.includes('wipe'),
+                await host.repository.scopeStorageMissing(scope),
+                {
+                  check: () => {},
+                  beforePublish: () => {},
+                  checkCount: () => {},
+                },
+              );
+              return {
+                location: destination,
+                capturedChatIds: ['chat-1'],
+                capturedArchiveIds: [],
+              } as never;
+            }
+            if ('wipe' in params && !params.wipe && scenario === 'service-lost')
+              throw new Error('Lost service fence after row removal');
+            if ('wipe' in params && params.wipe) {
+              expect(params.fenceId).toBe('storage');
+              expect(
+                JSON.parse(
+                  await readFile(join(root, 'container.json'), 'utf8'),
+                ),
+              ).toMatchObject({ chatCount: 1 });
+              await host.service.deleteScope(scope);
+              calls.push('wipe');
+            }
+            return { outcome: 'applied', removedChatIds: ['chat-1'] } as never;
+          },
+        });
+        const routes =
+          await import('../../canopy-runtime/daemon-chat-scope-route');
+        jest.spyOn(routes, 'createChatScopeRoute').mockReturnValue(route);
+        jest.spyOn(ChatState, 'getChatStateService').mockImplementation(() => {
+          throw new Error('Main cannot open chat state');
+        });
+        jest.spyOn(ChatQueue, 'isMainChatQueueAdmitted').mockReturnValue(false);
+
+        const io = await import('../../archive/archive-io-runner');
+        const { executeArchiveIoRequest } =
+          await import('../../archive/archive-io-engine');
+        jest.spyOn(io, 'runArchiveIoRequest').mockImplementation((request) =>
+          executeArchiveIoRequest(request, new AbortController().signal, {
+            progress: () => {},
+            child: { started: () => {}, exited: () => {} },
+          }),
+        );
+        try {
+          const retire =
+            operation === 'archive' ? archiveWorkEntry : deleteWorkEntry;
+          const request = { workspaceId: ws.id, entryId: 'a' };
+          if (scenario === 'row-retry') {
+            jest
+              .spyOn(CoworkWorkEntries, 'removeWorkEntryRow')
+              .mockRejectedValueOnce(new Error('Row write failed'));
+            await expect(retire(request)).rejects.toThrow('Row write failed');
+            expect(await raw(ws)).toBe(`${bytes(rows)}
+`);
+            expect(await host.repository.scopeStorageMissing(scope)).toBe(true);
+            expect(calls).toContain('wipe');
+            steps.length = 0;
+          }
+          const result = retire(request);
+          if (refuse) {
+            await expect(result).rejects.toMatchObject({
+              payload: { kind: 'permission_denied' },
+            });
+            expect(calls).toContain('core.chat.scope.deletion.abort');
+            expect(calls).not.toContain('core.chat.scope.deletion.complete');
+            expect(steps).toEqual(['sessions']);
+            expect(await raw(ws)).toBe(`${bytes(rows)}\n`);
+            await expect(
+              stat(join(root, 'container.json')),
+            ).rejects.toMatchObject({ code: 'ENOENT' });
+          } else {
+            await result;
+            expect(calls).toContain('wipe');
+            expect(steps).toEqual(['sessions', 'cleanup']);
+            expect(
+              z
+                .object({ entries: z.array(z.object({ id: z.string() })) })
+                .parse(JSON.parse(await raw(ws)))
+                .entries.map((row) => row.id),
+            ).toEqual(['b']);
+            const saved = await new ChatStateV2Backend(
+              new ChatStorageV2(root, 'a'),
+            ).state();
+            expect(saved.tabsFile.tabs.map((tab) => tab.id)).toEqual([
+              'chat-1',
+            ]);
+          }
+          expect(
+            calls.filter((n) => n === 'core.chat.scope.capture'),
+          ).toHaveLength(scenario === 'row-retry' ? 2 : 1);
+        } finally {
+          jest.restoreAllMocks();
+          await host.dispose();
+        }
+      }
+    },
+  );
+
+  it('S27b reconciles published archive metadata when a retry append reply is lost and protects pending Work Entry archives from retention purge', async () => {
+    const { archiveWorkEntry } = await import('../work-entry-archive');
+    const {
+      readArchivedContainerManifest,
+      readArchivedContainerManifestIncludingExpired,
+    } = await import('../archived-containers');
+    const { purgeExpiredArchivedContainersForWorkspace } =
+      await import('../archived-container-retention');
+    const { CanopyOutcomeUnknownError } =
+      await import('@canopy/core-client/outcome');
+    const { ChatStateV2Backend } =
+      await import('../../services/chat-state-v2-backend');
+    const { ChatStorageV2 } = await import('../chat-storage-v2');
+    const McpDefaults =
+      await import('../inherited-plugin-defaults-normalization');
+    const { withArchiveCaptureWriter } =
+      await import('../chat-delta-journal/writer-lock');
+
+    const rows = [
+      { id: 'a', title: 'a', createdAt: T0, summary: MISSING_SUMMARY },
+    ];
+    const ws = workspace('cowork');
+    await seed(ws, `${bytes(rows)}\n`);
+    const scope = { projectId: ws.id, worktreeId: 'a' };
+    const destination = {
+      kind: 'archivedContainer' as const,
+      projectId: ws.id,
+      containerId: 'a',
+    };
+    const root = join(ws.root, 'archived-containers', 'a');
+    const host = createChatStateServiceFixture();
+    await host.createChat(scope);
+
+    let mcpServers: Array<{
+      serverId: string;
+      configId: string;
+      connectionId?: string;
+    }> = [{ serverId: 'srv-a', configId: 'cfg-a' }];
+    let captureAttempt = 0;
+    const failWipe = true;
+
+    jest
+      .spyOn(SessionManager, 'destroyWorktreeSessions')
+      .mockResolvedValue(undefined);
+    jest
+      .spyOn(ArchiveRetention, 'resolveContainerRetentionDays')
+      .mockResolvedValue(7);
+    jest
+      .spyOn(WorktreeDataCleanup, 'cleanupPersistedWorktreeData')
+      .mockResolvedValue([]);
+    jest
+      .spyOn(LedgerLifecycle, 'notifyLedgerContainerArchived')
+      .mockImplementation(() => undefined);
+    jest
+      .spyOn(StandaloneChatService, 'emitStandaloneChatRemovals')
+      .mockImplementation(() => undefined);
+    const cost = await import('../../cost-index/lifecycle');
+    jest.spyOn(cost, 'prepareEntryCostArchive').mockResolvedValue(undefined);
+    jest.spyOn(cost, 'finishEntryCostArchive').mockResolvedValue(undefined);
+    jest.spyOn(cost, 'captureEntryCostArchive').mockResolvedValue(undefined);
+    jest
+      .spyOn(
+        TelemetrySync.getTelemetrySyncService(),
+        'drainWorktreeForDeletion',
+      )
+      .mockResolvedValue(undefined);
+    jest
+      .spyOn(McpDefaults, 'readMcpServersBefore')
+      .mockImplementation(() => Promise.resolve(mcpServers));
+    jest.spyOn(ChatState, 'getChatStateService').mockImplementation(() => {
+      throw new Error('Main cannot open chat state');
+    });
+    jest.spyOn(ChatQueue, 'isMainChatQueueAdmitted').mockReturnValue(false);
+    const io = await import('../../archive/archive-io-runner');
+    const { executeArchiveIoRequest } =
+      await import('../../archive/archive-io-engine');
+    jest.spyOn(io, 'runArchiveIoRequest').mockImplementation((request) =>
+      executeArchiveIoRequest(request, new AbortController().signal, {
+        progress: () => {},
+        child: { started: () => {}, exited: () => {} },
+      }),
+    );
+
+    const routes = await import('../../canopy-runtime/daemon-chat-scope-route');
+    const createChatScopeRoute = routes.createChatScopeRoute;
+    const route = createChatScopeRoute({
+      route: () => 'daemon',
+      platform: () => 'darwin',
+      daemon: async (name, params, attempt) => {
+        attempt.markReached();
+        attempt.markDispatched();
+        if (name === 'core.chat.scope.deletion.begin' && 'fence' in params)
+          return { fenceId: params.fence, expiresAt: T1 } as never;
+        if (name === 'core.chat.scope.capture') {
+          captureAttempt += 1;
+          const key = params._meta?.idempotencyKey;
+          if (!key) throw new Error('Expected capture idempotencyKey');
+          const append = captureAttempt > 1;
+          const result = await withArchiveCaptureWriter(root, key, async () => {
+            const saved = await host.repository.captureArchivedScope(
+              scope,
+              root,
+              append,
+              await host.repository.scopeStorageMissing(scope),
+              {
+                check: () => {},
+                beforePublish: () => {},
+                checkCount: () => {},
+              },
+            );
+            return {
+              location: destination,
+              capturedChatIds: saved.tabsFile.tabs.map((tab) => tab.id),
+              capturedArchiveIds: saved.archivesFile.archived.map(
+                (entry) => entry.tab.id,
+              ),
+            };
+          });
+          if (captureAttempt === 2) {
+            // Simulate a transport disconnect after the daemon selected and
+            // applied the retry append journal: runAgentHostWrite turns this
+            // post-dispatch error into CanopyOutcomeUnknownError.
+            throw new Error('Dropped reply after append selection');
+          }
+          return result as never;
+        }
+        if ('wipe' in params && params.wipe) {
+          if (failWipe)
+            throw new CanopyOperationError({
+              kind: 'failed_precondition',
+              code: 'core.chat.scope.leaseExpired',
+              message: 'Wipe failed after initial publish',
+              retry: { kind: 'never' },
+            });
+          await host.service.deleteScope(scope);
+        }
+        return { outcome: 'applied', removedChatIds: [] } as never;
+      },
+    });
+    const scopeRouteSpy = jest
+      .spyOn(routes, 'createChatScopeRoute')
+      .mockReturnValue(route);
+
+    try {
+      // 1. First attempt publishes container.json with chatCount: 1 and srv-a,
+      // then fails before wiping the live scope.
+      await expect(
+        archiveWorkEntry({ workspaceId: ws.id, entryId: 'a' }),
+      ).rejects.toThrow('Wipe failed after initial publish');
+      const initialManifest = await readArchivedContainerManifest(ws.id, 'a');
+      expect(initialManifest.chatCount).toBe(1);
+      expect(initialManifest.projectMcpServers).toEqual(mcpServers);
+
+      // 2. Live scope gains a second chat and project MCP defaults change.
+      await host.repository.transact(
+        scope,
+        [
+          {
+            type: 'tab.created',
+            tab: {
+              id: 'chat-2',
+              title: 'Second',
+              createdAt: T0,
+              messages: [],
+            },
+          },
+        ],
+        { source: 'renderer-command', mutationId: 'add-chat-2' },
+      );
+      mcpServers = [{ serverId: 'srv-b', configId: 'cfg-b' }];
+
+      // 3. Retry appends the second chat on the daemon, then loses the reply.
+      await expect(
+        archiveWorkEntry({ workspaceId: ws.id, entryId: 'a' }),
+      ).rejects.toBeInstanceOf(CanopyOutcomeUnknownError);
+
+      // Live row remains, archive has both chats, AND container.json must be
+      // reconciled (chatCount: 2 and conflicting projectMcpServers dropped).
+      expect(await raw(ws)).toBe(`${bytes(rows)}\n`);
+      const stored = await new ChatStateV2Backend(
+        new ChatStorageV2(root, 'a'),
+      ).committedState();
+      expect(stored.tabsFile.tabs.map((tab) => tab.id)).toEqual([
+        'chat-1',
+        'chat-2',
+      ]);
+      const reconciled = await readArchivedContainerManifest(ws.id, 'a');
+      expect(reconciled.chatCount).toBe(2);
+      expect(reconciled.archivedChatCount).toBe(0);
+      expect(reconciled.projectMcpServers).toBeUndefined();
+
+      // Simulate an Electron hard crash right after daemon append: container.json
+      // still has the old count and MCP defaults while .append-intent.json remains.
+      await writeFile(
+        join(root, 'container.json'),
+        `${JSON.stringify(initialManifest, null, 2)}\n`,
+        'utf8',
+      );
+      await writeFile(
+        join(root, '.append-intent.json'),
+        `${JSON.stringify({
+          version: 1,
+          createdAt: initialManifest.createdAt,
+          projectMcpServers: mcpServers,
+        })}\n`,
+        'utf8',
+      );
+      const crashRead = await readArchivedContainerManifest(ws.id, 'a');
+      expect(crashRead.chatCount).toBe(2);
+      expect(crashRead.archivedChatCount).toBe(0);
+      expect(crashRead.projectMcpServers).toBeUndefined();
+
+      // A retry whose daemon capture is refused MUST persist the earlier
+      // .append-intent.json reconciliation to raw container.json BEFORE
+      // replacing/clearing the intent, so container.json never reverts to stale.
+      mcpServers = [{ serverId: 'srv-c', configId: 'cfg-c' }];
+      const refusedRoute = createChatScopeRoute({
+        route: () => 'daemon',
+        platform: () => 'darwin',
+        daemon: (name, params, attempt) => {
+          attempt.markReached();
+          attempt.markDispatched();
+          if (name === 'core.chat.scope.deletion.begin' && 'fence' in params)
+            return Promise.resolve({
+              fenceId: params.fence,
+              expiresAt: T1,
+            } as never);
+          if (name === 'core.chat.scope.capture') {
+            return Promise.reject(
+              new CanopyOperationError({
+                kind: 'permission_denied',
+                message: 'Refused retry capture',
+                retry: { kind: 'never' },
+              }),
+            );
+          }
+          return Promise.resolve({
+            outcome: 'applied',
+            removedChatIds: [],
+          } as never);
+        },
+      });
+      scopeRouteSpy.mockReturnValue(refusedRoute);
+      await expect(
+        archiveWorkEntry({ workspaceId: ws.id, entryId: 'a' }),
+      ).rejects.toThrow('Refused retry capture');
+      await expect(
+        stat(join(root, '.append-intent.json')),
+      ).rejects.toMatchObject({ code: 'ENOENT' });
+      const persistedRaw = JSON.parse(
+        await readFile(join(root, 'container.json'), 'utf8'),
+      ) as { chatCount: number; projectMcpServers?: unknown };
+      expect(persistedRaw.chatCount).toBe(2);
+      expect(persistedRaw.projectMcpServers).toBeUndefined();
+
+      // A manifest-only update (e.g. lock/diskUsage) built from a stale pre-wait
+      // read while .append-intent.json is still present must merge the strictly
+      // reconciled counts/MCP defaults before clearing .append-intent.json, and
+      // must fail closed without clearing the intent if reading the intent hits EBUSY.
+      await writeFile(
+        join(root, 'container.json'),
+        `${JSON.stringify(initialManifest, null, 2)}\n`,
+        'utf8',
+      );
+      await writeFile(
+        join(root, '.append-intent.json'),
+        `${JSON.stringify({
+          version: 1,
+          createdAt: initialManifest.createdAt,
+          projectMcpServers: [{ serverId: 'srv-b', configId: 'cfg-b' }],
+        })}\n`,
+        'utf8',
+      );
+      const realFs =
+        jest.requireActual<typeof NodeFsPromises>('node:fs/promises');
+      const originalOpenIntent = realFs.open.bind(realFs);
+      const intentOpenFail = jest
+        .spyOn(realFs, 'open')
+        .mockImplementation(async (path, flags, mode) => {
+          if (String(path) === join(root, '.append-intent.json')) {
+            throw Object.assign(new Error('EBUSY: append intent locked'), {
+              code: 'EBUSY',
+            });
+          }
+          return originalOpenIntent(path, flags, mode);
+        });
+      try {
+        await expect(
+          commitArchivedContainer({ ...initialManifest, lockedAt: T1 }),
+        ).rejects.toMatchObject({ code: 'EBUSY' });
+      } finally {
+        intentOpenFail.mockRestore();
+      }
+      await expect(
+        stat(join(root, '.append-intent.json')),
+      ).resolves.toBeDefined();
+      await commitArchivedContainer({ ...initialManifest, lockedAt: T1 });
+      await expect(
+        stat(join(root, '.append-intent.json')),
+      ).rejects.toMatchObject({ code: 'ENOENT' });
+      const mergedRaw = JSON.parse(
+        await readFile(join(root, 'container.json'), 'utf8'),
+      ) as {
+        chatCount: number;
+        lockedAt?: string;
+        projectMcpServers?: unknown;
+      };
+      expect(mergedRaw.lockedAt).toBe(T1);
+      expect(mergedRaw.chatCount).toBe(2);
+      expect(mergedRaw.projectMcpServers).toBeUndefined();
+      // Unlock again so the later expiry retention test can expire the container.
+      await commitArchivedContainer(reconciled);
+
+      // Simulate an interrupted append where metadata-journal.jsonl is selected
+      // and apply() fails before updating live-index.json (with daemon owning
+      // chat storage): desktop manifest counts AND desktop chat readers MUST
+      // consistently see chat-3 and its message without writer admission.
+      await host.repository.transact(
+        scope,
+        [
+          {
+            type: 'tab.created',
+            tab: {
+              id: 'chat-3',
+              title: 'Pending Journal Chat',
+              createdAt: T0,
+              messages: [
+                {
+                  id: 'msg-pending-3',
+                  role: 'user',
+                  timestamp: Date.parse(T0),
+                  blocks: [{ type: 'text', text: 'staged pending message' }],
+                },
+              ],
+            },
+          },
+        ],
+        { source: 'renderer-command', mutationId: 'add-chat-3' },
+      );
+      const realFsPromises =
+        jest.requireActual<typeof NodeFsPromises>('node:fs/promises');
+      const originalRename = realFsPromises.rename.bind(realFsPromises);
+      let faultedLiveIndex = false;
+      const interruptedRoute = createChatScopeRoute({
+        route: () => 'daemon',
+        platform: () => 'darwin',
+        daemon: async (name, params, attempt) => {
+          attempt.markReached();
+          attempt.markDispatched();
+          if (name === 'core.chat.scope.deletion.begin' && 'fence' in params)
+            return { fenceId: params.fence, expiresAt: T1 } as never;
+          if (name === 'core.chat.scope.capture') {
+            const key = params._meta?.idempotencyKey;
+            if (!key) throw new Error('Expected capture idempotencyKey');
+            const renameSpy = jest
+              .spyOn(realFsPromises, 'rename')
+              .mockImplementation(async (from, to) => {
+                if (
+                  String(to).startsWith(root) &&
+                  String(to).endsWith('live-index.json')
+                ) {
+                  faultedLiveIndex = true;
+                  throw Object.assign(new Error('EBUSY: live-index locked'), {
+                    code: 'EBUSY',
+                  });
+                }
+                return originalRename(from, to);
+              });
+            try {
+              await withArchiveCaptureWriter(root, key, () =>
+                host.repository.captureArchivedScope(scope, root, true, false, {
+                  check: () => {},
+                  beforePublish: () => {},
+                  checkCount: () => {},
+                }),
+              );
+            } finally {
+              renameSpy.mockRestore();
+            }
+          }
+          return { outcome: 'applied', removedChatIds: [] } as never;
+        },
+      });
+      scopeRouteSpy.mockReturnValue(interruptedRoute);
+      await expect(
+        archiveWorkEntry({ workspaceId: ws.id, entryId: 'a' }),
+      ).rejects.toBeDefined();
+      expect(faultedLiveIndex).toBe(true);
+      const pendingJournal = await readFile(
+        join(root, 'chat-storage-v2', 'a', 'metadata-journal.jsonl'),
+        'utf8',
+      );
+      expect(pendingJournal.trim().length).toBeGreaterThan(0);
+      const pendingManifest = await readArchivedContainerManifest(ws.id, 'a');
+      expect(pendingManifest.chatCount).toBe(3);
+      const { archivedContainerHoldsChatReadOnly, readArchivedContainerChats } =
+        await import('../archived-containers');
+      await expect(
+        archivedContainerHoldsChatReadOnly(ws.id, 'a', 'chat-3'),
+      ).resolves.toBe(true);
+      const desktopChats = await readArchivedContainerChats(ws.id, 'a', {
+        chatIds: ['chat-3'],
+        fullTranscript: true,
+      });
+      expect(desktopChats.tabs.map((tab) => tab.id)).toEqual([
+        'chat-1',
+        'chat-2',
+        'chat-3',
+      ]);
+      expect(
+        desktopChats.tabs.find((tab) => tab.id === 'chat-3')?.messages,
+      ).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            id: 'msg-pending-3',
+            blocks: [{ type: 'text', text: 'staged pending message' }],
+          }),
+        ]),
+      );
+
+      // 4. Minor #1: retention sweep MUST protect an expired archive while its
+      // Work Entry generation's row is still pending in work-entries.json, even
+      // when the in-memory workspace cache does not recognize the workspace.
+      const isWorkEntrySpy = jest
+        .spyOn(WorkspaceRegistry, 'isWorkEntryWorkspace')
+        .mockReturnValue(false);
+      const farFuture = Date.parse(reconciled.expiresAt) + 24 * 60 * 60 * 1_000;
+      await expect(
+        purgeExpiredArchivedContainersForWorkspace(ws.id, farFuture),
+      ).resolves.toBe(0);
+      await expect(
+        readArchivedContainerManifestIncludingExpired(ws.id, 'a'),
+      ).resolves.toMatchObject({ id: 'a', chatCount: 3 });
+      isWorkEntrySpy.mockRestore();
+
+      // Once the row is actually removed (or replaced by another generation),
+      // retention sweep may purge the expired archive.
+      await CoworkWorkEntries.removeWorkEntryRow(ws.id, 'a');
+      await expect(
+        purgeExpiredArchivedContainersForWorkspace(ws.id, farFuture),
+      ).resolves.toBe(1);
+      await expect(stat(join(root, 'container.json'))).rejects.toMatchObject({
+        code: 'ENOENT',
+      });
+    } finally {
+      jest.restoreAllMocks();
+      await host.dispose();
+    }
+  });
+
+  it('defers layout-mode discard, telemetry drain, and data purge hold until after the daemon confirms the wipe on delete and archive (S27b)', async () => {
+    const { withArchiveCaptureWriter } =
+      await import('../chat-delta-journal/writer-lock');
+    const { panelLayoutModePersistenceStore } =
+      await import('../../panels/layout-mode-persistence');
+    const WorktreeDataPurgeQueue = await import('../worktree-data-purge-queue');
+    const McpDefaults =
+      await import('../inherited-plugin-defaults-normalization');
+    const cost = await import('../../cost-index/lifecycle');
+    const io = await import('../../archive/archive-io-runner');
+    const { executeArchiveIoRequest } =
+      await import('../../archive/archive-io-engine');
+    const routes = await import('../../canopy-runtime/daemon-chat-scope-route');
+
+    for (const operation of ['delete', 'archive'] as const) {
+      const entryId = operation === 'delete' ? 'del-entry' : 'arc-entry';
+      const rows = [
+        {
+          id: entryId,
+          title: entryId,
+          createdAt: T0,
+          summary: MISSING_SUMMARY,
+        },
+      ];
+      const ws = workspace('cowork');
+      await seed(ws, `${bytes(rows)}\n`);
+      const scope = { projectId: ws.id, worktreeId: entryId };
+      const destination = {
+        kind: 'archivedContainer' as const,
+        projectId: ws.id,
+        containerId: entryId,
+      };
+      const root = join(ws.root, 'archived-containers', entryId);
+      const host = createChatStateServiceFixture();
+      await host.createChat(scope);
+
+      const events: string[] = [];
+      let failWipe = true;
+      let captureCount = 0;
+
+      const commitDiscard = jest.fn(() => {
+        events.push('commitDiscard');
+        return Promise.resolve();
+      });
+      const releaseModeHold = jest.fn(() => {
+        events.push('releaseModeHold');
+      });
+      jest
+        .spyOn(panelLayoutModePersistenceStore, 'suspendForCleanup')
+        .mockResolvedValue({
+          commitDiscard,
+          release: releaseModeHold,
+        });
+      const drainTelemetry = jest
+        .spyOn(
+          TelemetrySync.getTelemetrySyncService(),
+          'drainWorktreeForDeletion',
+        )
+        .mockImplementation(() => {
+          events.push('drainTelemetry');
+          return Promise.resolve();
+        });
+      const holdWorktreeData = jest
+        .spyOn(WorktreeDataPurgeQueue, 'holdWorktreeDataForCleanup')
+        .mockImplementation(() => {
+          events.push('holdWorktreeData');
+          return Promise.resolve((): void => {
+            events.push('releaseWorktreeDataHold');
+          });
+        });
+      jest
+        .spyOn(SessionManager, 'destroyWorktreeSessions')
+        .mockResolvedValue(undefined);
+      jest
+        .spyOn(ArchiveRetention, 'resolveContainerRetentionDays')
+        .mockResolvedValue(7);
+      jest
+        .spyOn(WorktreeDataCleanup, 'cleanupPersistedWorktreeData')
+        .mockResolvedValue([]);
+      jest
+        .spyOn(LedgerLifecycle, 'notifyLedgerContainerArchived')
+        .mockImplementation(() => undefined);
+      jest
+        .spyOn(StandaloneChatService, 'emitStandaloneChatRemovals')
+        .mockImplementation(() => undefined);
+      jest
+        .spyOn(BrowserLifecycle, 'prepareTaskBrowserRetirement')
+        .mockResolvedValue('prepared');
+      jest
+        .spyOn(BrowserLifecycle, 'commitTaskBrowserRetirement')
+        .mockResolvedValue(false);
+      jest
+        .spyOn(BrowserLifecycle, 'abortTaskBrowserRetirement')
+        .mockResolvedValue(undefined);
+      jest.spyOn(cost, 'prepareEntryCostArchive').mockResolvedValue(undefined);
+      jest.spyOn(cost, 'finishEntryCostArchive').mockResolvedValue(undefined);
+      jest.spyOn(cost, 'captureEntryCostArchive').mockResolvedValue(undefined);
+      jest.spyOn(McpDefaults, 'readMcpServersBefore').mockResolvedValue([]);
+      jest.spyOn(ChatState, 'getChatStateService').mockImplementation(() => {
+        throw new Error('Main cannot open chat state');
+      });
+      jest.spyOn(ChatQueue, 'isMainChatQueueAdmitted').mockReturnValue(false);
+      jest.spyOn(io, 'runArchiveIoRequest').mockImplementation((request) =>
+        executeArchiveIoRequest(request, new AbortController().signal, {
+          progress: () => {},
+          child: { started: () => {}, exited: () => {} },
+        }),
+      );
+
+      const createChatScopeRoute = routes.createChatScopeRoute;
+      const route = createChatScopeRoute({
+        route: () => 'daemon',
+        platform: () => 'darwin',
+        daemon: async (name, params, attempt) => {
+          attempt.markReached();
+          attempt.markDispatched();
+          if (name === 'core.chat.scope.deletion.begin' && 'fence' in params)
+            return { fenceId: params.fence, expiresAt: T1 } as never;
+          if (name === 'core.chat.scope.capture') {
+            captureCount += 1;
+            const key = params._meta?.idempotencyKey;
+            if (!key) throw new Error('Expected capture idempotencyKey');
+            const append = captureCount > 1;
+            const result = await withArchiveCaptureWriter(
+              root,
+              key,
+              async () => {
+                const saved = await host.repository.captureArchivedScope(
+                  scope,
+                  root,
+                  append,
+                  await host.repository.scopeStorageMissing(scope),
+                  {
+                    check: () => {},
+                    beforePublish: () => {},
+                    checkCount: () => {},
+                  },
+                );
+                return {
+                  location: destination,
+                  capturedChatIds: saved.tabsFile.tabs.map((tab) => tab.id),
+                  capturedArchiveIds: saved.archivesFile.archived.map(
+                    (entry) => entry.tab.id,
+                  ),
+                };
+              },
+            );
+            events.push('capture');
+            return result as never;
+          }
+          if ('wipe' in params && params.wipe) {
+            if (failWipe) {
+              events.push('wipe-failed');
+              throw new CanopyOperationError({
+                kind: 'failed_precondition',
+                code: 'core.chat.scope.leaseExpired',
+                message: 'Wipe failed after container publish',
+                retry: { kind: 'never' },
+              });
+            }
+            await host.service.deleteScope(scope);
+            events.push('wipe-confirmed');
+          }
+          return { outcome: 'applied', removedChatIds: [] } as never;
+        },
+      });
+      jest.spyOn(routes, 'createChatScopeRoute').mockReturnValue(route);
+
+      const runOperation = (): Promise<unknown> =>
+        operation === 'delete'
+          ? deleteWorkEntry({ workspaceId: ws.id, entryId })
+          : archiveWorkEntry({ workspaceId: ws.id, entryId });
+
+      try {
+        // Attempt 1: container.json publishes, then daemon wipe fails.
+        // Ancillary destructive cleanup must NOT run yet.
+        await expect(runOperation()).rejects.toThrow(
+          'Wipe failed after container publish',
+        );
+        expect(commitDiscard).not.toHaveBeenCalled();
+        expect(drainTelemetry).not.toHaveBeenCalled();
+        expect(holdWorktreeData).not.toHaveBeenCalled();
+        expect(releaseModeHold).toHaveBeenCalledTimes(1);
+
+        // Attempt 2: daemon wipe succeeds; ancillary cleanup runs AFTER wipe.
+        events.length = 0;
+        failWipe = false;
+        await runOperation();
+        expect(commitDiscard).toHaveBeenCalledTimes(1);
+        expect(drainTelemetry).toHaveBeenCalledTimes(1);
+        expect(holdWorktreeData).toHaveBeenCalledTimes(1);
+        const wipeIndex = events.indexOf('wipe-confirmed');
+        expect(wipeIndex).toBeGreaterThanOrEqual(0);
+        expect(events.indexOf('commitDiscard')).toBeGreaterThan(wipeIndex);
+        expect(events.indexOf('drainTelemetry')).toBeGreaterThan(wipeIndex);
+        expect(events.indexOf('holdWorktreeData')).toBeGreaterThan(wipeIndex);
+      } finally {
+        jest.restoreAllMocks();
+        await host.dispose();
+      }
+    }
+  }, 30000);
 });

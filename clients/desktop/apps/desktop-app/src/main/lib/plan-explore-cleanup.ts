@@ -6,7 +6,11 @@ import {
 } from './directory-effect-admission';
 import { rm, stat } from 'node:fs/promises';
 import { PLAN_EXPLORE_CHAT_PROJECT_ID } from '@canopy/desktop-shared/types';
-import { removePersistedWorktreeDataDirectory } from '@canopy/desktop-shared/node/lib/worktree-data-cleanup';
+import {
+  acquireWorktreePanelLayoutCleanupHold,
+  removeWorktreeDataDirectoryPreservingPanelLayout,
+  type WorktreePanelLayoutCleanupHold,
+} from './worktree-item-store';
 import { terminalPersistenceStore } from '../terminal/persistence';
 import { removeTreeWithoutAsar } from './remove-tree-without-asar';
 import { getChatSearchService } from '../chat-search/service';
@@ -18,8 +22,8 @@ import {
   getWorktreeDataRootDir,
 } from './paths';
 import {
-  getPlanExploreTarget,
   isSamePlanExploreScope,
+  readPlanExploreTargetStrict,
   listPlanExploreTargetIdsForScope,
   removePlanExploreTarget,
   type PlanExploreTargetRef,
@@ -99,9 +103,27 @@ async function hasPlanExploreChatStorage(planId: string): Promise<boolean> {
   );
 }
 
+/**
+ * Whether `owner` may reclaim `planId`'s sentinel pieces: the strict registry
+ * read names no owner or names `owner`. An unreadable or malformed registry
+ * proves nothing, so the sentinel is kept (CAN-9905).
+ */
+async function ownsSentinelStrictly(
+  planId: string,
+  owner: PlanExploreTargetRef,
+): Promise<boolean> {
+  const read = await readPlanExploreTargetStrict(planId);
+  return (
+    read.status === 'ok' &&
+    (read.target === null || isSamePlanExploreScope(read.target, owner))
+  );
+}
+
 function buildSentinelSteps(
   planId: string,
+  owner: PlanExploreTargetRef,
   hasChatScope: boolean,
+  onLayoutHold: (hold: WorktreePanelLayoutCleanupHold) => void,
 ): CleanupStep[] {
   const scope = { projectId: PLAN_EXPLORE_CHAT_PROJECT_ID, worktreeId: planId };
   const steps: CleanupStep[] = [];
@@ -164,11 +186,24 @@ function buildSentinelSteps(
       try {
         await terminalPersistenceStore.retireTerminalRecord(scope);
         await drainDirectoryEffects(path);
-        await removePersistedWorktreeDataDirectory(
+        const hold = await acquireWorktreePanelLayoutCleanupHold(
+          scope.projectId,
+          scope.worktreeId,
+          scope.worktreeId,
+          // Ownership is read again under the hold, nearer the unlink.
+          { admit: () => ownsSentinelStrictly(planId, owner) },
+        );
+        onLayoutHold(hold);
+        if (hold.refused)
+          throw new Error(
+            'The plan-explore registry could not confirm this owner; its layout is kept.',
+          );
+        await removeWorktreeDataDirectoryPreservingPanelLayout(
           scope.projectId,
           scope.worktreeId,
           {
             worktreeDataRootDir: getWorktreeDataRootDir(scope.projectId),
+            worktreeDataTargetPath: path,
             removeTree: removeTreeWithoutAsar,
           },
         );
@@ -220,37 +255,67 @@ export async function removePlanExploreChat(
   owner: PlanExploreTargetRef,
 ): Promise<string[]> {
   validateId(planId, 'planId');
-  const row = await getPlanExploreTarget(planId);
+  const ownership = await readPlanExploreTargetStrict(planId);
+  const row = ownership.status === 'ok' ? ownership.target : null;
   // A row registered to another worktree names that worktree's same-id plan:
-  // its sentinel takeover chat is not this owner's to reclaim.
-  const ownsSentinel = row === null || isSamePlanExploreScope(row, owner);
+  // its sentinel takeover chat is not this owner's to reclaim. A registry
+  // that can't be read proves no owner at all, so nothing sentinel-keyed is
+  // removed and the failure keeps the cleanup retryable (CAN-9905).
+  const ownsSentinel =
+    ownership.status === 'ok' &&
+    (row === null || isSamePlanExploreScope(row, owner));
+  const layoutHoldBox: { current: WorktreePanelLayoutCleanupHold | null } = {
+    current: null,
+  };
+  const setLayoutHold = (hold: WorktreePanelLayoutCleanupHold): void => {
+    layoutHoldBox.current?.release();
+    layoutHoldBox.current = hold;
+  };
   const steps: CleanupStep[] = [];
   if (ownsSentinel) {
     const hasChatScope =
       row !== null || (await hasPlanExploreChatStorage(planId));
-    steps.push(...buildSentinelSteps(planId, hasChatScope));
+    steps.push(
+      ...buildSentinelSteps(planId, owner, hasChatScope, setLayoutHold),
+    );
   }
   steps.push(buildPlanFileStep(planId, owner));
   const warnings: string[] = [];
-  // Sequential on purpose: live teardown precedes the chat-state deletion
-  // boundary, and the registry row is dropped last so a failed run stays
-  // discoverable by the next worktree cleanup sweep.
-  for (const step of steps) {
-    try {
-      await step.run();
-    } catch (error) {
-      warnings.push(buildWarning(planId, step.label, error));
+  if (ownership.status === 'unverified')
+    warnings.push(
+      buildWarning(
+        planId,
+        'takeover chat',
+        new Error('The plan-explore registry could not be read.'),
+      ),
+    );
+  try {
+    // Sequential on purpose: live teardown precedes the chat-state deletion
+    // boundary, and the registry row is dropped last while the daemon
+    // dataCleanup hold remains active so a concurrent save cannot recreate
+    // panel-layout.json before row removal commits.
+    for (const step of steps) {
+      try {
+        await step.run();
+      } catch (error) {
+        warnings.push(buildWarning(planId, step.label, error));
+      }
     }
-  }
-  if (warnings.length === 0) {
-    try {
-      // Owner-validated: a foreign row reports `'other-scope'` and stays.
-      await removePlanExploreTarget(planId, owner);
-    } catch (error) {
-      warnings.push(buildWarning(planId, 'registry entry', error));
+    if (warnings.length === 0) {
+      try {
+        // Owner-validated: a foreign row reports `'other-scope'` and stays.
+        const result = await removePlanExploreTarget(planId, owner);
+        if (result !== 'other-scope') {
+          await layoutHoldBox.current?.queueDeferredPurge();
+        }
+      } catch (error) {
+        warnings.push(buildWarning(planId, 'registry entry', error));
+      }
     }
+    return warnings;
+  } finally {
+    layoutHoldBox.current?.release();
   }
-  return warnings;
 }
 
 /**

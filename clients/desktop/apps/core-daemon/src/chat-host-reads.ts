@@ -1458,6 +1458,7 @@ export function createDaemonChatReadsModule(
                 worktreeId: params.scope.worktreeId,
               },
               { chatIds: [] },
+              { initializeIfMissing: false },
             );
             return projectSnapshot(
               params.scope,
@@ -1487,6 +1488,7 @@ export function createDaemonChatReadsModule(
                 worktreeId: params.scope.worktreeId,
               },
               { chatIds: [] },
+              { initializeIfMissing: false },
             );
             return projectChatList(params.scope, state, now(), params);
           } catch (error) {
@@ -1505,7 +1507,11 @@ export function createDaemonChatReadsModule(
               workspaceId: params.projectId,
               worktreeId: params.worktreeId,
             });
-            const { archivesFile } = await requireRepository().getState(params);
+            const { archivesFile } = await requireRepository().getState(
+              params,
+              {},
+              { initializeIfMissing: false },
+            );
             const at = now();
             return {
               archives: archivesFile.archived.map((entry) =>
@@ -1542,11 +1548,15 @@ export function createDaemonChatReadsModule(
               worktreeId: params.worktreeId,
             });
             const fullTranscript = params.fullTranscript === true;
-            const state = await repository.getState(scope, {
-              chatIds: [params.chatId],
-              fullTranscript,
-              pageOnly: !fullTranscript,
-            });
+            const state = await repository.getState(
+              scope,
+              {
+                chatIds: [params.chatId],
+                fullTranscript,
+                pageOnly: !fullTranscript,
+              },
+              { initializeIfMissing: false },
+            );
             const entry = state.archivesFile.archived.find(
               (archived) => archived.tab.id === params.chatId,
             );

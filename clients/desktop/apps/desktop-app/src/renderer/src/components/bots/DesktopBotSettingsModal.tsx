@@ -4,6 +4,13 @@
  * person-only Bot settings route and the desktop plugin picker. Plugins save
  * as soon as they change, as the Orchestrator's do; the rest saves with Save.
  */
+import { requestBotModeReview } from '@/lib/bots/bot-mode-review';
+import { openBotModeImpactSchedule } from '@/lib/bots/bot-mode-schedule-impact';
+import {
+  useDesktopBotMode,
+  useDesktopBotModesEnabled,
+} from '@/lib/bots/desktop-bot-mode';
+import { DesktopBotModeImpact } from './DesktopBotModeReviewHost';
 import {
   useCallback,
   useEffect,
@@ -612,18 +619,35 @@ function BotSchedulesTab({
   readonly onClose: () => void;
 }): JSX.Element {
   const state = useDesktopBotSchedules(botId, onClose);
+  const mode = useDesktopBotMode(botId, useDesktopBotModesEnabled());
   return (
-    <BotSchedulesPanel
-      mode="edit"
-      schedules={state.schedules}
-      timeZone={state.timeZone}
-      now={state.now}
-      onRetry={state.retry}
-      actions={state.actions}
-      pendingIds={state.pendingIds}
-      failure={state.failure}
-      testIdPrefix="bot-settings"
-    />
+    <div className="flex flex-col gap-3">
+      {/* CAN-10162 R5: the routines this Bot's mode keeps from running on
+          their own, wherever they run, and the way to its mode. */}
+      <DesktopBotModeImpact
+        botId={botId}
+        mode={mode.view?.effective.mode ?? null}
+        onReview={(): void => {
+          onClose();
+          requestBotModeReview({ botId });
+        }}
+        onOpenSchedule={(id): void => {
+          onClose();
+          openBotModeImpactSchedule(id);
+        }}
+      />
+      <BotSchedulesPanel
+        mode="edit"
+        schedules={state.schedules}
+        timeZone={state.timeZone}
+        now={state.now}
+        onRetry={state.retry}
+        actions={state.actions}
+        pendingIds={state.pendingIds}
+        failure={state.failure}
+        testIdPrefix="bot-settings"
+      />
+    </div>
   );
 }
 

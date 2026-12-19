@@ -5583,6 +5583,7 @@ function SidebarSurfaceContent(
           data-testid="remote-control-shared-with-me-section"
           aria-labelledby="portal-shared-with-me-heading"
           className="contents"
+          data-sidebar-flow-section=""
         >
           {/* The shared rail header, as Bots and Projects use: it sticks,
               under a sticky Chats header when one is up, and names the
@@ -5728,6 +5729,10 @@ function SidebarSurfaceContent(
       </div>
     </>
   );
+  // A section the order can put ahead of Projects carries
+  // `data-sidebar-flow-section` (or, for the Chats rows,
+  // `data-sidebar-chats-mask`): the desktop rail sums their heights to know
+  // when the project rows reach its sticky band (SIDEBAR_FLOW_SECTION_SELECTOR).
   const sectionNodes: Readonly<Record<SidebarSectionId, ReactNode>> = {
     bots: props.botsSection,
     chats: chatsNode,

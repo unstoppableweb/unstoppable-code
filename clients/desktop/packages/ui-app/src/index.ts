@@ -239,6 +239,7 @@ export {
   type PinnedPlanTarget,
 } from './code/activity/plans/usePinnedPlanCopy';
 export {
+  FileDocumentView,
   FileViewer,
   type FileViewerProps,
   type FileEditorSlot,

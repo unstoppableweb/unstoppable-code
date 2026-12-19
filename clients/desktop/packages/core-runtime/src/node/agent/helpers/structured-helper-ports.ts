@@ -81,6 +81,17 @@ export interface StructuredHelperRequest<T> {
   thinkingLevel?: ThinkingLevel;
   /** The model's runtime options (thinking, speed) the runner applies. */
   modelConfig?: AgentModelConfig;
+  /**
+   * A Claude helper saves no session and starts each attempt in a new one,
+   * so a retry resends the whole prompt and nothing of it stays on disk.
+   */
+  ephemeralSession?: boolean;
+  /**
+   * A Codex helper whose answer did not parse, or failed the output schema,
+   * is asked again on a new thread, up to three attempts in all (Workflow
+   * Advisor, CAN-9910). Other helpers run once.
+   */
+  retryMalformedOutput?: boolean;
   workspaceId?: string;
   /**
    * Owner the work is bound to. Property presence is significant: present

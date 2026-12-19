@@ -165,7 +165,7 @@ export function daemonChatScopeDecided(
  * is decided on its cowork `home` scope, the one its reads and queue writes
  * address; every other selector on itself.
  */
-function ownerDecisionScope(scope: ScopeKey): ScopeKey {
+export function ownerDecisionScope(scope: ScopeKey): ScopeKey {
   if (
     scope.projectId !== STANDALONE_CHAT_PROJECT_ID ||
     isWorkflowChatScope(scope.worktreeId)

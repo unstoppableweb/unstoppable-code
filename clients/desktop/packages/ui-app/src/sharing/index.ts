@@ -1,6 +1,7 @@
 export * from './InviteTeammateDialog';
 export * from './LiveShareDialog';
 export * from './LiveShareButton';
+export * from './LiveShareFollowOwner';
 export * from './LiveShareSharedWithYouSection';
 export * from './ShareResourceDialog';
 export * from './deriveExistingShare';
@@ -35,3 +36,6 @@ export { OrganizationInviteButton } from './OrganizationInviteButton';
 export * from './marketplaceShareLink';
 export * from './sharedByYouRow';
 export * from './LiveShareMessage';
+export * from './live-share-people';
+export * from './LiveShareRoom';
+export * from './live-share-room';

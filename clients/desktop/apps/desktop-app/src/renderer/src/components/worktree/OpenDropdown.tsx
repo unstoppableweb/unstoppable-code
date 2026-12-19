@@ -1,4 +1,8 @@
-import { ControlButton, MorphLabel } from '@canopy/ui-shared/components';
+import {
+  ControlButton,
+  MorphLabel,
+  type MorphLabelBreakpoint,
+} from '@canopy/ui-shared/components';
 import { OpenAppSplitSurface } from '@canopy/ui-shared/components';
 import {
   type JSX,
@@ -34,11 +38,19 @@ import { Divider } from '@canopy/ui-shared/components';
 interface OpenDropdownProps {
   projectId: string;
   worktreeId: string;
+  /**
+   * The container width below which the label folds to the icon. The
+   * default measures a `@container/prbar` ancestor (the Cowork bar); the
+   * worktree top bar's trailing cluster sits outside one, so it measures the
+   * whole bar (`topbar-640`, where Launch folds too).
+   */
+  labelBreakpoint?: MorphLabelBreakpoint;
 }
 
 export function OpenDropdown({
   projectId,
   worktreeId,
+  labelBreakpoint = 'prbar-560',
 }: OpenDropdownProps): JSX.Element {
   const [open, setOpen] = useState(false);
   const [apps, setApps] = useState<DetectedApp[]>([]);
@@ -132,7 +144,7 @@ export function OpenDropdown({
               >
                 {/* Compact mode: below a 560px status region the label drops and
                   the control is just [app icon] | [chevron]. */}
-                <MorphLabel at="prbar-560" gap="end">
+                <MorphLabel at={labelBreakpoint} gap="end">
                   Open in
                 </MorphLabel>
                 <img

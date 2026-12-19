@@ -5,7 +5,9 @@ import {
   CORE_PANEL_LAYOUT_GRANTS,
   CORE_PANEL_LAYOUT_INSTRUCTION_DEFINITIONS,
   CORE_PANEL_LAYOUT_QUERY_DEFINITIONS,
+  CORE_PANEL_LAYOUT_WORKTREE_MAX_BYTES,
   CorePanelLayoutFileSchema,
+  CorePanelLayoutWorktreeRawSchema,
   isWithinPanelLayoutTreeBounds,
   normalizePanelLayoutForWire,
   type CorePanelLayoutDefaultGetResult,
@@ -14,6 +16,9 @@ import {
   type CorePanelLayoutModeInitializeResult,
   type CorePanelLayoutModeSaveResult,
   type CorePanelLayoutSurface,
+  type CorePanelLayoutWorktreeDeleteResult,
+  type CorePanelLayoutWorktreeGetResult,
+  type CorePanelLayoutWorktreeSaveResult,
   type CorePanelLayoutWorkspaceMode,
 } from '@canopy/protocol/canopy-core';
 import {
@@ -37,17 +42,24 @@ import {
   type RuntimeModule,
 } from '../../kernel/runtime-profile-graph';
 import { isValidId } from '../identifiers';
-import { ContainedPathRefusedError, withContainedFile } from '../path-safety';
+import {
+  ContainedPathRefusedError,
+  resolveContainedRealPath,
+  withContainedFile,
+} from '../path-safety';
 import { readWorkspaceIndex } from '../workspace/read-formats';
 import {
   panelLayoutModeTargetExists,
   readBoundedContainedUtf8,
+  verifyPanelLayoutCleanupStorageKey,
 } from './panel-layout-target-exists';
 
 const DEFAULT_PANEL_LAYOUT_CODE_FILENAME = 'default-panel-layout.json';
 const DEFAULT_PANEL_LAYOUT_COWORK_FILENAME = 'default-panel-layout.cowork.json';
 const PANEL_LAYOUT_MODE_FILENAME = 'panel-layout-mode.json';
+const WORKTREE_PANEL_LAYOUT_FILENAME = 'panel-layout.json';
 const MAX_DEFAULT_LAYOUT_FILE_BYTES = 4 * 1024 * 1024;
+const MAX_WORKTREE_LAYOUT_FILE_BYTES = CORE_PANEL_LAYOUT_WORKTREE_MAX_BYTES;
 const MAX_MODE_FILE_BYTES = 16 * 1024;
 const WINDOWS_RENAME_RETRY_CODES = new Set(['EPERM', 'EACCES', 'EBUSY']);
 const WINDOWS_RENAME_MAX_ATTEMPTS = 6;
@@ -64,7 +76,16 @@ export const CORE_PANEL_LAYOUT_OPERATIONS: readonly string[] = [
   ...Object.keys(CORE_PANEL_LAYOUT_INSTRUCTION_DEFINITIONS),
 ];
 
-export type PanelLayoutConfinedAtomicWrite = (
+export type PanelLayoutFolderEntryUnlink = (
+  anchor: string,
+  entry: {
+    readonly components: readonly string[];
+    readonly folder: string;
+    readonly entry: string;
+  },
+) => void;
+
+export type PanelLayoutConfinedAtomicWrite = ((
   anchor: string,
   expectedRootIdentity: string,
   directorySegments: readonly string[],
@@ -73,7 +94,9 @@ export type PanelLayoutConfinedAtomicWrite = (
   content: Buffer,
   deadlineEpochMs: number,
   cancelFlag?: Uint8Array<SharedArrayBuffer>,
-) => Promise<void>;
+) => Promise<void>) & {
+  readonly unlinkEntry?: PanelLayoutFolderEntryUnlink;
+};
 
 export interface DaemonPanelLayoutOptions {
   /** Canonical data root served by the core daemon. */
@@ -89,6 +112,12 @@ export interface DaemonPanelLayoutOptions {
    */
   readonly confinedWriteAtomic?: PanelLayoutConfinedAtomicWrite;
   /**
+   * Optional handle-relative single-entry unlink helper. Defaults to
+   * `confinedWriteAtomic?.unlinkEntry` when wired from `loadConfinedAtomicWrite`.
+   * When absent, deletes fail closed with `unavailable`.
+   */
+  readonly confinedUnlink?: PanelLayoutFolderEntryUnlink;
+  /**
    * Optional daemon-side worktree-data deletion hold admission
    * (`mutationFence.admit(worktreeDataFenceKey(workspaceId, worktreeId), scope, 'fence')`).
    * When provided, mode writes hold the fence through disk replacement and
@@ -98,6 +127,12 @@ export interface DaemonPanelLayoutOptions {
     key: string,
     scope: { readonly workspaceId: string; readonly worktreeId: string },
   ) => () => void;
+  /**
+   * Optional daemon-side check asserting that desktop currently holds the
+   * `dataCleanup` fence for `key` (and nothing else fences it) before daemon
+   * cleanup unlinks `panel-layout.json` under a captured `storageKey`.
+   */
+  readonly assertDataCleanupHeld?: (key: string) => void;
   /**
    * Optional W5 / scope-backed worktree ID reader used alongside confined
    * workspace registry lookups before creating missing mode files.
@@ -428,6 +463,8 @@ export function createDaemonPanelLayoutModule(
     throw new Error('Daemon panel layout dataRoot must be an absolute path.');
   }
   const { dataRoot, confinedWriteAtomic } = options;
+  const confinedUnlink =
+    options.confinedUnlink ?? confinedWriteAtomic?.unlinkEntry;
   const resolveStartupRoot = (): {
     readonly anchor: string;
     readonly identity: string;
@@ -532,14 +569,14 @@ export function createDaemonPanelLayoutModule(
     filePath: string,
     maxBytes: number,
     onTooLarge: 'null' | 'incompatible' = 'null',
+    tooLargeMessage = 'The saved default panel layout exceeds the supported size limit and cannot be transferred.',
   ): Promise<string | null> {
     await verifyPinnedRoot();
     const rejectTooLarge = (): null => {
       if (onTooLarge === 'incompatible') {
         throw new CanopyOperationError({
           kind: 'failed_precondition',
-          message:
-            'The saved default panel layout exceeds the supported size limit and cannot be transferred.',
+          message: tooLargeMessage,
           retry: { kind: 'never' },
         });
       }
@@ -652,10 +689,168 @@ export function createDaemonPanelLayoutModule(
     }
   }
 
-  function buildModeTarget(
+  async function unlinkFileConfined(
+    directorySegments: readonly string[],
+    filename: string,
+    cancellation?: OperationCancellation,
+    beforeUnlink?: () => void,
+  ): Promise<void> {
+    throwIfAborted(cancellation);
+    if (confinedUnlink === undefined) {
+      throw new CanopyOperationError({
+        kind: 'unavailable',
+        code: 'core.panelLayout.daemonUnavailable',
+        message:
+          'Confined panel layout delete helper is unavailable on this daemon.',
+        retry: { kind: 'same_request' },
+      });
+    }
+    const parentDir = join(dataRoot, ...directorySegments);
+    const filePath = join(parentDir, filename);
+    for (let attempt = 1; attempt <= WINDOWS_RENAME_MAX_ATTEMPTS; attempt++) {
+      throwIfAborted(cancellation);
+      const root = await verifyPinnedRoot();
+      try {
+        await resolveContainedRealPath(dataRoot, parentDir);
+      } catch (error) {
+        if (error instanceof ContainedPathRefusedError) {
+          throw invalidTargetError(
+            'Panel layout directory or target must be confined inside the data root.',
+          );
+        }
+        if (
+          isErrorWithCode(error, 'ENOENT') ||
+          isErrorWithCode(error, 'ENOTDIR')
+        ) {
+          await verifyPinnedRoot();
+          return;
+        }
+        throw new CanopyOperationError({
+          kind: 'unavailable',
+          code: 'core.panelLayout.daemonUnavailable',
+          message: 'Panel layout directory could not be verified.',
+          retry: { kind: 'same_request' },
+        });
+      }
+      let parentInfo: Awaited<ReturnType<typeof lstat>>;
+      try {
+        parentInfo = await lstat(parentDir, { bigint: true });
+      } catch (error) {
+        if (
+          isErrorWithCode(error, 'ENOENT') ||
+          isErrorWithCode(error, 'ENOTDIR')
+        ) {
+          await verifyPinnedRoot();
+          return;
+        }
+        throw new CanopyOperationError({
+          kind: 'unavailable',
+          code: 'core.panelLayout.daemonUnavailable',
+          message: 'Panel layout directory could not be inspected.',
+          retry: { kind: 'same_request' },
+        });
+      }
+      if (parentInfo.isSymbolicLink() || !parentInfo.isDirectory()) {
+        throw invalidTargetError(
+          'Panel layout directory or target must be confined inside the data root.',
+        );
+      }
+      let fileInfo: Awaited<ReturnType<typeof lstat>>;
+      try {
+        fileInfo = await lstat(filePath, { bigint: true });
+      } catch (error) {
+        if (
+          isErrorWithCode(error, 'ENOENT') ||
+          isErrorWithCode(error, 'ENOTDIR')
+        ) {
+          await verifyPinnedRoot();
+          return;
+        }
+        throw new CanopyOperationError({
+          kind: 'unavailable',
+          code: 'core.panelLayout.daemonUnavailable',
+          message: 'Panel layout file could not be inspected.',
+          retry: { kind: 'same_request' },
+        });
+      }
+      if (fileInfo.isSymbolicLink() || !fileInfo.isFile()) {
+        throw invalidTargetError(
+          'Panel layout target must be a regular file inside the data root.',
+        );
+      }
+      try {
+        await resolveContainedRealPath(dataRoot, filePath);
+      } catch (error) {
+        if (error instanceof ContainedPathRefusedError) {
+          throw invalidTargetError(
+            'Panel layout target must be a regular file inside the data root.',
+          );
+        }
+        if (
+          isErrorWithCode(error, 'ENOENT') ||
+          isErrorWithCode(error, 'ENOTDIR')
+        ) {
+          await verifyPinnedRoot();
+          return;
+        }
+        throw new CanopyOperationError({
+          kind: 'unavailable',
+          code: 'core.panelLayout.daemonUnavailable',
+          message: 'Panel layout target could not be verified.',
+          retry: { kind: 'same_request' },
+        });
+      }
+      throwIfAborted(cancellation);
+      beforeUnlink?.();
+      try {
+        confinedUnlink(root.anchor, {
+          components: [...directorySegments, filename],
+          folder: `${parentInfo.dev}:${parentInfo.ino}`,
+          entry: `${fileInfo.dev}:${fileInfo.ino}`,
+        });
+        await verifyPinnedRoot();
+        return;
+      } catch (error) {
+        const code = errorCodeOf(error);
+        if (code === 'ENOENT') {
+          await verifyPinnedRoot();
+          return;
+        }
+        if (code === 'ERR_MEMORY_FOLDER_CHANGED') {
+          throw invalidTargetError(
+            'Panel layout directory or target must be confined inside the data root.',
+          );
+        }
+        if (code !== undefined && WINDOWS_RENAME_RETRY_CODES.has(code)) {
+          if (attempt < WINDOWS_RENAME_MAX_ATTEMPTS) {
+            await new Promise((resolve) => {
+              setTimeout(resolve, 15 * attempt);
+            });
+            continue;
+          }
+          throw new CanopyOperationError({
+            kind: 'unavailable',
+            code: 'core.panelLayout.daemonUnavailable',
+            message:
+              'Panel layout storage is temporarily busy. Try again in a moment.',
+            retry: { kind: 'same_request' },
+          });
+        }
+        throw new CanopyOperationError({
+          kind: 'unavailable',
+          code: 'core.panelLayout.daemonUnavailable',
+          message: 'Panel layout file could not be deleted.',
+          retry: { kind: 'same_request' },
+        });
+      }
+    }
+  }
+
+  function buildWorktreeTarget(
     container: 'app-workspaces' | 'workspaces',
     workspaceId: string,
     storageKey: string,
+    filename: string,
   ): {
     readonly container: 'app-workspaces' | 'workspaces';
     readonly directorySegments: readonly string[];
@@ -675,12 +870,25 @@ export function createDaemonPanelLayoutModule(
     return {
       container,
       directorySegments,
-      filePath: join(
-        dataRoot,
-        ...directorySegments,
-        PANEL_LAYOUT_MODE_FILENAME,
-      ),
+      filePath: join(dataRoot, ...directorySegments, filename),
     };
+  }
+
+  function buildModeTarget(
+    container: 'app-workspaces' | 'workspaces',
+    workspaceId: string,
+    storageKey: string,
+  ): {
+    readonly container: 'app-workspaces' | 'workspaces';
+    readonly directorySegments: readonly string[];
+    readonly filePath: string;
+  } {
+    return buildWorktreeTarget(
+      container,
+      workspaceId,
+      storageKey,
+      PANEL_LAYOUT_MODE_FILENAME,
+    );
   }
 
   async function resolveModeContainer(
@@ -841,6 +1049,52 @@ export function createDaemonPanelLayoutModule(
       };
     } catch (error) {
       release();
+      throw error;
+    }
+  }
+
+  function assertWorktreeDataCleanupHeld(
+    workspaceId: string,
+    worktreeId: string,
+  ): void {
+    if (!options.assertDataCleanupHeld) {
+      throw new CanopyOperationError({
+        kind: 'unavailable',
+        code: 'core.panelLayout.daemonUnavailable',
+        message:
+          'Worktree cleanup hold verification is unavailable on this daemon.',
+        retry: { kind: 'same_request' },
+      });
+    }
+    try {
+      options.assertDataCleanupHeld(`data:${workspaceId}/${worktreeId}`);
+    } catch (error) {
+      if (error instanceof CanopyOperationError) {
+        const fenceReason: unknown =
+          typeof error.payload.details === 'object' &&
+          error.payload.details !== null
+            ? Object.getOwnPropertyDescriptor(error.payload.details, 'fence')
+                ?.value
+            : undefined;
+        if (
+          error.payload.kind === 'unavailable' ||
+          fenceReason === 'awaitingOwner'
+        ) {
+          throw new CanopyOperationError({
+            kind: 'unavailable',
+            code: 'core.panelLayout.daemonUnavailable',
+            message: error.payload.message,
+            retry: { kind: 'same_request' },
+          });
+        }
+        if (error.payload.kind === 'failed_precondition') {
+          throw new CanopyOperationError({
+            kind: 'failed_precondition',
+            message: error.payload.message,
+            retry: { kind: 'never' },
+          });
+        }
+      }
       throw error;
     }
   }
@@ -1034,6 +1288,100 @@ export function createDaemonPanelLayoutModule(
             cancellation,
           );
         },
+        'core.panelLayout.worktree.get': async (
+          params,
+          context,
+        ): Promise<CorePanelLayoutWorktreeGetResult> => {
+          const cancellation = cancellationOf(context);
+          throwIfAborted(cancellation);
+          const workspaceQueueKey = `worktree-layout-workspace:${params.workspaceId}`;
+          return withFileQueue(
+            workspaceQueueKey,
+            async () => {
+              throwIfAborted(cancellation);
+              const container = await resolveModeContainer(
+                params.workspaceId,
+                params.worktreeId,
+                cancellation,
+              );
+              throwIfAborted(cancellation);
+              const isCancelled = (): boolean =>
+                isOperationCancelled(cancellation);
+              const targetState = await awaitReadOnlyWithCancellation(
+                panelLayoutModeTargetExists({
+                  dataRoot,
+                  container,
+                  workspaceId: params.workspaceId,
+                  worktreeId: params.worktreeId,
+                  isCancelled,
+                  ...(options.listRecordedWorktrees && {
+                    listRecordedWorktrees: options.listRecordedWorktrees,
+                  }),
+                }),
+                cancellation,
+              );
+              throwIfAborted(cancellation);
+              if (targetState.state === 'uncertain') {
+                throw new CanopyOperationError({
+                  kind: 'unavailable',
+                  code: 'core.panelLayout.daemonUnavailable',
+                  message:
+                    'Could not verify canonical worktree storage key; retry when its registry is readable.',
+                  retry: { kind: 'same_request' },
+                });
+              }
+              const storageKey =
+                targetState.state === 'present' &&
+                targetState.storageKey !== undefined
+                  ? targetState.storageKey
+                  : params.worktreeId;
+              const target = buildWorktreeTarget(
+                container,
+                params.workspaceId,
+                storageKey,
+                WORKTREE_PANEL_LAYOUT_FILENAME,
+              );
+              return withFileQueue(
+                target.filePath,
+                async () => {
+                  throwIfAborted(cancellation);
+                  const raw = await awaitReadOnlyWithCancellation(
+                    readConfinedUtf8(
+                      target.filePath,
+                      MAX_WORKTREE_LAYOUT_FILE_BYTES,
+                      'incompatible',
+                      'The saved worktree panel layout exceeds the supported size limit and cannot be transferred.',
+                    ),
+                    cancellation,
+                  );
+                  throwIfAborted(cancellation);
+                  if (raw === null) {
+                    return { layout: null, fileState: 'absent' };
+                  }
+                  let parsed: unknown = null;
+                  try {
+                    parsed = JSON.parse(raw);
+                  } catch {
+                    return { layout: null, fileState: 'corrupt' };
+                  }
+                  const checked =
+                    CorePanelLayoutWorktreeRawSchema.safeParse(parsed);
+                  if (!checked.success) {
+                    throw new CanopyOperationError({
+                      kind: 'failed_precondition',
+                      message:
+                        'The saved worktree panel layout is incompatible with the wire schema limits and cannot be transferred.',
+                      retry: { kind: 'never' },
+                    });
+                  }
+                  return { layout: checked.data, fileState: 'present' };
+                },
+                cancellation,
+              );
+            },
+            cancellation,
+          );
+        },
       },
       instructions: {
         'core.panelLayout.default.save': async (
@@ -1203,6 +1551,201 @@ export function createDaemonPanelLayoutModule(
                     await writeModeUnlocked(
                       target.directorySegments,
                       params.mode,
+                      cancellation,
+                    );
+                    return {};
+                  },
+                  cancellation,
+                );
+              } finally {
+                admission.release?.();
+              }
+            },
+            cancellation,
+          );
+        },
+        'core.panelLayout.worktree.save': async (
+          params,
+          context,
+        ): Promise<CorePanelLayoutWorktreeSaveResult> => {
+          const cancellation = cancellationOf(context);
+          throwIfAborted(cancellation);
+          if (!isWithinPanelLayoutTreeBounds(params.layout)) {
+            return { saved: false };
+          }
+          const validated = migratePanelLayout(params.layout);
+          if (validated === null) {
+            return { saved: false };
+          }
+          const normalized = normalizePanelLayoutForWire(validated);
+          const persisted = {
+            ...normalized,
+            hasUserChanges: params.hasUserChanges !== false,
+          };
+          const serialized = JSON.stringify(persisted, null, 2);
+          if (
+            Buffer.byteLength(serialized, 'utf8') >
+            MAX_WORKTREE_LAYOUT_FILE_BYTES
+          ) {
+            return { saved: false };
+          }
+          const workspaceQueueKey = `worktree-layout-workspace:${params.workspaceId}`;
+          return withFileQueue(
+            workspaceQueueKey,
+            async () => {
+              throwIfAborted(cancellation);
+              const container = await resolveModeContainer(
+                params.workspaceId,
+                params.worktreeId,
+                cancellation,
+              );
+              const admission = await admitModeWrite(
+                container,
+                params.workspaceId,
+                params.worktreeId,
+                cancellation,
+              );
+              try {
+                const target = buildWorktreeTarget(
+                  container,
+                  params.workspaceId,
+                  admission.storageKey ?? params.worktreeId,
+                  WORKTREE_PANEL_LAYOUT_FILENAME,
+                );
+                return await withFileQueue(
+                  target.filePath,
+                  async () => {
+                    throwIfAborted(cancellation);
+                    if (admission.targetAbsent) {
+                      throw new CanopyOperationError({
+                        kind: 'failed_precondition',
+                        message:
+                          'This worktree no longer exists, so its panel layout is not written again.',
+                        retry: { kind: 'never' },
+                      });
+                    }
+                    throwIfAborted(cancellation);
+                    await writeFileAtomically(
+                      target.directorySegments,
+                      WORKTREE_PANEL_LAYOUT_FILENAME,
+                      serialized,
+                      cancellation,
+                    );
+                    return { saved: true };
+                  },
+                  cancellation,
+                );
+              } finally {
+                admission.release?.();
+              }
+            },
+            cancellation,
+          );
+        },
+        'core.panelLayout.worktree.delete': async (
+          params,
+          context,
+        ): Promise<CorePanelLayoutWorktreeDeleteResult> => {
+          const cancellation = cancellationOf(context);
+          throwIfAborted(cancellation);
+          if (
+            params.cleanupStorageKey !== undefined &&
+            !isValidId(params.cleanupStorageKey)
+          ) {
+            throw invalidTargetError(
+              'Invalid worktree storage key: must be lowercase alphanumeric with hyphens',
+            );
+          }
+          const workspaceQueueKey = `worktree-layout-workspace:${params.workspaceId}`;
+          return withFileQueue(
+            workspaceQueueKey,
+            async () => {
+              throwIfAborted(cancellation);
+              const container = await resolveModeContainer(
+                params.workspaceId,
+                params.worktreeId,
+                cancellation,
+              );
+              if (params.cleanupStorageKey !== undefined) {
+                const cleanupKey = params.cleanupStorageKey;
+                assertWorktreeDataCleanupHeld(
+                  params.workspaceId,
+                  params.worktreeId,
+                );
+                const keyCheck = await awaitReadOnlyWithCancellation(
+                  verifyPanelLayoutCleanupStorageKey({
+                    dataRoot,
+                    container,
+                    workspaceId: params.workspaceId,
+                    worktreeId: params.worktreeId,
+                    storageKey: cleanupKey,
+                  }),
+                  cancellation,
+                );
+                throwIfAborted(cancellation);
+                if (keyCheck === 'conflict') {
+                  throw invalidTargetError(
+                    'This storage key belongs to another worktree, so its panel layout was left unchanged.',
+                  );
+                }
+                if (keyCheck === 'uncertain') {
+                  throw new CanopyOperationError({
+                    kind: 'unavailable',
+                    code: 'core.panelLayout.daemonUnavailable',
+                    message:
+                      'Could not verify canonical worktree storage key; retry when its registry is readable.',
+                    retry: { kind: 'same_request' },
+                  });
+                }
+                const target = buildWorktreeTarget(
+                  container,
+                  params.workspaceId,
+                  cleanupKey,
+                  WORKTREE_PANEL_LAYOUT_FILENAME,
+                );
+                return withFileQueue(
+                  target.filePath,
+                  async () => {
+                    throwIfAborted(cancellation);
+                    assertWorktreeDataCleanupHeld(
+                      params.workspaceId,
+                      params.worktreeId,
+                    );
+                    await unlinkFileConfined(
+                      target.directorySegments,
+                      WORKTREE_PANEL_LAYOUT_FILENAME,
+                      cancellation,
+                      () =>
+                        assertWorktreeDataCleanupHeld(
+                          params.workspaceId,
+                          params.worktreeId,
+                        ),
+                    );
+                    return {};
+                  },
+                  cancellation,
+                );
+              }
+              const admission = await admitModeWrite(
+                container,
+                params.workspaceId,
+                params.worktreeId,
+                cancellation,
+              );
+              try {
+                const target = buildWorktreeTarget(
+                  container,
+                  params.workspaceId,
+                  admission.storageKey ?? params.worktreeId,
+                  WORKTREE_PANEL_LAYOUT_FILENAME,
+                );
+                return await withFileQueue(
+                  target.filePath,
+                  async () => {
+                    throwIfAborted(cancellation);
+                    await unlinkFileConfined(
+                      target.directorySegments,
+                      WORKTREE_PANEL_LAYOUT_FILENAME,
                       cancellation,
                     );
                     return {};

@@ -26,7 +26,11 @@ import {
   type BotActionClassification,
 } from '@canopy/desktop-shared/lib/bot-mode-action-classes';
 import type { AppAdvisorToolKey } from '@canopy/desktop-shared/lib/app-advisor-tools';
-import { BOT_MODES, type BotMode } from '@canopy/protocol/bots/bot-mode';
+import {
+  BOT_MODES,
+  isBotModeAbove,
+  type BotMode,
+} from '@canopy/protocol/bots/bot-mode';
 import { BRAND } from '@canopy/brand/current';
 import { buildInjectedToolNamesForBrand } from '@canopy/protocol/brand';
 import type {
@@ -52,6 +56,7 @@ import {
   botModeHarnessRefusal,
   botModeRefusal,
   botModeStepRefusal,
+  botModeStepRequiredMode,
   botModeToolRefusal,
   botModeWatchRefusal,
   classifyBotNativeTool,
@@ -11301,7 +11306,8 @@ describe("A new Bot starts with its proposal's brief (CAN-9952)", () => {
         );
 
         // The registry loaded before; now its file can't be read. The store
-        // still says `loaded`, with only the default Bot.
+        // exposes only the default Bot and says `unreadable`, so no reader
+        // takes a custom Bot's absence from it (CAN-9905).
         const saved = readFileSync(registryFile, 'utf8');
         const breakRegistry = (): void => {
           rmSync(registryFile);
@@ -11316,7 +11322,7 @@ describe("A new Bot starts with its proposal's brief (CAN-9952)", () => {
           registryModule.readBotRegistryLoadState(registry, live.bot.botId, {
             readOnly: true,
           }),
-        ).resolves.toEqual({ status: 'loaded', record: null });
+        ).resolves.toEqual({ status: 'unreadable', record: null });
         await delivery.flush();
         // Past its day, a brief that can't be checked is unknown.
         expect(await briefs()).toEqual([
@@ -22454,6 +22460,20 @@ describe('Bot mode step port (CAN-10162 C2b)', () => {
         expect(error.actionKey ?? '').not.toContain('delete-everything');
       }
     }
+    // CAN-10162 R5: the preflight's mode for a step is exactly the lowest
+    // the gate runs it at, so a schedule never reads ready and then stops.
+    for (const [step] of rows) {
+      const { deps } = store({ [BOT_A]: 'read-only' });
+      const required = botModeStepRequiredMode(step, deps).mode;
+      for (const mode of BOT_MODES) {
+        const { deps: at } = store({ [BOT_A]: mode });
+        expect([
+          step,
+          mode,
+          (await decide(step, [BOT_A], at)) === null,
+        ]).toEqual([step, mode, !isBotModeAbove(required, mode)]);
+      }
+    }
     // An unknown kind never reaches the gate: the owner request refuses it.
     expect(
       WorkerPipelineOwnerRequestSchema.safeParse({
@@ -22480,6 +22500,8 @@ describe('Bot mode step port (CAN-10162 C2b)', () => {
     expect(await decide({ kind: 'run' }, [BOT_A, BOT_B], deps)).toMatchObject({
       reason: 'blocked',
       mode: 'decides-small-things',
+      // CAN-10162 R5: the refusal names the Bot whose mode decided.
+      botId: BOT_B,
     });
     expect(await decide({ kind: 'run' }, [BOT_A], deps)).toBeNull();
     // The starter is lowered while its run goes: the next step reads it.

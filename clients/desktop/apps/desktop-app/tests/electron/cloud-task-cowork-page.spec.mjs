@@ -85,6 +85,14 @@ async function openSeededTask(window, beforeOpen = () => {}) {
   );
 }
 
+/** The wrapping label names the button and shares its action. */
+function chatFileLink(window, name) {
+  return window
+    .getByTestId('chat-local-file-link')
+    .and(window.getByRole('button', { name, exact: true }))
+    .last();
+}
+
 /** Sends `text` from the shown chat's composer. */
 async function send(window, text) {
   const composer = window
@@ -1073,20 +1081,16 @@ test("a cloud chat's file link opens in the viewer, one outside the task folder 
       window,
       'See [the checklist](/vercel/sandbox/workspace/notes/checklist.md) and [the hosts file](/etc/hosts).',
     );
-    const link = (name) =>
-      window
-        .getByTestId('chat-local-file-link')
-        .filter({ hasText: name })
-        .last();
-    await expect(link('the checklist')).toBeVisible({ timeout: 15_000 });
+    const checklist = chatFileLink(window, 'the checklist');
+    await expect(checklist).toBeVisible({ timeout: 15_000 });
 
     // A link into the task folder opens the file in the viewer, read over the
     // web core; one outside it is refused and opens nothing.
-    await link('the checklist').click();
+    await checklist.click();
     await expect(
       window.getByText('Write the announcement').first(),
     ).toBeVisible({ timeout: 15_000 });
-    await link('the hosts file').click();
+    await chatFileLink(window, 'the hosts file').click();
     await expect(
       window.getByText("This file isn't in the task's folder").first(),
     ).toBeVisible();
@@ -1128,10 +1132,7 @@ test("a cloud chat's deliverable saves through main's save dialog, and opens fro
       window,
       'Saved [the forecast](/vercel/sandbox/workspace/deliverables/session-1/weather.csv).',
     );
-    const link = window
-      .getByTestId('chat-local-file-link')
-      .filter({ hasText: 'the forecast' })
-      .last();
+    const link = chatFileLink(window, 'the forecast');
     await expect(link).toBeVisible({ timeout: 15_000 });
     await link.click();
     await expect(window.getByText(/surfable/).first()).toBeVisible({
@@ -1195,10 +1196,7 @@ test("a cloud chat's deliverable saves through main's save dialog, and opens fro
     await expect(
       window.getByText('Seeded reply: And the tides.').first(),
     ).toBeVisible({ timeout: 15_000 });
-    const tides = window
-      .getByTestId('chat-local-file-link')
-      .filter({ hasText: 'the tides' })
-      .last();
+    const tides = chatFileLink(window, 'the tides');
     await expect(tides).toBeVisible({ timeout: 15_000 });
     cloud.world.state.sandboxAsleep = true;
     await tides.click();

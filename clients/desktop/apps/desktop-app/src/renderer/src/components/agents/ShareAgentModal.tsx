@@ -6,6 +6,8 @@ import {
   useRef,
   useState,
 } from 'react';
+import { resolveClientAppError } from '@canopy/desktop-instrumentation/client';
+import { toAppError } from '@canopy/protocol/app-errors';
 import { unwrapShareOperationResult } from '@/lib/sharing/share-operation-result';
 import {
   agentSharePath,
@@ -18,6 +20,7 @@ import type {
   SharedAgentDocument,
 } from '@canopy/execution-engine/types/agent-models';
 import {
+  CapabilityPackageAnalysisError,
   ShareConflictError,
   deriveExistingShare,
   existingShareLoadFailure,
@@ -185,12 +188,23 @@ export function ShareAgentModal({
     if (catalogLoading) return null;
     return {
       analyze: ({ dismissedInvocations }) =>
-        window.agents.analyzeCapabilityPackage({
-          agentModelId: agent.id,
-          ...(dismissedInvocations !== undefined
-            ? { dismissedInvocations: [...dismissedInvocations] }
-            : {}),
-        }),
+        window.agents
+          .analyzeCapabilityPackage({
+            agentModelId: agent.id,
+            ...(dismissedInvocations !== undefined
+              ? { dismissedInvocations: [...dismissedInvocations] }
+              : {}),
+          })
+          .catch((error: unknown) => {
+            // Keeps the typed failure so a background service outage shows
+            // its standard failure and repair step (CAN-10577). No message:
+            // other failures keep the generic copy alone.
+            const appError = toAppError(resolveClientAppError(error));
+            throw new CapabilityPackageAnalysisError(
+              '',
+              appError === undefined ? {} : { appError },
+            );
+          }),
       cancel: (analysisId) =>
         window.agents.cancelCapabilityPackageAnalysis(analysisId),
     };

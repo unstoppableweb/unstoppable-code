@@ -1,4 +1,5 @@
 import {
+  type DiscoverProjectPipelinesOptions,
   discoverProjectPipelineFiles as discoverWithHost,
   loadProjectPipelineWithinBounds as loadWithHost,
   readProjectPipelinesWithinBounds as readAllWithHost,
@@ -29,11 +30,13 @@ export {
   PROJECT_PIPELINE_FILE_LIMITS,
   ProjectPipelineFileRefusal,
   UNATTENDED_PROJECT_DISCOVERY_LIMITS,
+  validateProjectCheckoutRoot,
 } from '@canopy/core-runtime/node/pipeline/project/discovery';
 export type {
   BoundedProjectPipelineDiscovery,
   BoundedProjectPipelineDocument,
   DiscoverProjectPipelinesLimits,
+  DiscoverProjectPipelinesOptions,
   DiscoveryValidation,
   ProjectPipelineDiscovery,
   ProjectPipelineFileLimits,
@@ -69,12 +72,14 @@ export function readProjectPipelinesWithinBounds(
   cwd: string,
   limits: DiscoverProjectPipelinesLimits,
   validation?: DiscoveryValidation,
+  options?: DiscoverProjectPipelinesOptions,
 ): Promise<BoundedProjectPipelineDiscovery> {
   return readAllWithHost(
     PROJECT_PIPELINE_DISCOVERY_HOST,
     cwd,
     limits,
     validation,
+    options,
   );
 }
 
@@ -90,6 +95,13 @@ export function loadProjectPipelineWithinBounds(
   cwd: string,
   filePath: string,
   limits?: ProjectPipelineFileLimits,
+  options?: DiscoverProjectPipelinesOptions,
 ): Promise<Pipeline> {
-  return loadWithHost(PROJECT_PIPELINE_DISCOVERY_HOST, cwd, filePath, limits);
+  return loadWithHost(
+    PROJECT_PIPELINE_DISCOVERY_HOST,
+    cwd,
+    filePath,
+    limits,
+    options,
+  );
 }

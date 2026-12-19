@@ -17,6 +17,7 @@ import type {
   ScriptActionsReviewRequest,
   ScriptActionsSnapshot,
 } from '@canopy/protocol/script-actions';
+import { useCapabilities } from '@canopy/app-state';
 import { useScriptActions } from '@canopy/app-state/script-actions';
 import {
   Stack,
@@ -356,6 +357,7 @@ function ScriptActionsReviewBody({
       });
   };
 
+  const capabilities = useCapabilities();
   const executingPlatform =
     snapshot?.shortcutContext?.platform ?? shortcutPlatform;
   const validationPlatforms = snapshot?.shortcutContext
@@ -543,7 +545,8 @@ function ScriptActionsReviewBody({
             reset(action, "Couldn't move the script back to review.")
           }
         />
-        {!snapshot.shellAliasScanEnabled ? (
+        {capabilities.scriptActionsShellAliases === true &&
+        !snapshot.shellAliasScanEnabled ? (
           <Surface
             gap="inline"
             as="section"

@@ -355,10 +355,33 @@ async function captureAfterListWriters<T>(
  * closed. Inside a mutation scope, its staged
  * reads apply unchanged.
  */
+export interface W5ReadViewOptions {
+  /** Cancels the capture attempt and rejects if aborted before capture completes. */
+  readonly signal?: AbortSignal;
+  /** Skips waiting behind in-process list writers before capturing. */
+  readonly skipWriterWait?: boolean;
+  /**
+   * Optional bounded probe budget for capture when `allowsW5ProjectionOnlyRead()`
+   * is active: if capture stalls past this budget while `signal` is still live,
+   * aborts capture and switches to `runW5FallbackRead` (CAN-9905).
+   */
+  readonly captureTimeoutMs?: number;
+}
+
+function w5ReadViewAbortError(signal: AbortSignal): Error {
+  if (signal.reason instanceof Error) return signal.reason;
+  const error = new Error('The operation was aborted.');
+  error.name = 'AbortError';
+  return error;
+}
+
 export async function runW5ReadView<T>(
   request: W5CaptureRequest,
   work: (view: W5ReadViewOutcome) => Promise<T>,
+  options?: W5ReadViewOptions,
 ): Promise<T> {
+  const callerSignal = options?.signal;
+  callerSignal?.throwIfAborted();
   recordW5Work(W5_AGGREGATE_KEYS.queryReadView);
   if (currentW5CommitScope()) {
     recordW5Work('readView.uncaptured.mutation-scope');
@@ -374,15 +397,79 @@ export async function runW5ReadView<T>(
     )
   )
     return runLive('unsupported-id', work);
-  let captured: { capture: W5CaptureResult; root: string };
+  const useCaptureTimeout =
+    options?.captureTimeoutMs !== undefined && allowsW5ProjectionOnlyRead();
+  const captureController = useCaptureTimeout
+    ? new AbortController()
+    : undefined;
+  const effectiveSignal = captureController
+    ? captureController.signal
+    : callerSignal;
+  let captureTimedOut = false;
+  let captured: { capture: W5CaptureResult; root: string } | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let onCallerAbort: (() => void) | undefined;
+  let captureError: { readonly value: unknown } | undefined;
   try {
     const capture = store.capture.bind(store);
-    captured = await captureAfterListWriters(
-      request,
-      () => capture(request),
-      (result) => result.capture,
-    );
+    const runCapture = (): Promise<{
+      capture: W5CaptureResult;
+      root: string;
+    }> => capture(request, effectiveSignal);
+    const capturePromise = options?.skipWriterWait
+      ? runCapture()
+      : captureAfterListWriters(
+          request,
+          runCapture,
+          (result) => result.capture,
+        );
+    const racers: Array<
+      Promise<{ capture: W5CaptureResult; root: string } | undefined>
+    > = [capturePromise];
+    if (callerSignal) {
+      racers.push(
+        new Promise<never>((_, reject) => {
+          onCallerAbort = (): void => {
+            captureController?.abort(callerSignal.reason);
+            void capturePromise.catch(() => undefined);
+            reject(w5ReadViewAbortError(callerSignal));
+          };
+          if (callerSignal.aborted) {
+            onCallerAbort();
+            return;
+          }
+          callerSignal.addEventListener('abort', onCallerAbort, { once: true });
+        }),
+      );
+    }
+    if (useCaptureTimeout && options.captureTimeoutMs !== undefined) {
+      racers.push(
+        new Promise<undefined>((resolve) => {
+          timer = setTimeout(() => {
+            captureTimedOut = true;
+            captureController?.abort();
+            void capturePromise.catch(() => undefined);
+            resolve(undefined);
+          }, options.captureTimeoutMs);
+        }),
+      );
+    }
+    captured =
+      racers.length === 1 ? await capturePromise : await Promise.race(racers);
   } catch (error) {
+    captureError = { value: error };
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+    if (callerSignal && onCallerAbort) {
+      callerSignal.removeEventListener('abort', onCallerAbort);
+    }
+  }
+  if (callerSignal?.aborted) throw w5ReadViewAbortError(callerSignal);
+  if (captureError) {
+    const error = captureError.value;
+    if (captureTimedOut && allowsW5ProjectionOnlyRead()) {
+      return runW5FallbackRead(work);
+    }
     if (error instanceof W5AuthorityUnreachableError) {
       if (allowsW5ProjectionOnlyRead()) return runW5FallbackRead(work);
       return runInW5UncapturedView('capture-failed', work, error);
@@ -398,6 +485,10 @@ export async function runW5ReadView<T>(
       work,
       error instanceof Error ? error : undefined,
     );
+  }
+  if (captureTimedOut || !captured) {
+    if (allowsW5ProjectionOnlyRead()) return runW5FallbackRead(work);
+    return runInW5UncapturedView('capture-failed', work);
   }
   const skipped = discoverySkippedReads(captured.capture);
   if (skipped) return runLive(skipped, work);

@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { CanopyClientError } from '@canopy/core-client';
 import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import {
+  CORE_SIDEBAR_GROUP_READ_GRANT,
   CORE_SUMMARY_GRANTS,
   CORE_WORK_ENTRY_READ_GRANT,
   CORE_WORKTREE_BASE_BRANCH_GRANTS,
@@ -166,6 +167,7 @@ async function queryOnSharedSession<Result>(
       CORE_WORKTREE_BASE_BRANCH_GRANTS.read,
       CORE_WORKTREE_REPO_ENTRIES_GRANTS.read,
       CORE_WORK_ENTRY_READ_GRANT,
+      CORE_SIDEBAR_GROUP_READ_GRANT,
     ],
   };
   let session: ElectronDaemonClient;

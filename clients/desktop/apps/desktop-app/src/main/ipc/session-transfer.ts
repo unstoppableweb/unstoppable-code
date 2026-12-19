@@ -1,5 +1,5 @@
 import type { BrowserWindow } from 'electron';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import {
   IPC_CHANNELS,
   type AgentProviderType,
@@ -131,7 +131,14 @@ export function registerSessionTransferHandlers(
     ChatSessionCloudExportDeleteResponse
   >(IPC_CHANNELS.chatSessionCloudExportDelete, async (_event, request) => {
     validateId(request.exportId, 'exportId');
-    const key = transferKey();
+    // One key per account and transfer: deleting again after a lost reply
+    // settles the first attempt instead of answering not_found (CAN-9908).
+    // Reuse the route's signed-in resolution so a cold storage outage stays
+    // unavailable rather than surfacing as a sign-in prompt.
+    const { resolveChatTransferSignedInAccountId } =
+      await import('../lib/daemon-chat-transfer-route');
+    const accountId = await resolveChatTransferSignedInAccountId();
+    const key = `session-transfer-delete-${createHash('sha256').update(`${accountId}\0${request.exportId}`).digest('hex')}`;
     await preserveRuntimeCauseError(
       getActiveDesktopRuntime().instruction(
         'core.chat.transfer.delete',
@@ -141,7 +148,9 @@ export function registerSessionTransferHandlers(
         }),
         {
           caller: transferCaller('core.chat.write'),
-          metadata: { idempotencyKey: key },
+          // The key's account: the route refuses before forwarding when
+          // another account is signed in by then.
+          metadata: { idempotencyKey: key, expectedCloudAccountId: accountId },
         },
       ),
     );

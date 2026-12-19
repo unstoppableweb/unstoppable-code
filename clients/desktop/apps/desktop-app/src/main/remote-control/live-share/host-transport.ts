@@ -5,7 +5,19 @@ import {
   type LiveShareViewerIdentity,
 } from '@canopy/protocol/canopy-core';
 import type { DeviceRelayDeviceInfo } from '@canopy/protocol/device-relay';
+import { REMOTE_METHODS } from '@canopy/protocol/remote-control';
 import {
+  LIVE_SHARE_HOST_MAX_VIEWERS,
+  LIVE_SHARE_RANGE_CALLS_PER_SECOND,
+  LIVE_SHARE_RANGE_READS_IN_FLIGHT,
+  LIVE_SHARE_RANGE_READS_IN_FLIGHT_PER_DEVICE,
+  LIVE_SHARE_RANGE_READS_IN_FLIGHT_PER_SHARE,
+} from '@canopy/protocol/live-share';
+import {
+  LIVE_SHARE_HELLO_FEATURES,
+  LIVE_SHARE_SERVED_FEATURES,
+  LiveShareFollowParamsSchema,
+  LiveShareHelloParamsSchema,
   LIVE_SHARE_MAX_STREAMS_PER_SESSION,
   LIVE_SHARE_SESSION_ERROR_CODES,
   LIVE_SHARE_SESSION_EVENTS,
@@ -16,11 +28,17 @@ import {
   LiveShareUnsubscribeParamsSchema,
   isLiveShareViewerCall,
   isLiveShareViewerStream,
+  liveShareHelloAsks,
+  type LiveShareHelloPerson,
   type LiveShareHelloResult,
   type LiveShareViewerCall,
   type LiveShareViewerStream,
 } from '@canopy/protocol/remote-control';
 import type { DeviceKeyPair } from '../crypto/device-key';
+import {
+  LIVE_SHARE_EARLIER_VIEWER,
+  type LiveShareViewerSessionFeatures,
+} from '../../live-share/comment-forwarding';
 import type {
   LiveShareRelayFrame,
   LiveShareRelayPresence,
@@ -36,6 +54,11 @@ import {
   type SecureSession,
   type SessionGrant,
 } from '../transport/session-manager';
+import {
+  TunnelStreamMux,
+  type TunnelOpenDecision,
+  type TunnelOpenRequest,
+} from '../tunnel/stream-mux';
 
 /*
  * The live-share host's transport adapter (CAN-10120, D26): the relay socket
@@ -51,11 +74,15 @@ import {
 /** Core as the transport reaches it: admission plus the viewer reads. */
 export interface LiveShareHostCore {
   admit(viewer: LiveShareViewerIdentity): Promise<LiveShareHostScope>;
-  /** A viewer query, or one of a viewer's own comment instructions. */
+  /**
+   * A viewer query, or one of a viewer's own comment instructions.
+   * `features` is what the session's hello asked for (CAN-10563).
+   */
   query(
     viewer: LiveShareViewerIdentity,
     operation: LiveShareViewerCall,
     params: Record<string, unknown>,
+    features: LiveShareViewerSessionFeatures,
   ): Promise<unknown>;
   subscribe(
     viewer: LiveShareViewerIdentity,
@@ -63,6 +90,7 @@ export interface LiveShareHostCore {
     params: Record<string, unknown>,
     onItem: (item: unknown) => void,
     onEnd: (failure: { code?: string } | null) => void,
+    features: LiveShareViewerSessionFeatures,
   ): Promise<() => void>;
 }
 
@@ -84,6 +112,45 @@ export interface LiveShareHostTransportOptions {
   readonly log?: (message: string, details?: unknown) => void;
   /** Who is watching changed (D15). */
   readonly onPresenceChange?: () => void;
+  /**
+   * The shared entry's own name ("tarsier"), for a viewer whose hello asks
+   * for it (CAN-10561); undefined when it can't be read.
+   */
+  readonly entryName?: (
+    scope: LiveShareHostScope,
+  ) => Promise<string | undefined>;
+  /**
+   * The share's accepted people, for viewers whose hello asks for identity
+   * (CAN-10562). From the owner's last read of the web, never from a viewer.
+   */
+  readonly people?: (
+    scope: LiveShareHostScope,
+  ) => Promise<readonly LiveShareHelloPerson[]>;
+  /**
+   * Dials one tunnel stream for an admitted viewer (CAN-10565): only to a
+   * dev server the shared entry's own scripts started and its owner shows
+   * now. Absent, the host doesn't serve `tunnel` and refuses every open.
+   */
+  readonly tunnelOpen?: (
+    viewer: LiveShareViewerIdentity,
+    request: TunnelOpenRequest,
+    signal: AbortSignal,
+  ) => Promise<TunnelOpenDecision>;
+  /** Tunnel streams one viewer session may hold at once. */
+  readonly tunnelMaxStreams?: number;
+}
+
+/** Tunnel streams one viewer session holds at once by default (CAN-10565). */
+export const LIVE_SHARE_TUNNEL_MAX_STREAMS = 32;
+
+/** What one viewer session asked for in its hello, and does now. */
+interface ViewerSession {
+  readonly deviceId: string;
+  readonly userId: string;
+  /** The hello features this session asked for and the host serves. */
+  served: ReadonlySet<string>;
+  /** Following the owner's view (CAN-10565). */
+  following: boolean;
 }
 
 interface ViewerDevice {
@@ -100,10 +167,7 @@ interface GrantHost {
   readonly undeliverableListeners: Set<(deviceId: string) => void>;
   readonly peers: Set<RpcPeer>;
   /** The viewer device, and the account it was admitted as, per session. */
-  readonly peerDevices: Map<
-    RpcPeer,
-    { readonly deviceId: string; readonly userId: string }
-  >;
+  readonly peerDevices: Map<RpcPeer, ViewerSession>;
   /** The share this grant was last admitted to. */
   shareId: string | null;
 }
@@ -113,6 +177,9 @@ interface GrantHost {
  * sessions. File reads have their own tighter limit in core.
  */
 const VIEWER_REQUESTS_PER_SECOND = 40;
+
+/** Counted by core's own range budget, not {@link VIEWER_REQUESTS_PER_SECOND}. */
+const LIVE_SHARE_RANGE_READ_OPERATION = 'core.liveShareHost.files.readRange';
 
 /**
  * Grants the relay may announce at once before the host stops taking new
@@ -211,6 +278,14 @@ export class LiveShareHostTransport {
     string,
     { start: number; count: number }
   >();
+  /** Range read calls per viewer device in the current second (CAN-10565). */
+  private readonly rangeWindows = new Map<
+    string,
+    { start: number; count: number }
+  >();
+  /** Range reads being served, per share and per viewer device, and in all. */
+  private readonly rangesInFlight = new Map<string, number>();
+  private rangesInFlightTotal = 0;
   private readonly unsubscribers: Array<() => void> = [];
   private disposed = false;
 
@@ -229,6 +304,21 @@ export class LiveShareHostTransport {
   /** Sessions ended and about to close: their requests are refused. */
   private readonly endedPeers = new WeakSet<RpcPeer>();
 
+  /**
+   * What core may send this session (CAN-10563): room mode only when its
+   * hello asked for it and this host serves it. A session that hasn't said
+   * reads as an earlier viewer.
+   */
+  private features(
+    viewer: LiveShareViewerIdentity,
+    peer: RpcPeer,
+  ): LiveShareViewerSessionFeatures {
+    const session = this.grants.get(viewer.grantId)?.peerDevices.get(peer);
+    return session?.served.has(LIVE_SHARE_HELLO_FEATURES.room) === true
+      ? { room: true }
+      : LIVE_SHARE_EARLIER_VIEWER;
+  }
+
   /** Grant ids with at least one viewer session open now, per share. */
   viewingNow(shareId: string): string[] {
     const viewing: string[] = [];
@@ -236,6 +326,31 @@ export class LiveShareHostTransport {
       if (grant.shareId === shareId && grant.peers.size > 0)
         viewing.push(grantId);
     return viewing;
+  }
+
+  /** Grant ids with a viewer session following the owner now (CAN-10565). */
+  followingNow(shareId: string): string[] {
+    const following: string[] = [];
+    for (const [grantId, grant] of this.grants)
+      if (
+        grant.shareId === shareId &&
+        Array.from(grant.peerDevices.values()).some(
+          (session) => session.following,
+        )
+      )
+        following.push(grantId);
+    return following;
+  }
+
+  /** The hello features this host serves; `tunnel` only with a dialer. */
+  private hostServes(): ReadonlySet<string> {
+    return new Set(
+      LIVE_SHARE_SERVED_FEATURES.filter(
+        (feature) =>
+          feature !== LIVE_SHARE_HELLO_FEATURES.tunnel ||
+          this.options.tunnelOpen !== undefined,
+      ),
+    );
   }
 
   /**
@@ -354,24 +469,67 @@ export class LiveShareHostTransport {
   }
 
   /** Throws when one viewer device asks too often. */
-  private countRequest(deviceId: string): void {
+  private countRequest(
+    deviceId: string,
+    windows = this.requestWindows,
+    limit = VIEWER_REQUESTS_PER_SECOND,
+  ): void {
     const now = Date.now();
     // Windows older than a second count nothing; drop them once the map
     // grows, so devices that never went offline don't pile up.
-    if (this.requestWindows.size > MAX_REQUEST_WINDOWS)
-      for (const [id, open] of this.requestWindows)
-        if (now - open.start >= 1_000) this.requestWindows.delete(id);
-    const window = this.requestWindows.get(deviceId);
+    if (windows.size > MAX_REQUEST_WINDOWS)
+      for (const [id, open] of windows)
+        if (now - open.start >= 1_000) windows.delete(id);
+    const window = windows.get(deviceId);
     if (!window || now - window.start >= 1_000) {
-      this.requestWindows.set(deviceId, { start: now, count: 1 });
+      windows.set(deviceId, { start: now, count: 1 });
       return;
     }
     window.count += 1;
-    if (window.count > VIEWER_REQUESTS_PER_SECOND)
+    if (window.count > limit)
       throw new RpcPublicError(
         'Too many requests. Try again in a moment.',
         LIVE_SHARE_HOST_ERROR_CODES.rateLimited,
       );
+  }
+
+  /**
+   * Serves one range read within the owner's in-flight caps (CAN-10565):
+   * 2 per viewer device, 4 per share and 8 in all, whatever each viewer
+   * asks, so range replies queued on the relay socket never bury chat and
+   * one viewer can't take a share's slots from the others. Over a cap it
+   * answers `rateLimited`, and the viewer's media source tries again
+   * shortly.
+   */
+  private async servingRange<Result>(
+    shareId: string,
+    deviceKey: string,
+    serve: () => Promise<Result>,
+  ): Promise<Result> {
+    const share = this.rangesInFlight.get(shareId) ?? 0;
+    const device = this.rangesInFlight.get(deviceKey) ?? 0;
+    if (
+      device >= LIVE_SHARE_RANGE_READS_IN_FLIGHT_PER_DEVICE ||
+      share >= LIVE_SHARE_RANGE_READS_IN_FLIGHT_PER_SHARE ||
+      this.rangesInFlightTotal >= LIVE_SHARE_RANGE_READS_IN_FLIGHT
+    )
+      throw new RpcPublicError(
+        'Too many requests. Try again in a moment.',
+        LIVE_SHARE_HOST_ERROR_CODES.rateLimited,
+      );
+    this.rangesInFlight.set(shareId, share + 1);
+    this.rangesInFlight.set(deviceKey, device + 1);
+    this.rangesInFlightTotal += 1;
+    try {
+      return await serve();
+    } finally {
+      this.rangesInFlightTotal -= 1;
+      for (const key of [shareId, deviceKey]) {
+        const left = (this.rangesInFlight.get(key) ?? 1) - 1;
+        if (left <= 0) this.rangesInFlight.delete(key);
+        else this.rangesInFlight.set(key, left);
+      }
+    }
   }
 
   private grantHost(grantId: string): GrantHost {
@@ -487,12 +645,39 @@ export class LiveShareHostTransport {
       return;
     }
     const streams = new Map<string, () => void>();
+    // Tunnel streams to the entry's dev servers, made at the first open.
+    let tunnels: TunnelStreamMux | null = null;
     const closeStreams = (): void => {
       for (const close of streams.values()) close();
       streams.clear();
+      tunnels?.close();
+    };
+    const tunnelMux = (): TunnelStreamMux => {
+      tunnels ??= new TunnelStreamMux({
+        role: 'host',
+        transport: {
+          notify: (name, payload, options): boolean =>
+            peer.notify(name, payload, options),
+          request: (method, params, options): Promise<unknown> =>
+            peer.request(method, params, options),
+          heldBytes: (): number => session.heldBytes,
+          onHeldBytesReleased: (listener): (() => void) =>
+            session.onHeldBytesReleased(listener),
+        },
+        open: (request, signal): Promise<TunnelOpenDecision> =>
+          this.openTunnel(grantId, peer, request, signal),
+        maxStreams:
+          this.options.tunnelMaxStreams ?? LIVE_SHARE_TUNNEL_MAX_STREAMS,
+      });
+      return tunnels;
     };
     const peer = new RpcPeer(session, {
-      onEvent: (): void => undefined,
+      // Only tunnel data, credit, ends and resets come as events, and only
+      // once a stream opened.
+      onEvent: (name, payload): void => {
+        if (this.endedPeers.has(peer)) return;
+        tunnels?.handleEvent(name, payload);
+      },
       onRequest: async (method, params): Promise<unknown> => {
         // Ended a moment ago and closing on the next tick: nothing more runs.
         if (this.endedPeers.has(peer))
@@ -519,13 +704,10 @@ export class LiveShareHostTransport {
           );
         }
         try {
-          const result = await this.handleRequest(
-            viewer,
-            method,
-            params,
-            streams,
-            peer,
-          );
+          const result =
+            method === REMOTE_METHODS.tunnelOpen
+              ? await this.serveTunnelOpen(peer, viewer, params, tunnelMux)
+              : await this.handleRequest(viewer, method, params, streams, peer);
           // Access ended while core answered: the answer stays here.
           if (this.endedPeers.has(peer))
             throw new RpcPublicError(
@@ -543,6 +725,8 @@ export class LiveShareHostTransport {
     grant.peerDevices.set(peer, {
       deviceId: session.peerDeviceId,
       userId: viewer.userId,
+      served: new Set(),
+      following: false,
     });
     this.options.onPresenceChange?.();
     peer.onClose(() => {
@@ -556,6 +740,57 @@ export class LiveShareHostTransport {
 
   private isActive(grantId: string): boolean {
     return this.options.active(grantId);
+  }
+
+  /**
+   * One `tunnel.open` from a session whose hello asked for `tunnel`
+   * (CAN-10565). Counted like a call; the dialer decides where it may go.
+   */
+  private serveTunnelOpen(
+    peer: RpcPeer,
+    viewer: LiveShareViewerIdentity,
+    params: unknown,
+    mux: () => TunnelStreamMux,
+  ): Promise<unknown> {
+    this.countRequest(viewer.deviceId);
+    const session = this.grants.get(viewer.grantId)?.peerDevices.get(peer);
+    if (
+      this.options.tunnelOpen === undefined ||
+      !session?.served.has(LIVE_SHARE_HELLO_FEATURES.tunnel)
+    )
+      throw new RpcPublicError(
+        'This computer does not serve that request.',
+        LIVE_SHARE_SESSION_ERROR_CODES.unknownOperation,
+      );
+    return mux().serveOpen(params);
+  }
+
+  /** Dials one stream, or refuses; never for a session that ended. */
+  private async openTunnel(
+    grantId: string,
+    peer: RpcPeer,
+    request: TunnelOpenRequest,
+    signal: AbortSignal,
+  ): Promise<TunnelOpenDecision> {
+    const open = this.options.tunnelOpen;
+    const session = this.grants.get(grantId)?.peerDevices.get(peer);
+    if (
+      !open ||
+      !session ||
+      this.endedPeers.has(peer) ||
+      !this.isActive(grantId)
+    )
+      return { ok: false, code: 'unavailable' };
+    const viewer = this.viewerIdentity(grantId, session.deviceId);
+    if (viewer?.userId !== session.userId)
+      return { ok: false, code: 'unavailable' };
+    const decision = await open(viewer, request, signal);
+    // Access ended while it dialed: the socket goes, nothing is carried.
+    if (decision.ok && (this.endedPeers.has(peer) || signal.aborted)) {
+      decision.socket.destroy();
+      return { ok: false, code: 'unavailable' };
+    }
+    return decision;
   }
 
   /** One viewer session lost access: told, then closed. */
@@ -589,16 +824,59 @@ export class LiveShareHostTransport {
         const scope = await core.admit(viewer);
         const grant = this.grants.get(viewer.grantId);
         if (grant) grant.shareId = scope.shareId;
+        // Only a viewer that asks gets the entry's name: an earlier viewer's
+        // strict reply schema would refuse the whole hello (CAN-10561).
+        const entryName = liveShareHelloAsks(
+          params,
+          LIVE_SHARE_HELLO_FEATURES.entryName,
+        )
+          ? await this.options.entryName?.(scope).catch(() => undefined)
+          : undefined;
+        // Which of the asked features this host serves (CAN-10565), said
+        // only to a viewer that asked, for the same reason.
+        const asked = new Set(
+          LiveShareHelloParamsSchema.safeParse(params).data?.features ?? [],
+        );
+        const served = new Set(
+          Array.from(this.hostServes()).filter((feature) => asked.has(feature)),
+        );
+        const session = grant?.peerDevices.get(peer);
+        if (session) session.served = served;
+        // Names and avatars likewise only for a viewer that asks (CAN-10562).
+        const people = liveShareHelloAsks(
+          params,
+          LIVE_SHARE_HELLO_FEATURES.identity,
+        )
+          ? await this.options.people?.(scope).catch(() => undefined)
+          : undefined;
         const hello: LiveShareHelloResult = {
           kind: scope.kind,
           title: scope.title,
+          ...(entryName !== undefined &&
+            entryName.trim() !== '' && { entryName: entryName.slice(0, 256) }),
+          ...(asked.has(LIVE_SHARE_HELLO_FEATURES.serves) && {
+            serves: Array.from(served),
+          }),
           viewing: this.viewingNow(scope.shareId).length,
+          ...(people !== undefined && {
+            people: people.slice(0, LIVE_SHARE_HOST_MAX_VIEWERS),
+          }),
         };
         return secretSafe(hello);
       }
       case LIVE_SHARE_SESSION_METHODS.call: {
-        this.countRequest(viewer.deviceId);
         const call = LiveShareCallParamsSchema.safeParse(params);
+        // Range reads have budgets of their own, here (64 calls a second,
+        // before any check) and in core (32 reads and 8 MiB a second), so a
+        // playing video never takes the calls chat needs.
+        const range = call.data?.operation === LIVE_SHARE_RANGE_READ_OPERATION;
+        if (range)
+          this.countRequest(
+            viewer.deviceId,
+            this.rangeWindows,
+            LIVE_SHARE_RANGE_CALLS_PER_SECOND,
+          );
+        else this.countRequest(viewer.deviceId);
         if (
           !call.success ||
           !isLiveShareViewerCall(call.data.operation, call.data.version)
@@ -607,13 +885,23 @@ export class LiveShareHostTransport {
             'This computer does not serve that request.',
             LIVE_SHARE_SESSION_ERROR_CODES.unknownOperation,
           );
-        return secretSafe(
-          await core.query(
-            viewer,
-            call.data.operation,
-            viewerParams(call.data.params),
-          ),
-        );
+        const { operation } = call.data;
+        const query = async (): Promise<unknown> =>
+          secretSafe(
+            await core.query(
+              viewer,
+              operation,
+              viewerParams(call.data.params),
+              this.features(viewer, peer),
+            ),
+          );
+        return range
+          ? this.servingRange(
+              `share:${this.grants.get(viewer.grantId)?.shareId ?? viewer.grantId}`,
+              `device:${viewer.grantId}:${viewer.deviceId}`,
+              query,
+            )
+          : query();
       }
       case LIVE_SHARE_SESSION_METHODS.subscribe: {
         this.countRequest(viewer.deviceId);
@@ -709,8 +997,13 @@ export class LiveShareHostTransport {
             (failure) => {
               chain = chain.then(() => {
                 if (ended) return;
-                ended = true;
+                // Closed here too: a failure raised on this side (a filter
+                // that couldn't read the chat list) leaves core's stream
+                // open otherwise. Closing one that already ended is a no-op.
+                const close = streams.get(subscriptionId);
                 streams.delete(subscriptionId);
+                close?.();
+                ended = true;
                 if (failure?.code === LIVE_SHARE_HOST_ERROR_CODES.notAdmitted) {
                   this.endViewer(viewer.grantId, peer);
                   return;
@@ -729,6 +1022,7 @@ export class LiveShareHostTransport {
                 });
               });
             },
+            this.features(viewer, peer),
           );
         } catch (error) {
           if (streams.get(subscriptionId) === hold)
@@ -747,6 +1041,24 @@ export class LiveShareHostTransport {
         }
         streams.set(subscriptionId, closeByHost);
         return { subscriptionId };
+      }
+      case LIVE_SHARE_SESSION_METHODS.follow: {
+        this.countRequest(viewer.deviceId);
+        const session = this.grants.get(viewer.grantId)?.peerDevices.get(peer);
+        const request = LiveShareFollowParamsSchema.safeParse(params);
+        if (
+          !session?.served.has(LIVE_SHARE_HELLO_FEATURES.layout) ||
+          !request.success
+        )
+          throw new RpcPublicError(
+            'This computer does not serve that request.',
+            LIVE_SHARE_SESSION_ERROR_CODES.unknownOperation,
+          );
+        if (session.following !== request.data.following) {
+          session.following = request.data.following;
+          this.options.onPresenceChange?.();
+        }
+        return {};
       }
       case LIVE_SHARE_SESSION_METHODS.unsubscribe: {
         this.countRequest(viewer.deviceId);

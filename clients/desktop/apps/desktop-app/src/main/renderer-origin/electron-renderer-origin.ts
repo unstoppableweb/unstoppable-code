@@ -2,6 +2,11 @@ import { protocol, session, WebContentsView } from 'electron';
 import { RENDERER_SCHEME } from '@canopy/desktop-shared/lib/renderer-scheme';
 import { VISUAL_IMAGE_SCHEME_PRIVILEGES } from '../browser/visual-image-scheme';
 import {
+  handleLiveShareMediaRequest,
+  LIVE_SHARE_MEDIA_SCHEME,
+  LIVE_SHARE_MEDIA_SCHEME_PRIVILEGES,
+} from '../live-share/media-source';
+import {
   createOriginStorageBridge,
   type BridgeContents,
 } from './origin-storage-bridge';
@@ -30,11 +35,13 @@ import { createRendererSchemeHandler } from './renderer-scheme-handler';
  *
  * Electron takes one registration per launch, so the visual preview
  * session's image scheme (CAN-8322, `standard` only) registers here too;
- * only that session handles it.
+ * only that session handles it. So does live share's media scheme
+ * (CAN-10565), handled on the default session only.
  */
 export function registerRendererSchemePrivileges(): void {
   protocol.registerSchemesAsPrivileged([
     VISUAL_IMAGE_SCHEME_PRIVILEGES,
+    LIVE_SHARE_MEDIA_SCHEME_PRIVILEGES,
     {
       scheme: RENDERER_SCHEME,
       privileges: {
@@ -46,6 +53,16 @@ export function registerRendererSchemePrivileges(): void {
       },
     },
   ]);
+}
+
+/**
+ * Live share's media scheme (CAN-10565) on the default session, the app
+ * windows' own, so in-app browser pages never reach it. Registered once the
+ * app is ready and before any window loads: a frame only knows the custom
+ * schemes handled when it loads. Answers 404 until live share starts.
+ */
+export function registerLiveShareMediaSchemeHandler(): void {
+  protocol.handle(LIVE_SHARE_MEDIA_SCHEME, handleLiveShareMediaRequest);
 }
 
 /**

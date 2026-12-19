@@ -13,6 +13,7 @@
  * flat. Longer randomized runs are on demand only: set
  * `DELTA_JOURNAL_PROPERTY_SEEDS` to a comma-separated list of seeds.
  */
+import { existsSync } from 'node:fs';
 import fs, {
   appendFile,
   mkdtemp,
@@ -25,11 +26,16 @@ import fs, {
 } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import type { DelegationChildRow } from '@canopy/agent-transcript';
+import { DELEGATION_TRANSCRIPT_CHAT_LOG } from '@canopy/protocol/delegation';
 import type {
   ChatCoreMutation,
   PersistedChatMessage,
   PersistedChatTab,
 } from '@canopy/desktop-shared/types';
+import { chatChildDeleteFence } from '../lib/chat-child-delete-fence';
+import { CreatedArtifacts } from '../lib/chat-transcript-artifacts';
+import { ChatTranscriptLog } from '../lib/chat-transcript-log';
 import {
   ChatDeltaJournalIntegrityError,
   DELTA_CHECKPOINT_MARKER_NAME,
@@ -72,11 +78,13 @@ import {
   readPopulatedCache,
   recordV2Commits,
   replayedScopeState,
+  scopeSource,
   seededRandom,
   toolMessage,
   treeDigests,
   v2ScopeState,
 } from './helpers/chat-delta-journal-harness';
+import { format4Scope } from './helpers/chat-format4-scope';
 
 const STEPS = 28;
 const SEEDS = (process.env.DELTA_JOURNAL_PROPERTY_SEEDS ?? '11,23,37,41,59')
@@ -1419,5 +1427,955 @@ describe('segmented live-index and off-thread checkpointing (CAN-9870)', () => {
     );
     expect(reopened.indexes().live.tabs.map((tab) => tab.id)).toContain(hotId);
     expect(await activeIds()).not.toContain(coldId);
+  }, 60_000);
+});
+
+describe('CAN-9908 childDeleteFence restore on transaction publication and recovery', () => {
+  let root = '';
+
+  beforeEach(async () => {
+    root = await mkdtemp(join(tmpdir(), 'canopy-fence-recovery-'));
+  });
+
+  afterEach(async () => {
+    if (root) await rm(root, { recursive: true, force: true });
+    root = '';
+  });
+
+  function childRow(
+    delegationId: string,
+    sequence: number,
+    text: string,
+  ): DelegationChildRow {
+    return {
+      ...message(`${delegationId}-item-${sequence}`, text),
+      parentBlockId: `agent-${delegationId}`,
+      delegationSequence: sequence,
+      itemRevision: 0,
+      final: true,
+    };
+  }
+
+  async function buildSource(
+    scopeId: string,
+    chats: Array<{ id: string; text: string }>,
+  ): Promise<{
+    store: ChatStorageV2;
+    tabsFile: Awaited<ReturnType<ChatStateV2Backend['state']>>['tabsFile'];
+    archivesFile: Awaited<
+      ReturnType<ChatStateV2Backend['state']>
+    >['archivesFile'];
+  }> {
+    const store = await createV2Scope(
+      join(root, 'sources'),
+      scopeId,
+      chats.map((chat) => ({
+        id: chat.id,
+        messages: [message(`${chat.id}-m1`, chat.text, 'user')],
+      })),
+    );
+    const reader = new ChatStateV2Backend(store);
+    try {
+      const state = await reader.state();
+      return {
+        store,
+        tabsFile: state.tabsFile,
+        archivesFile: state.archivesFile,
+      };
+    } finally {
+      await reader.disposeArtifactMaintenance();
+    }
+  }
+
+  it.each(['journal', 'transcripts'] as const)(
+    're-opens the fence only after in-process recovery completes from a %s failure and stays open across same-mutation-ID replay',
+    async (failPoint) => {
+      const { store, backend } = await format4Scope(
+        join(root, `target-${failPoint}`),
+        'scope',
+        scopeSource([
+          { id: 'keep', messages: [message('k1', 'Keep', 'user')] },
+          { id: 'restored', messages: [message('r1', 'Restored', 'user')] },
+        ]),
+      );
+      const source = await buildSource(`src-${failPoint}`, [
+        { id: 'restored', text: 'Restored' },
+      ]);
+      const fence = chatChildDeleteFence(join(store.directory, 'transcripts'));
+      try {
+        await backend.transact(
+          () => [{ type: 'tab.removed', tabId: 'restored' }],
+          { source: 'provider', mutationId: 'del-1' },
+        );
+        await backend.flush();
+      } finally {
+        backend.releaseJournal();
+        await backend.disposeArtifactMaintenance();
+      }
+      expect(fence.isDeleted('restored')).toBe(true);
+      const keepGenBefore = fence.generation('keep');
+
+      const failing = new ChatStateV2Backend(store, {
+        deltaJournal: {},
+        enableFormat4: true,
+        testHooks: {
+          storageCheckpoint: (point): Promise<void> =>
+            point === failPoint
+              ? Promise.reject(new Error(`injected-${failPoint}-failure`))
+              : Promise.resolve(),
+        },
+      });
+      try {
+        await expect(
+          failing.importScope(
+            source.store,
+            { tabsFile: source.tabsFile, archivesFile: source.archivesFile },
+            { merge: true, mutationId: 'restore-m1' },
+          ),
+        ).rejects.toThrow(`injected-${failPoint}-failure`);
+      } finally {
+        failing.releaseJournal();
+        await failing.disposeArtifactMaintenance();
+      }
+      // Indexes have not published yet; fence must remain closed until recovery.
+      expect(fence.isDeleted('restored')).toBe(true);
+
+      const recovered = new ChatStateV2Backend(store, {
+        deltaJournal: {},
+        enableFormat4: true,
+      });
+      try {
+        const state = await recovered.state();
+        expect(state.tabsFile.tabs.map((tab) => tab.id)).toContain('restored');
+        expect(fence.isDeleted('restored')).toBe(false);
+        expect(fence.generation('keep')).toBe(keepGenBefore);
+
+        const replay = await recovered.importScope(
+          source.store,
+          { tabsFile: source.tabsFile, archivesFile: source.archivesFile },
+          { merge: true, mutationId: 'restore-m1' },
+        );
+        expect(replay.applied).toBe(false);
+        expect(fence.isDeleted('restored')).toBe(false);
+
+        const target = {
+          kind: 'delegation' as const,
+          chatId: 'restored',
+          delegationId: `after-${failPoint}`,
+          runGeneration: 1,
+        };
+        await recovered.registerTranscriptStream(target);
+        const row = childRow(target.delegationId, 1, 'Recovered child');
+        await recovered.commitChildStream(target, 'child-m1', [row]);
+        const descriptor = await recovered.childStreamDescriptor(target);
+        if (!descriptor) throw new Error('Expected child stream descriptor');
+        expect(
+          await recovered.childStreamMessage(
+            target,
+            row.id,
+            descriptor.streamRevision,
+          ),
+        ).toEqual(row);
+
+        const legacyRun = { delegationId: 'legacy-1', runGeneration: 1 };
+        const legacyItem = {
+          id: 'legacy-item-1',
+          sequence: 0,
+          occurredAt: 1,
+          type: 'text',
+          text: 'Legacy after recovery',
+        } as const;
+        await recovered.storage.transcripts.delegations.append(
+          'restored',
+          legacyRun,
+          [legacyItem],
+        );
+        expect(
+          await recovered.storage.transcripts.delegations.read(
+            'restored',
+            legacyRun,
+          ),
+        ).toEqual([legacyItem]);
+
+        await recovered.transact(
+          () => [{ type: 'tab.removed', tabId: 'restored' }],
+          { source: 'provider', mutationId: 'del-2' },
+        );
+        await recovered.flush();
+        expect(fence.isDeleted('restored')).toBe(true);
+      } finally {
+        recovered.releaseJournal();
+        await recovered.disposeArtifactMaintenance();
+      }
+    },
+    30_000,
+  );
+
+  it('re-opens on index publication before an indexes-checkpoint failure without double-bumping generation on recovery', async () => {
+    const store = await createV2Scope(join(root, 'target-indexes'), 'scope', [
+      { id: 'keep', messages: [message('k1', 'Keep', 'user')] },
+      { id: 'restored', messages: [message('r1', 'Restored', 'user')] },
+    ]);
+    const source = await buildSource('src-indexes', [
+      { id: 'restored', text: 'Restored' },
+    ]);
+    const initial = new ChatStateV2Backend(store);
+    try {
+      await initial.transact(
+        () => [{ type: 'tab.removed', tabId: 'restored' }],
+        { source: 'provider', mutationId: 'del-idx' },
+      );
+    } finally {
+      await initial.disposeArtifactMaintenance();
+    }
+    const fence = chatChildDeleteFence(join(store.directory, 'transcripts'));
+    expect(fence.isDeleted('restored')).toBe(true);
+
+    const failing = new ChatStateV2Backend(store, {
+      testHooks: {
+        storageCheckpoint: (point): Promise<void> =>
+          point === 'indexes'
+            ? Promise.reject(new Error('injected-indexes-failure'))
+            : Promise.resolve(),
+      },
+    });
+    try {
+      await expect(
+        failing.importScope(
+          source.store,
+          { tabsFile: source.tabsFile, archivesFile: source.archivesFile },
+          { merge: true, mutationId: 'restore-idx-m1' },
+        ),
+      ).rejects.toThrow('injected-indexes-failure');
+    } finally {
+      await failing.disposeArtifactMaintenance();
+    }
+    expect(fence.isDeleted('restored')).toBe(false);
+    const genAfterPublish = fence.generation('restored');
+
+    const recovered = new ChatStateV2Backend(store);
+    try {
+      await recovered.state();
+      expect(fence.isDeleted('restored')).toBe(false);
+      expect(fence.generation('restored')).toBe(genAfterPublish);
+      const replay = await recovered.importScope(
+        source.store,
+        { tabsFile: source.tabsFile, archivesFile: source.archivesFile },
+        { merge: true, mutationId: 'restore-idx-m1' },
+      );
+      expect(replay.applied).toBe(false);
+      expect(fence.isDeleted('restored')).toBe(false);
+    } finally {
+      await recovered.disposeArtifactMaintenance();
+    }
+  }, 30_000);
+
+  it('keeps fence closed on pre-publication failures and restores live+archived chats in non-merge replace without bumping open parents', async () => {
+    const store = await createV2Scope(join(root, 'target-replace'), 'scope', [
+      { id: 'replaced', messages: [] },
+      { id: 'stay', messages: [] },
+      { id: 'restored', messages: [message('r1', 'Restored', 'user')] },
+      { id: 'archived', messages: [message('a1', 'Archived', 'user')] },
+    ]);
+    const source = await buildSource('src-replace', [
+      { id: 'stay', text: 'Stay' },
+      { id: 'restored', text: 'Restored' },
+      { id: 'archived', text: 'Archived' },
+    ]);
+    const archivedTab = source.tabsFile.tabs.find(
+      (tab) => tab.id === 'archived',
+    );
+    if (!archivedTab) throw new Error('Expected archived tab');
+    const importMetadata = {
+      tabsFile: {
+        ...source.tabsFile,
+        activeTabId: 'restored',
+        tabs: source.tabsFile.tabs.filter((tab) => tab.id !== 'archived'),
+      },
+      archivesFile: {
+        ...source.archivesFile,
+        archived: [
+          { tab: archivedTab, archivedAt: '2026-10-01', turnCount: 1 },
+        ],
+      },
+    };
+    let failPrepared = false;
+    const backend = new ChatStateV2Backend(store, {
+      testHooks: {
+        storageCheckpoint: (point): Promise<void> =>
+          failPrepared && point === 'prepared'
+            ? Promise.reject(new Error('injected-prepared-failure'))
+            : Promise.resolve(),
+      },
+    });
+    const fence = chatChildDeleteFence(join(store.directory, 'transcripts'));
+    try {
+      await backend.transact(
+        () => [
+          { type: 'tab.removed', tabId: 'restored' },
+          { type: 'tab.removed', tabId: 'archived' },
+        ],
+        { source: 'provider', mutationId: 'del-both' },
+      );
+      expect(fence.isDeleted('restored')).toBe(true);
+      expect(fence.isDeleted('archived')).toBe(true);
+      const stayGenBefore = fence.generation('stay');
+
+      await expect(
+        backend.importScope(source.store, importMetadata, {
+          merge: false,
+          mutationId: 'abort-before-publish',
+          beforePublish: (): void => {
+            throw new Error('abort-before-publish');
+          },
+        }),
+      ).rejects.toThrow('abort-before-publish');
+      expect(fence.isDeleted('restored')).toBe(true);
+      expect(fence.isDeleted('archived')).toBe(true);
+
+      failPrepared = true;
+      await expect(
+        backend.importScope(source.store, importMetadata, {
+          merge: false,
+          mutationId: 'abort-prepared',
+        }),
+      ).rejects.toThrow('injected-prepared-failure');
+      failPrepared = false;
+      expect(fence.isDeleted('restored')).toBe(true);
+      expect(fence.isDeleted('archived')).toBe(true);
+
+      await backend.importScope(source.store, importMetadata, {
+        merge: false,
+        mutationId: 'replace-ok',
+      });
+      expect(fence.isDeleted('restored')).toBe(false);
+      expect(fence.isDeleted('archived')).toBe(false);
+      expect(fence.isDeleted('replaced')).toBe(true);
+      expect(fence.isDeleted('stay')).toBe(false);
+      expect(fence.generation('stay')).toBe(stayGenBefore);
+    } finally {
+      await backend.disposeArtifactMaintenance();
+    }
+  }, 30_000);
+});
+
+describe('CAN-9908 deferred childDeleteFence restore on staging and delta-journal commits', () => {
+  const roots: string[] = [];
+  afterEach(async () => {
+    for (const dir of roots.splice(0))
+      await rm(dir, { recursive: true, force: true });
+  });
+
+  const legacyRun = { delegationId: 'legacy-del', runGeneration: 1 };
+  const legacyItem = (
+    id: string,
+    sequence: number,
+    text: string,
+  ): {
+    id: string;
+    sequence: number;
+    occurredAt: number;
+    type: 'text';
+    text: string;
+  } => ({
+    id,
+    sequence,
+    occurredAt: 10 + sequence,
+    type: 'text' as const,
+    text,
+  });
+  const card = (
+    id: string,
+    delegationId: string,
+    transcriptStore: typeof DELEGATION_TRANSCRIPT_CHAT_LOG | 'chat-stream-v2',
+  ): PersistedChatMessage => ({
+    id,
+    role: 'assistant',
+    timestamp: 10,
+    blocks: [
+      {
+        type: 'delegated_agent_call',
+        agentBlockId: `delegated-agent-${delegationId}`,
+        delegationId,
+        runGeneration: 1,
+        sequence: 1,
+        parentHarnessId: 'claude',
+        parentTurnId: 'turn-1',
+        parentToolCallId: `tool-${delegationId}`,
+        createdAt: 10,
+        requestedModelId: 'claude-sonnet-4-6',
+        selectedModelId: 'claude-sonnet-4-6',
+        runtimeModelId: '',
+        targetHarnessId: '',
+        description: delegationId,
+        prompt: delegationId,
+        executionMode: 'foreground',
+        transcriptStore,
+        status: 'completed',
+        finalText: 'Done',
+        outputTruncated: false,
+      },
+    ],
+  });
+  const childRow = (
+    delegationId: string,
+    text: string,
+  ): DelegationChildRow => ({
+    ...message(`${delegationId}-row-1`, text),
+    parentBlockId: `delegated-agent-${delegationId}`,
+    delegationSequence: 1,
+    itemRevision: 0,
+    final: true,
+  });
+  const f4 = { enableFormat4: true, deltaJournal: {} } as const;
+
+  type V2Scope = Awaited<ReturnType<typeof createV2Scope>>;
+  type V2StateFiles = Awaited<ReturnType<ChatStateV2Backend['state']>>;
+  interface SeededPair {
+    sourceStore: V2Scope;
+    sourceMessages: PersistedChatMessage[];
+    initialLegacy: ReturnType<typeof legacyItem>;
+    meta: {
+      tabsFile: V2StateFiles['tabsFile'];
+      archivesFile: V2StateFiles['archivesFile'];
+    };
+    destStore: V2Scope;
+    dst: ChatStateV2Backend;
+    destFence: ReturnType<typeof chatChildDeleteFence>;
+    destLog: ChatTranscriptLog;
+    streamTarget: {
+      kind: 'delegation';
+      chatId: string;
+      delegationId: string;
+      runGeneration: number;
+    };
+  }
+
+  async function seedPair(
+    tag: string,
+    shouldFailPrepared?: () => boolean,
+  ): Promise<SeededPair> {
+    const dir = await mkdtemp(join(tmpdir(), `canopy-fence-defer-${tag}-`));
+    roots.push(dir);
+    const streamTarget = {
+      kind: 'delegation' as const,
+      chatId: 'restored',
+      delegationId: 'stream-del',
+      runGeneration: 1,
+    };
+    const sourceMessages = [
+      message('u1', 'start', 'user', 1),
+      card('m-stream', 'stream-del', 'chat-stream-v2'),
+      card('m-legacy', 'legacy-del', DELEGATION_TRANSCRIPT_CHAT_LOG),
+    ];
+    const sourceStore = await createV2Scope(join(dir, 'src'), `src-${tag}`, [
+      { id: 'restored', messages: sourceMessages },
+    ]);
+    const src = new ChatStateV2Backend(sourceStore, f4);
+    try {
+      await src.load();
+      await src.promoteToDeltaJournal();
+      await src.promoteToFormat4();
+      await src.registerTranscriptStream(streamTarget);
+      await src.commitChildStream(streamTarget, 'src-child-1', [
+        childRow('stream-del', 'child stream output'),
+      ]);
+      await src.checkpointPendingJournal();
+      await src.flush();
+      const initialLegacy = legacyItem('legacy-1', 0, 'legacy child output');
+      await new ChatTranscriptLog(
+        join(sourceStore.directory, 'transcripts'),
+      ).delegations.append('restored', legacyRun, [initialLegacy]);
+      const { tabsFile, archivesFile } = await src.state();
+      const destStore = await createV2Scope(join(dir, 'dst'), `dst-${tag}`, [
+        { id: 'keep', messages: [message('k1', 'keep', 'user', 1)] },
+        { id: 'restored', messages: [message('r0', 'old', 'user', 1)] },
+      ]);
+      const dst = new ChatStateV2Backend(destStore, {
+        ...f4,
+        ...(shouldFailPrepared
+          ? {
+              testHooks: {
+                storageCheckpoint: (point): Promise<void> =>
+                  point === 'prepared' && shouldFailPrepared()
+                    ? Promise.reject(new Error('injected-prepared-failure'))
+                    : Promise.resolve(),
+              },
+            }
+          : {}),
+      });
+      await dst.load();
+      await dst.promoteToDeltaJournal();
+      await dst.promoteToFormat4();
+      await dst.transact(() => [{ type: 'tab.removed', tabId: 'restored' }], {
+        source: 'import',
+        mutationId: `del-${tag}`,
+      });
+      const destTranscripts = join(destStore.directory, 'transcripts');
+      const destFence = chatChildDeleteFence(destTranscripts);
+      const destLog = new ChatTranscriptLog(destTranscripts);
+      expect(destFence.isDeleted('restored')).toBe(true);
+      return {
+        sourceStore,
+        sourceMessages,
+        initialLegacy,
+        meta: { tabsFile, archivesFile },
+        destStore,
+        dst,
+        destFence,
+        destLog,
+        streamTarget,
+      };
+    } finally {
+      src.releaseJournal();
+      await src.disposeArtifactMaintenance();
+    }
+  }
+
+  it('keeps retired fence closed on importScope prepared, beforePublish, and staging aborts with child streams and legacy logs, then reopens once', async () => {
+    let failPrepared = false;
+    const fx = await seedPair('import', () => failPrepared);
+    const retiredGen = fx.destFence.generation('restored');
+    const keepGen = fx.destFence.generation('keep');
+    const lateItem = legacyItem('late-1', 1, 'must be fenced');
+    const postItem = legacyItem('post-1', 1, 'post-publish append');
+    const assertStillFenced = async (): Promise<void> => {
+      expect(fx.destFence.isDeleted('restored')).toBe(true);
+      expect(fx.destFence.generation('restored')).toBe(retiredGen);
+      expect(fx.destFence.generation('keep')).toBe(keepGen);
+      await fx.destLog.delegations.append('restored', legacyRun, [lateItem]);
+      expect(await fx.destLog.delegations.has('restored', legacyRun)).toBe(
+        false,
+      );
+    };
+    try {
+      failPrepared = true;
+      await expect(
+        fx.dst.importScope(fx.sourceStore, fx.meta, {
+          merge: true,
+          mutationId: 'imp-abort-prepared',
+        }),
+      ).rejects.toThrow('injected-prepared-failure');
+      failPrepared = false;
+      await assertStillFenced();
+
+      let fenceAtBeforePublish: boolean | undefined;
+      await expect(
+        fx.dst.importScope(fx.sourceStore, fx.meta, {
+          merge: true,
+          mutationId: 'imp-abort-bp',
+          beforePublish: () => {
+            fenceAtBeforePublish = fx.destFence.isDeleted('restored');
+            throw new Error('abort-before-publish');
+          },
+        }),
+      ).rejects.toThrow('abort-before-publish');
+      expect(fenceAtBeforePublish).toBe(true);
+      await assertStillFenced();
+
+      await expect(
+        fx.dst.importScope(fx.sourceStore, fx.meta, {
+          merge: true,
+          mutationId: 'imp-abort-stage',
+          throughMessageIds: { restored: 'missing-anchor' },
+        }),
+      ).rejects.toThrow('Canonical branch message anchor was not found');
+      await assertStillFenced();
+
+      const destLegacyPath = fx.destLog.delegations.path('restored', legacyRun);
+      let stagedLegacyPresentDuringAbort = false;
+      let fenceClosedDuringStaging: boolean | undefined;
+      await expect(
+        fx.dst.importScope(fx.sourceStore, fx.meta, {
+          merge: true,
+          mutationId: 'imp-abort-partial-stage',
+          transformMessage: (msg) => {
+            if (msg.id === 'm-legacy') {
+              stagedLegacyPresentDuringAbort = existsSync(destLegacyPath);
+              fenceClosedDuringStaging = fx.destFence.isDeleted('restored');
+              throw new Error('abort-partial-staging');
+            }
+            return msg;
+          },
+        }),
+      ).rejects.toThrow('abort-partial-staging');
+      expect(stagedLegacyPresentDuringAbort).toBe(true);
+      expect(fenceClosedDuringStaging).toBe(true);
+      expect(existsSync(destLegacyPath)).toBe(false);
+      await assertStillFenced();
+
+      const discarded = new CreatedArtifacts();
+      discarded.deferFenceRestore(fx.destFence, 'restored');
+      await discarded.discard();
+      discarded.applyPublishedFenceRestores();
+      await assertStillFenced();
+
+      let fenceBeforeOkPublish: boolean | undefined;
+      await fx.dst.importScope(fx.sourceStore, fx.meta, {
+        merge: true,
+        mutationId: 'imp-ok',
+        beforePublish: () => {
+          fenceBeforeOkPublish = fx.destFence.isDeleted('restored');
+        },
+      });
+      expect(fenceBeforeOkPublish).toBe(true);
+      expect(fx.destFence.isDeleted('restored')).toBe(false);
+      expect(fx.destFence.generation('restored')).toBe(retiredGen + 1);
+      expect(fx.destFence.generation('keep')).toBe(keepGen);
+      expect(await fx.destLog.delegations.read('restored', legacyRun)).toEqual([
+        fx.initialLegacy,
+      ]);
+      await fx.destLog.delegations.append('restored', legacyRun, [postItem]);
+      expect(await fx.destLog.delegations.read('restored', legacyRun)).toEqual([
+        fx.initialLegacy,
+        postItem,
+      ]);
+      await expect(
+        fx.dst.childStreamDescriptor(fx.streamTarget),
+      ).resolves.toMatchObject({ target: fx.streamTarget });
+      const newChild = { ...fx.streamTarget, delegationId: 'post-child' };
+      await fx.dst.registerTranscriptStream(newChild);
+      await fx.dst.commitChildStream(newChild, 'post-child-1', [
+        childRow('post-child', 'after restore'),
+      ]);
+      await fx.dst.transact(
+        () => [{ type: 'tab.removed', tabId: 'restored' }],
+        { source: 'import', mutationId: 'del-again' },
+      );
+      expect(fx.destFence.isDeleted('restored')).toBe(true);
+    } finally {
+      fx.dst.releaseJournal();
+      await fx.dst.disposeArtifactMaintenance();
+    }
+  }, 60_000);
+
+  it('reopens fence once on recovery and keeps delta-journal copy fenced on beforePublish abort', async () => {
+    const fx = await seedPair('recover');
+    const retiredGen = fx.destFence.generation('restored');
+    const lateItem = legacyItem('late-fork', 1, 'must stay fenced');
+    try {
+      await expect(
+        fx.dst.importScope(fx.sourceStore, fx.meta, {
+          merge: true,
+          mutationId: 'imp-post-journal-crash',
+          onJournalDurable: () => {
+            throw new Error('crash-after-journal');
+          },
+        }),
+      ).rejects.toThrow('crash-after-journal');
+      expect(fx.destFence.isDeleted('restored')).toBe(true);
+      expect(fx.destFence.generation('restored')).toBe(retiredGen);
+      fx.dst.releaseJournal();
+
+      const recovered = new ChatStateV2Backend(fx.destStore, f4);
+      try {
+        expect(
+          (await recovered.state()).tabsFile.tabs.map((t) => t.id),
+        ).toContain('restored');
+        expect(fx.destFence.isDeleted('restored')).toBe(false);
+        expect(fx.destFence.generation('restored')).toBe(retiredGen + 1);
+        await recovered.promoteToDeltaJournal();
+        await recovered.promoteToFormat4();
+
+        const forkTab = (
+          messages: PersistedChatMessage[],
+        ): {
+          id: string;
+          title: string;
+          createdAt: string;
+          messages: PersistedChatMessage[];
+        } => ({
+          id: 'forked',
+          title: 'forked',
+          createdAt: '2026-10-01',
+          messages,
+        });
+        await recovered.transact(
+          () => [
+            { type: 'tab.created', tab: forkTab([message('f0', 'o', 'user')]) },
+          ],
+          {
+            source: 'import',
+            mutationId: 'create-forked',
+            fullTranscript: true,
+          },
+        );
+        await recovered.transact(
+          () => [{ type: 'tab.removed', tabId: 'forked' }],
+          { source: 'import', mutationId: 'del-forked' },
+        );
+        const forkGen = fx.destFence.generation('forked');
+        expect(fx.destFence.isDeleted('forked')).toBe(true);
+        const copyMutation = (): ChatCoreMutation[] => [
+          {
+            type: 'tab.created',
+            tab: forkTab(fx.sourceMessages),
+            transcriptSourceChatId: 'restored',
+            replaceTranscript: true,
+          },
+        ];
+        await expect(
+          recovered.transact(copyMutation, {
+            source: 'import',
+            mutationId: 'fork-abort',
+            fullTranscript: true,
+            beforePublish: () => {
+              throw new Error('journal-before-publish');
+            },
+          }),
+        ).rejects.toThrow('journal-before-publish');
+        expect(fx.destFence.isDeleted('forked')).toBe(true);
+        expect(fx.destFence.generation('forked')).toBe(forkGen);
+        await fx.destLog.delegations.append('forked', legacyRun, [lateItem]);
+        expect(await fx.destLog.delegations.has('forked', legacyRun)).toBe(
+          false,
+        );
+        await recovered.transact(copyMutation, {
+          source: 'import',
+          mutationId: 'fork-ok',
+          fullTranscript: true,
+        });
+        expect(fx.destFence.isDeleted('forked')).toBe(false);
+        expect(fx.destFence.generation('forked')).toBe(forkGen + 1);
+        expect(await fx.destLog.delegations.read('forked', legacyRun)).toEqual([
+          fx.initialLegacy,
+        ]);
+        const forkedStream = { ...fx.streamTarget, chatId: 'forked' };
+        await expect(
+          recovered.childStreamDescriptor(forkedStream),
+        ).resolves.toMatchObject({ target: forkedStream });
+      } finally {
+        recovered.releaseJournal();
+        await recovered.disposeArtifactMaintenance();
+      }
+    } finally {
+      fx.dst.releaseJournal();
+      await fx.dst.disposeArtifactMaintenance();
+    }
+  }, 60_000);
+
+  it('keeps fence closed on standalone copyRun without CreatedArtifacts and removes unconditional restore()', async () => {
+    const fx = await seedPair('standalone-copy');
+    const sourceLog = new ChatTranscriptLog(
+      join(fx.sourceStore.directory, 'transcripts'),
+    );
+    const retiredGen = fx.destFence.generation('restored');
+    const lateItem = legacyItem('late-standalone', 1, 'must stay fenced');
+    const lateRun = { delegationId: 'late-run', runGeneration: 1 };
+    try {
+      await sourceLog.delegations.copyRun(
+        'restored',
+        'restored',
+        legacyRun,
+        fx.destLog.delegations,
+      );
+      expect(fx.destFence.isDeleted('restored')).toBe(true);
+      expect(fx.destFence.generation('restored')).toBe(retiredGen);
+      await fx.destLog.delegations.append('restored', legacyRun, [lateItem]);
+      expect(await fx.destLog.delegations.read('restored', legacyRun)).toEqual([
+        fx.initialLegacy,
+      ]);
+      await fx.destLog.delegations.append('restored', lateRun, [lateItem]);
+      expect(await fx.destLog.delegations.has('restored', lateRun)).toBe(false);
+      expect('restore' in fx.destFence).toBe(false);
+    } finally {
+      fx.dst.releaseJournal();
+      await fx.dst.disposeArtifactMaintenance();
+    }
+  }, 60_000);
+
+  it('reopens retired parent only after delta-journal admit() durability and only for created IDs on writer.open() recovery', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'canopy-fence-writer-'));
+    roots.push(dir);
+    const store = await createV2Scope(dir, 'writer-scope', [
+      { id: 'keep', messages: [message('k1', 'keep', 'user', 1)] },
+      { id: 'admitted', messages: [message('a1', 'admit', 'user', 1)] },
+      { id: 'admit-fail', messages: [message('f1', 'fail', 'user', 1)] },
+      { id: 'recovered', messages: [message('r1', 'recover', 'user', 1)] },
+    ]);
+    await promoteToDeltaJournal(store);
+    const fence = chatChildDeleteFence(join(store.directory, 'transcripts'));
+    const setupWriter = await ChatDeltaJournalWriter.open(store);
+    const base = setupWriter.indexes();
+    const tabOf = (id: string): (typeof base.live.tabs)[number] => {
+      const tab = base.live.tabs.find((t) => t.id === id);
+      if (!tab) throw new Error(`Missing tab ${id}`);
+      return structuredClone(tab);
+    };
+    const runtimeOf = (
+      id: string,
+    ): (typeof base.live.runtimeByChatId)[string] =>
+      structuredClone(base.live.runtimeByChatId[id]);
+    const saved = {
+      admitted: { tab: tabOf('admitted'), runtime: runtimeOf('admitted') },
+      admitFail: {
+        tab: tabOf('admit-fail'),
+        runtime: runtimeOf('admit-fail'),
+      },
+      recovered: { tab: tabOf('recovered'), runtime: runtimeOf('recovered') },
+    };
+    const afterDelete = structuredClone(base);
+    afterDelete.live.revision += 1;
+    afterDelete.archive.revision = afterDelete.live.revision;
+    afterDelete.live.tabs = afterDelete.live.tabs.filter(
+      (t) => t.id === 'keep',
+    );
+    afterDelete.live.activeTabId = 'keep';
+    delete afterDelete.live.runtimeByChatId.admitted;
+    delete afterDelete.live.runtimeByChatId['admit-fail'];
+    delete afterDelete.live.runtimeByChatId.recovered;
+    afterDelete.recovery.mutationIds = [
+      ...afterDelete.recovery.mutationIds,
+      'del-setup',
+    ];
+    await setupWriter.commit({
+      expectedRevision: base.live.revision,
+      next: afterDelete,
+      writes: [
+        { chatId: 'admitted', kind: 'delete' },
+        { chatId: 'admit-fail', kind: 'delete' },
+        { chatId: 'recovered', kind: 'delete' },
+      ],
+      mutationIds: ['del-setup'],
+    });
+    await setupWriter.checkpoint();
+    const admittedGen = await fence.retire('admitted');
+    const admitFailGen = await fence.retire('admit-fail');
+    const recoveredGen = await fence.retire('recovered');
+
+    const withCreated = (
+      current: ReturnType<ChatDeltaJournalWriter['indexes']>,
+      id: string,
+      entry: {
+        tab: (typeof saved)['admitted']['tab'];
+        runtime: (typeof saved)['admitted']['runtime'];
+      },
+      mutationId: string,
+    ): ReturnType<ChatDeltaJournalWriter['indexes']> => {
+      const next = structuredClone(current);
+      next.live.revision += 1;
+      next.archive.revision = next.live.revision;
+      next.live.tabs.push(structuredClone(entry.tab));
+      next.live.runtimeByChatId[id] = structuredClone(entry.runtime);
+      next.recovery.mutationIds = [...next.recovery.mutationIds, mutationId];
+      return next;
+    };
+
+    let releaseWrite: (() => void) | undefined;
+    let enteredWrite: (() => void) | undefined;
+    const writeGate = new Promise<void>((resolve) => {
+      releaseWrite = resolve;
+    });
+    const writeEntered = new Promise<void>((resolve) => {
+      enteredWrite = resolve;
+    });
+    const admitWriter = await ChatDeltaJournalWriter.open(store, {
+      onBoundary: async (point) => {
+        if (point === 'record-written') {
+          enteredWrite?.();
+          await writeGate;
+        }
+      },
+    });
+    const admitCreated = new CreatedArtifacts();
+    admitCreated.deferFenceRestore(fence, 'admitted');
+    const admission = await admitWriter.admit({
+      expectedRevision: admitWriter.indexes().live.revision,
+      next: withCreated(
+        admitWriter.indexes(),
+        'admitted',
+        saved.admitted,
+        'admit-ok',
+      ),
+      writes: [
+        {
+          chatId: 'admitted',
+          kind: 'replace',
+          messages: [message('a2', 'reborn', 'user', 2)],
+        },
+      ],
+      mutationIds: ['admit-ok'],
+      created: admitCreated,
+    });
+    expect(admission.result.applied).toBe(true);
+    await writeEntered;
+    expect(fence.isDeleted('admitted')).toBe(true);
+    expect(fence.generation('admitted')).toBe(admittedGen);
+    releaseWrite?.();
+    await admission.durable;
+    expect(fence.isDeleted('admitted')).toBe(false);
+    expect(fence.generation('admitted')).toBe(admittedGen + 1);
+    await admitWriter.checkpoint();
+
+    const crashWriter = await ChatDeltaJournalWriter.open(store, {
+      onBoundary: (point) =>
+        point === 'record-synced'
+          ? Promise.reject(new Error('crash-after-sync'))
+          : Promise.resolve(),
+    });
+    await expect(
+      crashWriter.commit({
+        expectedRevision: crashWriter.indexes().live.revision,
+        next: withCreated(
+          crashWriter.indexes(),
+          'recovered',
+          saved.recovered,
+          'recover-1',
+        ),
+        writes: [
+          {
+            chatId: 'recovered',
+            kind: 'replace',
+            messages: [message('r2', 'recovered', 'user', 2)],
+          },
+        ],
+        mutationIds: ['recover-1'],
+      }),
+    ).rejects.toThrow('crash-after-sync');
+    expect(fence.isDeleted('recovered')).toBe(true);
+    expect(fence.generation('recovered')).toBe(recoveredGen);
+    const keepRetiredGen = await fence.retire('keep');
+
+    const reopened = await ChatDeltaJournalWriter.open(store);
+    expect(reopened.indexes().live.tabs.map((t) => t.id)).toContain(
+      'recovered',
+    );
+    expect(fence.isDeleted('recovered')).toBe(false);
+    expect(fence.generation('recovered')).toBe(recoveredGen + 1);
+    expect(fence.isDeleted('keep')).toBe(true);
+    expect(fence.generation('keep')).toBe(keepRetiredGen);
+
+    await reopened.checkpoint();
+    expect(fence.isDeleted('recovered')).toBe(false);
+    expect(fence.generation('recovered')).toBe(recoveredGen + 1);
+    expect(fence.isDeleted('keep')).toBe(true);
+    expect(fence.generation('keep')).toBe(keepRetiredGen);
+
+    const failAdmitWriter = await ChatDeltaJournalWriter.open(store, {
+      onBoundary: (point) =>
+        point === 'record-written'
+          ? Promise.reject(new Error('admit-sync-failure'))
+          : Promise.resolve(),
+    });
+    const failAdmission = await failAdmitWriter.admit({
+      expectedRevision: failAdmitWriter.indexes().live.revision,
+      next: withCreated(
+        failAdmitWriter.indexes(),
+        'admit-fail',
+        saved.admitFail,
+        'admit-fail-1',
+      ),
+      writes: [
+        {
+          chatId: 'admit-fail',
+          kind: 'replace',
+          messages: [message('f2', 'fail', 'user', 2)],
+        },
+      ],
+      mutationIds: ['admit-fail-1'],
+    });
+    await expect(failAdmission.durable).rejects.toThrow('admit-sync-failure');
+    expect(fence.isDeleted('admit-fail')).toBe(true);
+    expect(fence.generation('admit-fail')).toBe(admitFailGen);
   }, 60_000);
 });

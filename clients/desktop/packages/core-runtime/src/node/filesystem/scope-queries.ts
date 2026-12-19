@@ -22,6 +22,8 @@ import {
   encodedFileReadResultBytes,
   filesystemFileReadError,
   readFilesystemFile,
+  readFilesystemFileRange,
+  type FilesystemFileRangeRead,
   type FilesystemFileReadIo,
 } from './file-reader';
 import {
@@ -258,6 +260,40 @@ export async function readFilesystemScopeFile(
   )
     throw filesystemFileReadError('tooLarge');
   return result;
+}
+
+/**
+ * One byte range of a file over the trusted scope catalog, read between two
+ * catalog resolutions as {@link readFilesystemScopeFile} reads a whole file
+ * (CAN-10565). In process only: no `worker.filesystem.*` operation carries it.
+ */
+export async function readFilesystemScopeFileRange(
+  params: {
+    readonly scope: CanopyWorkspaceScope;
+    readonly fileRootId: string;
+    readonly relativePath: string;
+    readonly offset: number;
+    readonly length: number;
+  },
+  dependencies: FilesystemScopeDependencies,
+  options: Pick<FilesystemScopeFileReadOptions, 'io'> = {},
+): Promise<FilesystemFileRangeRead> {
+  const initial = await snapshot(params.scope, dependencies, 'file');
+  return withVerifiedFilesystemCatalog(
+    params.scope,
+    initial.catalogRevision,
+    dependencies,
+    'file',
+    (catalog) =>
+      readFilesystemFileRange({
+        roots: catalog.roots,
+        fileRootId: params.fileRootId,
+        relativePath: params.relativePath,
+        offset: params.offset,
+        length: params.length,
+        ...(options.io && { io: options.io }),
+      }),
+  );
 }
 
 export interface FilesystemScopeSearchOptions {

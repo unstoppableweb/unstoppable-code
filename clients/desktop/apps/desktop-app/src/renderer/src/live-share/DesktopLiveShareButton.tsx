@@ -1,17 +1,18 @@
-import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
-import { type JSX, useEffect, useState } from 'react';
+import { type JSX, useMemo } from 'react';
 import {
   LiveShareButton,
   type LiveShareButtonViewer,
+  liveSharePersonIdentity,
 } from '@canopy/ui-app/sharing';
-import {
-  liveShareEntryFor,
-  openLiveShareDialog,
-  useLiveShareDialogStore,
-} from './live-share-dialog-store';
+import { openLiveShareDialog } from './live-share-dialog-store';
 import { useLiveShareOwnerAvailable } from './useLiveShareOwnerAvailable';
+import { useOwnerLiveSharePeople } from './useOwnerLiveSharePeople';
 
-/** The worktree header's Share button and who is watching now (CAN-10120). */
+/**
+ * The worktree header's Share button and who is here now (CAN-10120), by
+ * their registered names and avatars (CAN-10562), and who follows the
+ * owner's view (CAN-10565).
+ */
 export function DesktopLiveShareButton({
   projectId,
   worktreeId,
@@ -20,33 +21,18 @@ export function DesktopLiveShareButton({
   readonly worktreeId: string;
 }): JSX.Element | null {
   const available = useLiveShareOwnerAvailable();
-  const presenceRevision = useLiveShareDialogStore(
-    (state) => state.presenceRevision,
+  const people = useOwnerLiveSharePeople(projectId, worktreeId);
+  const viewing = useMemo(
+    (): readonly LiveShareButtonViewer[] =>
+      people
+        .filter((person) => person.viewing)
+        .map((person) => ({
+          id: person.viewerId,
+          identity: liveSharePersonIdentity(person),
+          following: person.following,
+        })),
+    [people],
   );
-  const [viewing, setViewing] = useState<readonly LiveShareButtonViewer[]>([]);
-
-  useEffect(() => {
-    if (!available) return undefined;
-    let cancelled = false;
-    const entry = liveShareEntryFor(projectId, worktreeId);
-    if (!entry) return undefined;
-    void window.api.liveShare
-      .owner({ type: 'viewing', entry })
-      .then((result) => {
-        if (cancelled || !result.ok) return;
-        setViewing(
-          result.state.people
-            .filter((person) => person.viewing)
-            .map((person) => ({ id: person.viewerId, label: person.email })),
-        );
-      })
-      .catch((error: unknown) => {
-        reportClientAppError(error, { source: 'live-share-owner' });
-      });
-    return (): void => {
-      cancelled = true;
-    };
-  }, [available, presenceRevision, projectId, worktreeId]);
 
   if (!available) return null;
   return (

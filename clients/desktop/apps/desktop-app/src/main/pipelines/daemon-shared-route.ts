@@ -545,6 +545,103 @@ async function routeOnce<T>(
   return result;
 }
 
+/**
+ * Unauthenticated read over the daemon's public-shares Cloud transport: no
+ * Cloud account credential or custody check is required, so public share
+ * inspection works while signed out as well as signed in (CAN-9910).
+ */
+export async function routePublicRead<T>(
+  send: (client: ElectronDaemonClient, signal: AbortSignal) => Promise<T>,
+  family: CloudShareRouteFamily,
+  readGrant: CanopyGrantName,
+): Promise<T> {
+  const attempt = async (): Promise<T> => {
+    if (!family.platforms[hostPlatformOperatingSystem()]) {
+      throw projectError(undefined, false, family);
+    }
+    try {
+      getCanopyCloudBaseUrl();
+    } catch (error) {
+      if (error instanceof CanopyCloudConfigError) {
+        throw new CanopyCloudClientError('cloud-not-configured', error.message);
+      }
+      throw error;
+    }
+    let client: ElectronDaemonClient;
+    let signal: AbortSignal;
+    try {
+      const context = await getElectronDaemonFilesContext();
+      if (!(await isSameDataRoot(context.canonicalDataRoot, getDataDir()))) {
+        throw projectError(undefined, false, family);
+      }
+      const connection = await getElectronDaemonConnections().get(
+        {
+          principalId: 'local-desktop-user',
+          clientInstanceId: family.clientInstanceId,
+          authorityId: context.authorityId,
+          interfaceKind: 'desktop',
+          grants: [readGrant],
+        },
+        owner.signal,
+      );
+      client = connection.client;
+      signal = connection.signal;
+    } catch (error) {
+      if (error instanceof CanopyCloudClientError) throw error;
+      throw new RetryableHop(projectError(error, false, family));
+    }
+    try {
+      return await send(client, signal);
+    } catch (error) {
+      if (error instanceof CanopyClientError) {
+        const { code, kind, details } = error.payload;
+        if (code === CANOPY_NOT_ADMITTED_CODE) {
+          throw new RetryableHop(projectError(error, false, family));
+        }
+        if (notSent(error)) {
+          throw new CanopyCloudClientError(
+            'unsupported-capability',
+            `${family.noun} request unavailable.`,
+          );
+        }
+        if (
+          !details &&
+          [
+            'invalid_argument',
+            'not_found',
+            'permission_denied',
+            'capability_unavailable',
+          ].includes(kind)
+        ) {
+          throw new CanopyCloudClientError(
+            'unsupported-capability',
+            `${family.noun} request unavailable.`,
+          );
+        }
+      }
+      if (retryableHop(error, signal)) {
+        throw new RetryableHop(projectError(error, false, family));
+      }
+      throw projectError(error, false, family);
+    }
+  };
+
+  for (const wait of READ_RETRY_DELAYS_MS) {
+    try {
+      return await attempt();
+    } catch (error) {
+      if (!(error instanceof RetryableHop)) throw error;
+      await new Promise((resolve) => setTimeout(resolve, wait));
+    }
+  }
+  try {
+    return await attempt();
+  } catch (error) {
+    if (error instanceof RetryableHop) throw error.projected;
+    throw error;
+  }
+}
+
 function validateSize(rawPipeline: string): void {
   if (Buffer.byteLength(rawPipeline, 'utf8') > SHARED_PIPELINE_MAX_YAML_BYTES)
     throw new ShareOperationError(

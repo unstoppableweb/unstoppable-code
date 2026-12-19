@@ -9,8 +9,7 @@ import {
 } from '@canopy/core-runtime';
 import { isStorageOutcomeUnknownError } from '@canopy/core-runtime/storage';
 import type { CORE_CATALOG_SKILL_STORE_WRITE_DEFINITIONS } from '@canopy/protocol/canopy-core';
-import { daemonPrincipalFor } from './bundled-graph';
-import { SKILL_HOST_PEER_GRANT } from './skill-host-channel';
+import { isProvenSkillHostPeer } from './skill-host-channel';
 
 /** CAN-9911 B' PR3c-2: unrouted organization skill copy writes (row 21). */
 export interface SkillOrgCopyStore {
@@ -47,12 +46,7 @@ function refused(
 }
 
 function assertPeer(context: CanopyHandlerContext): void {
-  if (
-    daemonPrincipalFor(context) !== 'owning-core' ||
-    context.caller.interfaceKind !== 'desktop' ||
-    !context.caller.grants.includes(SKILL_HOST_PEER_GRANT)
-  )
-    throw refused('permission_denied');
+  if (!isProvenSkillHostPeer(context)) throw refused('permission_denied');
 }
 
 async function notDirectory(target: string): Promise<boolean> {

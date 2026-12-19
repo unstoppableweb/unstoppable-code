@@ -19,7 +19,6 @@ import {
 } from '@canopy/core-runtime/node/agent/approvals/approvals-persistence';
 import {
   CODE_REVIEW_CHAT_PROJECT_ID,
-  PLAN_EXPLORE_CHAT_PROJECT_ID,
   STANDALONE_CHAT_PROJECT_ID,
   type ApprovalDefaults,
   type ApprovalMode,
@@ -40,7 +39,6 @@ import { readWorkspaceApprovalsManifest } from '../lib/workspace-approvals-manif
 import { isCoworkWorkspace } from '../lib/workspace-registry';
 import { resolveWorktreeTargetIds } from '../lib/resolve-worktree';
 import { getCodeReviewTargetSync } from '../lib/code-review-registry';
-import { getPlanExploreTargetSync } from '../lib/plan-explore-registry';
 import { resolveCoworkWorkspaceId } from '../lib/cowork-migration-map';
 import {
   createPreferencesGenerationPath,
@@ -83,11 +81,6 @@ export function approvalPolicyWorkspaceId(chat: {
   if (chat.projectId === CODE_REVIEW_CHAT_PROJECT_ID) {
     return (
       getCodeReviewTargetSync(chat.worktreeId)?.projectId ?? chat.projectId
-    );
-  }
-  if (chat.projectId === PLAN_EXPLORE_CHAT_PROJECT_ID) {
-    return (
-      getPlanExploreTargetSync(chat.worktreeId)?.projectId ?? chat.projectId
     );
   }
   if (chat.projectId === STANDALONE_CHAT_PROJECT_ID) {
@@ -455,10 +448,10 @@ export async function resolvePersistedApprovalMode(
 
 /**
  * Maps a chat's `(projectId, worktreeId)` pair onto the workspace id that owns
- * its approval settings, collapsing the code-review, plan-explore, and legacy
- * cowork sentinels onto their real workspace. Returns `undefined` when the
- * sentinel cannot be resolved, so callers fail closed rather than writing or
- * reading approval state against a sentinel id.
+ * its approval settings, collapsing the code-review and legacy cowork
+ * sentinels onto their real workspace. Returns `undefined` when the sentinel
+ * cannot be resolved, and always for a legacy plan chat, so callers fail
+ * closed rather than writing or reading approval state against a sentinel id.
  */
 export function resolveApprovalProjectId(
   projectId: string,

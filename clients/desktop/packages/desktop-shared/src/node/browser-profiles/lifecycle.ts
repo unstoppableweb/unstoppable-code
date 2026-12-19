@@ -43,6 +43,11 @@ export async function prepareBrowserTaskRetirement(
   resolveLegacyPartition: () => Promise<string | undefined> = () =>
     uniquelyOwnedLegacyPartition(repository, dataRoot, owner),
   reusePending = true,
+  /**
+   * Called when this call records a new retirement, with whether the task
+   * had a browser slot before it, read in the same writer turn.
+   */
+  onPrepared?: (prepared: { readonly slotExisted: boolean }) => void,
 ): Promise<string | null> {
   let slot = await repository.getTask(owner.scope);
   if (slot?.lifecycle === 'retired' && slot.ownerCreatedAt === owner.createdAt)
@@ -85,6 +90,12 @@ export async function prepareBrowserTaskRetirement(
   const legacy = slot?.legacyOwnershipResolved
     ? undefined
     : await resolveLegacyPartition();
-  await repository.prepareRetirement(owner.scope, owner.createdAt, id, legacy);
+  const prepared = await repository.prepareRetirement(
+    owner.scope,
+    owner.createdAt,
+    id,
+    legacy,
+  );
+  onPrepared?.({ slotExisted: prepared.slotExisted });
   return id;
 }

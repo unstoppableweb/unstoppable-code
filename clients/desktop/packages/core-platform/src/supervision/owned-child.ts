@@ -1883,9 +1883,14 @@ export interface FolderCommitEntry {
   readonly entry: string;
 }
 
-/** A rename, hard link or removal relative to checked folder handles. */
+/**
+ * A rename, hard link or removal relative to checked folder handles, or
+ * (CAN-9912) a private directory created (`mkdir`, entry `absent`) or an
+ * empty one removed (`rmdir`, entry its identity) relative to its checked
+ * parent folder.
+ */
 export type FolderEntryCommit = (
-  operation: 'rename' | 'link' | 'unlink',
+  operation: 'rename' | 'link' | 'unlink' | 'mkdir' | 'rmdir',
   anchor: string,
   from: FolderCommitEntry,
   to?: FolderCommitEntry,
@@ -1898,6 +1903,10 @@ export type FolderEntryCommit = (
  * macOS and Linux it supports `rename`, `link`, and `unlink` (`*at` calls);
  * on Windows it supports `unlink` and `rename` via `NtCreateFile` relative to
  * opened ancestor handles plus `FileDispositionInfo` / `FileRenameInfoEx`.
+ * A `rename` to an `absent` target never replaces a name created after the
+ * check (`EEXIST`). `mkdir` / `rmdir` (all platforms, CAN-9912) create a
+ * directory private to the current user (0700, or a protected owner-only
+ * DACL on Windows) or remove an empty one, relative to the checked parent.
  * Errors keep the addon's code: an errno name, `ERR_MEMORY_FOLDER_CHANGED`
  * for a folder or entry that is not the one checked.
  */
@@ -1910,7 +1919,7 @@ export function loadFolderEntryCommit(
   if (typeof commit !== 'function')
     throw fail('capability_unavailable', UNSUPPORTED);
   return (operation, anchor, from, to): void => {
-    if (os === 'win32' && operation !== 'unlink' && operation !== 'rename') {
+    if (os === 'win32' && operation === 'link') {
       throw fail('capability_unavailable', UNSUPPORTED);
     }
     const source = [from.components, from.folder, from.entry];
@@ -1952,7 +1961,7 @@ export function loadFolderEntryUnlink(
  * created empty directories
  * on failure strictly relative to opened directory handles under `anchor`.
  */
-export type ConfinedAtomicWrite = (
+export type ConfinedAtomicWrite = ((
   anchor: string,
   expectedRootIdentity: string,
   directorySegments: readonly string[],
@@ -1961,7 +1970,15 @@ export type ConfinedAtomicWrite = (
   content: Buffer,
   deadlineEpochMs: number,
   cancelFlag?: Uint8Array<SharedArrayBuffer>,
-) => Promise<void>;
+) => Promise<void>) & {
+  /**
+   * Optional handle-relative single-entry unlink from the same loaded native
+   * addon (`folderEntryUnlink`), carried on the writer so callers that already
+   * receive `confinedWriteAtomic` can also unlink confined files without
+   * opening a second native handle.
+   */
+  readonly unlinkEntry?: FolderEntryUnlink;
+};
 
 /**
  * Loads the addon's async libuv-backed full-lifecycle handle-relative atomic
@@ -1975,36 +1992,46 @@ export function loadConfinedAtomicWrite(
   const writeAtomic = field(native, 'confinedWriteAtomic');
   if (typeof writeAtomic !== 'function')
     throw fail('capability_unavailable', UNSUPPORTED);
-  return async (
-    anchor,
-    expectedRootIdentity,
-    directorySegments,
-    filename,
-    tempName,
-    content,
-    deadlineEpochMs,
-    cancelFlag,
-  ): Promise<void> => {
-    if (
-      cancelFlag !== undefined &&
-      !(cancelFlag.buffer instanceof SharedArrayBuffer)
-    ) {
-      throw Object.assign(new Error('Confined atomic write refused.'), {
-        code: 'ERR_MEMORY_FOLDER_COMMIT',
-      });
-    }
-    const args: unknown[] = [
-      anchor,
-      expectedRootIdentity,
-      directorySegments,
-      filename,
-      tempName,
-      content,
-      deadlineEpochMs,
-      ...(cancelFlag !== undefined ? [cancelFlag] : []),
-    ];
-    await Promise.resolve(Reflect.apply(writeAtomic, native, args));
-  };
+  const unlink = field(native, 'folderEntryUnlink');
+  const unlinkEntry: FolderEntryUnlink | undefined =
+    typeof unlink === 'function'
+      ? (anchor, { components, folder, entry }): void => {
+          Reflect.apply(unlink, native, [anchor, components, folder, entry]);
+        }
+      : undefined;
+  return Object.assign(
+    async (
+      anchor: string,
+      expectedRootIdentity: string,
+      directorySegments: readonly string[],
+      filename: string,
+      tempName: string,
+      content: Buffer,
+      deadlineEpochMs: number,
+      cancelFlag?: Uint8Array<SharedArrayBuffer>,
+    ): Promise<void> => {
+      if (
+        cancelFlag !== undefined &&
+        !(cancelFlag.buffer instanceof SharedArrayBuffer)
+      ) {
+        throw Object.assign(new Error('Confined atomic write refused.'), {
+          code: 'ERR_MEMORY_FOLDER_COMMIT',
+        });
+      }
+      const args: unknown[] = [
+        anchor,
+        expectedRootIdentity,
+        directorySegments,
+        filename,
+        tempName,
+        content,
+        deadlineEpochMs,
+        ...(cancelFlag !== undefined ? [cancelFlag] : []),
+      ];
+      await Promise.resolve(Reflect.apply(writeAtomic, native, args));
+    },
+    unlinkEntry !== undefined ? { unlinkEntry } : {},
+  );
 }
 
 /** The kernel's credentials for an accepted local socket's peer (CAN-6986). */

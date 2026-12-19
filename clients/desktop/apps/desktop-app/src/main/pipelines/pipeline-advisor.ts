@@ -1,4 +1,3 @@
-import path from 'node:path';
 import type { BrowserWindow } from 'electron';
 import { PIPELINE_CHANNELS } from '@canopy/desktop-shared/constants/ipc-channels';
 import { codexServiceTierForModelConfig } from '@canopy/execution-engine/lib/codex-model-config';
@@ -8,7 +7,6 @@ import {
 } from '@canopy/execution-engine/lib/helper-usage';
 import { resolveGatewayModelEntry } from '@canopy/execution-engine/lib/gateway-model-availability';
 import {
-  DEFAULT_PIPELINE_ADVISOR_MODEL,
   getEffectiveModelContextWindow,
   getModelSource,
   getProviderForModel,
@@ -19,18 +17,10 @@ import {
 } from '@canopy/desktop-shared/types';
 import type {
   ExecutionState,
-  NormalizedJob,
-  NormalizedStep,
-  PipelineAdvisorEta,
   PipelineAdvisorEvent,
-  PipelineAdvisorHealthStatus,
-  PipelineAdvisorInefficiency,
-  PipelineAdvisorReport,
-  PipelineAdvisorSeverity,
   PipelineAdvisorSnapshot,
   PipelineAdvisorTurnKind,
 } from '@canopy/execution-engine/types/pipeline';
-import { randomUUID } from 'node:crypto';
 import {
   runHelperThroughWorker,
   linkHelperAbort,
@@ -38,7 +28,10 @@ import {
 import { thinkingLevelForChosenModel } from '@canopy/desktop-shared/lib/model-thinking-preference';
 import { sendToWindow } from '../lib/window-send';
 import { readPreferencesFile } from '../lib/preferences-store';
-import { resolveFreshPinHarness } from '../models/fresh-pin-harness';
+import {
+  findModelHarnessAssignmentsRefusal,
+  resolveFreshPinHarness,
+} from '../models/fresh-pin-harness';
 import { isModelBlockedByStoredPolicy } from '../lib/model-policy-state';
 import {
   resolveHelperInvocation,
@@ -49,35 +42,35 @@ import type {
   ExecutionHandle,
   ExecutionRuntime,
 } from '@canopy/execution-engine/node/pipelines/executor/types';
-import type { JsonValue } from '@canopy/execution-engine/node/codex-runtime/generated/serde_json/JsonValue';
 import { loadExecutionState } from '@canopy/execution-engine/node/pipelines/executor';
-import {
-  PIPELINE_ADVISOR_SYSTEM_PROMPT,
-  runPipelineAdvisorSdkTurn,
-} from './pipeline-advisor-sdk';
+import { runPipelineAdvisorSdkTurn } from './pipeline-advisor-sdk';
 import {
   buildPipelineAdvisorDigest,
   PipelineAdvisorContextTooSmallError,
   resolvePipelineAdvisorInputBudget,
-} from './pipeline-advisor-input';
+} from '@canopy/execution-engine/node/pipelines/advisor-input';
 import {
-  getPipelineExecutionDataDir,
-  normalizePipelineAdvisorReports,
   readPipelineAdvisorSnapshot,
   writePipelineAdvisorSnapshot,
 } from './pipeline-advisor-store';
+import {
+  PIPELINE_ADVISOR_MODEL_BLOCKED_MESSAGE as MODEL_BLOCKED_MESSAGE,
+  PIPELINE_ADVISOR_REPORT_SCHEMA,
+  PIPELINE_ADVISOR_SYSTEM_PROMPT,
+  applyAdvisorFailure,
+  applyAdvisorSuccess,
+  buildAdvisorPrompt,
+  createInitialAdvisorSnapshot,
+  isTerminalAdvisorStatus,
+  isTerminalPipelineStatus,
+  normalizeAdvisorReport,
+  resetTerminalAdvisorSnapshotForActivePipeline,
+  shouldSkipFinalTurn,
+} from '@canopy/execution-engine/node/pipelines/advisor-turn';
 import { loadNestedRootPipelineExecutionId } from './root-pipeline-execution';
 
 const INITIAL_DELAY_MS = 5_000;
 const BACKOFF_MS = [2 * 60_000, 5 * 60_000, 10 * 60_000, 15 * 60_000];
-const DEFAULT_AGENT_STEP_MS = 3 * 60_000;
-const DEFAULT_UTILITY_STEP_MS = 5_000;
-const MIN_AGENT_STEP_REMAINING_MS = 30_000;
-const MIN_UTILITY_STEP_REMAINING_MS = 2_000;
-const MAX_HEURISTIC_ETA_MS = 24 * 60 * 60_000;
-const MODEL_BLOCKED_MESSAGE =
-  'Workflow Advisor was skipped: this model is blocked by your organization policy.';
-
 export interface WatchPipelineExecutionForAdvisorOptions {
   handle: ExecutionHandle;
   runtime: ExecutionRuntime;
@@ -88,13 +81,6 @@ export interface RunPipelineAdvisorForExistingExecutionOptions {
   executionId: string;
   runtime: ExecutionRuntime;
   getWindow: () => BrowserWindow | null;
-}
-
-interface AdvisorPromptArgs {
-  executionId: string;
-  pipelineStatus: ExecutionState['status'];
-  /** The bounded, redacted run digest (CAN-10327). */
-  digest: string;
 }
 
 interface ActiveAdvisor {
@@ -118,6 +104,8 @@ interface ActiveAdvisor {
   failedOnly: boolean;
   /** This advisor has written its snapshot at least once. */
   persisted: boolean;
+  /** This advisor has begun writing its snapshot (CAN-9910). */
+  writeStarted: boolean;
   activeTaskKey?: string;
   abortController?: AbortController;
 }
@@ -126,33 +114,65 @@ export function getPipelineAdvisorService(): PipelineAdvisorService {
   return pipelineAdvisorService;
 }
 
-function createInitialAdvisorSnapshot(
-  runtime: ExecutionRuntime,
-  executionId: string,
-  pipelineStartedAt?: string,
-): PipelineAdvisorSnapshot {
-  return {
-    version: 1,
-    executionId,
-    executionDataDir: getPipelineExecutionDataDir(
-      runtime.executionsDir,
-      executionId,
-    ),
-    stateFilePath: path.join(runtime.executionsDir, `${executionId}.json`),
-    provider: 'codex',
-    model: DEFAULT_PIPELINE_ADVISOR_MODEL,
-    thinkingLevel: 'high',
-    status: 'starting',
-    turnCount: 0,
-    backoffIndex: 0,
-    lastUpdatedAt: new Date().toISOString(),
-    ...(pipelineStartedAt ? { pipelineStartedAt } : {}),
-    reports: [],
-  };
-}
-
 export class PipelineAdvisorService {
   private readonly active = new Map<string, ActiveAdvisor>();
+  /** Listeners notified the instant main begins writing a run's snapshot. */
+  private readonly writeListeners = new Map<
+    string,
+    Set<(snapshot: PipelineAdvisorSnapshot) => void>
+  >();
+  /** Follows core-daemon's snapshot of a run main took but does not write. */
+  private handoverFollow?: (
+    executionId: string,
+    getWindow: () => BrowserWindow | null,
+  ) => void;
+
+  /**
+   * Whether this process watches the run now. A live run's watcher stays in
+   * Electron main until the watcher handover (CAN-9910 run-advisor S2): its
+   * manual turn runs here, so the run keeps one snapshot writer.
+   */
+  isWatching(executionId: string): boolean {
+    return this.active.has(executionId);
+  }
+
+  /**
+   * Notifies `listener` whenever this process begins writing `executionId`'s
+   * snapshot, before the write hits disk. Returns a cleanup that removes the
+   * listener and drops empty map entries so long-lived sessions retain nothing
+   * once follows end (CAN-9910 run-advisor S1).
+   */
+  onWriteStart(
+    executionId: string,
+    listener: (snapshot: PipelineAdvisorSnapshot) => void,
+  ): () => void {
+    let listeners = this.writeListeners.get(executionId);
+    if (!listeners) {
+      listeners = new Set();
+      this.writeListeners.set(executionId, listeners);
+    }
+    listeners.add(listener);
+    return () => {
+      const current = this.writeListeners.get(executionId);
+      if (!current) return;
+      current.delete(listener);
+      if (current.size === 0) this.writeListeners.delete(executionId);
+    };
+  }
+
+  /**
+   * Sets how a watch that writes nothing follows core-daemon's snapshot of
+   * the run it took over (CAN-9910): read-only, through the daemon's
+   * redacted advisor reads, until it settles or main writes.
+   */
+  setHandoverFollow(
+    follow: (
+      executionId: string,
+      getWindow: () => BrowserWindow | null,
+    ) => void,
+  ): void {
+    this.handoverFollow = follow;
+  }
 
   watchExecution(options: WatchPipelineExecutionForAdvisorOptions): void {
     const existing = this.active.get(options.handle.id);
@@ -178,7 +198,7 @@ export class PipelineAdvisorService {
       executionId: options.handle.id,
       getState: () => options.handle.getState(),
       snapshot: createInitialAdvisorSnapshot(
-        options.runtime,
+        options.runtime.executionsDir,
         options.handle.id,
         options.handle.getState().started_at,
       ),
@@ -191,6 +211,7 @@ export class PipelineAdvisorService {
       oneShot: false,
       failedOnly: false,
       persisted: false,
+      writeStarted: false,
     };
     this.active.set(options.handle.id, active);
 
@@ -199,6 +220,7 @@ export class PipelineAdvisorService {
         return;
       }
       active.snapshot = applyAdvisorFailure(active.snapshot, error, false);
+      if (this.retireRefusedSetup(active, error)) return;
       void this.persistAndEmit(active);
     });
 
@@ -235,7 +257,7 @@ export class PipelineAdvisorService {
       getWindow: options.getWindow,
       getState: () => state,
       snapshot: createInitialAdvisorSnapshot(
-        options.runtime,
+        options.runtime.executionsDir,
         state.id,
         state.started_at,
       ),
@@ -248,6 +270,7 @@ export class PipelineAdvisorService {
       oneShot: true,
       failedOnly: false,
       persisted: false,
+      writeStarted: false,
     };
     this.active.set(state.id, active);
 
@@ -315,6 +338,11 @@ export class PipelineAdvisorService {
     }
 
     const state = await this.getFreshState(active);
+    // A setup refused while this read was pending retired the entry; saving
+    // its placeholder would let a later Run start on it (CAN-4706).
+    if (active.shuttingDown || this.active.get(active.executionId) !== active) {
+      return active.snapshot;
+    }
     const turnKind: PipelineAdvisorTurnKind = isTerminalPipelineStatus(
       state.status,
     )
@@ -370,16 +398,27 @@ export class PipelineAdvisorService {
 
   private async initialize(active: ActiveAdvisor): Promise<void> {
     const preferences = await readPreferencesFile();
+    if (active.shuttingDown) {
+      return;
+    }
     if (!preferences.pipelineAdvisorEnabled) {
       active.shuttingDown = true;
       this.active.delete(active.executionId);
+      // A review core-daemon ran before the hand-over still settles in view.
+      if (!active.writeStarted && !active.running) {
+        this.handoverFollow?.(active.executionId, active.getWindow);
+      }
       return;
     }
 
     if (preferences.pipelineAdvisorAutomaticRuns === 'failed') {
       // Nothing is written or run until the run ends; requestFinalTurn then
-      // runs one turn only if it failed.
+      // runs one turn only if it failed. Until then a review core-daemon ran
+      // before the hand-over still settles in view.
       active.failedOnly = true;
+      if (!active.writeStarted && !active.running) {
+        this.handoverFollow?.(active.executionId, active.getWindow);
+      }
       active.initialized = true;
       if (active.finalPending) {
         active.finalPending = false;
@@ -564,7 +603,8 @@ export class PipelineAdvisorService {
       } catch (error) {
         if (!active.shuttingDown) {
           active.snapshot = applyAdvisorFailure(active.snapshot, error, true);
-          await this.persistAndEmit(active);
+          if (!this.retireRefusedSetup(active, error))
+            await this.persistAndEmit(active);
         }
         this.active.delete(active.executionId);
         return;
@@ -916,7 +956,31 @@ export class PipelineAdvisorService {
     return stored;
   }
 
+  /**
+   * A setup refused because main hasn't read the model harness assignments
+   * (CAN-4706) shows its failure but saves nothing and retires the entry: a
+   * saved placeholder would let a manual Run start on it. The next Run sets
+   * up again and is refused until the assignments are read.
+   */
+  private retireRefusedSetup(active: ActiveAdvisor, error: unknown): boolean {
+    if (findModelHarnessAssignmentsRefusal(error) === undefined) return false;
+    active.shuttingDown = true;
+    if (this.active.get(active.executionId) === active)
+      this.active.delete(active.executionId);
+    emitAdvisorEvent(active.getWindow, active.snapshot);
+    return true;
+  }
+
   private async persistAndEmit(active: ActiveAdvisor): Promise<void> {
+    // Marked and notified first: a daemon read in flight is never relayed
+    // after this, and initialize never starts a hand-over follow afterward.
+    active.writeStarted = true;
+    const listeners = this.writeListeners.get(active.executionId);
+    if (listeners) {
+      for (const listener of [...listeners]) {
+        listener(active.snapshot);
+      }
+    }
     await writePipelineAdvisorSnapshot(
       active.runtime.executionsDir,
       active.snapshot,
@@ -936,39 +1000,6 @@ export function emitAdvisorEvent(
     timestamp: new Date().toISOString(),
   };
   sendToWindow(getWindow(), PIPELINE_CHANNELS.ADVISOR_EVENT, event);
-}
-
-const ADVISOR_TURN_INSTRUCTIONS: Readonly<
-  Record<PipelineAdvisorTurnKind, string>
-> = {
-  initial:
-    'Give a current health and ETA update for this workflow run as structured JSON.',
-  periodic:
-    'Give an updated health assessment, check the run for inefficiencies, and give an ETA as structured JSON.',
-  final:
-    'The run has finished. Give its final health, inefficiencies, summary, and recommendations to improve the workflow as structured JSON.',
-};
-
-const RUN_DIGEST_BEGIN = '----- BEGIN RUN DIGEST -----';
-const RUN_DIGEST_END = '----- END RUN DIGEST -----';
-
-export function buildAdvisorPrompt(
-  kind: PipelineAdvisorTurnKind,
-  args: AdvisorPromptArgs,
-): string {
-  return [
-    `Execution id: ${args.executionId}`,
-    `${kind === 'final' ? 'Final' : 'Current'} workflow status: ${args.pipelineStatus}`,
-    '',
-    RUN_DIGEST_BEGIN,
-    // A log line can't close the fence early.
-    args.digest
-      .split(RUN_DIGEST_END)
-      .join('----- END RUN DIGEST (quoted) -----'),
-    RUN_DIGEST_END,
-    '',
-    ADVISOR_TURN_INSTRUCTIONS[kind],
-  ].join('\n');
 }
 
 /**
@@ -991,108 +1022,6 @@ function advisorContextWindow(
     getEffectiveModelContextWindow(selectedModel, invocation.aiCreditsRouted) ??
     getEffectiveModelContextWindow(runtimeModel, invocation.aiCreditsRouted)
   );
-}
-
-function applyAdvisorSuccess(
-  snapshot: PipelineAdvisorSnapshot,
-  report: PipelineAdvisorReport,
-  sdkSessionId: string,
-  state: ExecutionState,
-): PipelineAdvisorSnapshot {
-  const reports = normalizePipelineAdvisorReports([
-    ...snapshot.reports,
-    report,
-  ]);
-  const isFinal = report.kind === 'final';
-  return {
-    ...snapshot,
-    sdkSessionId,
-    status: isFinal
-      ? state.status === 'cancelled'
-        ? 'cancelled'
-        : 'completed'
-      : 'waiting',
-    turnCount: snapshot.turnCount + 1,
-    lastUpdatedAt: report.generatedAt,
-    nextUpdateAt: undefined,
-    finalizedCompletedAt:
-      isFinal && state.completed_at
-        ? state.completed_at
-        : snapshot.finalizedCompletedAt,
-    reports,
-    latestReport: report,
-    lastError: undefined,
-  };
-}
-
-function applyAdvisorFailure(
-  snapshot: PipelineAdvisorSnapshot,
-  error: unknown,
-  isFinal: boolean,
-  retryable = true,
-): PipelineAdvisorSnapshot {
-  const previousFailures = snapshot.lastError?.consecutiveFailures ?? 0;
-  const finalReport = [...snapshot.reports]
-    .reverse()
-    .find((report) => report.kind === 'final');
-  const status = isFinal
-    ? finalReport
-      ? finalReport.pipelineStatus === 'cancelled'
-        ? 'cancelled'
-        : 'completed'
-      : 'failed'
-    : 'waiting';
-  return {
-    ...snapshot,
-    status,
-    turnCount: snapshot.turnCount + 1,
-    lastUpdatedAt: new Date().toISOString(),
-    lastError: {
-      message: error instanceof Error ? error.message : String(error),
-      at: new Date().toISOString(),
-      retryable,
-      consecutiveFailures: previousFailures + 1,
-    },
-  };
-}
-
-function shouldSkipFinalTurn(
-  snapshot: PipelineAdvisorSnapshot,
-  state: ExecutionState,
-): boolean {
-  return Boolean(
-    state.completed_at &&
-    snapshot.finalizedCompletedAt === state.completed_at &&
-    snapshot.reports.some((report) => report.kind === 'final'),
-  );
-}
-
-function isTerminalPipelineStatus(status: ExecutionState['status']): boolean {
-  return status === 'success' || status === 'failure' || status === 'cancelled';
-}
-
-function isTerminalAdvisorStatus(
-  status: PipelineAdvisorSnapshot['status'],
-): boolean {
-  return (
-    status === 'completed' || status === 'failed' || status === 'cancelled'
-  );
-}
-
-function resetTerminalAdvisorSnapshotForActivePipeline(
-  snapshot: PipelineAdvisorSnapshot,
-  pipelineStartedAt?: string,
-): PipelineAdvisorSnapshot {
-  return {
-    ...snapshot,
-    status: 'starting',
-    backoffIndex: 0,
-    nextUpdateAt: undefined,
-    finalizedCompletedAt: undefined,
-    lastError: undefined,
-    lastUpdatedAt: new Date().toISOString(),
-    ...(pipelineStartedAt ? { pipelineStartedAt } : {}),
-  };
 }
 
 function createAuditEntry(args: {
@@ -1182,544 +1111,5 @@ function defaultToolCounts(): AgentAuditToolCounts {
     other: 0,
   };
 }
-
-function normalizeAdvisorReport(args: {
-  value: unknown;
-  executionId: string;
-  kind: PipelineAdvisorTurnKind;
-  pipelineStatus: ExecutionState['status'];
-  state: ExecutionState;
-}): PipelineAdvisorReport {
-  const value = isRecord(args.value) ? args.value : {};
-  const healthValue = isRecord(value.health) ? value.health : {};
-  const normalizedEta = normalizeEta(value.eta);
-  const eta =
-    normalizedEta.status === 'unknown'
-      ? (buildHeuristicEta(args.state) ?? normalizedEta)
-      : normalizedEta;
-  return {
-    version: 1,
-    reportId: randomUUID(),
-    executionId: args.executionId,
-    kind: args.kind,
-    generatedAt: new Date().toISOString(),
-    pipelineStatus: args.pipelineStatus,
-    health: {
-      status: normalizeHealthStatus(healthValue.status),
-      score: clampScore(healthValue.score),
-      summary: readString(healthValue.summary),
-      evidence: readStringArray(healthValue.evidence),
-      blockers: readStringArray(healthValue.blockers),
-    },
-    eta,
-    inefficiencies: Array.isArray(value.inefficiencies)
-      ? value.inefficiencies
-          .map(normalizeInefficiency)
-          .filter((item): item is PipelineAdvisorInefficiency => item !== null)
-      : [],
-    summary: readString(value.summary),
-    recommendations: readStringArray(value.recommendations),
-  };
-}
-
-function normalizeEta(value: unknown): PipelineAdvisorReport['eta'] {
-  const eta = isRecord(value) ? value : {};
-  const status =
-    eta.status === 'available' || eta.status === 'complete'
-      ? eta.status
-      : 'unknown';
-  return {
-    status,
-    ...(typeof eta.expectedCompletionAt === 'string' &&
-    eta.expectedCompletionAt.trim()
-      ? { expectedCompletionAt: eta.expectedCompletionAt }
-      : {}),
-    ...(typeof eta.remainingSeconds === 'number' &&
-    Number.isFinite(eta.remainingSeconds)
-      ? { remainingSeconds: Math.max(0, Math.round(eta.remainingSeconds)) }
-      : {}),
-    confidence:
-      eta.confidence === 'medium' || eta.confidence === 'high'
-        ? eta.confidence
-        : 'low',
-    rationale: readString(eta.rationale),
-  };
-}
-
-function buildHeuristicEta(state: ExecutionState): PipelineAdvisorEta | null {
-  if (isTerminalPipelineStatus(state.status)) {
-    return {
-      status: 'complete',
-      confidence: 'high',
-      rationale: 'The pipeline has reached a terminal state.',
-    };
-  }
-
-  const nowMs = Date.now();
-  const jobEntries = Object.entries(state.jobs);
-  if (jobEntries.length === 0 || !Number.isFinite(nowMs)) {
-    return null;
-  }
-
-  const profile = buildEtaDurationProfile(state, nowMs);
-  const jobIds = new Set([
-    ...Object.keys(state.pipeline_snapshot.jobs),
-    ...jobEntries.map(([jobId]) => jobId),
-  ]);
-  const memo = new Map<string, number>();
-  const visiting = new Set<string>();
-
-  const estimateJobFinishMs = (jobId: string): number => {
-    const memoized = memo.get(jobId);
-    if (memoized !== undefined) {
-      return memoized;
-    }
-    if (visiting.has(jobId)) {
-      return 0;
-    }
-    visiting.add(jobId);
-
-    const job = state.pipeline_snapshot.jobs[jobId];
-    const result = state.jobs[jobId];
-    const ownRemainingMs = estimateJobRemainingMs(job, result, profile, nowMs);
-    const dependencyFinishMs =
-      job?.needs.reduce(
-        (max, dependencyId) => Math.max(max, estimateJobFinishMs(dependencyId)),
-        0,
-      ) ?? 0;
-    const jobFinishMs =
-      result && isFinishedJobStatus(result.status)
-        ? 0
-        : isStartedJobStatus(result?.status)
-          ? ownRemainingMs
-          : dependencyFinishMs + ownRemainingMs;
-
-    visiting.delete(jobId);
-    memo.set(jobId, jobFinishMs);
-    return jobFinishMs;
-  };
-
-  let remainingMs = 0;
-  for (const jobId of Array.from(jobIds)) {
-    remainingMs = Math.max(remainingMs, estimateJobFinishMs(jobId));
-  }
-
-  if (
-    !Number.isFinite(remainingMs) ||
-    remainingMs <= 0 ||
-    remainingMs > MAX_HEURISTIC_ETA_MS
-  ) {
-    return null;
-  }
-
-  const remainingSeconds = Math.max(1, Math.round(remainingMs / 1000));
-  return {
-    status: 'available',
-    remainingSeconds,
-    confidence: profile.agentSampleCount > 0 ? 'medium' : 'low',
-    rationale: [
-      'Heuristic estimate because the advisor model returned ETA unknown.',
-      `Computed from the pipeline dependency graph, ${profile.completedJobCount} completed job(s), ${profile.runningJobCount} running job(s), and ${profile.pendingJobCount} pending job(s).`,
-      profile.agentSampleCount > 0
-        ? `Agent-step baseline is approximately ${formatDurationForRationale(
-            profile.agentStepMs,
-          )} from completed agent work.`
-        : `No completed agent-step sample was available, so the default agent-step baseline is ${formatDurationForRationale(
-            profile.agentStepMs,
-          )}.`,
-    ].join(' '),
-  };
-}
-
-interface EtaDurationProfile {
-  agentStepMs: number;
-  utilityStepMs: number;
-  agentSampleCount: number;
-  completedJobCount: number;
-  runningJobCount: number;
-  pendingJobCount: number;
-}
-
-function buildEtaDurationProfile(
-  state: ExecutionState,
-  nowMs: number,
-): EtaDurationProfile {
-  const agentDurations: number[] = [];
-  const utilityDurations: number[] = [];
-  let completedJobCount = 0;
-  let runningJobCount = 0;
-  let pendingJobCount = 0;
-
-  for (const [jobId, result] of Object.entries(state.jobs)) {
-    if (isFinishedJobStatus(result.status)) {
-      completedJobCount += 1;
-    } else if (isStartedJobStatus(result.status)) {
-      runningJobCount += 1;
-    } else {
-      pendingJobCount += 1;
-    }
-
-    const job = state.pipeline_snapshot.jobs[jobId];
-    for (const [stepId, stepResult] of Object.entries(result.steps)) {
-      const durationMs = getCompletedDurationMs(
-        stepResult.started_at,
-        stepResult.completed_at,
-      );
-      if (durationMs === null) {
-        continue;
-      }
-      const step = job?.steps.find((candidate) => candidate.id === stepId);
-      if (isAgentStep(step)) {
-        agentDurations.push(durationMs);
-      } else {
-        utilityDurations.push(durationMs);
-      }
-    }
-  }
-
-  for (const [jobId, result] of Object.entries(state.jobs)) {
-    const job = state.pipeline_snapshot.jobs[jobId];
-    for (const [stepId, stepResult] of Object.entries(result.steps)) {
-      if (!isStartedStepStatus(stepResult.status) || !stepResult.started_at) {
-        continue;
-      }
-      const startedAtMs = readTimestampMs(stepResult.started_at);
-      if (startedAtMs === null) {
-        continue;
-      }
-      const elapsedMs = Math.max(0, nowMs - startedAtMs);
-      const step = job?.steps.find((candidate) => candidate.id === stepId);
-      if (isAgentStep(step)) {
-        agentDurations.push(elapsedMs);
-      }
-    }
-  }
-
-  return {
-    agentStepMs: clampEstimateMs(
-      percentile(agentDurations, 0.75) ?? DEFAULT_AGENT_STEP_MS,
-      DEFAULT_AGENT_STEP_MS,
-      12 * 60_000,
-    ),
-    utilityStepMs: clampEstimateMs(
-      percentile(utilityDurations, 0.75) ?? DEFAULT_UTILITY_STEP_MS,
-      DEFAULT_UTILITY_STEP_MS,
-      60_000,
-    ),
-    agentSampleCount: agentDurations.length,
-    completedJobCount,
-    runningJobCount,
-    pendingJobCount,
-  };
-}
-
-function estimateJobRemainingMs(
-  job: NormalizedJob | undefined,
-  result: ExecutionState['jobs'][string] | undefined,
-  profile: EtaDurationProfile,
-  nowMs: number,
-): number {
-  if (result && isFinishedJobStatus(result.status)) {
-    return 0;
-  }
-
-  const steps = job?.steps ?? [];
-  if (steps.length === 0) {
-    if (!result) {
-      return profile.utilityStepMs;
-    }
-    const startedAtMs = readTimestampMs(result.started_at);
-    const baseline = hasAgentStep(job)
-      ? profile.agentStepMs
-      : profile.utilityStepMs;
-    return estimateRemainingFromElapsedMs(
-      baseline,
-      startedAtMs === null ? 0 : Math.max(0, nowMs - startedAtMs),
-      hasAgentStep(job),
-    );
-  }
-
-  let remainingMs = 0;
-  for (const step of steps) {
-    const stepResult = result?.steps[step.id];
-    if (stepResult && isFinishedStepStatus(stepResult.status)) {
-      continue;
-    }
-
-    const agentStep = isAgentStep(step);
-    const baseline = agentStep ? profile.agentStepMs : profile.utilityStepMs;
-    if (stepResult && isStartedStepStatus(stepResult.status)) {
-      const startedAtMs = readTimestampMs(stepResult.started_at);
-      remainingMs += estimateRemainingFromElapsedMs(
-        baseline,
-        startedAtMs === null ? 0 : Math.max(0, nowMs - startedAtMs),
-        agentStep,
-      );
-      continue;
-    }
-
-    remainingMs += baseline;
-  }
-  return remainingMs;
-}
-
-function estimateRemainingFromElapsedMs(
-  expectedMs: number,
-  elapsedMs: number,
-  agentStep: boolean,
-): number {
-  const minimum = agentStep
-    ? MIN_AGENT_STEP_REMAINING_MS
-    : MIN_UTILITY_STEP_REMAINING_MS;
-  if (elapsedMs <= 0) {
-    return expectedMs;
-  }
-  return Math.max(minimum, expectedMs - elapsedMs);
-}
-
-function isAgentStep(step: NormalizedStep | undefined): boolean {
-  return (
-    step?.uses === 'builtin/agent-prompt' ||
-    step?.uses === 'builtin/agent-resume'
-  );
-}
-
-function hasAgentStep(job: NormalizedJob | undefined): boolean {
-  return job?.steps.some(isAgentStep) ?? false;
-}
-
-function isFinishedJobStatus(
-  status: ExecutionState['jobs'][string]['status'] | undefined,
-): boolean {
-  return (
-    status === 'success' ||
-    status === 'failure' ||
-    status === 'cancelled' ||
-    status === 'skipped'
-  );
-}
-
-function isStartedJobStatus(
-  status: ExecutionState['jobs'][string]['status'] | undefined,
-): boolean {
-  return (
-    status === 'running' ||
-    status === 'restarting' ||
-    status === 'paused' ||
-    status === 'queued' ||
-    status === 'waiting_for_capacity'
-  );
-}
-
-function isFinishedStepStatus(
-  status: ExecutionState['jobs'][string]['steps'][string]['status'] | undefined,
-): boolean {
-  return (
-    status === 'success' ||
-    status === 'failure' ||
-    status === 'cancelled' ||
-    status === 'skipped'
-  );
-}
-
-function isStartedStepStatus(
-  status: ExecutionState['jobs'][string]['steps'][string]['status'] | undefined,
-): boolean {
-  return status === 'running';
-}
-
-function getCompletedDurationMs(
-  startedAt: string | undefined,
-  completedAt: string | undefined,
-): number | null {
-  const startedAtMs = readTimestampMs(startedAt);
-  const completedAtMs = readTimestampMs(completedAt);
-  if (startedAtMs === null || completedAtMs === null) {
-    return null;
-  }
-  const durationMs = completedAtMs - startedAtMs;
-  return Number.isFinite(durationMs) && durationMs > 0 ? durationMs : null;
-}
-
-function readTimestampMs(value: string | undefined): number | null {
-  if (!value) {
-    return null;
-  }
-  const timestamp = new Date(value).getTime();
-  return Number.isNaN(timestamp) ? null : timestamp;
-}
-
-function percentile(values: number[], percentileValue: number): number | null {
-  if (values.length === 0) {
-    return null;
-  }
-  const sorted = [...values].sort((left, right) => left - right);
-  const index = Math.min(
-    sorted.length - 1,
-    Math.max(0, Math.ceil(sorted.length * percentileValue) - 1),
-  );
-  return sorted[index];
-}
-
-function clampEstimateMs(
-  value: number,
-  minimum: number,
-  maximum: number,
-): number {
-  return Math.max(minimum, Math.min(maximum, Math.round(value)));
-}
-
-function formatDurationForRationale(durationMs: number): string {
-  const totalSeconds = Math.max(1, Math.round(durationMs / 1000));
-  if (totalSeconds < 60) {
-    return `${totalSeconds}s`;
-  }
-  const minutes = Math.round(totalSeconds / 60);
-  if (minutes < 60) {
-    return `${minutes}m`;
-  }
-  const hours = Math.floor(minutes / 60);
-  const remainingMinutes = minutes % 60;
-  return remainingMinutes === 0
-    ? `${hours}h`
-    : `${hours}h ${remainingMinutes}m`;
-}
-
-function normalizeInefficiency(
-  value: unknown,
-): PipelineAdvisorInefficiency | null {
-  if (!isRecord(value)) {
-    return null;
-  }
-  const title = readString(value.title).trim();
-  const evidence = readString(value.evidence).trim();
-  if (!title || !evidence) {
-    return null;
-  }
-  return {
-    severity: normalizeSeverity(value.severity),
-    title,
-    evidence,
-    ...(readString(value.recommendation).trim()
-      ? { recommendation: readString(value.recommendation).trim() }
-      : {}),
-    ...(readString(value.relatedJobId).trim()
-      ? { relatedJobId: readString(value.relatedJobId).trim() }
-      : {}),
-    ...(readString(value.relatedStepId).trim()
-      ? { relatedStepId: readString(value.relatedStepId).trim() }
-      : {}),
-  };
-}
-
-function normalizeHealthStatus(value: unknown): PipelineAdvisorHealthStatus {
-  return value === 'healthy' ||
-    value === 'watch' ||
-    value === 'degraded' ||
-    value === 'blocked' ||
-    value === 'complete'
-    ? value
-    : 'unknown';
-}
-
-function normalizeSeverity(value: unknown): PipelineAdvisorSeverity {
-  return value === 'warning' || value === 'critical' ? value : 'info';
-}
-
-function readString(value: unknown): string {
-  return typeof value === 'string' ? value : '';
-}
-
-function readStringArray(value: unknown): string[] {
-  return Array.isArray(value)
-    ? value.filter(
-        (item): item is string =>
-          typeof item === 'string' && item.trim() !== '',
-      )
-    : [];
-}
-
-function clampScore(value: unknown): number {
-  return typeof value === 'number' && Number.isFinite(value)
-    ? Math.max(0, Math.min(100, Math.round(value)))
-    : 0;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-export const PIPELINE_ADVISOR_REPORT_SCHEMA: Record<string, JsonValue> = {
-  type: 'object',
-  additionalProperties: false,
-  required: ['health', 'eta', 'inefficiencies', 'summary', 'recommendations'],
-  properties: {
-    health: {
-      type: 'object',
-      additionalProperties: false,
-      required: ['status', 'score', 'summary', 'evidence', 'blockers'],
-      properties: {
-        status: {
-          type: 'string',
-          enum: [
-            'healthy',
-            'watch',
-            'degraded',
-            'blocked',
-            'complete',
-            'unknown',
-          ],
-        },
-        score: { type: 'integer', minimum: 0, maximum: 100 },
-        summary: { type: 'string' },
-        evidence: { type: 'array', items: { type: 'string' } },
-        blockers: { type: 'array', items: { type: 'string' } },
-      },
-    },
-    eta: {
-      type: 'object',
-      additionalProperties: false,
-      required: [
-        'status',
-        'expectedCompletionAt',
-        'remainingSeconds',
-        'confidence',
-        'rationale',
-      ],
-      properties: {
-        status: { type: 'string', enum: ['available', 'unknown', 'complete'] },
-        expectedCompletionAt: { type: ['string', 'null'] },
-        remainingSeconds: { type: ['integer', 'null'], minimum: 0 },
-        confidence: { type: 'string', enum: ['low', 'medium', 'high'] },
-        rationale: { type: 'string' },
-      },
-    },
-    inefficiencies: {
-      type: 'array',
-      items: {
-        type: 'object',
-        additionalProperties: false,
-        required: [
-          'severity',
-          'title',
-          'evidence',
-          'recommendation',
-          'relatedJobId',
-          'relatedStepId',
-        ],
-        properties: {
-          severity: { type: 'string', enum: ['info', 'warning', 'critical'] },
-          title: { type: 'string' },
-          evidence: { type: 'string' },
-          recommendation: { type: ['string', 'null'] },
-          relatedJobId: { type: ['string', 'null'] },
-          relatedStepId: { type: ['string', 'null'] },
-        },
-      },
-    },
-    summary: { type: 'string' },
-    recommendations: { type: 'array', items: { type: 'string' } },
-  },
-};
 
 const pipelineAdvisorService = new PipelineAdvisorService();

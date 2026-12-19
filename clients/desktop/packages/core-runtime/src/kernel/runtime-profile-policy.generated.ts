@@ -31,13 +31,13 @@ const rule1 = {"installed":["*"],"principals":["interface"],"modes":{"authority"
 // prettier-ignore
 const rule2 = {"installed":["*"],"principals":["interface"],"modes":{"authority":["*"],"read-only":["reads","!core.agentSharing.hostRequests"]}} as const;
 // prettier-ignore
-const rule3 = {"installed":["*"],"principals":["interface"],"modes":{"authority":["core.automation.create","core.automation.curated.get","core.automation.curated.list","core.automation.delete","core.automation.run.append","core.automation.run.delete","core.automation.run.find","core.automation.run.list","core.automation.run.migrate","core.automation.run.prune","core.automation.run.settle","core.automation.run.settlement","core.automation.shared.create","core.automation.shared.delete","core.automation.shared.get","core.automation.shared.list","core.automation.shared.publishToPublic","core.automation.shared.revokePublic","core.automation.shared.update","core.automation.state.commit","core.automation.state.get","core.automation.update"],"read-only":["core.automation.curated.get","core.automation.curated.list","core.automation.run.find","core.automation.run.list","core.automation.run.settlement","core.automation.shared.get","core.automation.shared.list","core.automation.state.get"]}} as const;
+const rule3 = {"installed":["*"],"principals":["interface"],"modes":{"authority":["core.automation.create","core.automation.curated.botTemplates.list","core.automation.curated.get","core.automation.curated.list","core.automation.delete","core.automation.run.append","core.automation.run.delete","core.automation.run.find","core.automation.run.list","core.automation.run.migrate","core.automation.run.prune","core.automation.run.settle","core.automation.run.settlement","core.automation.shared.create","core.automation.shared.delete","core.automation.shared.get","core.automation.shared.list","core.automation.shared.packageReadiness.get","core.automation.shared.publishToPublic","core.automation.shared.revokePublic","core.automation.shared.update","core.automation.state.commit","core.automation.state.get","core.automation.update"],"read-only":["core.automation.curated.botTemplates.list","core.automation.curated.get","core.automation.curated.list","core.automation.run.find","core.automation.run.list","core.automation.run.settlement","core.automation.shared.get","core.automation.shared.list","core.automation.shared.packageReadiness.get","core.automation.state.get"]}} as const;
 // prettier-ignore
 const rule4 = {"installed":["*"],"principals":["interface","owning-core"],"modes":{"authority":["*","!core.config.document.ownerUpdate","!core.config.loadError.acknowledge"],"read-only":["reads"],"owner":["core.config.document.ownerUpdate","core.config.loadError.acknowledge"]}} as const;
 // prettier-ignore
 const rule5 = {"installed":["*"],"principals":["interface"],"modes":{"authority":["core.execution.status.events","core.execution.status.get"],"read-only":["core.execution.status.events","core.execution.status.get"]}} as const;
 // prettier-ignore
-const rule6 = {"installed":["*"],"principals":["interface","owning-core"],"modes":{"authority":["core.initiatedWork.hookRun.events","core.initiatedWork.hookRun.inspectChatPluginDependencies","core.initiatedWork.hookRun.list","core.initiatedWork.hookRun.start","core.initiatedWork.hookRun.stop","core.initiatedWork.source.get","core.initiatedWork.source.list"],"read-only":["core.initiatedWork.hookRun.events","core.initiatedWork.hookRun.inspectChatPluginDependencies","core.initiatedWork.hookRun.list","core.initiatedWork.source.get","core.initiatedWork.source.list"],"owner":["core.initiatedWork.chatClaim.claim","core.initiatedWork.chatClaim.finish","core.initiatedWork.chatClaim.lookup","core.initiatedWork.queue.edit","core.initiatedWork.queue.enqueue","core.initiatedWork.queue.finish","core.initiatedWork.queue.hostRequests","core.initiatedWork.queue.lookup","core.initiatedWork.queue.markStarting","core.initiatedWork.queue.resume"]}} as const;
+const rule6 = {"installed":["*"],"principals":["interface","owning-core"],"modes":{"authority":["core.initiatedWork.hookRun.events","core.initiatedWork.hookRun.inspectChatPluginDependencies","core.initiatedWork.hookRun.list","core.initiatedWork.hookRun.start","core.initiatedWork.hookRun.stop","core.initiatedWork.source.get","core.initiatedWork.source.list","core.initiatedWork.watcher.store.admission.respond","core.initiatedWork.watcher.store.admissionRequests","core.initiatedWork.watcher.store.commit","core.initiatedWork.watcher.store.read"],"read-only":["core.initiatedWork.hookRun.events","core.initiatedWork.hookRun.inspectChatPluginDependencies","core.initiatedWork.hookRun.list","core.initiatedWork.source.get","core.initiatedWork.source.list","core.initiatedWork.watcher.store.read"],"owner":["core.initiatedWork.chatClaim.claim","core.initiatedWork.chatClaim.finish","core.initiatedWork.chatClaim.lookup","core.initiatedWork.queue.edit","core.initiatedWork.queue.enqueue","core.initiatedWork.queue.finish","core.initiatedWork.queue.hostRequests","core.initiatedWork.queue.lookup","core.initiatedWork.queue.markStarting","core.initiatedWork.queue.resume"]}} as const;
 // prettier-ignore
 const rule7 = {"installed":["*","!core.integration.mcpHostRequests","!core.integration.mcpHostRequest.respond","!core.integration.mcpHostStatus.report","!core.integration.mcpAccount.claimScope","!core.integration.mcpAccount.releaseScope","!core.integration.mcpAccount.scopeProjects"],"principals":["interface"],"modes":{"authority":["*"],"read-only":["reads"]}} as const;
 // prettier-ignore
@@ -66,8 +66,6 @@ const rule18 = {"installed":["*"],"principals":["owning-core","delegating-primar
 const rule19 = {"installed":["*"],"principals":["interface","owning-core","delegating-primary"],"modes":{"authority":["*"],"delegated-execution":["*"],"read-only":["reads"]}} as const;
 // prettier-ignore
 const rule20 = {"installed":["*"],"principals":["interface","owning-core","delegating-primary"],"modes":{"authority":["*"],"replica":["reads"],"delegated-execution":["*"],"read-only":["reads"]}} as const;
-// prettier-ignore
-const rule21 = {"installed":["*"],"principals":["interface"],"modes":{}} as const;
 
 // prettier-ignore
 export const RUNTIME_PROFILE_DOMAINS = {
@@ -116,6 +114,7 @@ export const RUNTIME_PROFILE_DOMAINS = {
     "core.review": rule1,
     "core.runtime": rule1,
     "core.script": rule1,
+    "core.scriptActions": rule1,
     "core.search": rule1,
     "core.summary": rule11,
     "core.target": rule1,
@@ -194,10 +193,11 @@ export const RUNTIME_PROFILE_DOMAINS = {
     "core.review": rule1,
     "core.runtime": rule1,
     "core.script": rule1,
+    "core.scriptActions": rule1,
     "core.search": rule1,
     "core.share": rule15,
-    "core.sidebar": rule15,
-    "core.slack": {"installed":["core.slack.interestBlockList.read","core.slack.interestBlockList.add"],"principals":["interface"],"modes":{"authority":["core.slack.interestBlockList.read","core.slack.interestBlockList.add"]}},
+    "core.sidebar": rule1,
+    "core.slack": {"installed":["core.slack.interestBlockList.read","core.slack.interestBlockList.add","core.slack.interestTerms.list","core.slack.interestTerms.remove","core.slack.interestTerms.current"],"principals":["interface"],"modes":{"authority":["core.slack.interestBlockList.read","core.slack.interestBlockList.add","core.slack.interestTerms.list","core.slack.interestTerms.remove","core.slack.interestTerms.current"]}},
     "core.summary": rule11,
     "core.target": rule1,
     "core.terminal": rule1,
@@ -221,8 +221,8 @@ export const RUNTIME_PROFILE_DOMAINS = {
     "worker.replica": {"installed":["*"],"principals":["interface","owning-core","delegating-primary"],"modes":{"authority":["*"],"replica":["*"],"delegated-execution":["*"],"read-only":["reads"]}},
     "worker.runtime": {"installed":["*"],"principals":["interface","owning-core","delegating-primary"],"modes":{"authority":["*"],"replica":["reads"],"delegated-execution":["*"],"read-only":["*"]}},
     "worker.script": rule19,
-    "worker.sharedArtifact": rule21,
+    "worker.sharedArtifact": rule15,
     "worker.terminal": rule19,
-    "worker.visual": rule21,
+    "worker.visual": {"installed":["*"],"principals":["interface"],"modes":{}},
   },
 } as const;

@@ -38,6 +38,8 @@ export interface DaemonApprovalRulesOptions {
    */
   readonly repoRoot?: (configuredPath: string) => Promise<string>;
   readonly syncDirectory: (path: string) => Promise<'flushed' | 'unsupported'>;
+  /** Host operating system for Windows transient rename retries. */
+  readonly platform?: string | null;
   /** The rule revisions, shared with the chat turn hand-off (AQ-5b2). */
   readonly revisions?: ApprovalRuleRevisions;
   /**
@@ -138,6 +140,7 @@ export function createDaemonApprovalRulesModule(
   const io = createNodeApprovalsFileIo({
     dataRoot,
     syncDirectory: options.syncDirectory,
+    platform: options.platform ?? null,
   });
   const manifests = createW5RecordImageReaders({
     root: () => join(dataRoot, 'workspaces'),

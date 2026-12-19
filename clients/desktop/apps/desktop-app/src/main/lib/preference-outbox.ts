@@ -274,6 +274,46 @@ export class PreferenceOutboxStore {
     return join(this.root(), PREFERENCE_OUTBOX_FILE_NAME);
   }
 
+  /** Resolved path currently targeted by this store. */
+  public currentPath(): string {
+    return resolve(this.path());
+  }
+
+  /**
+   * Strictly read-only parse of the outbox file using the owner's parser and
+   * sanitizer — never writes or quarantines damaged files (CAN-9905).
+   */
+  public async readReadOnly(
+    signal?: AbortSignal,
+  ): Promise<PreferenceOutboxFile> {
+    signal?.throwIfAborted();
+    const path = this.path();
+    let text: string;
+    try {
+      text = await readFile(path, {
+        encoding: 'utf8',
+        ...(signal ? { signal } : {}),
+      });
+    } catch (error) {
+      if (
+        signal?.aborted ||
+        (error instanceof Error && error.name === 'AbortError')
+      ) {
+        throw error;
+      }
+      return EMPTY;
+    }
+    signal?.throwIfAborted();
+    let file: PreferenceOutboxFile | null;
+    try {
+      file = parseOutbox(parseJson(text));
+    } catch {
+      return EMPTY;
+    }
+    if (!file) return EMPTY;
+    return sanitizeLoadedOutboxFile(file).file;
+  }
+
   /** Holds the file for one port; throws while another holds it. */
   public claim(): () => void {
     const path = resolve(this.path());
@@ -1147,13 +1187,24 @@ const provenOnDisk = (projection: PreferencesProjection): boolean =>
 
 async function readEnvelope(
   path: string,
+  signal?: AbortSignal,
 ): Promise<Patch | 'missing' | 'unreadable'> {
+  signal?.throwIfAborted();
   try {
-    const record = readPreferencesEnvelopeRecord(
-      parseJson(await readFile(path, 'utf8')),
-    );
+    const raw = await readFile(path, {
+      encoding: 'utf8',
+      ...(signal ? { signal } : {}),
+    });
+    signal?.throwIfAborted();
+    const record = readPreferencesEnvelopeRecord(parseJson(raw));
     return record ?? 'unreadable';
   } catch (error) {
+    if (
+      signal?.aborted ||
+      (error instanceof Error && error.name === 'AbortError')
+    ) {
+      throw error;
+    }
     return errorCode(error) === 'ENOENT' ? 'missing' : 'unreadable';
   }
 }
@@ -1175,11 +1226,16 @@ export interface PreferencesProjectionPaths {
 export async function readPreferencesProjection(
   paths: PreferencesProjectionPaths,
   usageDataKeys: readonly string[],
+  signal?: AbortSignal,
 ): Promise<PreferencesProjection> {
+  signal?.throwIfAborted();
   let denied: readonly string[];
   try {
     const journal: unknown = JSON.parse(
-      await readFile(paths.usageDataDenials, 'utf8'),
+      await readFile(paths.usageDataDenials, {
+        encoding: 'utf8',
+        ...(signal ? { signal } : {}),
+      }),
     );
     denied =
       isStringArray(journal) &&
@@ -1187,17 +1243,23 @@ export async function readPreferencesProjection(
         ? journal
         : usageDataKeys;
   } catch (error) {
+    if (
+      signal?.aborted ||
+      (error instanceof Error && error.name === 'AbortError')
+    ) {
+      throw error;
+    }
     denied = errorCode(error) === 'ENOENT' ? [] : usageDataKeys;
   }
   const revoked = revocationPatch(denied);
-  const primary = await readEnvelope(paths.document);
+  const primary = await readEnvelope(paths.document, signal);
   if (typeof primary !== 'string')
     return {
       kind: 'read',
       source: 'primary',
       preferences: applyPatch(primary, revoked),
     };
-  const lastGood = await readEnvelope(paths.lastGood);
+  const lastGood = await readEnvelope(paths.lastGood, signal);
   if (typeof lastGood !== 'string')
     return {
       kind: 'read',
@@ -1244,6 +1306,8 @@ export interface PreferenceOutboxClientSeam<T extends object> {
   readonly onWritesOpened?: () => void;
   /** The client's `onSnapshotChanged`: what the daemon acknowledged changed. */
   readonly onSnapshotChanged?: () => void;
+  /** The client's `beforeDiscoveredServed`: foreign revision adopted, overlaid. */
+  readonly beforeDiscoveredServed?: (previous: T, next: T) => void;
 }
 
 export interface PreferenceOutboxPortOptions<T extends object> {
@@ -1262,7 +1326,9 @@ export interface PreferenceOutboxPortOptions<T extends object> {
     'defaults' | 'normalize' | 'project'
   >;
   readonly store: PreferenceOutboxStore;
-  readonly readProjection: () => Promise<PreferencesProjection>;
+  readonly readProjection: (
+    signal?: AbortSignal,
+  ) => Promise<PreferencesProjection>;
   /** Every usage-data flow: a damaged outbox revokes them all. */
   readonly usageDataKeys: readonly string[];
   /** The in-memory deny (T15), before anything is written. */
@@ -1293,6 +1359,12 @@ export interface PreferenceOutboxPortOptions<T extends object> {
    */
   readonly onServedChanged?: () => void;
   /**
+   * Synchronous, as a document another client committed replaces the cached
+   * one, overlaid with any queued outbox entries so `previous` and `next`
+   * match what reads actually serve (CAN-9909).
+   */
+  readonly beforeDiscoveredServed?: (previous: T, next: T) => void;
+  /**
    * Synchronous, before reads serve a stored document that did not come from
    * the client's cache replacing its own: a disk projection, or the daemon's
    * document again after one. `previous` is what reads served until now.
@@ -1318,6 +1390,15 @@ export interface PreferenceOutboxPort<
    * before anything was read.
    */
   hostAuthority(): HostAuthority<T> | null;
+  /**
+   * Strictly read-only runtime projection of the disk base and the outbox
+   * overlay using the owner's parser, replay rules and loaded in-memory state
+   * without writing, quarantining or contacting the daemon (CAN-9905).
+   */
+  projectReadOnly(signal?: AbortSignal): Promise<{
+    readonly base: T;
+    readonly projected: T;
+  }>;
 }
 
 /** The daemon refused the value itself: no resend can commit it. */
@@ -1398,6 +1479,25 @@ export function createPreferenceOutboxPort<T extends object>(
   const release = store.claim();
 
   let state: PreferenceOutboxFile = EMPTY;
+  /** Resolved outbox file path for which `state` reflects loaded/settled in-memory state. */
+  let stateLoadedPath: string | null = null;
+  /**
+   * While `enqueue` is awaiting `beforeSave`/`store.write`, `state` holds the
+   * tentative overlay for host authority, while consumers notified by
+   * `beforeDiscoveredServed`/`beforeBaseChanges` have only observed `held`.
+   * Keep `held` here until persistence settles so foreign daemon commits are
+   * never masked by a tentative overlay that later rolls back (CAN-9909).
+   */
+  let tentativeRollbackState: PreferenceOutboxFile | null = null;
+  /**
+   * Projects `value` through the last committed outbox state, excluding any
+   * tentative overlay whose `store.write` is still in flight, so a failing
+   * local save can never mask a foreign daemon commit or base swap (CAN-9909).
+   */
+  const overlayCommitted = (value: T): T => {
+    const committed = tentativeRollbackState ?? state;
+    return committed.entries.length > 0 ? overlayWith(committed, value) : value;
+  };
   /**
    * The restrictions of the client's sends in the current serial task, from
    * its `beforeSave`: in force for the host until the task ends, by when the
@@ -1438,6 +1538,7 @@ export function createPreferenceOutboxPort<T extends object>(
   function setState(next: PreferenceOutboxFile): void {
     const held = queued();
     state = next;
+    stateLoadedPath = store.currentPath();
     if (queued() === held) return;
     try {
       options.onHeldChanged?.(!held);
@@ -1560,6 +1661,14 @@ export function createPreferenceOutboxPort<T extends object>(
         daemonAnswered(acknowledged);
       notify();
     },
+    ...(options.beforeDiscoveredServed !== undefined && {
+      beforeDiscoveredServed: (previous: T, next: T): void => {
+        options.beforeDiscoveredServed?.(
+          overlayCommitted(previous),
+          overlayCommitted(next),
+        );
+      },
+    }),
   });
 
   let tail: Promise<void> = Promise.resolve();
@@ -1620,7 +1729,10 @@ export function createPreferenceOutboxPort<T extends object>(
     lastDisk = null;
     lastDiskRead = null;
     if (disk === null) return false;
-    options.beforeBaseChanges?.(disk, value);
+    options.beforeBaseChanges?.(
+      overlayCommitted(disk),
+      overlayCommitted(value),
+    );
     return true;
   }
 
@@ -1662,8 +1774,13 @@ export function createPreferenceOutboxPort<T extends object>(
       diskShown = generation;
       diskProof = provenOnDisk(projection) ? 'proven' : 'unproven';
       const served = lastDisk ?? client.acknowledged();
-      if (served !== null) options.beforeBaseChanges?.(served, baseValue(base));
-      lastDisk = baseValue(base);
+      const nextBase = baseValue(base);
+      if (served !== null)
+        options.beforeBaseChanges?.(
+          overlayCommitted(served),
+          overlayCommitted(nextBase),
+        );
+      lastDisk = nextBase;
       lastDiskRead = base;
       notify();
       return base;
@@ -1754,10 +1871,30 @@ export function createPreferenceOutboxPort<T extends object>(
         { dropped },
       );
     const kept = withoutOptIns(entry, acknowledged);
-    await persist({
+    const previousState = state;
+    const nextState: PreferenceOutboxFile = {
       ...state,
       entries: kept === null ? [...rest] : [kept, ...rest],
-    });
+    };
+    // Keep `tentativeRollbackState = previousState` while `persist(nextState)`
+    // writes to disk so a concurrent daemon resync adopting the same value
+    // during the write is never masked by the unpersisted overlay (CAN-9909).
+    tentativeRollbackState = previousState;
+    try {
+      await persist(nextState);
+    } finally {
+      tentativeRollbackState = null;
+    }
+    // Notify served-projection observers whenever the outbox overlay changed
+    // (including direct requeues after a lost daemon reply that combine a
+    // usage-data revocation with routing preference changes, CAN-9909).
+    const base = lastDisk ?? client.acknowledged();
+    if (base !== null) {
+      options.beforeBaseChanges?.(
+        overlayWith(previousState, base),
+        overlayWith(nextState, base),
+      );
+    }
     if (dropped.length === 0) return;
     try {
       options.onServedChanged?.();
@@ -1931,6 +2068,7 @@ export function createPreferenceOutboxPort<T extends object>(
       hooks.onSaveDurable?.({ previous: before, next: after });
     }
     const change = { previous: shown, next: overlay(after) };
+    options.beforeBaseChanges?.(change.previous, change.next);
     await hooks.afterSave?.(change);
     hooks.onCommitted?.(change.next);
   }
@@ -2025,6 +2163,7 @@ export function createPreferenceOutboxPort<T extends object>(
     // fails the save, as a failed preferences write in process, and keeps
     // only its restrictions, so a failure never turns a flow back on.
     const held = state;
+    tentativeRollbackState = held;
     setState(result.file);
     // `beforeSave` withdraws only from an accepted `previous`; a projection
     // that shows none can still stand over consent the policy holds.
@@ -2034,14 +2173,27 @@ export function createPreferenceOutboxPort<T extends object>(
       await hooks.beforeSave?.(change);
       await store.write(result.file);
     } catch (error) {
-      setState(withRestrictionsOf(held, result.file));
+      tentativeRollbackState = null;
+      const rolledBack = withRestrictionsOf(held, result.file);
+      setState(rolledBack);
+      const currentBase = client.acknowledged() ?? lastDisk ?? stored;
+      options.beforeBaseChanges?.(
+        overlayWith(held, currentBase),
+        overlayWith(rolledBack, currentBase),
+      );
       throw error;
     }
+    tentativeRollbackState = null;
     warn();
     if (!result.queued) throw outboxFull();
     // Approval authority stays at its confirmed value, so a narrowing
     // applies at once and a widening only once it drains (T31).
     hooks.onSaveOutcomeUnknown?.(change);
+    const currentBase = client.acknowledged() ?? lastDisk ?? stored;
+    options.beforeBaseChanges?.(
+      overlayWith(held, currentBase),
+      overlayWith(result.file, currentBase),
+    );
     await hooks.afterSave?.(change);
     hooks.onCommitted?.(change.next);
     onCommitted?.(change.next);
@@ -2328,6 +2480,7 @@ export function createPreferenceOutboxPort<T extends object>(
     resetForTests: () => {
       client.resetForTests();
       setState(EMPTY);
+      stateLoadedPath = null;
       sending = null;
       attempting = null;
       loading = null;
@@ -2379,6 +2532,23 @@ export function createPreferenceOutboxPort<T extends object>(
         return true;
       }
       return queued();
+    },
+    projectReadOnly: async (signal?: AbortSignal) => {
+      signal?.throwIfAborted();
+      const targetPath = store.currentPath();
+      const [projection, file] = await Promise.all([
+        options.readProjection(signal),
+        stateLoadedPath === targetPath
+          ? Promise.resolve(state)
+          : store.readReadOnly(signal),
+      ]);
+      signal?.throwIfAborted();
+      const base = baseValue({ source: 'disk', projection });
+      const projected = overlayWith(file, base);
+      return {
+        base: codec.project(base),
+        projected: codec.project(projected),
+      };
     },
     isDaemonOwned: () => true,
     drain,

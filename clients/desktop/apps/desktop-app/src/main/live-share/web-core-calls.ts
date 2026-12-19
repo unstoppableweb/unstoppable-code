@@ -5,6 +5,7 @@ import {
   CORE_LIVE_SHARE_QUERIES,
   CORE_TRANSPORT_INSTRUCTION_DEFINITIONS,
   CORE_TRANSPORT_QUERY_DEFINITIONS,
+  LIVE_SHARE_READ_FEATURES,
   composeCanopyInstructionRegistries,
   composeCanopyQueryRegistries,
   type LiveShare,
@@ -14,6 +15,7 @@ import {
   type LiveShareViewerListResult,
 } from '@canopy/protocol/canopy-core';
 import { connectWebCore } from '../canopy-cloud/web-core-connection';
+import { createLiveShareIdentityFallback } from './identity-fallback';
 import { desktopWebCoreBindingOptions } from '../ipc/cloud-chats';
 
 /*
@@ -63,6 +65,10 @@ async function withClient<T>(call: (client: Client) => Promise<T>): Promise<T> {
   }
 }
 
+const withIdentity = createLiveShareIdentityFallback();
+
+const IDENTITY = [LIVE_SHARE_READ_FEATURES.identity];
+
 export interface LiveShareWebCore {
   createShare(params: LiveShareCreateParams): Promise<LiveShare>;
   deleteShare(shareId: string): Promise<boolean>;
@@ -70,6 +76,8 @@ export interface LiveShareWebCore {
   removeViewer(shareId: string, viewerId: string): Promise<boolean>;
   listViewers(shareId: string): Promise<LiveShareViewerListResult>;
   sharedWithMe(cursor?: string): Promise<LiveShareSharedWithMeResult>;
+  /** The person opened a share they were invited to (CAN-10562). */
+  openSharedWithMe(grantId: string): Promise<boolean>;
 }
 
 export const LIVE_SHARE_WEB_CORE: LiveShareWebCore = {
@@ -98,14 +106,43 @@ export const LIVE_SHARE_WEB_CORE: LiveShareWebCore = {
         ).removed,
     ),
   listViewers: (shareId) =>
-    withClient((client) =>
-      client.query('core.liveShare.viewer.list', { shareId }),
+    withIdentity(
+      () =>
+        withClient((client) =>
+          client.query('core.liveShare.viewer.list', {
+            shareId,
+            features: IDENTITY,
+          }),
+        ),
+      () =>
+        withClient((client) =>
+          client.query('core.liveShare.viewer.list', { shareId }),
+        ),
+    ),
+  openSharedWithMe: (grantId) =>
+    withClient(
+      async (client) =>
+        (
+          await client.instruction('core.liveShare.sharedWithMe.open', {
+            grantId,
+          })
+        ).accepted,
     ),
   sharedWithMe: (cursor) =>
-    withClient((client) =>
-      client.query(
-        'core.liveShare.sharedWithMe.list',
-        cursor === undefined ? {} : { cursor },
-      ),
+    withIdentity(
+      () =>
+        withClient((client) =>
+          client.query('core.liveShare.sharedWithMe.list', {
+            ...(cursor !== undefined && { cursor }),
+            features: IDENTITY,
+          }),
+        ),
+      () =>
+        withClient((client) =>
+          client.query(
+            'core.liveShare.sharedWithMe.list',
+            cursor === undefined ? {} : { cursor },
+          ),
+        ),
     ),
 };

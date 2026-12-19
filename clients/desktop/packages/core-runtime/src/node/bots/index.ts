@@ -48,6 +48,7 @@ export {
 export {
   BOTS_EFFECTIVE_GATE_RELATIVE_PATH,
   createLabsChoicesBotsGate,
+  type LabsBotsGateState,
   type LabsChoicesBotsGate,
 } from './labs-gate';
 export {

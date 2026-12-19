@@ -11,9 +11,11 @@ import {
 } from '@canopy/core-runtime/runtime/errors';
 import {
   CATALOG_GRANTS,
+  CORE_CATALOG_MCP_SERVER_STORED_VALUES_REVISION,
   CatalogMcpServerSaveParamsSchema,
   McpServerDataViewSchema,
   McpServerDetectedSelectionsSchema,
+  SAFE_MCP_SERVER_ID_PATTERN,
   type CanopyCallerDescriptor,
   type CanopyErrorPayload,
   type CatalogMcpServerConfigSetEnabledResult,
@@ -21,7 +23,10 @@ import {
   type CatalogMcpServerDetectedSelections,
   type CatalogMcpServerFileView,
   type CatalogMcpServerHealthCheckResult,
+  type CatalogMcpServerIndexEntry,
   type CatalogMcpServerIndexListResult,
+  type CatalogMcpServerIndexRoutingRow,
+  type CatalogMcpServerIndexState,
   type CatalogMcpServerSaveParams,
   type CatalogMcpServerStatusEntry,
   type CatalogMcpServerTestConnectionResult,
@@ -59,7 +64,9 @@ import {
   type McpConfigDocument,
   type McpConfigUnusableState,
 } from '../mcp/config-repository-format';
+import { notifyDesktopInventoryChanged } from '../services/desktop-inventory-sync-signals';
 import {
+  daemonNotOfferedError,
   daemonOutageError,
   daemonUnconfirmedWriteError,
 } from './daemon-mcp-curated-route';
@@ -85,18 +92,32 @@ import { getSecureStorageFailure } from './secure-storage-policy';
  * CAN-9913 7.11ap) a latched or unreachable daemon (a session that closed
  * before the send included), or a read's reply lost
  * after the send, refuses as the background service's outage with nothing run
- * in process; an unconfirmed save, delete or probe refuses refresh-first. Remote Control and other unflagged callers keep the in-process
- * fallback for those. A call the transport did not forward (its session
- * closed first, or the session proxy refused it) sent nothing: it is answered
- * as at acquire, never as a lost reply. While W5 recovery holds, a write
- * never runs in process: wherever it would have, or the service refused it
- * unsent, it refuses as the outage for every caller. A save, delete or probe
- * whose reply is lost after the
- * send, or whose lease expires while it runs, is never replayed in process.
- * Otherwise, for every caller, a data root spelled differently, a lease
- * refused at admission, an older daemon without the operation or a declined
- * call runs in process. Account/OAuth/proxy/harness-install
- * paths (S12) stay in Electron main.
+ * in process; an unconfirmed save, delete or probe refuses refresh-first. Remote Control and other unflagged callers of the IPC-facing helpers keep
+ * the in-process fallback for those. A call the transport did not forward
+ * (its session closed first, or the session proxy refused it) sent nothing:
+ * it is answered as at acquire, never as a lost reply. While W5 recovery
+ * holds, a write never runs in process: wherever it would have, or the
+ * service refused it unsent, it refuses as the outage for every caller. A
+ * save, delete or probe whose reply is lost after the send, or whose lease
+ * expires while it runs, is never replayed in process. Otherwise, for those
+ * helpers, another data folder, a lease refused at admission, an older daemon
+ * without the operation or a declined call runs in process; a data root
+ * spelled differently (a symlink, a trailing separator) is the same folder
+ * and routes to the daemon.
+ *
+ * Main's own MCP readers (CAN-10371) use the `read…FromDaemon` seam below,
+ * which never reads the files in process: an outage, another data folder or
+ * a lapsed lease refuses with `daemonOutageError()`, and a host or daemon
+ * that doesn't offer the read refuses with `daemonNotOfferedError()`. A
+ * reply that fails its schema (`internal`) refuses as not offered too: it is
+ * a protocol limit, never a malformed file, so it never reads as
+ * `unreadable`. The seam asks for schema revision 2 of `get` and `index.list`,
+ * whose replies carry every value a saved server holds
+ * (`MCP_SERVER_STORED_VALUE_MAX`), so a valid saved server doesn't reach it.
+ * A daemon that doesn't advertise revision 2 is not offered `index.list`: it
+ * lists an unusable index as empty, without a `state`. Its `get` is sent
+ * without a revision, and a value past the revision-1 bounds fails its schema.
+ * Account/OAuth/proxy/harness-install paths (S12) stay in Electron main.
  */
 
 /** Which hosts route MCP server read operations to the daemon. */
@@ -198,14 +219,61 @@ function droppedBeforeConfirming(operation: string): Error {
 }
 
 const owner = new AbortController();
-const IN_PROCESS = Symbol('in process');
+
+/** Why a call was not sent to the daemon (CAN-10371). */
+export type McpServerInProcessReason =
+  | 'platform'
+  | 'unreachable'
+  | 'data_root'
+  | 'not_advertised'
+  | 'declined_lease'
+  | 'declined_capability'
+  | 'declined_permission';
+
+/** A call that stays in process; a class so a session proxy is never probed. */
+class InProcess {
+  constructor(readonly reason: McpServerInProcessReason) {}
+}
 
 type McpServerRouteGrant = CanopyCallerDescriptor['grants'][number];
+
+/** A read's deadline passed while it acquired a session, waited for a slot or a retry. */
+class ReadDeadlinePassed extends Error {}
+
+/**
+ * `acquire()` unless `deadline` aborts first (CAN-10371). The connection setup
+ * is shared with other callers, so it keeps running; a late session is
+ * dropped and a late failure goes to `onLateFailure`.
+ */
+function untilDeadline<T>(
+  acquire: () => Promise<T>,
+  deadline: AbortSignal | undefined,
+  onLateFailure: (error: unknown) => void,
+): Promise<T> {
+  if (!deadline) return acquire();
+  if (deadline.aborted) return Promise.reject(new ReadDeadlinePassed());
+  const acquiring = acquire();
+  let lost = false;
+  let onAbort = (): void => undefined;
+  const passed = new Promise<never>((_resolve, reject) => {
+    onAbort = (): void => {
+      lost = true;
+      reject(new ReadDeadlinePassed());
+    };
+    deadline.addEventListener('abort', onAbort, { once: true });
+  });
+  void acquiring.catch((error: unknown) => {
+    if (lost) onLateFailure(error);
+  });
+  return Promise.race([acquiring, passed]).finally(() =>
+    deadline.removeEventListener('abort', onAbort),
+  );
+}
 
 async function acquireSession(
   operation: string,
   grants: readonly McpServerRouteGrant[],
-): Promise<ElectronDaemonClient | typeof IN_PROCESS> {
+): Promise<ElectronDaemonClient | InProcess> {
   getElectronDaemonHealth().setConsumerEnabled('mcp_servers', true);
   let context: { authorityId: string; canonicalDataRoot: string };
   try {
@@ -213,9 +281,10 @@ async function acquireSession(
   } catch (error) {
     throw markUnreachable(error, 'host_unavailable');
   }
+  // The daemon's root is a realpath; main's may be reached through a link.
   if (!(await isSameDataRoot(context.canonicalDataRoot, getDataDir()))) {
-    noteFallback(operation, 'data_root_mismatch', 'another data root spelling');
-    return IN_PROCESS;
+    noteFallback(operation, 'data_root_mismatch', 'another data folder');
+    return new InProcess('data_root');
   }
   const caller: CanopyCallerDescriptor = {
     principalId: 'local-desktop-user',
@@ -229,7 +298,7 @@ async function acquireSession(
   ).client;
   if (!session.manifest.has('operations', operation)) {
     noteFallback(operation, 'daemon_declined', 'operation_not_advertised');
-    return IN_PROCESS;
+    return new InProcess('not_advertised');
   }
   return session;
 }
@@ -281,7 +350,9 @@ function payloadOf(error: unknown): CanopyErrorPayload | undefined {
  * expired.") may follow a probe or write that already ran, so it is thrown as
  * is and never replayed in process (CAN-9911).
  */
-function declinedFallbackReason(error: unknown): string | null {
+function declinedFallbackReason(
+  error: unknown,
+): 'capability_unavailable' | 'permission_denied' | 'lease_not_found' | null {
   const payload = payloadOf(error);
   if (!payload) return null;
   if (payload.kind === 'capability_unavailable') return payload.kind;
@@ -292,6 +363,12 @@ function declinedFallbackReason(error: unknown): string | null {
   }
   return null;
 }
+
+const DECLINED_REASONS = {
+  capability_unavailable: 'declined_capability',
+  permission_denied: 'declined_permission',
+  lease_not_found: 'declined_lease',
+} as const satisfies Record<string, McpServerInProcessReason>;
 
 const LEASE_FENCED = new Set<string>(
   Object.values(DAEMON_LEASE_FENCED_MESSAGES),
@@ -528,6 +605,11 @@ interface RunOnDaemonOptions<T> {
    * (CAN-9913 7.11ap).
    */
   readonly windowCall?: boolean;
+  /**
+   * A read's deadline: session acquisition rejects with
+   * `ReadDeadlinePassed` once it aborts, and nothing is sent.
+   */
+  readonly deadline?: AbortSignal;
 }
 
 /** The IPC caller kind the window ops pass through (CAN-9913 7.11ap). */
@@ -535,44 +617,51 @@ export interface McpServerCallOptions {
   readonly windowCall?: boolean;
 }
 
-async function runOnDaemon<T>(
+/** A call the daemon served, or why it stays in process (CAN-10371). */
+type DaemonRoute<T> =
+  | { readonly served: true; readonly value: T }
+  | { readonly served: false; readonly reason: McpServerInProcessReason };
+
+/**
+ * Sends one call to the daemon, or says why it was not sent. Callers pick the
+ * in-process behaviour; no callback ever receives the reason positionally.
+ */
+async function routeOnDaemon<T>(
   operation: string,
   grants: readonly McpServerRouteGrant[],
   platforms: McpServerPlatforms,
   call: (session: ElectronDaemonClient) => Promise<T>,
-  inProcess: (admitted: () => void) => Promise<T>,
   options?: RunOnDaemonOptions<T>,
-): Promise<{ readonly value: T; readonly servedByDaemon: boolean }> {
-  // Every in-process run, whatever led to it, refuses a write under recovery,
-  // and `admitted` checks again in its disk turn, before its first publication.
-  const runInProcess = async (): Promise<{
-    readonly value: T;
-    readonly servedByDaemon: boolean;
-  }> => {
-    const admitted = (): void => {
-      if (heldForRecovery(grants)) throw outage();
-    };
-    admitted();
-    return { value: await inProcess(admitted), servedByDaemon: false };
-  };
+): Promise<DaemonRoute<T>> {
   if (!isPlatformSelected(platforms)) {
     if (options?.windowCall && routes(platforms)) {
       // Latched: keep Try again tracked, then refuse.
       getElectronDaemonHealth().setConsumerEnabled('mcp_servers', true);
       throw outage();
     }
-    return runInProcess();
+    return { served: false, reason: 'platform' };
   }
-  let session: ElectronDaemonClient | typeof IN_PROCESS;
+  let session: ElectronDaemonClient | InProcess;
   try {
-    session = await acquireSession(operation, grants);
+    session = await untilDeadline(
+      () => acquireSession(operation, grants),
+      options?.deadline,
+      // The read already refused, but the outage still latches health.
+      (late) => {
+        const reason = daemonUnreachableReason(late);
+        if (reason !== null) noteUnreachable(operation, reason);
+      },
+    );
   } catch (error) {
+    if (error instanceof ReadDeadlinePassed) throw error;
     const reason = daemonUnreachableReason(error);
     if (fallsBackBeforeSend(operation, grants, options, error, reason))
-      return runInProcess();
+      return { served: false, reason: 'unreachable' };
     throw error;
   }
-  if (session === IN_PROCESS) return runInProcess();
+  if (session instanceof InProcess) {
+    return { served: false, reason: session.reason };
+  }
   try {
     const beforeSend = options?.beforeSend;
     const runCall = async (): Promise<T> => {
@@ -585,7 +674,7 @@ async function runOnDaemon<T>(
     const value = options?.serializeDaemonCall
       ? await options.serializeDaemonCall(runCall)
       : await runCall();
-    return { value, servedByDaemon: true };
+    return { served: true, value };
   } catch (error) {
     if (error instanceof McpLocalStepError) throw error.failure;
     const { error: wrapped, unreachable: reason } = afterSend(session, error);
@@ -593,7 +682,7 @@ async function runOnDaemon<T>(
     // never a lost reply.
     if (notForwarded(error)) {
       if (fallsBackBeforeSend(operation, grants, options, error, reason))
-        return runInProcess();
+        return { served: false, reason: 'unreachable' };
       throw translateDomainError(operation, wrapped);
     }
     if (reason !== null) {
@@ -601,7 +690,7 @@ async function runOnDaemon<T>(
       if (options?.reconcileAfterSendFailure) {
         const reconciled = await options.reconcileAfterSendFailure();
         if (reconciled !== undefined) {
-          return { value: reconciled, servedByDaemon: true };
+          return { served: true, value: reconciled };
         }
       }
       if (options?.windowCall) {
@@ -615,12 +704,12 @@ async function runOnDaemon<T>(
       // late daemon write cannot clobber a replayed save and a probe never
       // runs twice (CAN-9911).
       if (grants === WRITE_GRANTS) throw droppedBeforeConfirming(operation);
-      return runInProcess();
+      return { served: false, reason: 'unreachable' };
     }
     const declined = declinedFallbackReason(wrapped);
     if (declined !== null) {
       noteFallback(operation, 'daemon_declined', declined);
-      return runInProcess();
+      return { served: false, reason: DECLINED_REASONS[declined] };
     }
     // The daemon is reachable, so health is not noted; the write may have run.
     if (UNANSWERED_AS_UNCONFIRMED.has(operation) && unansweredWrite(wrapped)) {
@@ -630,6 +719,39 @@ async function runOnDaemon<T>(
     throw translateDomainError(operation, wrapped);
   }
 }
+
+async function runOnDaemon<T>(
+  operation: string,
+  grants: readonly McpServerRouteGrant[],
+  platforms: McpServerPlatforms,
+  call: (session: ElectronDaemonClient) => Promise<T>,
+  inProcess: () => Promise<T>,
+  options?: RunOnDaemonOptions<T>,
+): Promise<{ readonly value: T; readonly servedByDaemon: boolean }> {
+  const route = await routeOnDaemon(
+    operation,
+    grants,
+    platforms,
+    call,
+    options,
+  );
+  if (route.served) return { value: route.value, servedByDaemon: true };
+  // Every in-process run, whatever led to it, refuses a write under recovery.
+  admitInProcess(grants);
+  // Called with no arguments: helpers pass real functions here by name.
+  return { value: await inProcess(), servedByDaemon: false };
+}
+
+/** Refuses an in-process write as the outage while W5 recovery holds. */
+function admitInProcess(grants: readonly McpServerRouteGrant[]): void {
+  if (heldForRecovery(grants)) throw outage();
+}
+
+/**
+ * An in-process write's admission, checked again in its disk turn just
+ * before its first publication. Writers pass it explicitly (CAN-10242).
+ */
+const admitInProcessWrite = (): void => admitInProcess(WRITE_GRANTS);
 
 const READ_GRANTS = [CATALOG_GRANTS.read] as const;
 const WRITE_GRANTS = [CATALOG_GRANTS.read, CATALOG_GRANTS.write] as const;
@@ -706,6 +828,35 @@ export function listMcpServerStatusesInDaemon(
   );
 }
 
+function toMcpServerIndexEntry(
+  entry: CatalogMcpServerIndexEntry,
+): McpServerIndexEntry {
+  return {
+    id: entry.id,
+    name: entry.name,
+    description: entry.description,
+    type: entry.type,
+    configs: entry.configs.map((c) => ({
+      id: c.id,
+      name: c.name,
+      enabled: c.enabled,
+    })),
+    ...(entry.logoUrl !== undefined ? { logoUrl: entry.logoUrl } : {}),
+    ...(entry.curatedKey !== undefined ? { curatedKey: entry.curatedKey } : {}),
+    ...(entry.urlHost !== undefined ? { urlHost: entry.urlHost } : {}),
+    ...(entry.urlScheme !== undefined ? { urlScheme: entry.urlScheme } : {}),
+    ...(entry.scope !== undefined ? { scope: entry.scope } : {}),
+    ...(entry.authHandler !== undefined
+      ? { authHandler: entry.authHandler }
+      : {}),
+    ...(entry.accountConnectionId !== undefined
+      ? { accountConnectionId: entry.accountConnectionId }
+      : {}),
+    ...(entry.createdAt !== undefined ? { createdAt: entry.createdAt } : {}),
+    updatedAt: entry.updatedAt,
+  };
+}
+
 export function loadMcpServerIndexInDaemon(
   inProcess: () => Promise<{
     readonly index: McpServersIndexFile;
@@ -738,36 +889,7 @@ export function loadMcpServerIndexInDaemon(
         'core.catalog.mcpServer.index.list',
         {},
       );
-      const servers: McpServerIndexEntry[] = result.servers.map((entry) => ({
-        id: entry.id,
-        name: entry.name,
-        description: entry.description,
-        type: entry.type,
-        configs: entry.configs.map((c) => ({
-          id: c.id,
-          name: c.name,
-          enabled: c.enabled,
-        })),
-        ...(entry.logoUrl !== undefined ? { logoUrl: entry.logoUrl } : {}),
-        ...(entry.curatedKey !== undefined
-          ? { curatedKey: entry.curatedKey }
-          : {}),
-        ...(entry.urlHost !== undefined ? { urlHost: entry.urlHost } : {}),
-        ...(entry.urlScheme !== undefined
-          ? { urlScheme: entry.urlScheme }
-          : {}),
-        ...(entry.scope !== undefined ? { scope: entry.scope } : {}),
-        ...(entry.authHandler !== undefined
-          ? { authHandler: entry.authHandler }
-          : {}),
-        ...(entry.accountConnectionId !== undefined
-          ? { accountConnectionId: entry.accountConnectionId }
-          : {}),
-        ...(entry.createdAt !== undefined
-          ? { createdAt: entry.createdAt }
-          : {}),
-        updatedAt: entry.updatedAt,
-      }));
+      const servers = result.servers.map(toMcpServerIndexEntry);
       return {
         index: { version: 1 as const, servers },
         backfilled: result.backfilled,
@@ -870,7 +992,7 @@ export function saveMcpServerInDaemon(
       );
       return saved;
     },
-    (admitted) => inProcess(assignedId, admitted),
+    () => inProcess(assignedId, admitInProcessWrite),
     {
       windowCall: options?.windowCall === true,
       ...(serializeDaemonCall
@@ -942,7 +1064,7 @@ export function setMcpConfigEnabledInDaemon(
         });
       return result.changed;
     },
-    inProcess,
+    () => inProcess(admitInProcessWrite),
     options,
   );
 }
@@ -1088,5 +1210,559 @@ export function listDetectedMcpServersInDaemon(
     },
     inProcess,
     options,
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Main's never-in-process read seam (CAN-10371)
+// ---------------------------------------------------------------------------
+
+export type McpServerIndexState = CatalogMcpServerIndexState;
+
+export type McpServerIndexRoutingRow = CatalogMcpServerIndexRoutingRow;
+
+export interface McpServerIndexRead {
+  readonly index: McpServersIndexFile;
+  readonly state: McpServerIndexState;
+  readonly backfilled: boolean;
+  /**
+   * A `presentation` index's routing fields for every stored row, in file
+   * order, including rows `index` leaves out; `undefined` otherwise.
+   */
+  readonly routing: readonly McpServerIndexRoutingRow[] | undefined;
+}
+
+export type McpServerViewRead =
+  | { readonly kind: 'found'; readonly file: McpServerFileView }
+  | { readonly kind: 'missing' }
+  | { readonly kind: 'unreadable' };
+
+/** The device index exists but can't be read or parsed (`state: 'unusable'`). */
+export class McpServerIndexUnreadableError extends Error {
+  constructor() {
+    super("The MCP server list couldn't be read.");
+    this.name = 'McpServerIndexUnreadableError';
+  }
+}
+
+const readRefusals = new WeakSet<object>();
+const replyInvalidRefusals = new WeakSet<object>();
+
+function readRefusal(
+  operation: string,
+  reason: McpServerInProcessReason | 'refused' | 'reply_invalid',
+): CanopyOperationError {
+  logMainProcessWarn('MCP server read refused', { operation, reason });
+  // Another data folder or a lapsed lease is the service being unavailable
+  // to this app, as `callForcedRemoval` treats them; anything else not sent,
+  // or a reply that fails its schema, means this app and its service don't
+  // agree on the read.
+  const error =
+    reason === 'data_root' ||
+    reason === 'declined_lease' ||
+    reason === 'unreachable' ||
+    reason === 'refused'
+      ? daemonOutageError()
+      : daemonNotOfferedError();
+  readRefusals.add(error);
+  if (reason === 'reply_invalid') replyInvalidRefusals.add(error);
+  return error;
+}
+
+/**
+ * True for the seam's own refusals (an outage or a read not offered), so a
+ * best-effort caller can tell "couldn't ask" from a domain answer.
+ */
+export function isMcpServerReadRefusal(error: unknown): boolean {
+  return typeof error === 'object' && error !== null && readRefusals.has(error);
+}
+
+/**
+ * True for a refusal of a reply that failed its schema: this app and its
+ * service disagree on the reply, which is neither an outage nor a malformed
+ * file.
+ */
+export function isMcpServerReplyInvalidRefusal(error: unknown): boolean {
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    replyInvalidRefusals.has(error)
+  );
+}
+
+const LOCAL_REFUSAL = Symbol('local refusal');
+
+/** A reply that failed its schema, refused once the read returns. */
+const REPLY_INVALID = Symbol('reply invalid');
+
+function isInvalidReply(
+  error: unknown,
+  session: ElectronDaemonClient,
+): boolean {
+  return !session.signal.aborted && payloadOf(error)?.kind === 'internal';
+}
+
+/**
+ * The control plane's fence on an admitted call whose lease ended before the
+ * reply (`LEASE_FENCED` in the daemon's control plane). A read has no effect
+ * to confirm, so each is the service being unavailable to this app.
+ */
+const READ_LEASE_FENCES: ReadonlyArray<
+  Pick<CanopyErrorPayload, 'kind' | 'message'>
+> = [
+  { kind: 'not_found', message: 'The client lease expired.' },
+  { kind: 'cancelled', message: 'The client lease was released.' },
+  {
+    kind: 'failed_precondition',
+    message: 'The client lease moved to another connection.',
+  },
+];
+
+function isReadLeaseFence(error: unknown): boolean {
+  const payload = payloadOf(error);
+  return (
+    payload !== undefined &&
+    payload.code === undefined &&
+    READ_LEASE_FENCES.some(
+      (fence) =>
+        fence.kind === payload.kind && fence.message === payload.message,
+    )
+  );
+}
+
+/**
+ * Main's seam reads in flight at once, across every caller: well under the
+ * 128 active requests of the session main's other routes share.
+ */
+export const MCP_SERVER_READ_MAX_IN_FLIGHT = 16;
+
+/** Retries of a read the daemon refused for capacity, before it refuses. */
+export const MCP_SERVER_READ_CAPACITY_RETRIES = 2;
+
+/**
+ * How long one seam read may take, session acquisition, slot wait and
+ * capacity retries included, before it refuses as the outage: main's other
+ * daemon reads use 30 s too.
+ */
+export const MCP_SERVER_READ_DEADLINE_MS = 30_000;
+
+const MAX_CAPACITY_RETRY_DELAY_MS = 1_000;
+const DEFAULT_CAPACITY_RETRY_DELAY_MS = 100;
+
+let readsInFlight = 0;
+const readWaiters: Array<() => void> = [];
+
+function waitForReadSlot(signal: AbortSignal): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    const grant = (): void => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    };
+    const onAbort = (): void => {
+      const at = readWaiters.indexOf(grant);
+      // Already granted: the slot is ours and released by the caller.
+      if (at === -1) return;
+      readWaiters.splice(at, 1);
+      reject(new ReadDeadlinePassed());
+    };
+    readWaiters.push(grant);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+function releaseReadSlot(): void {
+  const next = readWaiters.shift();
+  // The slot passes straight to the next waiter.
+  if (next) next();
+  else readsInFlight -= 1;
+}
+
+/**
+ * Runs `call` in a read slot. Past `signal` the caller gets
+ * `ReadDeadlinePassed` at once, but the slot stays taken until `call`
+ * settles: the daemon counts the request as active until its handler ends.
+ * A leaf: `call` never makes another seam read, so waiting can't deadlock.
+ */
+async function withReadSlot<T>(
+  call: () => Promise<T>,
+  signal: AbortSignal,
+): Promise<T> {
+  if (signal.aborted) throw new ReadDeadlinePassed();
+  if (readsInFlight >= MCP_SERVER_READ_MAX_IN_FLIGHT) {
+    await waitForReadSlot(signal);
+  } else {
+    readsInFlight += 1;
+  }
+  // A grant can land in the turn the deadline passes: send nothing then.
+  if (signal.aborted) {
+    releaseReadSlot();
+    throw new ReadDeadlinePassed();
+  }
+  let running: Promise<T>;
+  try {
+    running = call();
+  } catch (error) {
+    releaseReadSlot();
+    throw error;
+  }
+  void running.then(releaseReadSlot, releaseReadSlot);
+  if (signal.aborted) throw new ReadDeadlinePassed();
+  let onAbort = (): void => undefined;
+  const passed = new Promise<never>((_resolve, reject) => {
+    onAbort = (): void => reject(new ReadDeadlinePassed());
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+  try {
+    return await Promise.race([running, passed]);
+  } finally {
+    signal.removeEventListener('abort', onAbort);
+  }
+}
+
+/**
+ * How to treat a capacity refusal: `null` for any other error, `'refuse'`
+ * when the daemon says not to retry it, else the delay before the retry.
+ */
+function capacityRetry(error: unknown): number | 'refuse' | null {
+  const payload = payloadOf(error);
+  if (payload?.kind !== 'resource_exhausted') return null;
+  if (payload.retry.kind === 'never') return 'refuse';
+  return Math.min(
+    payload.retry.delayMs ?? DEFAULT_CAPACITY_RETRY_DELAY_MS,
+    MAX_CAPACITY_RETRY_DELAY_MS,
+  );
+}
+
+function delay(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const onAbort = (): void => {
+      clearTimeout(timer);
+      reject(new ReadDeadlinePassed());
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+/**
+ * Aborts after {@link MCP_SERVER_READ_DEADLINE_MS}, or when `batch` does;
+ * `done` clears the timer.
+ */
+function readDeadline(batch?: AbortSignal): {
+  readonly signal: AbortSignal;
+  done(): void;
+} {
+  const controller = new AbortController();
+  const abort = (): void => controller.abort();
+  const timer = setTimeout(abort, MCP_SERVER_READ_DEADLINE_MS);
+  if (batch?.aborted) abort();
+  else batch?.addEventListener('abort', abort, { once: true });
+  return {
+    signal: controller.signal,
+    done: () => {
+      clearTimeout(timer);
+      batch?.removeEventListener('abort', abort);
+    },
+  };
+}
+
+/** Seam read options (CAN-10371). */
+export interface McpServerReadOptions {
+  /**
+   * A caller's deadline over several reads: a read refuses as the outage
+   * once it aborts, as at its own deadline.
+   */
+  readonly signal?: AbortSignal;
+}
+
+/**
+ * Runs one read on the daemon and never in process: every path that would
+ * fall back throws the typed refusal instead (q-69). Reads share a
+ * process-wide limit, and a capacity refusal is retried, then refused as an
+ * outage, never passed on as an answer. A read not answered by its deadline
+ * refuses as the outage too; its call keeps its slot until the daemon answers
+ * or the session ends.
+ */
+async function readOnDaemon<T>(
+  operation: string,
+  call: (session: ElectronDaemonClient) => Promise<T>,
+  options?: McpServerReadOptions,
+): Promise<T> {
+  const deadline = readDeadline(options?.signal);
+  try {
+    return await readOnDaemonBy(operation, call, deadline.signal);
+  } finally {
+    deadline.done();
+  }
+}
+
+async function readOnDaemonBy<T>(
+  operation: string,
+  call: (session: ElectronDaemonClient) => Promise<T>,
+  deadline: AbortSignal,
+): Promise<T> {
+  let route: DaemonRoute<T | typeof LOCAL_REFUSAL>;
+  try {
+    route = await routeOnDaemon<T | typeof LOCAL_REFUSAL>(
+      operation,
+      READ_GRANTS,
+      DAEMON_MCP_SERVER_READ_PLATFORMS,
+      async (session) => {
+        const pastDeadline = (): typeof LOCAL_REFUSAL => {
+          logMainProcessWarn('MCP server read refused', {
+            operation,
+            reason: 'deadline',
+          });
+          return LOCAL_REFUSAL;
+        };
+        for (let attempt = 0; ; attempt += 1) {
+          try {
+            return await withReadSlot(() => call(session), deadline);
+          } catch (error) {
+            // The call itself keeps running, and holds its slot, until it
+            // settles; its late reply is dropped.
+            if (error instanceof ReadDeadlinePassed) return pastDeadline();
+            const retry = session.signal.aborted ? null : capacityRetry(error);
+            if (retry !== null) {
+              if (
+                retry !== 'refuse' &&
+                attempt < MCP_SERVER_READ_CAPACITY_RETRIES
+              ) {
+                try {
+                  await delay(retry, deadline);
+                } catch {
+                  return pastDeadline();
+                }
+                // Lost while waiting: never send on the dead session; the
+                // route refuses it as an outage.
+                if (session.signal.aborted) throw error;
+                continue;
+              }
+              return LOCAL_REFUSAL;
+            }
+            // A hold or backoff the session proxy refused before forwarding
+            // is untagged, and so is the daemon answering `unavailable`
+            // (busy or draining); routeOnDaemon would present either as a
+            // bare Error. A lease fenced after admission would reach it as a
+            // plain Error through domain translation.
+            if (
+              !session.signal.aborted &&
+              daemonUnreachableReason(error) === null &&
+              (isElectronDaemonRefusal(error) ||
+                isElectronDaemonPreForwardRefusal(error) ||
+                payloadOf(error)?.kind === 'unavailable' ||
+                isReadLeaseFence(error))
+            ) {
+              return LOCAL_REFUSAL;
+            }
+            throw error;
+          }
+        }
+      },
+      { windowCall: true, deadline },
+    );
+  } catch (error) {
+    if (error instanceof ReadDeadlinePassed) {
+      logMainProcessWarn('MCP server read refused', {
+        operation,
+        reason: 'deadline',
+      });
+      throw readRefusal(operation, 'refused');
+    }
+    if (isMcpServerReadRefusal(error)) throw error;
+    if (isElectronDaemonRefusal(error)) throw readRefusal(operation, 'refused');
+    // routeOnDaemon's windowCall paths mint the outage; a read's domain
+    // errors reach here as plain Errors (translateDomainError).
+    if (
+      error instanceof CanopyOperationError &&
+      error.payload.kind === 'unavailable'
+    ) {
+      logMainProcessWarn('MCP server read refused', {
+        operation,
+        reason: 'outage',
+      });
+      readRefusals.add(error);
+    }
+    throw error;
+  }
+  if (!route.served) throw readRefusal(operation, route.reason);
+  if (route.value === LOCAL_REFUSAL) throw readRefusal(operation, 'refused');
+  return route.value;
+}
+
+/** A daemon without the revision a read needs: nothing was sent. */
+const REVISION_NOT_ADVERTISED = Symbol('revision not advertised');
+
+function offersStoredValues(
+  session: ElectronDaemonClient,
+  operation: string,
+): boolean {
+  return (
+    (session.manifest.schemaRevisions?.get(operation) ?? 1) >=
+    CORE_CATALOG_MCP_SERVER_STORED_VALUES_REVISION
+  );
+}
+
+/**
+ * The device index from the daemon's `index.list` revision 2, with how it was
+ * read. Throws the outage or not-offered refusal; never reads the file.
+ */
+export async function readMcpServerIndexFromDaemon(
+  options?: McpServerReadOptions,
+): Promise<McpServerIndexRead> {
+  const operation = 'core.catalog.mcpServer.index.list';
+  const read = await readOnDaemon(
+    operation,
+    async (
+      session,
+    ): Promise<
+      McpServerIndexRead | typeof REPLY_INVALID | typeof REVISION_NOT_ADVERTISED
+    > => {
+      if (!offersStoredValues(session, operation)) {
+        return REVISION_NOT_ADVERTISED;
+      }
+      let result: CatalogMcpServerIndexListResult;
+      try {
+        result = await session.query(operation, {
+          revision: CORE_CATALOG_MCP_SERVER_STORED_VALUES_REVISION,
+        });
+      } catch (error) {
+        if (isInvalidReply(error, session)) return REPLY_INVALID;
+        throw error;
+      }
+      // Revision 2 always says how it read the index; without that, an
+      // unusable index would pass as an empty one.
+      const { state } = result;
+      if (state === undefined) return REPLY_INVALID;
+      return {
+        index: {
+          version: 1,
+          servers: result.servers.map(toMcpServerIndexEntry),
+        },
+        state,
+        backfilled: result.backfilled,
+        routing: result.routing,
+      };
+    },
+    options,
+  );
+  if (read === REPLY_INVALID) throw readRefusal(operation, 'reply_invalid');
+  if (read === REVISION_NOT_ADVERTISED) {
+    throw readRefusal(operation, 'not_advertised');
+  }
+  if (read.backfilled) notifyDesktopInventoryChanged(['mcp_servers']);
+  return read;
+}
+
+/**
+ * {@link readMcpServerIndexFromDaemon} for callers that must fail, never
+ * list empty: an `unusable` index throws {@link McpServerIndexUnreadableError}.
+ * A `presentation` index lists its salvaged rows.
+ */
+export async function readMcpServerIndexStrict(): Promise<McpServersIndexFile> {
+  const read = await readMcpServerIndexFromDaemon();
+  if (read.state === 'unusable') throw new McpServerIndexUnreadableError();
+  return read.index;
+}
+
+/** The device index for one invocation; see {@link deviceIndexOnce}. */
+export type McpDeviceIndex = () => Promise<McpServerIndexRead>;
+
+/**
+ * The device index read once, on first use, for one invocation (a plugin
+ * resolution, a detected list, a package's requirements). A refusal stays
+ * refused for that invocation, so a caller never half-reads a batch.
+ */
+export function deviceIndexOnce(): McpDeviceIndex {
+  let read: Promise<McpServerIndexRead> | undefined;
+  return () => (read ??= readMcpServerIndexFromDaemon());
+}
+
+/**
+ * Per-server `get` reads one caller keeps in flight at once, so a large
+ * selection leaves room for others under {@link MCP_SERVER_READ_MAX_IN_FLIGHT}.
+ */
+export const MCP_SERVER_VIEW_READ_CONCURRENCY = 8;
+
+/** Whether `serverId` can name a device server file the daemon reads. */
+export function isDaemonReadableServerId(serverId: string): boolean {
+  return serverId.length <= 256 && SAFE_MCP_SERVER_ID_PATTERN.test(serverId);
+}
+
+/**
+ * One device server's redacted view from the daemon's lock-free `get`:
+ * `missing` for an id no device file can have or no file, `unreadable` for a
+ * malformed or unreadable file (`invalid_argument`). Throws the outage or
+ * not-offered refusal, which includes a reply that fails its schema.
+ */
+export async function readMcpServerViewFromDaemon(
+  serverId: string,
+  options?: McpServerReadOptions,
+): Promise<McpServerViewRead> {
+  if (!isDaemonReadableServerId(serverId)) return { kind: 'missing' };
+  const read = await readOnDaemon(
+    'core.catalog.mcpServer.get',
+    async (session): Promise<McpServerViewRead | typeof REPLY_INVALID> => {
+      try {
+        const file: CatalogMcpServerFileView = await session.query(
+          'core.catalog.mcpServer.get',
+          offersStoredValues(session, 'core.catalog.mcpServer.get')
+            ? {
+                serverId,
+                revision: CORE_CATALOG_MCP_SERVER_STORED_VALUES_REVISION,
+              }
+            : { serverId },
+        );
+        return { kind: 'found', file };
+      } catch (error) {
+        const payload = payloadOf(error);
+        if (payload?.code === 'core.catalog.mcpServer.notFound') {
+          return { kind: 'missing' };
+        }
+        if (isInvalidReply(error, session)) return REPLY_INVALID;
+        if (!session.signal.aborted && payload?.kind === 'invalid_argument') {
+          return { kind: 'unreadable' };
+        }
+        throw error;
+      }
+    },
+    options,
+  );
+  if (read === REPLY_INVALID) {
+    throw readRefusal('core.catalog.mcpServer.get', 'reply_invalid');
+  }
+  return read;
+}
+
+/**
+ * The daemon's cached tools for one device server configuration, matched
+ * against its current source. Throws the outage or not-offered refusal.
+ */
+export function readMcpServerToolsFromDaemon(
+  serverId: string,
+  configId: string,
+  oauthRevision: string | undefined,
+): Promise<McpServerToolsCacheEntry | null> {
+  return readOnDaemon(
+    'core.catalog.mcpServer.tools.get',
+    async (session): Promise<McpServerToolsCacheEntry | null> => {
+      const result = await session.query('core.catalog.mcpServer.tools.get', {
+        serverId,
+        configId,
+        ...(oauthRevision !== undefined ? { oauthRevision } : {}),
+      });
+      const entry: CatalogMcpServerToolsCacheEntry | null = result.entry;
+      if (!entry) return null;
+      return {
+        tools: [...entry.tools],
+        discoveredAt: entry.discoveredAt,
+        ...(entry.sourceFingerprint !== undefined
+          ? { sourceFingerprint: entry.sourceFingerprint }
+          : {}),
+      };
+    },
   );
 }

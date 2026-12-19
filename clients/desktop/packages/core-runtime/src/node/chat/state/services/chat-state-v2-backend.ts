@@ -168,7 +168,11 @@ import type {
   DelegationTranscriptResultEntry,
   DelegationTranscriptSettleRequest,
 } from '../../delegation/transcript-port';
-import { assertChatStorageIndexes } from '../../storage/chat-storage-v2';
+import {
+  assertChatStorageIndexes,
+  hasUnsettledArchiveRuntime,
+  sanitizeArchivedTabInputDelivery,
+} from '../../storage/chat-storage-v2';
 import { isRecord } from '../../../type-guards';
 import type {
   DelegationRun,
@@ -209,6 +213,8 @@ import {
 } from './chat-markers';
 import {
   ChatStorageTransactions,
+  openPendingTransactionView,
+  readPendingTransactionIndexes,
   withTranscriptDescriptor,
   type ChatStorageIndexes,
   type ChatTranscriptWrite,
@@ -426,6 +432,8 @@ async function copyTranscriptClosure(
 }
 
 export interface ChatStorageImportOptions {
+  /** Per-version receipts committed with a single archive retry transaction. */
+  captureMutationIds?: readonly string[];
   merge?: boolean;
   mutationId?: string;
   sourceChatIds?: Readonly<Record<string, string>>;
@@ -442,6 +450,10 @@ export interface ChatStorageImportOptions {
   preparePublish?: () => Promise<void>;
   /** Final authorization check after payload preparation, before publication. */
   beforePublish?: () => void;
+  /** Synchronous notification once the pending journal rename succeeds. */
+  onPublished?: () => void;
+  /** Synchronous notification once the pending journal parent directory sync succeeds. */
+  onJournalDurable?: () => void;
 }
 
 export interface ChatReadSelection {
@@ -4006,6 +4018,43 @@ export class ChatStateV2Backend {
   }
 
   /**
+   * Read-only counts and ids of committed chats and archives, including an
+   * unapplied `metadata-journal.jsonl` transaction if a writer exited between
+   * journal selection and index apply. Takes no writer lock.
+   */
+  public async committedManifestCounts(): Promise<{
+    readonly chatCount: number;
+    readonly archivedChatCount: number;
+    readonly chatIds: readonly string[];
+    readonly archiveIds: readonly string[];
+  }> {
+    const pending = await this.serial(async () =>
+      (await this.store.journalFile())
+        ? undefined
+        : readPendingTransactionIndexes(this.store),
+    );
+    if (pending) {
+      return {
+        chatCount: pending.live.tabs.filter(
+          (tab) => (tab.kind ?? 'chat') === 'chat',
+        ).length,
+        archivedChatCount: pending.archive.archived.length,
+        chatIds: pending.live.tabs.map((tab) => tab.id),
+        archiveIds: pending.archive.archived.map((entry) => entry.tab.id),
+      };
+    }
+    const state = await this.committedState({ chatIds: [] });
+    return {
+      chatCount: state.tabsFile.tabs.filter(
+        (tab) => (tab.kind ?? 'chat') === 'chat',
+      ).length,
+      archivedChatCount: state.archivesFile.archived.length,
+      chatIds: state.tabsFile.tabs.map((tab) => tab.id),
+      archiveIds: state.archivesFile.archived.map((entry) => entry.tab.id),
+    };
+  }
+
+  /**
    * The committed state another process wrote (the daemon chat host after a
    * routed restore), read without a writer claim: it never opens this
    * backend's journal writer, whose recovery may write and so needs writer
@@ -4017,16 +4066,45 @@ export class ChatStateV2Backend {
   ): Promise<CanonicalChatState> {
     return this.serial(async () => {
       if (!(await this.store.journalFile())) {
-        // A read-only log: an ordinary read may repair the files it reads.
-        const log = new ChatTranscriptLog(
-          join(this.store.directory, 'transcripts'),
-          undefined,
-          { readOnly: true, sealing: this.store.sealing },
-        );
-        return this.overlaySelected(
-          await this.view(await this.store.indexes(), selection, () => log),
-          selection,
-        );
+        for (let attempt = 1; ; attempt += 1) {
+          try {
+            const pending = await openPendingTransactionView(
+              this.store,
+              selection.chatIds,
+            );
+            if (pending) {
+              try {
+                const state = await this.view(
+                  pending.indexes,
+                  selection,
+                  (chatId) => pending.transcript(chatId),
+                );
+                return await this.overlaySelected(state, selection);
+              } finally {
+                await pending.dispose();
+              }
+            }
+            // A read-only log: an ordinary read may repair the files it reads.
+            const log = new ChatTranscriptLog(
+              join(this.store.directory, 'transcripts'),
+              undefined,
+              { readOnly: true, sealing: this.store.sealing },
+            );
+            return await this.overlaySelected(
+              await this.view(await this.store.indexes(), selection, () => log),
+              selection,
+            );
+          } catch (error) {
+            if (
+              !(
+                (isErrnoException(error) && error.code === 'ENOENT') ||
+                error instanceof ChatStorageIndexRevisionMismatchError
+              ) ||
+              attempt >= 3
+            )
+              throw error;
+          }
+        }
       }
       // The owner can checkpoint between the replay view's reads, including
       // its lazy transcript and child stream descriptor reads after opening;
@@ -4221,15 +4299,12 @@ export class ChatStateV2Backend {
       const captured = await source.indexes();
       if (
         !options.settleFork &&
-        Object.values(captured.live.runtimeByChatId).some((runtime) =>
-          options.readOnlyArchive
-            ? (runtime.status !== 'queued' && ACTIVE.has(runtime.status)) ||
-              runtime.activeTurn !== undefined ||
-              runtime.queuedMessages?.some(
-                (row) => row.admitting === true || row.dispatching === true,
-              )
-            : ACTIVE.has(runtime.status) || runtime.queuedMessageIds.length,
-        )
+        (options.readOnlyArchive
+          ? hasUnsettledArchiveRuntime(captured)
+          : Object.values(captured.live.runtimeByChatId).some(
+              (runtime) =>
+                ACTIVE.has(runtime.status) || runtime.queuedMessageIds.length,
+            ))
       )
         throw new Error('Restore source requires all active turns to settle');
       const sourceEntries = new Map(
@@ -4286,7 +4361,10 @@ export class ChatStateV2Backend {
       const previousEntries = new Map(
         allEntries(current).map((tab) => [tab.id, tab]),
       );
-      const convert = (tab: PersistedChatTab): ChatIndexEntry => {
+      const convert = (rawTab: PersistedChatTab): ChatIndexEntry => {
+        const tab = options.readOnlyArchive
+          ? sanitizeArchivedTabInputDelivery(rawTab).tab
+          : rawTab;
         const previous = previousEntries.get(tab.id);
         if (!previous || tab.inputDelivery !== previous.inputDelivery) {
           retainPreviousInputText(tab.inputDelivery, previous?.inputDelivery);
@@ -4352,7 +4430,7 @@ export class ChatStateV2Backend {
       }
       indexes.recovery.mutationIds = boundedIds(
         current.recovery.mutationIds,
-        [mutationId],
+        [mutationId, ...(options.captureMutationIds ?? [])],
         4096,
       );
       const evidence = await source.copyRecoveryEvidenceTo(
@@ -4454,6 +4532,8 @@ export class ChatStateV2Backend {
           checkSources();
         },
         options.preparePublish,
+        options.onPublished,
+        options.onJournalDurable,
       );
       const state = await this.view(this.indexes, {
         chatIds: [indexes.live.activeTabId],
@@ -6969,6 +7049,7 @@ export class ChatStateV2Backend {
                   checkCopySources();
                 },
                 options.preparePublish,
+                options.onPublished,
               ),
               inputLedgerTextChanges,
             );
@@ -7156,7 +7237,12 @@ export class ChatStateV2Backend {
         durationMs: performance.now() - startedAt,
         queueWaitMs: 0,
       });
-    if (!group || options.preparePublish || options.beforePublish) {
+    if (
+      !group ||
+      options.preparePublish ||
+      options.beforePublish ||
+      options.onPublished
+    ) {
       const result = await journal.commit({
         ...input,
         ...(options.preparePublish
@@ -7165,6 +7251,7 @@ export class ChatStateV2Backend {
         ...(options.beforePublish
           ? { beforePublish: options.beforePublish }
           : {}),
+        ...(options.onPublished ? { onPublished: options.onPublished } : {}),
       });
       if (!result.applied)
         throw new Error('Delta journal already holds this mutation');

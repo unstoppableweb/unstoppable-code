@@ -7,9 +7,16 @@ import type {
   VaultFamilySeedParams,
   VaultFamilySeedResult,
 } from '@canopy/protocol/canopy-core';
-import type { CanopyClientInstructionOptions } from '@canopy/core-client';
+import {
+  CanopyClientError,
+  type CanopyClientInstructionOptions,
+} from '@canopy/core-client';
+import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
 import { readGitHubPatSeed } from '../lib/github-pat-seed';
 import { readLinearTokenSeed } from '../lib/linear-token-seed';
+import { logMainProcessWarn } from '../lib/main-process-logging';
+import { readWorkflowVaultKeySeed } from '../lib/workflow-vault-key-seed';
+import { WORKFLOW_VAULT_KEY_SEED_SENDER } from '../lib/workflow-vault-key-seed-sender';
 import {
   readUserEnvironmentSeed,
   type UserEnvironmentSeedRead,
@@ -20,6 +27,7 @@ import {
   REMOTE_CONTROL_DEVICE_ID_FILE,
   REMOTE_CONTROL_DEVICE_KEY_FILE,
   REMOTE_CONTROL_DEVICE_KEY_MIRROR_FAMILY_ROW,
+  WORKFLOW_VAULT_KEYS_FAMILY_ROW,
 } from '@canopy/core-runtime/node/vault';
 import {
   createDeviceKeySeedSource,
@@ -27,6 +35,7 @@ import {
   WINDOWS_DEVICE_KEY_SEED,
   type DeviceKeySeedRead,
 } from '../remote-control/remote-access-store';
+import { WINDOWS_DEVICE_KEY_SEED_SENDER } from '../remote-control/windows-device-key-seed-sender';
 
 /** A stored credential and the generation of the exact ciphertext it was decrypted from. */
 interface DaemonCredentialSeed {
@@ -53,6 +62,16 @@ const DESKTOP_CREDENTIAL_SEEDS: DesktopCredentialSeeds = Object.freeze([
   }),
 ]);
 
+/** A sealed family's read: its plaintext `key` and the generation of the bytes read. */
+export type SealedFamilySeedRead =
+  | {
+      readonly kind: 'seed';
+      readonly generation: string;
+      /** The caller zeroes it. */
+      readonly key: Uint8Array;
+    }
+  | { readonly kind: 'none' };
+
 export type DesktopVaultFamilySeeds = readonly (
   | {
       readonly family: string;
@@ -68,7 +87,7 @@ export type DesktopVaultFamilySeeds = readonly (
        */
       readonly sealed: true;
       /** Read-only; the route zeroes `key`. */
-      readonly read: () => Promise<DeviceKeySeedRead>;
+      readonly read: () => Promise<SealedFamilySeedRead>;
     }
 )[];
 
@@ -86,9 +105,20 @@ function readDeviceKeySeed(): Promise<DeviceKeySeedRead> {
 }
 
 /**
+ * CAN-10549: sealed like the device key, so it joins only where main asks
+ * a spawned daemon for its server proof: on Windows with the device key's
+ * sender, elsewhere once this leg's own switch is on.
+ */
+const WORKFLOW_VAULT_KEY_SEED_ENABLED =
+  hostOperatingSystem() === 'win32'
+    ? WINDOWS_DEVICE_KEY_SEED_SENDER
+    : WORKFLOW_VAULT_KEY_SEED_SENDER;
+
+/**
  * CAN-10295: main's readers for families `core.vault.family.seed` serves,
  * one entry per active `wire.op: 'family'` row. The device key's mirror
- * joins only on Windows builds whose sender is on (CAN-5865).
+ * joins only on Windows builds whose sender is on (CAN-5865); the workflow
+ * data keys as {@link WORKFLOW_VAULT_KEY_SEED_ENABLED} says (CAN-10549).
  */
 const DESKTOP_VAULT_FAMILY_SEEDS: DesktopVaultFamilySeeds = Object.freeze([
   Object.freeze({
@@ -101,6 +131,15 @@ const DESKTOP_VAULT_FAMILY_SEEDS: DesktopVaultFamilySeeds = Object.freeze([
           family: REMOTE_CONTROL_DEVICE_KEY_MIRROR_FAMILY_ROW.family,
           sealed: true as const,
           read: readDeviceKeySeed,
+        }),
+      ]
+    : []),
+  ...(WORKFLOW_VAULT_KEY_SEED_ENABLED
+    ? [
+        Object.freeze({
+          family: WORKFLOW_VAULT_KEYS_FAMILY_ROW.family,
+          sealed: true as const,
+          read: readWorkflowVaultKeySeed,
         }),
       ]
     : []),
@@ -133,6 +172,7 @@ export interface DaemonCredentialClient {
   ): Promise<VaultFamilySeedResult>;
 }
 const FAMILY_SEED = 'core.vault.family.seed';
+const FAMILY_CONFLICT = 'core.vault.family.conflict';
 
 export interface DaemonCredentialSession {
   readonly signal: AbortSignal;
@@ -242,7 +282,7 @@ export function createDaemonCredentialRoute(
    */
   async function sendSealedFamily(
     family: string,
-    read: () => Promise<DeviceKeySeedRead>,
+    read: () => Promise<SealedFamilySeedRead>,
   ): Promise<void> {
     let key: Uint8Array | null = null;
     try {
@@ -262,8 +302,18 @@ export function createDaemonCredentialRoute(
         { family, generation: seed.generation, material, ifAbsent: true },
         { signal: AbortSignal.timeout(2000) },
       );
-    } catch {
-      // Best effort; nothing is sent unsealed. The next attach retries.
+    } catch (error) {
+      // Best effort; nothing is sent unsealed. The next attach retries. A
+      // conflict never resolves by retrying, so it alone is logged: by code,
+      // never the material or generation. It never blocks main.
+      if (
+        error instanceof CanopyClientError &&
+        error.payload.code === FAMILY_CONFLICT
+      )
+        logMainProcessWarn('[daemon-credential-route] family seed conflict', {
+          family,
+          code: FAMILY_CONFLICT,
+        });
     } finally {
       key?.fill(0);
     }

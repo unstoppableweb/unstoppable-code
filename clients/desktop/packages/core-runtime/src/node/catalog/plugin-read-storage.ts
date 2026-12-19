@@ -72,6 +72,7 @@ import {
 } from '../w5/worktree-storage-keys';
 import { readWorktreeList } from '../workspace/read-formats';
 import { worktreeCheckoutRootOfManifest } from '../workspace/worktree-checkout-location';
+import { readMcpServerIndexListing } from './mcp-server-repository';
 import { fitPortableRecord } from './plugin-record-fit';
 
 /*
@@ -1945,49 +1946,36 @@ async function readDaemonCollectionsIndex(
   });
 }
 
-/** The device MCP index's enabled configs and every server it lists (read-only). */
+/**
+ * The device MCP index's enabled configs and every server it lists
+ * (read-only), as `index.list` lists them (CAN-10371): an unusable index
+ * refuses instead of listing no servers, a row that doesn't classify (such
+ * as a bad scope) or whose server file is gone is left out.
+ */
 export async function readDaemonMcpServersIndex(dataRoot: string): Promise<{
   readonly rows: CatalogPluginCatalogListResult['mcpServers'];
   readonly serverIds: string[];
 }> {
-  const raw = await readJsonFileIfExists(
-    join(dataRoot, 'mcp-servers', 'index.json'),
-  );
-  if (!isRecord(raw) || !Array.isArray(raw.servers)) {
-    return { rows: [], serverIds: [] };
+  const listing = await readMcpServerIndexListing(dataRoot);
+  if (listing.state === 'unusable') {
+    throw new PluginCatalogUnavailableError(
+      "MCP server list couldn't be read.",
+    );
   }
   const rows: CatalogPluginCatalogListResult['mcpServers'] = [];
   const serverIds: string[] = [];
-  for (const entry of raw.servers) {
-    if (
-      !isRecord(entry) ||
-      typeof entry.id !== 'string' ||
-      typeof entry.name !== 'string' ||
-      typeof entry.description !== 'string' ||
-      (entry.type !== 'command' && entry.type !== 'http') ||
-      !Array.isArray(entry.configs)
-    ) {
-      continue;
-    }
-    serverIds.push(entry.id);
-    const transport: 'command' | 'http' =
-      entry.type === 'command' ? 'command' : 'http';
-    for (const cfg of entry.configs) {
-      if (
-        isRecord(cfg) &&
-        typeof cfg.id === 'string' &&
-        typeof cfg.name === 'string' &&
-        cfg.enabled === true
-      ) {
-        rows.push({
-          serverId: entry.id,
-          configId: cfg.id,
-          serverName: entry.name,
-          configName: cfg.name,
-          description: entry.description,
-          transport,
-        });
-      }
+  for (const server of listing.servers) {
+    serverIds.push(server.id);
+    for (const config of server.configs) {
+      if (!config.enabled) continue;
+      rows.push({
+        serverId: server.id,
+        configId: config.id,
+        serverName: server.name,
+        configName: config.name,
+        description: server.description,
+        transport: server.type,
+      });
     }
   }
   return { rows, serverIds };

@@ -153,6 +153,12 @@ import {
 } from './hydration-generation';
 export { saveCurrentLayoutAsDefault } from './default-layout-save';
 
+declare global {
+  interface Window {
+    __canopyFlushPanelLayoutsBeforeQuit?: () => Promise<PanelLayoutFlushOutcome>;
+  }
+}
+
 /** Matches the chatStore `scheduleSave` debounce for persisted UI state. */
 const SAVE_DEBOUNCE_MS = 500;
 
@@ -176,6 +182,7 @@ const layoutDimensions = new Map<string, { width: number; height: number }>();
 const inFlightSaves = new Map<string, Promise<void>>();
 const failedSaves = new Set<string>();
 const automaticSaveKeys = new Map<string, number>();
+const automaticStructuralRepairKeys = new Map<string, number>();
 // Worktrees whose first-visit default-template read hit a transient daemon/IPC
 // error and fell back to the built-in Advanced layout. Retried on bounded
 // backoff timers, background service recovery, or revisit while the fallback
@@ -201,6 +208,24 @@ const defaultTemplateRetryTimers = new Map<
 const defaultTemplateRetryAttempts = new Map<string, number>();
 let defaultTemplateRecoveryOkGeneration = 0;
 let stopDefaultTemplateRetryListener: (() => void) | null = null;
+
+// Worktrees whose initial `panel-layout.json` read failed (for example during
+// a transient daemon outage or for an incompatible/oversized legacy file) and
+// mounted a provisional default grid. Writes stay blocked until a retry loads
+// the saved file or confirms it is absent.
+interface PendingLayoutReadVerification {
+  readonly retryable: boolean;
+  readonly baseline: PendingDefaultTemplateFallback | null;
+  readonly editedWhilePending: boolean;
+}
+
+const pendingLayoutReadVerifications = new Map<
+  string,
+  PendingLayoutReadVerification
+>();
+const inFlightLayoutReadRetries = new Set<string>();
+const layoutReadRetryTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const layoutReadRetryAttempts = new Map<string, number>();
 
 function collectPanelIds(node: ISerializedPanelNode, out: Set<string>): void {
   if (node.type === 'leaf') {
@@ -302,6 +327,48 @@ function clearPendingDefaultTemplateRetry(worktreeKey: string): void {
   pendingDefaultTemplateRetries.delete(worktreeKey);
 }
 
+function cancelLayoutReadRetryTimer(worktreeKey: string): void {
+  const timer = layoutReadRetryTimers.get(worktreeKey);
+  if (timer !== undefined) {
+    clearTimeout(timer);
+    layoutReadRetryTimers.delete(worktreeKey);
+  }
+}
+
+function clearPendingLayoutReadVerification(worktreeKey: string): void {
+  cancelLayoutReadRetryTimer(worktreeKey);
+  layoutReadRetryAttempts.delete(worktreeKey);
+  pendingLayoutReadVerifications.delete(worktreeKey);
+}
+
+function scheduleLayoutReadRetry(
+  worktreeKey: string,
+  resetAttempts = false,
+): void {
+  const pending = pendingLayoutReadVerifications.get(worktreeKey);
+  if (!pending || !pending.retryable) return;
+  cancelLayoutReadRetryTimer(worktreeKey);
+  const attempt = resetAttempts
+    ? 0
+    : (layoutReadRetryAttempts.get(worktreeKey) ?? 0);
+  if (attempt >= DEFAULT_TEMPLATE_RETRY_DELAYS_MS.length) {
+    return;
+  }
+  layoutReadRetryAttempts.set(worktreeKey, attempt + 1);
+  const timer = setTimeout((): void => {
+    layoutReadRetryTimers.delete(worktreeKey);
+    void retryPendingWorktreeLayoutRead(worktreeKey);
+  }, DEFAULT_TEMPLATE_RETRY_DELAYS_MS[attempt]);
+  layoutReadRetryTimers.set(worktreeKey, timer);
+}
+
+/** Whether a worktree is still waiting to verify its persisted layout file. */
+export function isPendingWorktreeLayoutReadVerification(
+  worktreeKey: string,
+): boolean {
+  return pendingLayoutReadVerifications.has(worktreeKey);
+}
+
 function scheduleDefaultTemplateRetry(
   worktreeKey: string,
   resetAttempts = false,
@@ -343,6 +410,30 @@ async function withAutomaticLayoutChanges<T>(
     const remaining = (automaticSaveKeys.get(worktreeKey) ?? 1) - 1;
     if (remaining === 0) automaticSaveKeys.delete(worktreeKey);
     else automaticSaveKeys.set(worktreeKey, remaining);
+  }
+}
+
+async function withAutomaticStructuralRepair<T>(
+  worktreeKey: string,
+  operation: () => Promise<T>,
+): Promise<T> {
+  automaticStructuralRepairKeys.set(
+    worktreeKey,
+    (automaticStructuralRepairKeys.get(worktreeKey) ?? 0) + 1,
+  );
+  try {
+    return await withAutomaticLayoutChanges(worktreeKey, operation);
+  } finally {
+    const remaining = (automaticStructuralRepairKeys.get(worktreeKey) ?? 1) - 1;
+    if (remaining === 0) automaticStructuralRepairKeys.delete(worktreeKey);
+    else automaticStructuralRepairKeys.set(worktreeKey, remaining);
+    const pending = pendingLayoutReadVerifications.get(worktreeKey);
+    if (pending !== undefined && !pending.editedWhilePending) {
+      pendingLayoutReadVerifications.set(worktreeKey, {
+        ...pending,
+        baseline: captureFallbackLayoutBaseline(worktreeKey),
+      });
+    }
   }
 }
 
@@ -676,7 +767,7 @@ export async function prepareAndRepairMountedMinimalLayout(
 
   const repaired = minimalLayoutOnLoad(worktreeKey, currentWithAux);
   const file = JSON.stringify(repaired);
-  return withAutomaticLayoutChanges(
+  return withAutomaticStructuralRepair(
     worktreeKey,
     (): Promise<MountedMinimalRecoveryOutcome> => {
       if (auxiliarySnapshots.length === 0) {
@@ -768,6 +859,7 @@ registerPairedTeardown('panel layouts and popped-out windows', (drops) => {
     hydratedKeys.delete(key);
     customizedKeys.delete(key);
     clearPendingDefaultTemplateRetry(key);
+    clearPendingLayoutReadVerification(key);
     usePanelWindowsStore.getState().disposeWorktreeAuxWindows(key);
     layouts.disposeLayout(key);
   }
@@ -879,6 +971,12 @@ function snapshotLiveWorktreePanelLayout(
 }
 
 function saveNow(worktreeKey: string): Promise<void> {
+  if (
+    pendingLayoutReadVerifications.has(worktreeKey) ||
+    suspendedKeys.has(worktreeKey)
+  ) {
+    return Promise.resolve();
+  }
   // Single-writer property (doc 10 A4), documented at the one save entry
   // point: exactly ONE main window exists per app instance, it owns every
   // aux child window (children are script-less `about:blank` documents whose
@@ -922,6 +1020,7 @@ function saveNow(worktreeKey: string): Promise<void> {
       if (inFlightSaves.get(worktreeKey) === promise) {
         inFlightSaves.delete(worktreeKey);
         failedSaves.add(worktreeKey);
+        ensureDefaultTemplateRetryListener();
       }
     },
   );
@@ -979,6 +1078,7 @@ export async function forkWorktreePanelLayout({
   // the background. Remove it before persisting the copy so selection takes
   // the normal restore path and mounts the copied grid exactly once.
   cancelPendingSave(destinationKey);
+  clearPendingLayoutReadVerification(destinationKey);
   usePanelWindowsStore.getState().disposeWorktreeAuxWindows(destinationKey);
   usePanelLayoutStore.getState().disposeLayout(destinationKey);
   hydratedKeys.delete(destinationKey);
@@ -1006,6 +1106,7 @@ function scheduleSave(worktreeKey: string): void {
   }
   if (
     suspendedKeys.has(worktreeKey) ||
+    pendingLayoutReadVerifications.has(worktreeKey) ||
     (pendingDefaultTemplateRetries.has(worktreeKey) &&
       !customizedKeys.has(worktreeKey))
   ) {
@@ -1181,29 +1282,114 @@ export function createAuxWindowBoundsWatcher(
 export function flushPendingPanelLayoutSaves(): void {
   for (const worktreeKey of Array.from(pendingSaves.keys())) {
     cancelPendingSave(worktreeKey);
+    if (
+      pendingLayoutReadVerifications.has(worktreeKey) ||
+      suspendedKeys.has(worktreeKey)
+    ) {
+      continue;
+    }
     void saveNow(worktreeKey).catch(() => undefined);
   }
 }
 
-/** Commit pending entry layouts before the canonical empty-entry reuse check. */
+/** Whether every dirty layout reached `core-daemon` (CAN-9905). */
+export interface PanelLayoutFlushOutcome {
+  readonly committed: boolean;
+}
+
+/**
+ * Flushes every pending debounced and previously failed panel-layout save and
+ * awaits all in-flight saves so a clean quit can persist snapshots to
+ * `core-daemon` before windows unload and daemon sessions close (CAN-9905).
+ * Never rejects: `committed` is false while any hydrated layout's last save
+ * failed, so main can keep the window for a retry instead of silently
+ * dropping that edit.
+ */
+export async function flushAndAwaitPendingPanelLayoutSaves(): Promise<PanelLayoutFlushOutcome> {
+  const writable = (worktreeKey: string): boolean =>
+    hydratedKeys.has(worktreeKey) &&
+    !suspendedKeys.has(worktreeKey) &&
+    !pendingLayoutReadVerifications.has(worktreeKey);
+  let allFulfilled = true;
+  // An edit made while a flush is awaited lands in the debounce queue after
+  // its snapshot; flush again (bounded) so it is not reported as committed.
+  for (let pass = 0; pass < 3; pass += 1) {
+    const saves: Promise<void>[] = [];
+    const keysToFlush = new Set<string>([
+      ...pendingSaves.keys(),
+      ...failedSaves.keys(),
+    ]);
+    for (const worktreeKey of keysToFlush) {
+      cancelPendingSave(worktreeKey);
+      if (!writable(worktreeKey)) continue;
+      saves.push(saveNow(worktreeKey));
+    }
+    for (const inFlight of inFlightSaves.values()) {
+      saves.push(inFlight);
+    }
+    const results = await Promise.allSettled(saves);
+    if (results.some((result) => result.status === 'rejected'))
+      allFulfilled = false;
+    if (!Array.from(pendingSaves.keys()).some(writable)) break;
+  }
+  const unsaved =
+    Array.from(failedSaves).some(writable) ||
+    Array.from(pendingSaves.keys()).some(writable);
+  return { committed: !unsaved && allFulfilled };
+}
+
+/**
+ * Commit pending and previously failed entry layouts before the canonical
+ * empty-entry reuse check. Returns `{ settled: false }` instead of throwing
+ * when any save fails or a key still awaits layout-read verification so Cowork
+ * task creation proceeds with reuse skipped rather than aborting.
+ */
 export async function flushPanelLayoutSavesForProject(
   projectId: string,
-): Promise<void> {
-  for (const worktreeKey of Array.from(failedSaves)) {
-    if (!worktreeKey.startsWith(`${projectId}/`)) continue;
-    failedSaves.delete(worktreeKey);
-    await saveNow(worktreeKey);
+): Promise<{ readonly settled: boolean }> {
+  let settled = true;
+  for (const worktreeKey of pendingLayoutReadVerifications.keys()) {
+    if (worktreeKey.startsWith(`${projectId}/`)) {
+      settled = false;
+    }
   }
-  for (const worktreeKey of Array.from(pendingSaves.keys())) {
-    if (!worktreeKey.startsWith(`${projectId}/`)) continue;
+  const keysToFlush = new Set<string>([
+    ...Array.from(failedSaves).filter((key) => key.startsWith(`${projectId}/`)),
+    ...Array.from(pendingSaves.keys()).filter((key) =>
+      key.startsWith(`${projectId}/`),
+    ),
+  ]);
+  for (const worktreeKey of keysToFlush) {
     cancelPendingSave(worktreeKey);
-    await saveNow(worktreeKey);
+    if (
+      pendingLayoutReadVerifications.has(worktreeKey) ||
+      suspendedKeys.has(worktreeKey) ||
+      !hydratedKeys.has(worktreeKey)
+    ) {
+      if (pendingLayoutReadVerifications.has(worktreeKey)) {
+        settled = false;
+      }
+      continue;
+    }
+    try {
+      await saveNow(worktreeKey);
+    } catch (error) {
+      reportClientAppError(error);
+      settled = false;
+    }
   }
-  await Promise.all(
-    Array.from(inFlightSaves.entries())
-      .filter(([key]) => key.startsWith(`${projectId}/`))
-      .map(([, promise]) => promise),
-  );
+  const inFlightForProject = Array.from(inFlightSaves.entries())
+    .filter(([key]) => key.startsWith(`${projectId}/`))
+    .map(([, promise]) =>
+      promise.catch((error: unknown) => {
+        reportClientAppError(error);
+        settled = false;
+      }),
+    );
+  if (inFlightForProject.length > 0) {
+    await Promise.all(inFlightForProject);
+  }
+  return { settled };
 }
 
 /**
@@ -1240,6 +1426,9 @@ function installFlushOnTeardown(): void {
   // is not delivered. Double delivery is safe (flush is idempotent).
   window.addEventListener('pagehide', handleWindowTeardown);
   window.addEventListener('beforeunload', handleWindowTeardown);
+  window.__canopyFlushPanelLayoutsBeforeQuit =
+    (): Promise<PanelLayoutFlushOutcome> =>
+      flushAndAwaitPendingPanelLayoutSaves();
 }
 
 /**
@@ -1267,6 +1456,48 @@ function handleLayoutsChanged(
   for (const layoutKey of Object.keys(previous)) {
     if (layouts[layoutKey] === undefined) {
       dropWorktreeLayoutReadAhead(layoutKey);
+    }
+  }
+
+  for (const worktreeKey of Array.from(pendingLayoutReadVerifications.keys())) {
+    const record = layouts[worktreeKey];
+    if (record === undefined) {
+      clearPendingLayoutReadVerification(worktreeKey);
+      continue;
+    }
+    const pending = pendingLayoutReadVerifications.get(worktreeKey);
+    if (
+      pending !== undefined &&
+      !pending.editedWhilePending &&
+      record !== previous[worktreeKey]
+    ) {
+      if (automaticStructuralRepairKeys.has(worktreeKey)) {
+        pendingLayoutReadVerifications.set(worktreeKey, {
+          ...pending,
+          baseline: captureFallbackLayoutBaseline(worktreeKey),
+        });
+      } else {
+        const before = previous[worktreeKey];
+        const fallbackChanged =
+          pending.baseline !== null &&
+          fallbackGridTopologySignature(
+            worktreeKey,
+            pending.baseline.baselinePanelIds,
+          ) !== pending.baseline.signature;
+        const contentChanged =
+          before !== undefined &&
+          (record.revision !== before.revision ||
+            groupContent(record) !== groupContent(before));
+        if (
+          fallbackChanged ||
+          (contentChanged && !automaticSaveKeys.has(worktreeKey))
+        ) {
+          pendingLayoutReadVerifications.set(worktreeKey, {
+            ...pending,
+            editedWhilePending: true,
+          });
+        }
+      }
     }
   }
 
@@ -1322,6 +1553,19 @@ function handleLayoutsChanged(
       continue;
     }
     const ownerKey = getAuxPanelLayoutOwnerKey(layoutKey);
+    if (ownerKey !== null && pendingLayoutReadVerifications.has(ownerKey)) {
+      const pending = pendingLayoutReadVerifications.get(ownerKey);
+      if (
+        pending !== undefined &&
+        !pending.editedWhilePending &&
+        !automaticSaveKeys.has(ownerKey)
+      ) {
+        pendingLayoutReadVerifications.set(ownerKey, {
+          ...pending,
+          editedWhilePending: true,
+        });
+      }
+    }
     if (ownerKey !== null && hydratedKeys.has(ownerKey)) {
       if (
         !suspendedKeys.has(ownerKey) &&
@@ -1346,6 +1590,32 @@ function handleLayoutSizeRevisionsChanged(
   previousLayoutSizeRevisions = layoutSizeRevisions;
 
   const keysToSave = new Set<string>();
+
+  for (const worktreeKey of Array.from(pendingLayoutReadVerifications.keys())) {
+    const record = layouts[worktreeKey];
+    if (record === undefined) {
+      clearPendingLayoutReadVerification(worktreeKey);
+      continue;
+    }
+    if (layoutSizeRevisions[worktreeKey] !== previous[worktreeKey]) {
+      const pending = pendingLayoutReadVerifications.get(worktreeKey);
+      const before = layoutDimensions.get(worktreeKey);
+      const grid = record.grid;
+      if (
+        pending !== undefined &&
+        !pending.editedWhilePending &&
+        !automaticSaveKeys.has(worktreeKey) &&
+        before?.width === grid.width &&
+        before.height === grid.height
+      ) {
+        pendingLayoutReadVerifications.set(worktreeKey, {
+          ...pending,
+          editedWhilePending: true,
+        });
+      }
+      rememberLayoutDimensions(worktreeKey);
+    }
+  }
 
   for (const worktreeKey of Array.from(hydratedKeys)) {
     if (layouts[worktreeKey] === undefined) {
@@ -1378,6 +1648,19 @@ function handleLayoutSizeRevisionsChanged(
       continue;
     }
     const ownerKey = getAuxPanelLayoutOwnerKey(layoutKey);
+    if (ownerKey !== null && pendingLayoutReadVerifications.has(ownerKey)) {
+      const pending = pendingLayoutReadVerifications.get(ownerKey);
+      if (
+        pending !== undefined &&
+        !pending.editedWhilePending &&
+        !automaticSaveKeys.has(ownerKey)
+      ) {
+        pendingLayoutReadVerifications.set(ownerKey, {
+          ...pending,
+          editedWhilePending: true,
+        });
+      }
+    }
     if (ownerKey !== null && hydratedKeys.has(ownerKey)) {
       if (!automaticSaveKeys.has(ownerKey) && !suspendedKeys.has(ownerKey))
         markWorktreeCustomized(ownerKey);
@@ -1693,10 +1976,32 @@ function ensureDefaultTemplateRetryListener(): void {
     window.api.backgroundService.onStatusChanged((status) => {
       if (status.state !== 'ok') return;
       defaultTemplateRecoveryOkGeneration += 1;
+      for (const key of Array.from(pendingLayoutReadVerifications.keys())) {
+        const entry = pendingLayoutReadVerifications.get(key);
+        if (entry?.retryable) {
+          cancelLayoutReadRetryTimer(key);
+          layoutReadRetryAttempts.set(key, 0);
+          void retryPendingWorktreeLayoutRead(key);
+        }
+      }
       for (const key of Array.from(pendingDefaultTemplateRetries.keys())) {
         cancelDefaultTemplateRetryTimer(key);
         defaultTemplateRetryAttempts.set(key, 0);
         void retrySavedDefaultTemplate(key);
+      }
+      for (const key of Array.from(failedSaves)) {
+        if (
+          pendingLayoutReadVerifications.has(key) ||
+          suspendedKeys.has(key) ||
+          !hydratedKeys.has(key) ||
+          inFlightSaves.has(key)
+        ) {
+          continue;
+        }
+        cancelPendingSave(key);
+        void saveNow(key).catch((error: unknown) => {
+          reportClientAppError(error);
+        });
       }
     });
 }
@@ -1825,6 +2130,285 @@ async function retrySavedDefaultTemplate(worktreeKey: string): Promise<void> {
   }
 }
 
+function hasPendingProvisionalEdit(worktreeKey: string): boolean {
+  const pending = pendingLayoutReadVerifications.get(worktreeKey);
+  if (pending === undefined) return false;
+  if (pending.editedWhilePending) return true;
+  if (
+    pending.baseline !== null &&
+    fallbackGridTopologySignature(
+      worktreeKey,
+      pending.baseline.baselinePanelIds,
+    ) !== pending.baseline.signature
+  ) {
+    return true;
+  }
+  return false;
+}
+
+async function retryPendingWorktreeLayoutRead(
+  worktreeKey: string,
+): Promise<void> {
+  const pendingAtStart = pendingLayoutReadVerifications.get(worktreeKey);
+  if (
+    pendingAtStart === undefined ||
+    !pendingAtStart.retryable ||
+    inFlightLayoutReadRetries.has(worktreeKey)
+  ) {
+    return;
+  }
+  cancelLayoutReadRetryTimer(worktreeKey);
+  if (usePanelLayoutStore.getState().layouts[worktreeKey] === undefined) {
+    clearPendingLayoutReadVerification(worktreeKey);
+    return;
+  }
+  inFlightLayoutReadRetries.add(worktreeKey);
+  const generation = panelHydrationGeneration(worktreeKey);
+  const okGenAtStart = defaultTemplateRecoveryOkGeneration;
+  let retryFailed = false;
+  let staleGeneration = false;
+  try {
+    dropWorktreeLayoutReadAhead(worktreeKey);
+    let response: Awaited<ReturnType<typeof readSavedWorktreeLayout>>;
+    try {
+      response = await readSavedWorktreeLayout(worktreeKey);
+    } catch (error) {
+      reportClientAppError(error);
+      if (!isRetryableDefaultTemplateLoadError(error)) {
+        const current = pendingLayoutReadVerifications.get(worktreeKey);
+        if (current !== undefined) {
+          pendingLayoutReadVerifications.set(worktreeKey, {
+            ...current,
+            retryable: false,
+          });
+        }
+        return;
+      }
+      retryFailed = true;
+      return;
+    }
+    if (!isPanelHydrationGenerationCurrent(worktreeKey, generation)) {
+      staleGeneration = true;
+      return;
+    }
+    if (usePanelLayoutStore.getState().layouts[worktreeKey] === undefined) {
+      clearPendingLayoutReadVerification(worktreeKey);
+      return;
+    }
+    if (
+      response.layout === null &&
+      (response.fileState === 'corrupt' || response.fileState === 'present')
+    ) {
+      const current = pendingLayoutReadVerifications.get(worktreeKey);
+      if (current !== undefined) {
+        pendingLayoutReadVerifications.set(worktreeKey, {
+          ...current,
+          retryable: false,
+        });
+      }
+      return;
+    }
+    const mode = getWorkspaceLayoutMode(worktreeKey);
+    if (response.layout !== null) {
+      let browserMigration: Awaited<
+        ReturnType<typeof prepareBrowserPanelMigration>
+      > | null = null;
+      let migrated: SerializablePanelLayoutFile | null = null;
+      let restored = false;
+      let poppedOutMergedBack = false;
+      let editedWhilePending = false;
+      try {
+        browserMigration = await prepareBrowserPanelMigration(
+          worktreeKey,
+          response.layout,
+        );
+        if (!isPanelHydrationGenerationCurrent(worktreeKey, generation)) {
+          staleGeneration = true;
+          return;
+        }
+        if (usePanelLayoutStore.getState().layouts[worktreeKey] === undefined) {
+          clearPendingLayoutReadVerification(worktreeKey);
+          return;
+        }
+        const currentMode = getWorkspaceLayoutMode(worktreeKey);
+        const sanitized = sanitizeRawPlanPanelBindings(browserMigration.layout);
+        migrated = migratePanelLayout(sanitized);
+        if (migrated !== null) {
+          // The recovered file always wins over the provisional grid (CAN-9905):
+          // hydration, Start Page activation and real edits made during the
+          // outage only touched a stand-in, and replacing the saved splits and
+          // pop-outs with it would lose the user's layout. Live resource
+          // panels opened meanwhile (browsers, terminals, file tabs) are merged
+          // into the recovered grid; chats rehydrate from chat state. A real
+          // edit then saves that merged layout.
+          editedWhilePending = hasPendingProvisionalEdit(worktreeKey);
+          migrated = pruneInvalidBoundPanelEntries(migrated);
+          if (currentMode === 'minimal') {
+            migrated = minimalLayoutOnLoad(worktreeKey, migrated);
+          } else {
+            migrated = withoutActivityOnlyPopOuts(migrated);
+          }
+          const liveBefore = usePanelLayoutStore
+            .getState()
+            .serializeLayout(worktreeKey);
+          const merged = preserveLiveResourcePanelsInTemplate(
+            liveBefore,
+            migrated,
+          );
+          await withAutomaticStructuralRepair(worktreeKey, () => {
+            restored = usePanelLayoutStore
+              .getState()
+              .restoreLayout(worktreeKey, merged);
+            if (
+              currentMode === 'advanced' &&
+              restored &&
+              migrated !== null &&
+              migrated.poppedOut !== undefined
+            ) {
+              const windowsStore = usePanelWindowsStore.getState();
+              for (const entry of migrated.poppedOut) {
+                if (
+                  windowsStore.restorePoppedWindow(worktreeKey, entry) ===
+                  'merged-back'
+                ) {
+                  poppedOutMergedBack = true;
+                }
+              }
+            }
+            return Promise.resolve();
+          });
+        }
+      } catch (error) {
+        reportClientAppError(error);
+        // Restore failed after a valid file was read: keep persistence
+        // unhydrated and pending retry so provisional edits cannot overwrite
+        // the unread layout.
+        retryFailed = true;
+        return;
+      }
+      if (migrated === null || !restored) {
+        // A present file failed migration or restore: keep writes blocked
+        // rather than treating an unreadable layout as confirmed absence.
+        const current = pendingLayoutReadVerifications.get(worktreeKey);
+        if (current !== undefined) {
+          pendingLayoutReadVerifications.set(worktreeKey, {
+            ...current,
+            retryable: false,
+          });
+        }
+        return;
+      }
+      if (
+        typeof response.layout !== 'object' ||
+        !('hasUserChanges' in response.layout) ||
+        response.layout.hasUserChanges !== false
+      ) {
+        customizedKeys.add(worktreeKey);
+      }
+      clearPendingLayoutReadVerification(worktreeKey);
+      closeRetiredActivityPanels(worktreeKey);
+      removeScopeUnavailablePanels(worktreeKey);
+      hydratedKeys.add(worktreeKey);
+      rememberLayoutDimensions(worktreeKey);
+      dropWorktreeLayoutReadAhead(worktreeKey);
+      if (browserMigration !== null) {
+        await withAutomaticLayoutChanges(worktreeKey, () =>
+          browserMigration.finalize('restored').catch((error: unknown) => {
+            reportClientAppError(error);
+          }),
+        );
+      }
+      if (editedWhilePending && !suspendedKeys.has(worktreeKey)) {
+        markWorktreeCustomized(worktreeKey);
+        scheduleSave(worktreeKey);
+      } else if (poppedOutMergedBack) {
+        scheduleSave(worktreeKey);
+      }
+      return;
+    }
+    // Confirmed absent on disk: keep verification pending across the async
+    // default-template fetch so resets stay blocked and any user edit made
+    // while the template loads is recorded and preserved.
+    let editedWhilePending = hasPendingProvisionalEdit(worktreeKey);
+    if (
+      !editedWhilePending &&
+      mode === 'advanced' &&
+      !suspendedKeys.has(worktreeKey)
+    ) {
+      const savedDefaultResult =
+        await loadSavedDefaultTemplateForFirstVisit(worktreeKey);
+      if (!isPanelHydrationGenerationCurrent(worktreeKey, generation)) {
+        staleGeneration = true;
+        return;
+      }
+      if (usePanelLayoutStore.getState().layouts[worktreeKey] === undefined) {
+        clearPendingLayoutReadVerification(worktreeKey);
+        return;
+      }
+      editedWhilePending = hasPendingProvisionalEdit(worktreeKey);
+      if (
+        !editedWhilePending &&
+        !suspendedKeys.has(worktreeKey) &&
+        getWorkspaceLayoutMode(worktreeKey) === 'advanced' &&
+        savedDefaultResult.status === 'ok' &&
+        savedDefaultResult.template !== null
+      ) {
+        await withAutomaticStructuralRepair(worktreeKey, () => {
+          if (
+            applyLoadedDefaultTemplate(
+              worktreeKey,
+              savedDefaultResult.template,
+              { preserveLiveResources: true },
+            )
+          ) {
+            closeRetiredActivityPanels(worktreeKey);
+            removeScopeUnavailablePanels(worktreeKey);
+          }
+          return Promise.resolve();
+        });
+      } else if (
+        !editedWhilePending &&
+        savedDefaultResult.status === 'failed'
+      ) {
+        const nextBaseline = captureFallbackLayoutBaseline(worktreeKey);
+        if (nextBaseline !== null) {
+          pendingDefaultTemplateRetries.set(worktreeKey, nextBaseline);
+          scheduleDefaultTemplateRetry(worktreeKey, true);
+        }
+      }
+    }
+    clearPendingLayoutReadVerification(worktreeKey);
+    hydratedKeys.add(worktreeKey);
+    rememberLayoutDimensions(worktreeKey);
+    dropWorktreeLayoutReadAhead(worktreeKey);
+    if (editedWhilePending && !suspendedKeys.has(worktreeKey)) {
+      markWorktreeCustomized(worktreeKey);
+      scheduleSave(worktreeKey);
+    }
+  } finally {
+    inFlightLayoutReadRetries.delete(worktreeKey);
+    const pendingEntry = pendingLayoutReadVerifications.get(worktreeKey);
+    if (
+      (retryFailed || staleGeneration) &&
+      pendingEntry !== undefined &&
+      pendingEntry.retryable
+    ) {
+      if (
+        staleGeneration ||
+        defaultTemplateRecoveryOkGeneration !== okGenAtStart
+      ) {
+        layoutReadRetryAttempts.set(worktreeKey, 0);
+        void retryPendingWorktreeLayoutRead(worktreeKey);
+      } else {
+        scheduleLayoutReadRetry(
+          worktreeKey,
+          !isPanelHydrationGenerationCurrent(worktreeKey, generation),
+        );
+      }
+    }
+  }
+}
+
 /**
  * Reads a worktree's saved layout from its store. A layout read ahead when
  * the user pointed at or pressed the worktree's row answers at once while it
@@ -1908,6 +2492,11 @@ export function ensureWorktreePanelLayout(worktreeKey: string): Promise<void> {
     };
     if (!(await ensureTerminalsHydratedIfMinimal())) return;
     if (usePanelLayoutStore.getState().layouts[worktreeKey] !== undefined) {
+      if (pendingLayoutReadVerifications.has(worktreeKey)) {
+        await retryPendingWorktreeLayoutRead(worktreeKey);
+        if (!isPanelHydrationGenerationCurrent(worktreeKey, generation)) return;
+        return;
+      }
       if (mode === 'minimal') {
         if (!repairMinimalLayoutOnRevisit(worktreeKey)) return;
       } else if (
@@ -1925,18 +2514,42 @@ export function ensureWorktreePanelLayout(worktreeKey: string): Promise<void> {
     }
     let restored = false;
     let savedWorktreeLayoutConfirmedAbsent = false;
+    let savedLayoutReadFailed = false;
+    let savedLayoutReadRetryable = false;
+    const okGenAtLayoutReadStart = defaultTemplateRecoveryOkGeneration;
     let poppedOutMergedBack = false;
     let browserMigration: Awaited<
       ReturnType<typeof prepareBrowserPanelMigration>
     > | null = null;
     try {
-      // A failed read falls back to the default layout, like any other
-      // failure in here.
-      if (savedLayoutRead.status === 'rejected') throw savedLayoutRead.reason;
-      const response =
-        savedLayoutRead.value ?? (await readSavedWorktreeLayout(worktreeKey));
+      // A failed read mounts a provisional default grid without hydrating
+      // persistence so writes cannot overwrite an unread saved layout.
+      let response: Awaited<ReturnType<typeof readSavedWorktreeLayout>>;
+      try {
+        if (savedLayoutRead.status === 'rejected') {
+          throw savedLayoutRead.reason;
+        }
+        response =
+          savedLayoutRead.value ?? (await readSavedWorktreeLayout(worktreeKey));
+      } catch (readError) {
+        savedLayoutReadFailed = true;
+        savedLayoutReadRetryable =
+          isRetryableDefaultTemplateLoadError(readError);
+        throw readError;
+      }
       if (!isPanelHydrationGenerationCurrent(worktreeKey, generation)) return;
-      savedWorktreeLayoutConfirmedAbsent = response.layout === null;
+      if (
+        response.layout === null &&
+        (response.fileState === 'corrupt' || response.fileState === 'present')
+      ) {
+        savedLayoutReadFailed = true;
+        savedLayoutReadRetryable = false;
+        throw new Error('Unreadable or corrupt persisted panel layout file.');
+      }
+      savedWorktreeLayoutConfirmedAbsent =
+        response.layout === null &&
+        response.fileState !== 'corrupt' &&
+        response.fileState !== 'present';
       if (
         response.layout !== null &&
         (typeof response.layout !== 'object' ||
@@ -2009,7 +2622,7 @@ export function ensureWorktreePanelLayout(worktreeKey: string): Promise<void> {
       ensureDefaultTemplateRetryListener();
       okGenAtTemplateStart = defaultTemplateRecoveryOkGeneration;
       const savedDefaultResult: FirstVisitDefaultTemplateResult =
-        mode === 'advanced'
+        mode === 'advanced' && !savedLayoutReadFailed
           ? await loadSavedDefaultTemplateForFirstVisit(worktreeKey)
           : { status: 'ok', template: null };
       if (!isPanelHydrationGenerationCurrent(worktreeKey, generation)) return;
@@ -2059,6 +2672,31 @@ export function ensureWorktreePanelLayout(worktreeKey: string): Promise<void> {
     // saved default, drops its Activity panel.
     closeRetiredActivityPanels(worktreeKey);
     removeScopeUnavailablePanels(worktreeKey);
+    if (savedLayoutReadFailed) {
+      clearPendingDefaultTemplateRetry(worktreeKey);
+      cancelPendingSave(worktreeKey);
+      const baseline = captureFallbackLayoutBaseline(worktreeKey);
+      pendingLayoutReadVerifications.set(worktreeKey, {
+        retryable: savedLayoutReadRetryable,
+        baseline,
+        editedWhilePending: false,
+      });
+      ensureDefaultTemplateRetryListener();
+      if (savedLayoutReadRetryable) {
+        if (defaultTemplateRecoveryOkGeneration !== okGenAtLayoutReadStart) {
+          layoutReadRetryAttempts.set(worktreeKey, 0);
+          void retryPendingWorktreeLayoutRead(worktreeKey);
+        } else {
+          scheduleLayoutReadRetry(worktreeKey, true);
+        }
+      }
+      rememberLayoutDimensions(worktreeKey);
+      dropWorktreeLayoutReadAhead(worktreeKey);
+      void maybeOpenStartPage(worktreeKey, generation, true, (operation) =>
+        withAutomaticLayoutChanges(worktreeKey, operation),
+      );
+      return;
+    }
     if (pendingDefaultTemplateRetries.get(worktreeKey) === null) {
       const baseline = captureFallbackLayoutBaseline(worktreeKey);
       if (baseline !== null) {
@@ -2269,7 +2907,10 @@ export async function resetLayoutToDefault(
   // the reset outright: the rebuild would discard the recovery panel for the
   // session while `scheduleSave` silently skips suspended keys — reporting a
   // success that never reaches disk and returns undone on restart.
-  if (suspendedKeys.has(worktreeKey)) {
+  if (
+    suspendedKeys.has(worktreeKey) ||
+    pendingLayoutReadVerifications.has(worktreeKey)
+  ) {
     return false;
   }
   // Resolve the saved default template BEFORE tearing down the live layout or
@@ -2291,7 +2932,10 @@ export async function resetLayoutToDefault(
   if (store.layouts[worktreeKey] === undefined) {
     return false;
   }
-  if (suspendedKeys.has(worktreeKey)) {
+  if (
+    suspendedKeys.has(worktreeKey) ||
+    pendingLayoutReadVerifications.has(worktreeKey)
+  ) {
     return false;
   }
   cancelPendingSave(worktreeKey);

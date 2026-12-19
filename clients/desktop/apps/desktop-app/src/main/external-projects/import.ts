@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { access, cp, mkdir, stat } from 'node:fs/promises';
+import { setTimeout as delay } from 'node:timers/promises';
 import { dirname, join } from 'node:path';
 import {
   createExternalChatDestination,
@@ -31,8 +32,15 @@ import {
   type SidebarItem,
 } from '@canopy/desktop-shared/types';
 import { publishCodexReconstructionSeed } from '@canopy/core-runtime/node/agent/providers/codex';
-import { upsertPersistedChatTabs } from '../lib/chat-tab-dispatch-utils';
+import { insertMissingPersistedChatTabs } from '../lib/chat-tab-dispatch-utils';
 import { isChatStateConstructionAdmitted } from '../services/chat-state-construction-gate';
+import { isElectronDaemonPreForwardRefusal } from '../canopy-runtime/electron-daemon-connection';
+import { isCanopyAnswer } from '@canopy/core-client/outcome';
+import { toCanopyClientError } from '@canopy/core-client';
+import {
+  CORE_WORKSPACE_EXTERNAL_PROJECT_LEDGER_FULL_CODE,
+  CORE_WORKSPACE_EXTERNAL_PROJECT_LEDGER_MAX_SESSIONS,
+} from '@canopy/protocol/canopy-core';
 import {
   claudeProjectDirCandidates,
   getClaudeCodeProjectsDir,
@@ -63,7 +71,9 @@ import {
   recordExternalProjectImport,
   recordExternalProjectSessionImports,
   findImportedSession,
+  isExternalProjectLedgerOutcomeUnknown,
   removeExternalProjectImport,
+  withExternalProjectLedgerCommit,
   type ExternalProjectImportedSession,
   type ExternalProjectSessionImport,
 } from './ledger';
@@ -114,8 +124,109 @@ const MAX_IMPORT_SCOPE_BYTES = 128 * 1024 * 1024;
  * given back pay for are bounded rather than one per waiting chat.
  */
 const MAX_IMPORT_BUDGET_ROUNDS = 4;
+/**
+ * Sessions whose transcript projected no messages, by session and the source
+ * revision read before that projection (see {@link sourceRevisionOf}). A
+ * Retry skips them without reading again, and the planner leaves them out of
+ * its per-run chat cap, so a run of empty newest transcripts cannot spend
+ * every budget round of every attempt before an older importable chat. The
+ * revision is the source files' current size and modification time, not the
+ * scan's snapshot (a Retry resubmits the same scan), so a transcript that
+ * changed since is read again. Bounded; the oldest confirmations go first.
+ */
+const MAX_CONFIRMED_EMPTY_SESSIONS = 4096;
+const confirmedEmptySessions = new Map<string, string>();
+
+function confirmedEmptyKey(session: DiscoveredSession): string {
+  return JSON.stringify([
+    session.provider,
+    session.storeId ?? session.id,
+    session.sourcePath,
+  ]);
+}
+
+/** Size and modification time of a file, or null when it cannot be read. */
+async function fileRevision(
+  path: string,
+): Promise<readonly [number, number] | null> {
+  try {
+    const info = await stat(path);
+    return [info.size, info.mtimeMs];
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The current revision of what a session's projection reads: its source and
+ * its backing record, each with a SQLite write-ahead log beside it if any
+ * (a committed row may sit there before the store file changes). Null when a
+ * source cannot be read, so nothing is remembered or skipped for it.
+ */
+async function sourceRevisionOf(
+  session: DiscoveredSession,
+): Promise<string | null> {
+  const paths = [session.sourcePath, session.backing?.sourcePath].filter(
+    (path): path is string => path !== undefined,
+  );
+  const revisions: unknown[] = [session.id, session.backing?.id ?? null];
+  for (const path of paths) {
+    const source = await fileRevision(path);
+    if (!source) return null;
+    revisions.push(path, source, await fileRevision(`${path}-wal`));
+  }
+  return JSON.stringify(revisions);
+}
+
+function rememberConfirmedEmpty(
+  session: DiscoveredSession,
+  revision: string | null | undefined,
+): void {
+  if (typeof revision !== 'string') return;
+  const key = confirmedEmptyKey(session);
+  confirmedEmptySessions.delete(key);
+  confirmedEmptySessions.set(key, revision);
+  while (confirmedEmptySessions.size > MAX_CONFIRMED_EMPTY_SESSIONS) {
+    const oldest = confirmedEmptySessions.keys().next();
+    if (oldest.done) break;
+    confirmedEmptySessions.delete(oldest.value);
+  }
+}
+
+/**
+ * The sessions read empty before whose sources are unchanged now. Only
+ * sessions with a remembered confirmation are checked.
+ */
+async function confirmedEmptySessionsOf(
+  sessions: readonly DiscoveredSession[],
+): Promise<Set<DiscoveredSession>> {
+  const confirmed = new Set<DiscoveredSession>();
+  for (const session of sessions) {
+    const remembered = confirmedEmptySessions.get(confirmedEmptyKey(session));
+    if (remembered === undefined) continue;
+    if ((await sourceRevisionOf(session)) === remembered)
+      confirmed.add(session);
+  }
+  return confirmed;
+}
+
+function recordNoMessages(
+  outcome: ChatImportOutcome,
+  session: DiscoveredSession,
+): void {
+  outcome.chatsSkipped += 1;
+  outcome.messages.push(
+    `Skipped "${session.title ?? session.id}": no messages to import.`,
+  );
+}
 /** Per-project result messages kept verbatim; the rest fold into a count. */
 const MAX_RESULT_MESSAGES = 5;
+/** A destination this run created holds a chat saved meanwhile, so it stays. */
+const KEPT_DESTINATION_MESSAGE =
+  'The new chat destination was kept because it is in use or could not be checked.';
+/** A worktree this run created is a checkout the user may have edited. */
+const KEPT_WORKTREE_MESSAGE =
+  'The new worktree was kept so that no change made in it is lost.';
 /**
  * Provider session ids reach a path join when a transcript is copied for the
  * destination cwd; anything outside this shape is imported read-only instead.
@@ -430,6 +541,13 @@ export interface ChatImportOutcome {
   chatsSkipped: number;
   /** Skips a retry could plausibly fix (transient read or save failures). */
   retryableSkips: number;
+  /**
+   * Item-level outcomes (a kept destination, a full or unsaved record, chats
+   * left for a later run): shown ahead of `messages`, so per-chat details
+   * never push them out of the visible slots.
+   */
+  notices: string[];
+  /** Per-chat details. */
   messages: string[];
   /** Sessions that became persisted tabs, for the ledger. */
   imported: ImportedChatRecord[];
@@ -438,6 +556,11 @@ export interface ChatImportOutcome {
    * destination and its ledger record stay until a Retry settles them.
    */
   unresolved?: boolean;
+  /**
+   * A destination recorded on the ledger entry was kept by a rollback, so
+   * the entry (even a provisional one) stays and a Retry lands there.
+   */
+  keptDestination?: boolean;
 }
 
 function sortNewestFirst(
@@ -465,12 +588,29 @@ function plannedBytes(session: DiscoveredSession): number {
 export interface ChatImportPlan {
   /** Native sessions not yet imported. */
   pendingCount: number;
+  /** Ledger receipt slots still available for this project. */
+  room: number;
   /** Pending sessions past the per-project chat cap, left for the next run. */
   truncated: number;
-  /** The first {@link MAX_CHATS_PER_PROJECT} pending sessions, newest first. */
+  /**
+   * Pending sessions past the room left in the ledger, never retried. An
+   * oversized transcript takes no room, so it is never counted here.
+   */
+  full: number;
+  /**
+   * The first {@link MAX_CHATS_PER_PROJECT} pending sessions, newest first,
+   * plus every pending session already read empty at its current revision
+   * (`confirmed-empty`), which is never read again and takes no place in the
+   * cap, the room or the byte budget.
+   */
   entries: Array<{
     session: DiscoveredSession;
-    status: 'admitted' | 'too-large' | 'over-budget';
+    status:
+      | 'admitted'
+      | 'too-large'
+      | 'over-budget'
+      | 'over-room'
+      | 'confirmed-empty';
     plannedBytes: number;
   }>;
 }
@@ -478,11 +618,18 @@ export interface ChatImportPlan {
 /**
  * Decides, before anything is read, which sessions this run imports: the
  * newest native sessions the ledger does not know yet, up to the chat cap,
- * each within the per-chat cap, together within the scope budget.
+ * each within the per-chat cap, together within the scope budget and
+ * available ledger room. When ledger room remains, candidates past the
+ * initial slot count stay in the plan (`over-room`) within the per-run cap so
+ * slots freed by empty or failed projections can be refilled before reporting
+ * older chats as full.
  */
 export function planChatImports(
   sessions: readonly DiscoveredSession[],
   alreadyImported: Readonly<Record<string, ExternalProjectImportedSession>>,
+  room = Infinity,
+  /** Sessions already read empty at their current source revision. */
+  confirmedEmpty: ReadonlySet<DiscoveredSession> = new Set(),
 ): ChatImportPlan {
   const pending = sortNewestFirst(
     sessions.filter(
@@ -490,21 +637,49 @@ export function planChatImports(
         session.native && !findImportedSession(alreadyImported, session),
     ),
   );
+  const availableRoom = Math.max(0, room);
   let admittedBytes = 0;
-  const entries = pending
-    .slice(0, MAX_CHATS_PER_PROJECT)
-    .map((session): ChatImportPlan['entries'][number] => {
-      const bytes = plannedBytes(session);
-      if (bytes > MAX_IMPORT_TRANSCRIPT_BYTES)
-        return { session, status: 'too-large', plannedBytes: bytes };
-      if (admittedBytes + bytes > MAX_IMPORT_SCOPE_BYTES)
-        return { session, status: 'over-budget', plannedBytes: bytes };
+  let left = availableRoom;
+  let truncated = 0;
+  let full = 0;
+  const entries: ChatImportPlan['entries'] = [];
+  /** Entries that count toward {@link MAX_CHATS_PER_PROJECT}. */
+  let capped = 0;
+  for (const session of pending) {
+    const bytes = plannedBytes(session);
+    if (confirmedEmpty.has(session)) {
+      entries.push({ session, status: 'confirmed-empty', plannedBytes: bytes });
+      continue;
+    }
+    // An oversized transcript is never read or recorded, so it takes no
+    // ledger room from a chat that can be imported.
+    const tooLarge = bytes > MAX_IMPORT_TRANSCRIPT_BYTES;
+    if (!tooLarge && availableRoom === 0) {
+      full += 1;
+      continue;
+    }
+    if (capped === MAX_CHATS_PER_PROJECT) {
+      truncated += 1;
+      continue;
+    }
+    capped += 1;
+    if (tooLarge)
+      entries.push({ session, status: 'too-large', plannedBytes: bytes });
+    else if (left === 0)
+      entries.push({ session, status: 'over-room', plannedBytes: bytes });
+    else if (admittedBytes + bytes > MAX_IMPORT_SCOPE_BYTES)
+      entries.push({ session, status: 'over-budget', plannedBytes: bytes });
+    else {
+      left -= 1;
       admittedBytes += bytes;
-      return { session, status: 'admitted', plannedBytes: bytes };
-    });
+      entries.push({ session, status: 'admitted', plannedBytes: bytes });
+    }
+  }
   return {
     pendingCount: pending.length,
-    truncated: Math.max(0, pending.length - MAX_CHATS_PER_PROJECT),
+    room: availableRoom,
+    truncated,
+    full,
     entries,
   };
 }
@@ -513,6 +688,11 @@ export interface ChatTabContext {
   cwd: string;
   attachmentsDir: string;
   transcripts: StoreTranscripts;
+  /**
+   * Each session's source revision, read before its projection, so an empty
+   * result is remembered against what was actually read.
+   */
+  sourceRevisions?: ReadonlyMap<DiscoveredSession, string | null>;
 }
 
 export interface PreparedChatTab {
@@ -539,16 +719,61 @@ function recordProjectionFailure(
  * projected first, so every T3 thread that needs T3 Code's text, unbacked or
  * demoted, is known before the T3 store is read and one copy of it serves
  * them all.
+ *
+ * Projection writes durable files (attachments, a Claude transcript copy, a
+ * Codex reconstruction seed), so nothing is read for a chat that could not be
+ * kept. Once `slots` chats have projected messages, or are waiting for T3's
+ * text and would fill the rest, the later chats are not read at all: their
+ * positions come back in `unread`, unsettled, for a later round or run. A
+ * T3 thread's text fallback reserves its slot in plan order during the
+ * native pass, so a later chat cannot take the slot of an earlier one. Its
+ * size is known before the read, so a fallback that would take the chats
+ * past `bytesLeft` is not read either: it comes back in `deferred`, settled,
+ * as a budget leftover for the next run.
  */
 export async function prepareChatTabs(
   sessions: readonly DiscoveredSession[],
   destination: ChatTabContext,
   outcome: ChatImportOutcome,
   onSettled: () => void = () => undefined,
-): Promise<Array<PreparedChatTab | null>> {
+  slots = Infinity,
+  bytesLeft = Infinity,
+): Promise<{
+  results: Array<PreparedChatTab | null>;
+  unread: number[];
+  deferred: number[];
+}> {
   const results: Array<PreparedChatTab | null> = sessions.map(() => null);
-  const fallbacks: Array<{ index: number; demotedBecause?: string }> = [];
+  const unread: number[] = [];
+  const deferred: number[] = [];
+  /** Chats that projected messages, and the source bytes they charge. */
+  let filled = 0;
+  let usedBytes = 0;
+  /** Slots and bytes held for T3 text fallbacks not yet read. */
+  let reserved = 0;
+  let reservedBytes = 0;
+  const fallbacks: Array<{
+    index: number;
+    demotedBecause?: string;
+    /** Within the caps, so its text is read (an oversized copy is not). */
+    readsText: boolean;
+  }> = [];
+  const keep = (index: number, result: PreparedChatTab | null): void => {
+    results[index] = result;
+    if (!result) return;
+    filled += 1;
+    usedBytes += result.sourceBytes;
+  };
   for (const [index, session] of sessions.entries()) {
+    // A slot or bytes an earlier chat holds for its T3 text are not this
+    // chat's: it is not read, and waits for a later round or run.
+    if (
+      filled + reserved >= slots ||
+      usedBytes + reservedBytes + plannedBytes(session) > bytesLeft
+    ) {
+      unread.push(index);
+      continue;
+    }
     let attempt: NativeAttempt;
     try {
       attempt = await attemptNative(session, destination);
@@ -558,37 +783,68 @@ export async function prepareChatTabs(
       continue;
     }
     if (attempt.kind === 't3-text') {
-      fallbacks.push({ index, demotedBecause: attempt.demotedBecause });
+      const bytes = session.sizeBytes;
+      // An oversized text copy fails before anything is read, so it holds
+      // nothing; one that fits the per-chat cap but not what is left of the
+      // budget is never read.
+      const oversized = bytes > MAX_IMPORT_TRANSCRIPT_BYTES;
+      if (!oversized && usedBytes + reservedBytes + bytes > bytesLeft) {
+        deferred.push(index);
+        onSettled();
+        continue;
+      }
+      if (!oversized) {
+        reserved += 1;
+        reservedBytes += bytes;
+      }
+      fallbacks.push({
+        index,
+        demotedBecause: attempt.demotedBecause,
+        readsText: !oversized,
+      });
       continue;
     }
-    results[index] = await tabFromProjection(
-      session,
-      attempt.projection,
-      destination,
-      outcome,
+    keep(
+      index,
+      await tabFromProjection(
+        session,
+        attempt.projection,
+        destination,
+        outcome,
+      ),
     );
     onSettled();
   }
-  destination.transcripts.demote(
+  // Only these threads' text is read from the T3 store, in one read.
+  destination.transcripts.approveText(
     fallbacks
-      .filter((entry) => entry.demotedBecause !== undefined)
+      .filter((entry) => entry.readsText)
       .map((entry) => sessions[entry.index]),
   );
+  // Every fallback here holds its slot and bytes from the native pass, so
+  // each one fits; a result charges its own bytes through `keep`.
   for (const { index, demotedBecause } of fallbacks) {
     const session = sessions[index];
     try {
-      results[index] = await tabFromProjection(
-        session,
-        await projectT3Text(session, destination, demotedBecause),
-        destination,
-        outcome,
+      keep(
+        index,
+        await tabFromProjection(
+          session,
+          await projectT3Text(session, destination, demotedBecause),
+          destination,
+          outcome,
+        ),
       );
     } catch (error) {
       recordProjectionFailure(session, error, outcome);
     }
     onSettled();
   }
-  return results;
+  return {
+    results,
+    unread: unread.sort((left, right) => left - right),
+    deferred,
+  };
 }
 
 async function tabFromProjection(
@@ -600,10 +856,8 @@ async function tabFromProjection(
   const { projected, demotedBecause, sourceBytes } = projection;
   outcome.messages.push(...projected.warnings);
   if (projected.messages.length === 0) {
-    outcome.chatsSkipped += 1;
-    outcome.messages.push(
-      `Skipped "${session.title ?? session.id}": no messages to import.`,
-    );
+    rememberConfirmedEmpty(session, destination.sourceRevisions?.get(session));
+    recordNoMessages(outcome, session);
     return null;
   }
   let continuation: Partial<PersistedChatTab>;
@@ -649,14 +903,25 @@ async function tabFromProjection(
   return { tab, sourceBytes };
 }
 
+export interface PreparedChatImportsResult {
+  prepared: Array<{ session: DiscoveredSession; tab: PersistedChatTab }>;
+  /**
+   * Non-oversized planned candidates not admitted by the end of the run
+   * (either because ledger room filled or because the per-run byte/round
+   * budget was reached).
+   */
+  unadmitted: number;
+}
+
 /**
  * Projects the planned chats. Admitted chats are read and projected first;
- * a chat that fails or projects smaller than planned gives its bytes back,
- * and the chats the plan left over the budget are admitted in order against
- * what was actually projected, in further rounds until none fits or
- * {@link MAX_IMPORT_BUDGET_ROUNDS} rounds have run. Each round reads only its
- * own chats from a SQLite store. Returns the prepared tabs in plan order
- * (newest first).
+ * a chat that fails, projects zero messages, or projects smaller than planned
+ * gives its ledger slot and bytes back, and waiting chats (`over-budget` and
+ * `over-room`) are admitted in order against the remaining room and byte
+ * budget, in further rounds until none fits or {@link MAX_IMPORT_BUDGET_ROUNDS}
+ * rounds have run. Each round reads only its own chats from a SQLite store.
+ * Returns the prepared tabs in plan order (newest first) alongside the count
+ * of waiting/budget-deferred candidates.
  */
 export async function prepareChatImports(args: {
   plan: ChatImportPlan;
@@ -665,7 +930,7 @@ export async function prepareChatImports(args: {
   attachmentsDir: string;
   outcome: ChatImportOutcome;
   onProgress: (completed: number, total: number) => void;
-}): Promise<Array<{ session: DiscoveredSession; tab: PersistedChatTab }>> {
+}): Promise<PreparedChatImportsResult> {
   const { plan, outcome } = args;
   const entries = plan.entries;
   const total = entries.length;
@@ -675,20 +940,16 @@ export async function prepareChatImports(args: {
     args.onProgress(completed, total);
   };
   args.onProgress(completed, total);
-  let round: number[] = [];
   let waiting: number[] = [];
   for (const [index, { session, status, plannedBytes }] of entries.entries()) {
-    if (status === 'admitted') round.push(index);
-    else if (status === 'over-budget') waiting.push(index);
-    else {
-      // Never admissible, so never retryable; decided here so an oversized
-      // session cannot be mistaken for a budget leftover.
-      outcome.chatsSkipped += 1;
-      outcome.messages.push(
-        `Skipped "${session.title ?? session.id}": ${new TranscriptTooLargeError(plannedBytes).message}.`,
-      );
+    if (status === 'too-large') {
+      skipTooLarge(outcome, session, plannedBytes);
       settle();
-    }
+    } else if (status === 'confirmed-empty') {
+      // Already read empty at this revision: no read, no slot, no round.
+      recordNoMessages(outcome, session);
+      settle();
+    } else waiting.push(index);
   }
   const kept: Array<{
     index: number;
@@ -696,28 +957,81 @@ export async function prepareChatImports(args: {
     tab: PersistedChatTab;
   }> = [];
   let chargedBytes = 0;
-  let overBudget = 0;
+  let deferred = 0;
   let rounds = 0;
   // One reader for every round: a round reads only its own chats from a
   // SQLite store, in at most one more copy of each store, so the caps bound
   // what crosses the worker as well as what is projected.
   const transcripts = new StoreTranscripts(args.runner, []);
+  const sourceRevisions = new Map<DiscoveredSession, string | null>();
   const context: ChatTabContext = {
     cwd: args.cwd,
     attachmentsDir: args.attachmentsDir,
     transcripts,
+    sourceRevisions,
   };
+  /**
+   * Takes waiting chats, in plan order, within the byte budget: up to
+   * `count` of them, so a round never reads past what its slots, or the
+   * widening refill below, can use.
+   */
+  const admit = (count: number): number[] => {
+    let reservedBytes = chargedBytes;
+    const next: number[] = [];
+    const stillWaiting: number[] = [];
+    for (const index of waiting) {
+      const bytes = entries[index].plannedBytes;
+      if (
+        next.length < count &&
+        reservedBytes + bytes <= MAX_IMPORT_SCOPE_BYTES
+      ) {
+        next.push(index);
+        reservedBytes += bytes;
+      } else stillWaiting.push(index);
+    }
+    waiting = stillWaiting;
+    return next;
+  };
+  let round = admit(plan.room);
   while (round.length > 0) {
     const sessions = round.map((index) => entries[index].session);
+    for (const session of sessions)
+      sourceRevisions.set(session, await sourceRevisionOf(session));
     transcripts.admit(sessions);
-    const results = await prepareChatTabs(sessions, context, outcome, settle);
+    const {
+      results,
+      unread,
+      deferred: overBudget,
+    } = await prepareChatTabs(
+      sessions,
+      context,
+      outcome,
+      settle,
+      plan.room - kept.length,
+      MAX_IMPORT_SCOPE_BYTES - chargedBytes,
+    );
+    // A T3 text copy over what is left of the budget was never read; it is a
+    // budget leftover like the chats this run did not admit.
+    deferred += overBudget.length;
+    // Chats the free slots did not need were never read; they wait again in
+    // plan order, and a later round's store read includes them again.
+    if (unread.length > 0) {
+      transcripts.release(unread.map((position) => sessions[position]));
+      waiting = [...unread.map((position) => round[position]), ...waiting].sort(
+        (left, right) => left - right,
+      );
+    }
     for (const [position, result] of results.entries()) {
       if (!result) continue;
+      if (kept.length >= plan.room) {
+        deferred += 1;
+        continue;
+      }
       // Charged by what was actually projected: a T3 thread that fell back
       // to its T3 text costs that text, not the native record it was
       // planned for.
       if (chargedBytes + result.sourceBytes > MAX_IMPORT_SCOPE_BYTES) {
-        overBudget += 1;
+        deferred += 1;
         continue;
       }
       chargedBytes += result.sourceBytes;
@@ -729,55 +1043,111 @@ export async function prepareChatImports(args: {
     }
     rounds += 1;
     // Each round copies the stores its chats read from once more, so a run
-    // stops refilling the budget after MAX_IMPORT_BUDGET_ROUNDS; the chats
-    // still waiting are left for the next run like any over-budget chat.
-    if (rounds >= MAX_IMPORT_BUDGET_ROUNDS) break;
-    let reservedBytes = chargedBytes;
-    const next: number[] = [];
-    const stillWaiting: number[] = [];
-    for (const index of waiting) {
-      const bytes = entries[index].plannedBytes;
-      if (reservedBytes + bytes <= MAX_IMPORT_SCOPE_BYTES) {
-        next.push(index);
-        reservedBytes += bytes;
-      } else stillWaiting.push(index);
-    }
-    round = next;
-    waiting = stillWaiting;
+    // stops refilling after MAX_IMPORT_BUDGET_ROUNDS; stop immediately too
+    // once every remaining ledger slot is filled.
+    if (rounds >= MAX_IMPORT_BUDGET_ROUNDS || kept.length >= plan.room) break;
+    // A refill admits twice as many waiting chats per free slot each round
+    // (still within the byte budget), so a run of empty or failed newest
+    // transcripts cannot use up every round one slot at a time. Only as many
+    // as the free slots take are projected; the rest stay unread and wait.
+    round = admit((plan.room - kept.length) * 2 ** rounds);
   }
   if (waiting.length > 0) {
     completed += waiting.length;
     args.onProgress(completed, total);
   }
-  overBudget += waiting.length;
-  if (overBudget > 0) {
-    // Left-out chats are not ledgered, so the next run picks them up with a
-    // fresh budget.
-    outcome.chatsSkipped += overBudget;
-    outcome.retryableSkips += overBudget;
-    outcome.messages.push(
-      `${overBudget} ${overBudget === 1 ? 'chat was' : 'chats were'} left out to keep this import under ${Math.round(MAX_IMPORT_SCOPE_BYTES / (1024 * 1024))} MB. Import again to add ${overBudget === 1 ? 'it' : 'them'}.`,
-    );
-  }
-  return kept
-    .sort((left, right) => left.index - right.index)
-    .map(({ session, tab }) => ({ session, tab }));
+  return {
+    prepared: kept
+      .sort((left, right) => left.index - right.index)
+      .map(({ session, tab }) => ({ session, tab })),
+    unadmitted: deferred + waiting.length,
+  };
 }
 
 /**
- * Undo an empty chat destination. Nothing user-visible references it yet
- * (tabs are written last), so a batch whose sessions all failed must not
- * leave a mystery worktree or Work Entry behind.
+ * Never admissible, so never retryable; decided before anything is read so an
+ * oversized session cannot be mistaken for a budget leftover.
  */
-function rollbackChatDestination(
+function skipTooLarge(
+  outcome: ChatImportOutcome,
+  session: DiscoveredSession,
+  bytes: number,
+): void {
+  outcome.chatsSkipped += 1;
+  outcome.messages.push(
+    `Skipped "${session.title ?? session.id}": ${new TranscriptTooLargeError(bytes).message}.`,
+  );
+}
+
+/**
+ * Undo a Cowork Work Entry this run created, so a batch that saved no chat
+ * leaves no mystery Work Entry behind. The destination is in the sidebar from
+ * creation on, so a user may have saved a chat there or renamed, pinned or
+ * marked it done meanwhile: it is removed only while it still holds no chat
+ * and no user change, and kept when that cannot be read or the removal does
+ * not confirm. A
+ * single-repo worktree is always kept: it is a checkout the user may already
+ * have edited, and removing it would lose those edits. Returns whether the
+ * destination was kept.
+ */
+async function rollbackChatDestination(
   workspace: DestinationWorkspace,
   worktreeId: string,
-): Promise<void> {
-  return rollbackExternalChatDestination(
-    externalProjectChatDestinationPort,
-    workspace,
-    worktreeId,
-  );
+): Promise<boolean> {
+  if (workspace.type !== 'cowork') return true;
+  // The deletion fence drains saves already admitted to the scope and refuses
+  // new ones, so the emptiness check (live and archived chats) and the
+  // removal see the same scope. Where the fence is unavailable (the daemon
+  // owns the scope's chats, so main builds no chat state service), the
+  // destination stays.
+  if (!isChatStateConstructionAdmitted()) return true;
+  const scope = { projectId: workspace.id, worktreeId };
+  try {
+    const { getAdmittedChatStateService } =
+      await import('../services/chat-state-service');
+    const chats = getAdmittedChatStateService();
+    if (!chats) return true;
+    return await chats.runWithScopeDeletion(scope, async () => {
+      const [live, archived] = await Promise.all([
+        chats.getCompatibilityTabs(scope),
+        chats.getCompatibilityArchives(scope),
+      ]);
+      if (live.tabs.length > 0 || archived.archived.length > 0) return true;
+      return !(await rollbackExternalChatDestination(
+        externalProjectChatDestinationPort,
+        workspace,
+        worktreeId,
+      ));
+    });
+  } catch {
+    return true;
+  }
+}
+
+/**
+ * A ledger limit refused the batch: the daemon's answer, never retried. Only
+ * the ledger's own code means full; daemon backpressure is also
+ * `resource_exhausted` but can be retried.
+ */
+const isLedgerFull = (error: unknown): boolean =>
+  isCanopyAnswer(error) &&
+  toCanopyClientError(error).payload.code ===
+    CORE_WORKSPACE_EXTERNAL_PROJECT_LEDGER_FULL_CODE;
+
+/**
+ * Whether the ledger acknowledged `worktreeId` as the candidate's chat
+ * destination. A no-op write is an acknowledgement only when the entry already
+ * names this destination; one that kept another (a later-stamped write, for
+ * one after a backward clock correction) is not.
+ */
+async function destinationAcknowledged(
+  candidateId: string,
+  worktreeId: string,
+  changed: boolean,
+): Promise<boolean> {
+  if (changed) return true;
+  const ledger = await readExternalProjectImportLedger();
+  return ledger.imports[candidateId]?.chatWorktreeId === worktreeId;
 }
 
 async function importChats(args: {
@@ -786,6 +1156,8 @@ async function importChats(args: {
   sessions: DiscoveredSession[];
   runner: StoreReadRunner;
   onProgress: (completed: number, total: number) => void;
+  /** The project's record was refused because the ledger is full. */
+  ledgerFull?: boolean;
 }): Promise<ChatImportOutcome> {
   const { candidate, workspace } = args;
   const outcome: ChatImportOutcome = {
@@ -793,30 +1165,121 @@ async function importChats(args: {
     chatsReadOnly: 0,
     chatsSkipped: 0,
     retryableSkips: 0,
+    notices: [],
     messages: [],
     imported: [],
   };
   const ledger = await readExternalProjectImportLedger();
   const ledgerEntry = ledger.imports[candidate.id];
-  const plan = planChatImports(args.sessions, ledgerEntry?.sessions ?? {});
+  // The ledger holds at most this many chats per project and refuses a whole
+  // batch past it, so the plan leaves out what cannot fit before any chat is
+  // read or saved.
+  const plan = planChatImports(
+    args.sessions,
+    ledgerEntry?.sessions ?? {},
+    CORE_WORKSPACE_EXTERNAL_PROJECT_LEDGER_MAX_SESSIONS -
+      Object.keys(ledgerEntry?.sessions ?? {}).length,
+    await confirmedEmptySessionsOf(args.sessions),
+  );
   if (plan.pendingCount === 0) return outcome;
   if (workspace.type === 'multi-repo') {
     outcome.chatsSkipped = plan.pendingCount;
-    outcome.messages.push(
+    outcome.notices.push(
       'Chats cannot be imported into a multi-repo project yet.',
     );
     return outcome;
   }
-  const { truncated } = plan;
-  if (truncated > 0) {
+  const { truncated, full } = plan;
+  const recordFull = (count: number): void => {
+    if (count <= 0) return;
+    outcome.chatsSkipped += count;
+    outcome.notices.push(
+      `${count} ${count === 1 ? 'chat was' : 'chats were'} not imported: this project's import record is full.`,
+    );
+  };
+  const recordOverBudget = (count: number): void => {
+    if (count <= 0) return;
+    // Left-out chats are not ledgered, so the next run picks them up with a
+    // fresh budget.
+    outcome.chatsSkipped += count;
+    outcome.retryableSkips += count;
+    outcome.notices.push(
+      `${count} ${count === 1 ? 'chat was' : 'chats were'} left out to keep this import under ${Math.round(MAX_IMPORT_SCOPE_BYTES / (1024 * 1024))} MB. Import again to add ${count === 1 ? 'it' : 'them'}.`,
+    );
+  };
+  const recordTruncated = (count: number): void => {
+    if (count <= 0) return;
     // Left-out chats are not ledgered, so the next run picks them up; count
     // them like the byte-budget leftovers so Retry is offered.
-    outcome.chatsSkipped += truncated;
-    outcome.retryableSkips += truncated;
-    outcome.messages.push(
-      `Only the ${MAX_CHATS_PER_PROJECT} most recent chats were imported. Import again to add the other ${truncated}.`,
+    outcome.chatsSkipped += count;
+    outcome.retryableSkips += count;
+    outcome.notices.push(
+      `This import takes the ${MAX_CHATS_PER_PROJECT} most recent chats at most. Import again to add the other ${count}.`,
     );
+  };
+
+  // An oversized transcript, or one already read empty at its current
+  // revision, is never read or saved, so it is reported here and takes no
+  // part in the destination, the ledger check or the save.
+  const importable: ChatImportPlan = {
+    ...plan,
+    entries: plan.entries.filter((entry) => {
+      if (entry.status === 'confirmed-empty') {
+        recordNoMessages(outcome, entry.session);
+        return false;
+      }
+      if (entry.status !== 'too-large') return true;
+      skipTooLarge(outcome, entry.session, entry.plannedBytes);
+      return false;
+    }),
+  };
+  // First, so per-chat notes never push it out of the item's message.
+  const noteKept = (): void => {
+    outcome.notices.unshift(
+      workspace.type === 'cowork'
+        ? KEPT_DESTINATION_MESSAGE
+        : KEPT_WORKTREE_MESSAGE,
+    );
+  };
+  // Chats saved without a durable ledger entry would be offered again by the
+  // next scan, so nothing lands until the entry and destination are recorded.
+  const unrecorded = (
+    detail: string,
+    kept = false,
+    pending = importable.entries.length,
+    includePlanTail = true,
+  ): ChatImportOutcome => {
+    if (includePlanTail) {
+      recordFull(full);
+      recordTruncated(truncated);
+    }
+    outcome.chatsSkipped += pending;
+    outcome.retryableSkips += pending;
+    outcome.notices.push(
+      `Chats were not imported because the import record could not be saved${detail}. Try again.`,
+    );
+    if (kept) noteKept();
+    return outcome;
+  };
+  // The ledger answered that it is full: these chats, and the ones left for
+  // the next run, cannot be recorded, so none of them is offered as Retry.
+  const refuseFull = (
+    kept: boolean,
+    pending = importable.entries.length,
+  ): ChatImportOutcome => {
+    recordFull(full + pending + truncated);
+    if (kept) noteKept();
+    return outcome;
+  };
+  // Nothing to save, but chats left past the per-run cap stay retryable only
+  // while the ledger can still take them.
+  if (importable.entries.length === 0) {
+    if (args.ledgerFull && truncated > 0) return refuseFull(false, 0);
+    recordFull(full);
+    recordTruncated(truncated);
+    return outcome;
   }
+  if (!ledgerEntry) return args.ledgerFull ? refuseFull(false) : unrecorded('');
 
   // A retry lands in the destination the earlier run created rather than
   // opening a second worktree or Work Entry for the same project.
@@ -839,40 +1302,154 @@ async function importChats(args: {
   if (!reused) {
     // Name the destination before any chat lands so a retry finds it even if
     // the per-session records below never get written.
-    await recordExternalProjectChatDestination({
+    let refusal: string;
+    let refusedFull = false;
+    let mayHaveRecorded = false;
+    try {
+      const { changed } = await recordExternalProjectChatDestination({
+        candidateId: candidate.id,
+        worktreeId: destination.worktreeId,
+      });
+      refusal = (await destinationAcknowledged(
+        candidate.id,
+        destination.worktreeId,
+        changed,
+      ))
+        ? ''
+        : ': another chat destination is recorded for this project';
+    } catch (error) {
+      refusedFull = isLedgerFull(error);
+      mayHaveRecorded = isExternalProjectLedgerOutcomeUnknown(error);
+      refusal = `: ${errorMessage(error).replace(/\.$/, '')}`;
+    }
+    if (refusal) {
+      const kept = await rollbackChatDestination(workspace, worktreeId);
+      // A lost reply may have recorded this destination: a kept one keeps
+      // the entry naming it, so a Retry lands there.
+      if (kept && mayHaveRecorded) outcome.keptDestination = true;
+      return refusedFull ? refuseFull(kept) : unrecorded(refusal, kept);
+    }
+  }
+  // From here the ledger entry names this destination, so one a rollback
+  // keeps must keep its entry too.
+  const rollback = async (): Promise<boolean> => {
+    const kept =
+      !reused && (await rollbackChatDestination(workspace, worktreeId));
+    if (kept) outcome.keptDestination = true;
+    return kept;
+  };
+  // The daemon checks the receipts Round 1 plans to record (the tab ids the
+  // save below uses) against both ledger limits (chat count and file size)
+  // before anything is read or saved. The check reserves nothing; the
+  // caller's ledger commit queue keeps any other import from recording in
+  // between.
+  const initialReceipts = importable.entries
+    .filter((entry) => entry.status === 'admitted')
+    .map(({ session }) =>
+      chatImportRecord(
+        session,
+        importedChatTabId(workspace.id, destination.worktreeId, session),
+        destination.worktreeId,
+      ),
+    );
+  const initialCheckedIds = new Set(
+    initialReceipts.map((receipt) => receipt.sessionId),
+  );
+  try {
+    await recordExternalProjectSessionImports({
       candidateId: candidate.id,
-      worktreeId: destination.worktreeId,
-    }).catch(() => undefined);
+      sessions: initialReceipts,
+      dryRun: true,
+    });
+  } catch (error) {
+    const kept = await rollback();
+    if (!isLedgerFull(error))
+      return unrecorded(`: ${errorMessage(error).replace(/\.$/, '')}`, kept);
+    return refuseFull(kept);
   }
   const attachmentsDir = getWorktreeAttachmentsDir(
     workspace.id,
     destination.worktreeId,
   );
-  const prepared = (
-    await prepareChatImports({
-      plan,
-      runner: args.runner,
-      cwd: destination.cwd,
-      attachmentsDir,
-      outcome,
-      onProgress: args.onProgress,
-    })
-  ).map(({ session, tab }) => ({
+  const { prepared: rawPrepared, unadmitted } = await prepareChatImports({
+    plan: importable,
+    runner: args.runner,
+    cwd: destination.cwd,
+    attachmentsDir,
+    outcome,
+    onProgress: args.onProgress,
+  });
+  const prepared = rawPrepared.map(({ session, tab }) => ({
     session,
     tab: {
       ...tab,
       id: importedChatTabId(workspace.id, destination.worktreeId, session),
     },
   }));
+  const remainingRoom = Math.max(0, plan.room - prepared.length);
+  const retryableDeferred = Math.min(unadmitted, remainingRoom);
+  const fullFromUnadmitted = unadmitted - retryableDeferred;
+  const retryableTruncated = Math.min(
+    truncated,
+    Math.max(0, remainingRoom - retryableDeferred),
+  );
+  const fullFromTruncated = truncated - retryableTruncated;
+  const totalFull = full + fullFromUnadmitted + fullFromTruncated;
   if (prepared.length === 0) {
-    if (!reused) await rollbackChatDestination(workspace, worktreeId);
+    recordFull(totalFull);
+    recordOverBudget(retryableDeferred);
+    recordTruncated(retryableTruncated);
+    if (await rollback()) noteKept();
     return outcome;
   }
+
+  // If refill rounds admitted replacement chats whose receipts were not in
+  // the pre-read check, dry-check the final batch against the ledger limits
+  // before saving any tabs.
+  const preparedReceipts = prepared.map(({ session, tab }) =>
+    chatImportRecord(session, tab.id, destination.worktreeId),
+  );
+  if (
+    preparedReceipts.some(
+      (receipt) => !initialCheckedIds.has(receipt.sessionId),
+    )
+  ) {
+    try {
+      await recordExternalProjectSessionImports({
+        candidateId: candidate.id,
+        sessions: preparedReceipts,
+        dryRun: true,
+      });
+    } catch (error) {
+      const kept = await rollback();
+      if (isLedgerFull(error)) {
+        return refuseFull(kept, prepared.length + unadmitted);
+      }
+      recordFull(totalFull);
+      recordOverBudget(retryableDeferred);
+      recordTruncated(retryableTruncated);
+      return unrecorded(
+        `: ${errorMessage(error).replace(/\.$/, '')}`,
+        kept,
+        prepared.length,
+        false,
+      );
+    }
+  }
+  recordFull(totalFull);
+  recordOverBudget(retryableDeferred);
+  recordTruncated(retryableTruncated);
 
   const save = await saveImportedChatTabs({
     projectId: workspace.id,
     worktreeId: destination.worktreeId,
     tabs: prepared.map(({ tab }) => tab),
+    aliasIdsByTabId: new Map(
+      prepared.map(({ session, tab }) => [
+        tab.id,
+        legacyImportedChatTabIds(workspace.id, destination.worktreeId, session),
+      ]),
+    ),
     // A reused destination keeps whatever tab the user last had active.
     ...(reused ? {} : { activeTabId: prepared[0].tab.id }),
   });
@@ -880,7 +1457,7 @@ async function importChats(args: {
   if (save.oversized.length > 0) {
     const count = save.oversized.length;
     outcome.chatsSkipped += count;
-    outcome.messages.push(
+    outcome.notices.push(
       `${count} ${count === 1 ? 'chat was' : 'chats were'} too large to save.`,
     );
   }
@@ -890,29 +1467,35 @@ async function importChats(args: {
   outcome.chatsSkipped += unsaved;
   outcome.retryableSkips += unsaved;
   if (save.failure)
-    outcome.messages.push(
+    outcome.notices.push(
       `Chats could not be saved: ${errorMessage(save.failure.error)}.`,
     );
   if (save.failure?.uncertain) outcome.unresolved = true;
   if (save.saved.length === 0) {
     // A save whose outcome is unknown may have landed, so its destination stays.
-    if (!reused && !save.failure?.uncertain)
-      await rollbackChatDestination(workspace, worktreeId);
+    if (!save.failure?.uncertain && (await rollback())) noteKept();
     return outcome;
   }
   for (const { session, tab } of prepared) {
     if (!savedIds.has(tab.id)) continue;
     if (tab.readOnly) outcome.chatsReadOnly += 1;
     else outcome.chatsImported += 1;
+    // A chat held under an earlier build's id is recorded under that id.
     outcome.imported.push(
-      chatImportRecord(session, tab.id, destination.worktreeId),
+      chatImportRecord(
+        session,
+        save.heldAs.get(tab.id) ?? tab.id,
+        destination.worktreeId,
+      ),
     );
     // A destination this run created has never been opened, so the renderer
     // hydrates it from the durable copy on first open and would discard a
     // per-tab event anyway; only an already-open scope needs the live insert,
     // which spares a fresh import up to 200 full-transcript IPC clones. Every
     // window may have that scope open, so the insert goes to all of them.
-    if (reused) {
+    // Never broadcast a source snapshot for an already-held tab (e.g. a retry
+    // after a receipt failure), which would clobber user edits in open windows.
+    if (reused && !save.alreadyHeldIds.has(tab.id)) {
       const event: ChatSessionImportedEvent = {
         projectId: workspace.id,
         worktreeId: destination.worktreeId,
@@ -941,14 +1524,56 @@ async function importChats(args: {
 
 /**
  * One session's tab id in one destination, the same on every run (CAN-9908):
- * a Retry after a save whose outcome was unknown re-sends the same tabs under
- * the same key, so the daemon answers the first result, or refuses ids it
- * already holds, and never writes a second copy.
+ * a Retry after a save whose outcome was unknown, or whose receipts were
+ * refused, re-sends the same tab ids, so the destination refuses or skips the
+ * ids it already holds and never writes a second copy.
  */
 export function importedChatTabId(
   projectId: string,
   worktreeId: string,
-  session: Pick<DiscoveredSession, 'provider' | 'id'>,
+  session: Pick<DiscoveredSession, 'provider' | 'id' | 'storeId'>,
+): string {
+  // Keyed like the session's receipt (see `chatImportRecord`): by the store's
+  // own id, so a T3 thread keeps its tab id whether or not its native record
+  // resolves in this scan.
+  return tabIdFor(
+    projectId,
+    worktreeId,
+    session.provider,
+    session.storeId ?? session.id,
+  );
+}
+
+/**
+ * Tab ids earlier builds minted for the same session from an id other than
+ * the receipt key (a T3 thread's native id while its record resolved, or its
+ * thread id while it did not). A scope that holds one already holds the chat.
+ */
+export function legacyImportedChatTabIds(
+  projectId: string,
+  worktreeId: string,
+  session: Pick<
+    DiscoveredSession,
+    'provider' | 'id' | 'storeId' | 'backing' | 'aliasIds'
+  >,
+): string[] {
+  const key = session.storeId ?? session.id;
+  const ids = new Set([
+    session.id,
+    ...(session.backing ? [session.backing.id] : []),
+    ...(session.aliasIds ?? []),
+  ]);
+  ids.delete(key);
+  return [...ids].map((id) =>
+    tabIdFor(projectId, worktreeId, session.provider, id),
+  );
+}
+
+function tabIdFor(
+  projectId: string,
+  worktreeId: string,
+  provider: DiscoveredSession['provider'],
+  sessionId: string,
 ): string {
   const hex = createHash('sha256')
     .update(
@@ -956,8 +1581,8 @@ export function importedChatTabId(
         'external-import-tab',
         projectId,
         worktreeId,
-        session.provider,
-        session.id,
+        provider,
+        sessionId,
       ]),
     )
     .digest('hex');
@@ -974,10 +1599,11 @@ export function importedChatTabId(
 function importTabsBatchKey(
   projectId: string,
   worktreeId: string,
+  runNonce: string,
   tabs: readonly PersistedChatTab[],
 ): string {
   const hash = createHash('sha256').update(
-    JSON.stringify(['external-import-batch', projectId, worktreeId]),
+    JSON.stringify(['external-import-batch', projectId, worktreeId, runNonce]),
   );
   for (const tab of tabs) hash.update('\n').update(JSON.stringify(tab));
   return hash.digest('hex');
@@ -1003,8 +1629,15 @@ function heldChatIds(error: unknown): Set<string> {
 }
 
 interface ImportedChatTabsSave {
-  /** The tabs that landed. */
+  /** The tabs that landed (newly inserted or already held in the scope). */
   readonly saved: PersistedChatTab[];
+  /**
+   * Tab IDs this call did not insert: already present in the scope (or
+   * deleted there by the user) before it, never overwritten or re-broadcast.
+   */
+  readonly alreadyHeldIds: ReadonlySet<string>;
+  /** The held id, per tab id held under an earlier build's id. */
+  readonly heldAs: ReadonlyMap<string, string>;
   /** Tabs over one daemon call's byte or message cap, never sent. */
   readonly oversized: PersistedChatTab[];
   /** What stopped the rest; `uncertain` when they may have landed. */
@@ -1013,26 +1646,43 @@ interface ImportedChatTabsSave {
 
 /**
  * Saves the prepared tabs. While main composes its chat state service this
- * is one read and one write for the whole batch (per-tab upserts rewrite the
- * entire transcript-bearing file each time, which is quadratic in payload).
- * When the daemon hosts chats, main builds no service and the tabs go to
- * `core.chat.scope.importTabs` instead (CAN-9908), in calls under its tab and
- * byte caps; each call is its own transaction, so a later call's failure
- * keeps the earlier calls' tabs.
+ * inserts only missing tab IDs in one read and one write so a retry after a
+ * receipt-recording failure never overwrites a chat the user renamed or
+ * edited meanwhile. When the daemon hosts chats, main builds no service and
+ * the tabs go to `core.chat.scope.importTabs` instead (CAN-9908), in calls
+ * under its tab and byte caps; each call is its own transaction, so a later
+ * call's failure keeps the earlier calls' tabs.
  */
 async function saveImportedChatTabs(args: {
   projectId: string;
   worktreeId: string;
   tabs: PersistedChatTab[];
+  aliasIdsByTabId: ReadonlyMap<string, readonly string[]>;
   activeTabId?: string;
 }): Promise<ImportedChatTabsSave> {
+  const heldAs = new Map<string, string>();
   if (isChatStateConstructionAdmitted()) {
     try {
-      await upsertPersistedChatTabs(args);
-      return { saved: args.tabs, oversized: [] };
+      const result = await insertMissingPersistedChatTabs(args);
+      // A tab the user deleted after an earlier run saved it lands as held:
+      // its receipt is recorded so it is not offered again, and nothing is
+      // announced for it.
+      const alreadyHeldIds = new Set([
+        ...result.existingIds,
+        ...result.removedIds,
+      ]);
+      const landedIds = new Set([...result.insertedIds, ...alreadyHeldIds]);
+      return {
+        saved: args.tabs.filter((tab) => landedIds.has(tab.id)),
+        alreadyHeldIds,
+        heldAs: result.heldAs,
+        oversized: [],
+      };
     } catch (error) {
       return {
         saved: [],
+        alreadyHeldIds: new Set(),
+        heldAs,
         oversized: [],
         failure: { error, uncertain: false },
       };
@@ -1043,14 +1693,25 @@ async function saveImportedChatTabs(args: {
   const route = createChatScopeImportTabsRoute();
   const { batches, oversized } = importTabBatches(args.tabs);
   const saved: PersistedChatTab[] = [];
+  const alreadyHeldIds = new Set<string>();
   const scope = { projectId: args.projectId, worktreeId: args.worktreeId };
+  // One key per run: within a run a lost reply is resent under the same key
+  // and answered from the first result, but a later run never replays an
+  // earlier run's `applied` answer (the user may have archived or deleted
+  // those tabs since). Its tab ids are stable, so ids an earlier run landed
+  // are refused `already_exists` and counted as held, never announced.
+  const runNonce = randomUUID();
   // No activation is sent: the daemon activates the first imported tab in a
   // scope with no active chat and otherwise keeps the user's, so the request
-  // does not depend on this run's view of the destination and a Retry
-  // re-sends exactly the same one.
+  // does not depend on this run's view of the destination.
   const send = (tabs: PersistedChatTab[]): Promise<ChatScopeImportTabsResult> =>
     route.importTabs(scope, tabs, {
-      idempotencyKey: importTabsBatchKey(args.projectId, args.worktreeId, tabs),
+      idempotencyKey: importTabsBatchKey(
+        args.projectId,
+        args.worktreeId,
+        runNonce,
+        tabs,
+      ),
     });
   for (const batch of batches) {
     let pending = batch;
@@ -1067,6 +1728,7 @@ async function saveImportedChatTabs(args: {
         const landed = pending.filter((tab) => held.has(tab.id));
         if (landed.length === 0) throw error;
         saved.push(...landed);
+        for (const tab of landed) alreadyHeldIds.add(tab.id);
         pending = pending.filter((tab) => !held.has(tab.id));
         if (pending.length === 0) continue;
         result = await send(pending);
@@ -1074,6 +1736,8 @@ async function saveImportedChatTabs(args: {
       if (result.outcome !== 'applied')
         return {
           saved,
+          alreadyHeldIds,
+          heldAs,
           oversized,
           failure: {
             error: new Error('A protected chat refused the import'),
@@ -1085,6 +1749,8 @@ async function saveImportedChatTabs(args: {
     } catch (error) {
       return {
         saved,
+        alreadyHeldIds,
+        heldAs,
         oversized,
         failure: {
           error,
@@ -1093,7 +1759,7 @@ async function saveImportedChatTabs(args: {
       };
     }
   }
-  return { saved, oversized };
+  return { saved, alreadyHeldIds, heldAs, oversized };
 }
 
 /**
@@ -1195,6 +1861,7 @@ async function importOne(args: {
   // The ledger is bookkeeping for the next scan; a write failure is reported
   // on the item, never allowed to fail a project that is already on disk.
   const ledgerNotes: string[] = [];
+  let ledgerFull = false;
   const recordProject = async (): Promise<void> => {
     try {
       await recordExternalProjectImport({
@@ -1204,6 +1871,7 @@ async function importOne(args: {
         providers: candidate.providers,
       });
     } catch (error) {
+      ledgerFull = isLedgerFull(error);
       ledgerNotes.push(
         `The import record could not be saved, so a later scan may offer this project again: ${errorMessage(error)}.`,
       );
@@ -1253,13 +1921,29 @@ async function importOne(args: {
     await removeExternalProjectImport(candidate.id).catch(() => undefined);
   };
   let chats: ChatImportOutcome;
+  let receiptsRetryable = false;
   try {
-    chats = await importChats({
-      candidate,
-      workspace,
-      sessions: args.sessions,
-      runner: args.runner,
-      onProgress: args.onChatProgress,
+    chats = await withExternalProjectLedgerCommit(async () => {
+      const outcome = await importChats({
+        candidate,
+        workspace,
+        sessions: args.sessions,
+        runner: args.runner,
+        onProgress: args.onChatProgress,
+        ledgerFull,
+      });
+      if (outcome.imported.length === 0) return outcome;
+      try {
+        await recordChatReceipts(candidate.id, outcome.imported);
+      } catch (error) {
+        // The chats landed under stable ids, so a Retry finds them held and
+        // records only their receipts; a full ledger would refuse it again.
+        if (!isLedgerFull(error)) receiptsRetryable = true;
+        ledgerNotes.push(
+          `The chat import record could not be saved, so a later run may import these chats again: ${errorMessage(error)}.`,
+        );
+      }
+      return outcome;
     });
   } catch (error) {
     await dropProvisionalEntry();
@@ -1275,23 +1959,17 @@ async function importOne(args: {
   const touched = chats.imported.length > 0;
   // An unresolved save keeps the entry that names its destination, so a
   // Retry lands there instead of in a second one.
-  if (!touched && !chats.unresolved) await dropProvisionalEntry();
-  if (touched) {
-    try {
-      await recordExternalProjectSessionImports({
-        candidateId: candidate.id,
-        sessions: chats.imported,
-      });
-    } catch (error) {
-      ledgerNotes.push(
-        `The chat import record could not be saved, so a later run may import these chats again: ${errorMessage(error)}.`,
-      );
-    }
-  }
+  if (!touched && !chats.unresolved && !chats.keptDestination)
+    await dropProvisionalEntry();
   const message = formatResultMessage(
-    chats.messages.length === 0 && alreadyPresent && !touched
+    chats.notices.length === 0 &&
+      chats.messages.length === 0 &&
+      alreadyPresent &&
+      !touched
       ? [candidate.statusReason ?? 'Already in your projects.', ...ledgerNotes]
-      : [...chats.messages, ...ledgerNotes],
+      : // Item-level outcomes and record failures first; per-chat details
+        // last, so they never hide a full or unsaved record.
+        [...chats.notices, ...ledgerNotes, ...chats.messages],
   );
   return {
     ...base,
@@ -1303,9 +1981,40 @@ async function importOne(args: {
     chatsSkipped: chats.chatsSkipped,
     ...(message ? { message } : {}),
     // Only skips a second attempt could change; an oversized transcript, an
-    // empty session, or a multi-repo refusal would just repeat.
-    retryable: chats.retryableSkips > 0,
+    // empty session, or a multi-repo refusal would just repeat. Receipts a
+    // refused write left unrecorded are recoverable too.
+    retryable: chats.retryableSkips > 0 || receiptsRetryable,
   };
+}
+
+const RECEIPT_ATTEMPTS = 4;
+const RECEIPT_RETRY_DELAY_MS = 250;
+
+/** core-daemon confirmed it refused the write before running it. */
+const refusedBeforeRunning = (error: unknown): boolean =>
+  (isCanopyAnswer(error) || isElectronDaemonPreForwardRefusal(error)) &&
+  toCanopyClientError(error).payload.retry.kind === 'same_request';
+
+/**
+ * Records the receipts of chats that already landed. Daemon backpressure
+ * refuses a write before running it and says to send it again, so the write
+ * is resent a few times (it is idempotent: the same sessions, the same
+ * records) rather than leaving saved chats unrecorded.
+ */
+async function recordChatReceipts(
+  candidateId: string,
+  sessions: ImportedChatRecord[],
+): Promise<void> {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      await recordExternalProjectSessionImports({ candidateId, sessions });
+      return;
+    } catch (error) {
+      if (attempt >= RECEIPT_ATTEMPTS || !refusedBeforeRunning(error))
+        throw error;
+      await delay(RECEIPT_RETRY_DELAY_MS * attempt);
+    }
+  }
 }
 
 /** In-flight `importOne` per candidate id, so same-candidate runs queue. */

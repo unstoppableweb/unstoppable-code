@@ -13,7 +13,11 @@ export interface AccountProxyConfigRoute {
 
 /** The routing facts the server config reports. */
 export interface AccountProxyRouteFacts {
-  /** `routing.force-model-prefix`; null when the config doesn't say. */
+  /**
+   * `routing.force-model-prefix`, false when the routing section leaves it
+   * out; null when the config has no routing section or a non-boolean value
+   * (including null).
+   */
   readonly forceModelPrefix: boolean | null;
   /** API-key accounts by `auth_index`. */
   readonly configRoutes: ReadonlyMap<string, AccountProxyConfigRoute>;
@@ -54,8 +58,16 @@ export function parseAccountProxyRouteFacts(
   body: unknown,
 ): AccountProxyRouteFacts {
   const configRoutes = new Map<string, AccountProxyConfigRoute>();
-  const routing = isRecord(body) && isRecord(body.routing) ? body.routing : {};
-  const force = routing['force-model-prefix'];
+  const routing =
+    isRecord(body) && isRecord(body.routing) ? body.routing : null;
+  // CLIProxyAPI (checked on 8.1.22) leaves an unset key out of its routing
+  // section, and unset means off, its default. Without a routing section the
+  // setting is unknown. Should an older proxy without prefixes be read as
+  // off, provisioning a pin fails its route check instead of pinning.
+  const force =
+    routing && !('force-model-prefix' in routing)
+      ? false
+      : routing?.['force-model-prefix'];
   const apiKeys = isRecord(body) ? body['api-keys'] : undefined;
   if (isRecord(apiKeys)) {
     for (const groups of Object.values(apiKeys)) {

@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import {
   CanopyOperationError,
   defineRuntimeModule,
@@ -9,6 +10,7 @@ import type {
   DaemonCloudEndpoint,
 } from '@canopy/core-runtime/node/cloud-account/daemon';
 import {
+  AutomationCuratedBotTemplatesListResultSchema,
   AutomationCuratedDetailSchema,
   AutomationCuratedListResultSchema,
   AutomationSharedDetailSchema,
@@ -16,11 +18,57 @@ import {
   AutomationSharedPublishToPublicResultSchema,
   CORE_AUTOMATION_SHARED_INSTRUCTION_DEFINITIONS,
   CORE_AUTOMATION_SHARED_QUERY_DEFINITIONS,
+  type AutomationSharedPackageReadinessGetResult,
 } from '@canopy/protocol/canopy-core';
-import { createDaemonCloudShareTransport } from './pipeline-shared';
+import {
+  canonicalizePipelinePackageManifest,
+  isCapabilityPackageManifest,
+  listCapabilityPackageExecutablePaths,
+  type PipelinePackageManifestV1,
+} from '@canopy/protocol/pipelines';
+import { probeRequirementInDaemon } from './pipeline-packages';
+import {
+  createDaemonCloudShareTransport,
+  createDaemonPublicCloudTransport,
+  readPackageVersioned,
+} from './pipeline-shared';
 
 /** The server capability the curated catalog needs (canopy-server list). */
 const CATALOG_CAPABILITY = 'automation-catalog-v1';
+
+/**
+ * Every resource with files is reachable from a binding: bound directly, or
+ * a dependency of a reachable resource (matches `pipeline-package-service.ts`).
+ */
+function automationPackageHasValidBindings(
+  manifest: PipelinePackageManifestV1,
+): boolean {
+  const resourcesById = new Map(
+    manifest.resources.map((resource) => [resource.id, resource]),
+  );
+  const reachable = new Set<string>();
+  const pending = manifest.bindings.flatMap((binding) => binding.resourceIds);
+  for (let index = 0; index < pending.length; index += 1) {
+    const resourceId = pending[index];
+    if (resourceId === undefined || reachable.has(resourceId)) continue;
+    reachable.add(resourceId);
+    pending.push(
+      ...(resourcesById.get(resourceId)?.dependencyResourceIds ?? []),
+    );
+  }
+  return manifest.resources.every(
+    (resource) => resource.trees.length === 0 || reachable.has(resource.id),
+  );
+}
+
+function computeManifestDigest(manifest: PipelinePackageManifestV1): string {
+  return (
+    'pp:v1:' +
+    createHash('sha256')
+      .update(canonicalizePipelinePackageManifest(manifest))
+      .digest('base64url')
+  );
+}
 
 /*
  * CAN-9910: shared automations and public links, one signed cloud
@@ -32,7 +80,11 @@ const CATALOG_CAPABILITY = 'automation-catalog-v1';
 export function createDaemonAutomationSharedModule(
   services: DaemonCloudAccountServices,
   cloud: DaemonCloudEndpoint,
+  options?: {
+    readonly environment?: Readonly<Record<string, string | undefined>>;
+  },
 ): RuntimeModule {
+  const env = options?.environment ?? process.env;
   const family = {
     resource: 'automations',
     code: 'core.automation.shared',
@@ -48,6 +100,19 @@ export function createDaemonAutomationSharedModule(
     ...family,
     catalog: 'curated-automations',
   });
+  // CAN-10571: the Bot template catalog, under the same lease. It needs no
+  // capability: an older server's 404 is a refusal, and main falls back.
+  const botTemplates = createDaemonCloudShareTransport(services, cloud, {
+    ...family,
+    catalog: 'curated-bot-templates',
+  });
+  // Shared automation capability package API (`/api/v1/automations/{id}/package`).
+  const packages = createDaemonCloudShareTransport(services, cloud, {
+    ...family,
+    packageApi: true,
+  });
+  // Public share capability package API (`/api/v1/public-shares/automations/{id}/package`), unauthenticated.
+  const publicPackages = createDaemonPublicCloudTransport(cloud, family);
   /*
    * CAN-9910: the catalog capability, checked against the account the daemon
    * holds, so main neither discovers nor stores capabilities for the catalog.
@@ -103,6 +168,140 @@ export function createDaemonAutomationSharedModule(
     if (settled !== 'applied') return;
     if ((await held()) !== false) return;
     // A bare refusal: main reports it, never serving its cached page for it.
+    throw new CanopyOperationError({
+      kind: 'capability_unavailable',
+      message: 'Cloud does not support the workflow catalog.',
+      retry: { kind: 'never' },
+    });
+  }
+  type RefreshResult = Awaited<
+    ReturnType<DaemonCloudAccountServices['refresher']['refresh']>
+  >;
+  let confirmedProbing:
+    | {
+        readonly generation: number;
+        readonly accountId: string | undefined;
+        readonly outcome: Promise<RefreshResult | null>;
+      }
+    | undefined;
+  /**
+   * CAN-9910: curated package readiness requires positive confirmation of
+   * `automation-catalog-v1` under the caller's exact account and credential
+   * generation before fetching the package, failing closed when discovery is
+   * inconclusive or offline.
+   */
+  async function assertCatalogConfirmed(
+    ctx: CanopyHandlerContext,
+    generation: number,
+  ): Promise<void> {
+    const expectedAccountId = ctx.metadata.expectedCloudAccountId;
+    const accountMismatch = (
+      authorizationRefusal?: 'signed-out' | 'session-expired',
+    ): CanopyOperationError =>
+      new CanopyOperationError({
+        kind: 'failed_precondition',
+        code: `${family.code}.accountMismatch`,
+        message: 'The signed-in account changed.',
+        retry: { kind: 'never' },
+        ...(authorizationRefusal && { details: { authorizationRefusal } }),
+      });
+    const serviceUnavailable = (networkFailure = false): CanopyOperationError =>
+      new CanopyOperationError({
+        kind: 'unavailable',
+        code: `${family.code}.cloudUnavailable`,
+        message: `The ${family.service} service is unavailable.`,
+        ...(networkFailure && { details: { networkFailure: true } }),
+        retry: { kind: 'never' },
+      });
+    const inspect = async (): Promise<
+      | { readonly kind: 'confirmed' }
+      | { readonly kind: 'missing' }
+      | { readonly kind: 'error'; readonly error: CanopyOperationError }
+    > => {
+      const read = await services.authority.read();
+      if (read.kind !== 'ok') {
+        return { kind: 'error', error: serviceUnavailable() };
+      }
+      if (read.sessionExpired) {
+        return { kind: 'error', error: accountMismatch('session-expired') };
+      }
+      if (!read.record) {
+        return { kind: 'error', error: accountMismatch('signed-out') };
+      }
+      if (
+        read.credentialGeneration !== generation ||
+        read.record.accountId !== expectedAccountId
+      ) {
+        return { kind: 'error', error: accountMismatch() };
+      }
+      const capabilities = read.record.entry['capabilities'];
+      if (
+        Array.isArray(capabilities) &&
+        capabilities.includes(CATALOG_CAPABILITY)
+      ) {
+        return { kind: 'confirmed' };
+      }
+      return { kind: 'missing' };
+    };
+
+    const initial = await inspect();
+    if (initial.kind === 'confirmed') return;
+    if (initial.kind === 'error') throw initial.error;
+    ctx.signal.throwIfAborted();
+
+    let outcome =
+      confirmedProbing?.generation === generation &&
+      confirmedProbing.accountId === expectedAccountId
+        ? confirmedProbing.outcome
+        : undefined;
+    if (!outcome) {
+      outcome = services.refresher
+        .refresh({
+          ...(expectedAccountId !== undefined ? { expectedAccountId } : {}),
+          expectedCredentialGeneration: generation,
+        })
+        .then(
+          (result) => result,
+          () => null,
+        );
+      const entry = { generation, accountId: expectedAccountId, outcome };
+      confirmedProbing = entry;
+      void outcome.finally(() => {
+        if (confirmedProbing === entry) confirmedProbing = undefined;
+      });
+    }
+    const settled = await outcome;
+    ctx.signal.throwIfAborted();
+
+    if (settled?.outcome === 'unauthenticated') {
+      throw new CanopyOperationError({
+        kind: 'unauthenticated',
+        message: 'Cloud authentication is required.',
+        retry: { kind: 'never' },
+      });
+    }
+    if (settled?.outcome === 'forbidden') {
+      throw new CanopyOperationError({
+        kind: 'permission_denied',
+        message: 'Cloud access was denied.',
+        retry: { kind: 'never' },
+      });
+    }
+    if (settled?.outcome === 'stale-probe' || settled?.outcome === 'no-key') {
+      throw accountMismatch(
+        settled.outcome === 'no-key' ? 'signed-out' : undefined,
+      );
+    }
+    if (
+      settled?.outcome !== 'applied' ||
+      settled.capabilitiesConfirmed !== true
+    ) {
+      throw serviceUnavailable(settled?.outcome === 'offline');
+    }
+
+    const after = await inspect();
+    if (after.kind === 'confirmed') return;
+    if (after.kind === 'error') throw after.error;
     throw new CanopyOperationError({
       kind: 'capability_unavailable',
       message: 'Cloud does not support the workflow catalog.',
@@ -166,6 +365,18 @@ export function createDaemonAutomationSharedModule(
             ),
           );
         },
+        'core.automation.curated.botTemplates.list': async (
+          { credentialGeneration, limit = 100 },
+          ctx,
+        ) =>
+          parse(
+            AutomationCuratedBotTemplatesListResultSchema,
+            await botTemplates.fresh(
+              ctx,
+              credentialGeneration,
+              '?limit=' + String(limit),
+            ),
+          ),
         'core.automation.shared.list': async (
           { credentialGeneration, ifNoneMatch, ...filters },
           ctx,
@@ -197,6 +408,74 @@ export function createDaemonAutomationSharedModule(
               result.etag && /^[!-~]{1,512}$/.test(result.etag)
                 ? result.etag
                 : null,
+          };
+        },
+        'core.automation.shared.packageReadiness.get': async (
+          params,
+          ctx,
+        ): Promise<AutomationSharedPackageReadinessGetResult> => {
+          const query = new URLSearchParams({
+            expectedPackageDigest: params.expectedPackageDigest,
+          });
+          const path = `/${encodeURIComponent(params.remoteId)}/package?${query.toString()}`;
+          let body: unknown;
+          if (params.source === 'public') {
+            body = await readPackageVersioned((version) =>
+              publicPackages.fresh(ctx, path, { version }),
+            );
+          } else if (params.source === 'curated') {
+            await assertCatalogConfirmed(ctx, params.credentialGeneration);
+            body = await readPackageVersioned((version) =>
+              curated.fresh(ctx, params.credentialGeneration, path, {
+                version,
+              }),
+            );
+          } else {
+            body = await readPackageVersioned((version) =>
+              packages.fresh(ctx, params.credentialGeneration, path, {
+                version,
+              }),
+            );
+          }
+          if (
+            typeof body !== 'object' ||
+            body === null ||
+            !('digest' in body) ||
+            !('manifest' in body) ||
+            body.digest !== params.expectedPackageDigest ||
+            !isCapabilityPackageManifest(body.manifest) ||
+            computeManifestDigest(body.manifest) !==
+              params.expectedPackageDigest ||
+            !automationPackageHasValidBindings(body.manifest)
+          ) {
+            return { status: 'invalid', requirements: [] };
+          }
+          const manifest = body.manifest;
+          const requirements = await Promise.all(
+            manifest.environmentRequirements.map(async (requirement) => ({
+              ...requirement,
+              ...(await probeRequirementInDaemon(requirement, env)),
+            })),
+          );
+          const includedResources = manifest.resources.map((resource) => {
+            const executableFiles =
+              listCapabilityPackageExecutablePaths(resource);
+            return {
+              id: resource.id,
+              displayName: resource.displayName,
+              kind: resource.kind,
+              ...(executableFiles.length > 0 ? { executableFiles } : {}),
+            };
+          });
+          return {
+            status: requirements.some(
+              (requirement) =>
+                requirement.required && requirement.status === 'missing',
+            )
+              ? 'setup_required'
+              : 'ready',
+            requirements,
+            includedResources,
           };
         },
       },

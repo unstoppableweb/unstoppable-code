@@ -713,6 +713,7 @@ function putMayHaveWritten(outcome: GitHubCredentialMutation): boolean {
     case 'committed':
       return true;
     case 'unchanged':
+    case 'conflict':
     case 'absent':
       return false;
     case 'blocked':

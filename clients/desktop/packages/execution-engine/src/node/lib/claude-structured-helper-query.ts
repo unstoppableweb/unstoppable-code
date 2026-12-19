@@ -121,6 +121,11 @@ export interface ClaudeStructuredHelperQueryOptions<T> {
   localMemoryEnabled: boolean;
   thinkingLevel?: ThinkingLevel;
   modelConfig?: AgentModelConfig;
+  /**
+   * Saves no session and starts every attempt in a new one (CAN-9910): a
+   * transient retry resends the whole prompt instead of resuming.
+   */
+  ephemeralSession?: boolean;
   workspaceId?: string;
   transcriptObserver?: ClaudeHelperTranscriptObserver;
   pluginRuntime?: ClaudeHelperPluginRuntime;
@@ -478,6 +483,7 @@ async function runClaudeStructuredHelperQueryAttempt<T>(
         schema: options.schema,
       },
       ...(resumeSessionId && !read ? { resume: resumeSessionId } : {}),
+      ...(options.ephemeralSession ? { persistSession: false } : {}),
       // Last, so no option above widens a connector read.
       ...(read ? connectorReadQueryOptions(read) : {}),
     },
@@ -617,7 +623,8 @@ export async function runClaudeStructuredHelperQuery<T>(
           captureEvent,
           sessionId,
           (nextSessionId) => {
-            resumeSessionId = nextSessionId;
+            // An ephemeral helper never resumes: each attempt starts anew.
+            if (!options.ephemeralSession) resumeSessionId = nextSessionId;
           },
           launch,
         );

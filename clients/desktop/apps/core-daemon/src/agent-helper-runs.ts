@@ -40,6 +40,7 @@ import {
   WORKER_AGENT_HOST_REQUEST_STREAM_DEFINITIONS,
   type CanopyCallerDescriptor,
 } from '@canopy/protocol/canopy-core';
+import { readCodexSpeedRecord } from '@canopy/protocol/codex-speed';
 import type { DaemonAgentHelperWorker } from './agent-host-worker';
 
 /*
@@ -122,6 +123,15 @@ export function createAgentHostHelperRunner(
         throw canopyCapabilityUnavailableError(
           'This daemon runs no Codex provider on a Claude harness.',
         );
+      // The requested Codex speed, never a substitute: Ultra fast needs a
+      // catalog check this daemon cannot make, so it is refused.
+      const codexSpeed = codex
+        ? (readCodexSpeedRecord(request.modelConfig) ?? 'standard')
+        : undefined;
+      if (codexSpeed === 'ultrafast')
+        throw canopyCapabilityUnavailableError(
+          'This daemon cannot confirm Ultra fast for a helper model.',
+        );
       const result = await worker.run(
         helperRunId,
         {
@@ -146,6 +156,13 @@ export function createAgentHostHelperRunner(
           ...(codex
             ? route.codexConfig && { codexConfig: { ...route.codexConfig } }
             : route.envOverride && { envOverride: { ...route.envOverride } }),
+          ...(codexSpeed !== undefined && { codexSpeed }),
+          ...(!codex &&
+            request.ephemeralSession === true && { freshSession: true }),
+          ...(codex &&
+            request.retryMalformedOutput === true && {
+              retryMalformedOutput: true,
+            }),
         },
         abortController.signal,
       );

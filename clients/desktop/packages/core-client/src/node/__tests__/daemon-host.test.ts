@@ -889,6 +889,55 @@ describe('daemon host', () => {
         signal,
       }),
     ).rejects.toMatchObject({ payload: { kind: 'failed_precondition' } });
+
+    // CAN-9911 (M8): forward only validated GITHUB_TOKEN and GH_TOKEN.
+    const runTokenEnv = async (
+      overrides: Record<string, string | undefined>,
+      name: string,
+    ): Promise<Record<string, string>> => {
+      const out = join(root, `${name}.json`);
+      const { supervisor: tokenSupervisor } = host({
+        environmentSource: { ...homesBase, ...overrides },
+      }).ports;
+      const tokenChild = await tokenSupervisor.spawnDaemon({
+        executable: node,
+        args: ['-e', script, out],
+        signal,
+      });
+      try {
+        await expect(tokenChild.exited).resolves.toEqual({
+          code: 0,
+          signal: null,
+        });
+        return JSON.parse(await fs.readFile(out, 'utf8')) as Record<
+          string,
+          string
+        >;
+      } finally {
+        await tokenSupervisor.terminateDaemon(tokenChild, signal);
+      }
+    };
+    const validTokens = await runTokenEnv(
+      {
+        GITHUB_TOKEN: 'ghp_valid_123',
+        GH_TOKEN: 'gho_valid_456',
+        GH_ENTERPRISE_TOKEN: 'ghe_drop',
+        OPENAI_API_KEY: 'sk_drop',
+      },
+      'gh-valid',
+    );
+    expect(validTokens).toMatchObject({
+      GITHUB_TOKEN: 'ghp_valid_123',
+      GH_TOKEN: 'gho_valid_456',
+    });
+    expect(validTokens).not.toHaveProperty('GH_ENTERPRISE_TOKEN');
+    expect(validTokens).not.toHaveProperty('OPENAI_API_KEY');
+    const badTokens = await runTokenEnv(
+      { GITHUB_TOKEN: 'bad\ntoken', GH_TOKEN: 'has space' },
+      'gh-bad',
+    );
+    expect(badTokens).not.toHaveProperty('GITHUB_TOKEN');
+    expect(badTokens).not.toHaveProperty('GH_TOKEN');
   });
 
   it('rejects before any child exists for missing or foreign executables and oversized handles', async () => {

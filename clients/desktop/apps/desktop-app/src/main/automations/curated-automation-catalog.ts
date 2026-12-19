@@ -14,7 +14,6 @@ import type {
   ListCuratedAutomationsResult,
 } from '@canopy/desktop-shared/types/curated-automations';
 import {
-  CanopyCloudClientError,
   requestCanopyCloudJson,
   resolveCanopyCloudCredentialContext,
   resolveCanopyCloudCredentialContextWithCapability,
@@ -22,6 +21,7 @@ import {
 } from '../canopy-cloud/client';
 import {
   assertCurrentCuratedCatalogCredentials,
+  catalogOutage,
   curatedCatalogCredentialIdentity,
   CuratedCatalogPageCache,
 } from '../canopy-cloud/curated-catalog-cache';
@@ -40,7 +40,7 @@ class InvalidCatalogResponseError extends Error {}
  * The credential a read was asked under: the daemon admits it only under
  * that credential and account, and refuses it unsent after a switch.
  */
-function capturedCredential(
+export function capturedCredential(
   context: CanopyCloudCredentialContext,
 ): CapturedCredential {
   return {
@@ -49,17 +49,6 @@ function capturedCredential(
     // Main serves its cached page on an outage, so a refusal must stay one.
     strict: true,
   };
-}
-
-/** A network failure or a server-side (5xx) failure, nothing else. */
-function catalogOutage(error: unknown): boolean {
-  return (
-    error instanceof CanopyCloudClientError &&
-    (error.code === 'network-error' ||
-      (error.code === 'http-error' &&
-        error.status !== undefined &&
-        error.status >= 500))
-  );
 }
 
 function summary(row: CuratedAutomationSummary): CuratedAutomationSummary {

@@ -1,4 +1,4 @@
-import { type JSX, useEffect } from 'react';
+import { type JSX, useEffect, useMemo } from 'react';
 import { LiveShareSharedWithYouSection } from '@canopy/ui-app/sharing';
 import { Surface } from '@canopy/ui-shared/components';
 import { LiveShareViewerPage } from './LiveShareViewerPage';
@@ -14,11 +14,17 @@ export function DesktopLiveShareSharedWithYou(): JSX.Element | null {
   const rows = useLiveShareViewerStore((state) => state.rows);
   const dismissed = useLiveShareViewerStore((state) => state.dismissed);
   const openGrantId = useLiveShareViewerStore((state) => state.openGrantId);
+  const mentioned = useLiveShareViewerStore((state) => state.mentioned);
+  const mentionedGrants = useMemo(
+    () => new Set(Object.keys(mentioned)),
+    [mentioned],
+  );
   return (
     <LiveShareSharedWithYouSection
       rows={rows.filter((row) => !dismissed.has(row.grantId))}
       selectedGrantId={openGrantId}
       onOpen={(row): void => openLiveShare(row.grantId)}
+      mentioned={mentionedGrants}
     />
   );
 }

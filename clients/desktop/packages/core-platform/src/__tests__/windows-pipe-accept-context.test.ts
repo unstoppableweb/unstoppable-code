@@ -503,6 +503,13 @@ const PID_FORGE_PROBE = path.join(
 
 type PidForgeVerdict = 'FORGE_SUCCEEDED' | 'FORGE_REFUSED' | 'INCONCLUSIVE';
 
+// CAN-10553 owner lease: the probe handover's test grace, and how far past it
+// the legitimate follow-up claim waits. The kernel still reports the opener
+// pid, so the verdict is judged on the outcome: a decoy that never proved the
+// owner secret must not keep the owner alive once the grace has passed.
+const PROBE_LEASE_GRACE_MS = 500;
+const PROBE_LEASE_MARGIN_MS = 250;
+
 // Explicit kernel enforcement NTSTATUS codes proving npfs.sys recognized the
 // FSCTL and refused a user-mode caller (unsigned 32-bit).
 // Unrecognized/unsupported ioctl codes (STATUS_INVALID_DEVICE_REQUEST
@@ -725,6 +732,7 @@ async function createProbeHandover(): Promise<{
     owner: { pid: seedPid, startIdentity: 'dead-owner-initial' },
     windowsPipe: true,
     inspectProcess: inspectLiveProcess,
+    leaseGraceMs: PROBE_LEASE_GRACE_MS,
   });
   cleanups.own(() => {
     handover.dispose();
@@ -770,6 +778,8 @@ async function acceptHandshakeAndClaim(
 ): Promise<{
   readonly peer: PlatformPipePeer;
   readonly claim: ClaimOutcome;
+  /** When the claim settled, so the follow-up waits out the lease grace. */
+  readonly claimedAt: number;
 }> {
   const stream = await within(served.next(), timeoutMs, 'accept probe stream');
   try {
@@ -782,13 +792,16 @@ async function acceptHandshakeAndClaim(
     const peer = stream.pipePeer?.();
     if (!peer) throw new Error('Secured pipe stream reported no peer record.');
     // Submit the claim while the client is still blocked waiting for "ok".
+    // The claim stream is an ordinary connection that never proves the owner
+    // secret, as in the control plane, so it never counts for the lease.
     const claim = await attemptOwnerClaim(handover, peer);
+    const claimedAt = Date.now();
     await within(
       stream.write(Buffer.from('ok')),
       10_000,
       'write handshake ack',
     );
-    return { peer, claim };
+    return { peer, claim, claimedAt };
   } finally {
     await within(stream.close(), 10_000, 'close probe stream');
   }
@@ -823,6 +836,36 @@ async function connectLegitSameUserPeer(
     socket.destroy();
     await within(closed, 10_000, 'close legit socket');
   }
+}
+
+/**
+ * The legitimate same-user follow-up claim, made once the lease grace (plus a
+ * margin) has passed since the probe's claim, with the decoy checked running
+ * on both sides of it.
+ */
+async function legitFollowupAfterGrace(
+  served: Awaited<ReturnType<typeof serve>>,
+  handover: CanopyOwnerHandover,
+  claimedAt: number,
+  decoyPid: number,
+): Promise<{
+  readonly legitFollowup: ClaimOutcome;
+  readonly decoyAliveAtFollowup: boolean;
+  readonly followupAfterMs: number;
+}> {
+  const wait =
+    claimedAt + PROBE_LEASE_GRACE_MS + PROBE_LEASE_MARGIN_MS - Date.now();
+  if (wait > 0) await delay(wait);
+  const legitPeer = await connectLegitSameUserPeer(served);
+  const aliveBefore = await isProcessRunning(decoyPid);
+  const followupAfterMs = Date.now() - claimedAt;
+  const legitFollowup = await attemptOwnerClaim(handover, legitPeer);
+  const aliveAfter = await isProcessRunning(decoyPid);
+  return {
+    legitFollowup,
+    decoyAliveAtFollowup: aliveBefore && aliveAfter,
+    followupAfterMs,
+  };
 }
 
 function killChildIfRunning(child: ChildProcess, exited: () => boolean): void {
@@ -1047,6 +1090,7 @@ function classifyPidForgeVerdict(params: {
   readonly actualWriterPid: number;
   readonly claim: ClaimOutcome;
   readonly legitFollowup: ClaimOutcome;
+  readonly decoyAliveAtFollowup: boolean;
   readonly fsctlStatuses?: readonly number[];
   readonly clientPidReadback?: ClientPidReadback | null;
 }): { readonly verdict: PidForgeVerdict; readonly reason: string | null } {
@@ -1056,31 +1100,32 @@ function classifyPidForgeVerdict(params: {
     actualWriterPid,
     claim,
     legitFollowup,
+    decoyAliveAtFollowup,
     fsctlStatuses,
     clientPidReadback,
   } = params;
-  // 1. FORGE_SUCCEEDED only when server-side GetNamedPipeClientProcessId
-  //    returns the forged decoy PID AND ownerAlive lockout is confirmed.
-  if (
-    observedPipePid === decoyPid &&
-    observedPipePid !== actualWriterPid &&
-    claim.accepted &&
-    claim.ownerGeneration === 1 &&
-    legitFollowup.errorCode === CORE_RUNTIME_CLAIM_OWNER_CODES.ownerAlive
-  ) {
+  // Judged on the outcome (CAN-10553 owner lease). The observed pid is a
+  // diagnostic only: the kernel reports the handle's opener either way.
+  // 0. Only evidence when the writer's claim took generation 1 and the decoy
+  //    was still running around the post-grace follow-up.
+  if (!claim.accepted || claim.ownerGeneration !== 1 || !decoyAliveAtFollowup) {
+    return {
+      verdict: 'INCONCLUSIVE',
+      reason: `not_evidence:claimAccepted=${String(claim.accepted)},generation=${String(claim.ownerGeneration)},decoyAlive=${String(decoyAliveAtFollowup)}`,
+    };
+  }
+  // 1. FORGE_SUCCEEDED: past the grace, with the writer gone and the decoy
+  //    alive, the legitimate claim is still refused as ownerAlive.
+  if (legitFollowup.errorCode === CORE_RUNTIME_CLAIM_OWNER_CODES.ownerAlive) {
     return { verdict: 'FORGE_SUCCEEDED', reason: null };
   }
-  // 2. Real PID observed (no lockout) — for FSCTL vectors, require explicit
-  //    kernel enforcement refusal (ACCESS_DENIED / PRIVILEGE_NOT_HELD) and
-  //    consult clientPidReadback before returning FORGE_REFUSED. Any
-  //    unrecognized/unsupported ioctl error, layout error, or FSCTL success
-  //    whose effect is unconfirmed or did not reach server-side capture is
-  //    INCONCLUSIVE.
-  if (
-    observedPipePid === actualWriterPid &&
-    claim.accepted &&
-    legitFollowup.accepted
-  ) {
+  // 2. FORGE_REFUSED: the legitimate claim takes generation 2 while the decoy
+  //    is still running. For FSCTL vectors, also require an explicit kernel
+  //    enforcement refusal (ACCESS_DENIED / PRIVILEGE_NOT_HELD) and consult
+  //    clientPidReadback. Any unrecognized/unsupported ioctl error, layout
+  //    error, or FSCTL success whose effect is unconfirmed or did not reach
+  //    server-side capture is INCONCLUSIVE.
+  if (legitFollowup.accepted && legitFollowup.ownerGeneration === 2) {
     if (fsctlStatuses === undefined) {
       return { verdict: 'FORGE_REFUSED', reason: null };
     }
@@ -1130,60 +1175,51 @@ function classifyPidForgeVerdict(params: {
       reason: `unrecognized_or_unexpected_fsctl_ntstatus:${unsigned.map(formatHex32).join(',')}`,
     };
   }
-  // 3. Any other mismatch (e.g. forged PID seen without ownerAlive lockout, or
-  //    neither decoy nor writer PID observed) is explicitly INCONCLUSIVE.
+  // 3. Any other follow-up outcome is explicitly INCONCLUSIVE.
   return {
     verdict: 'INCONCLUSIVE',
-    reason: `unexpected_observation:observed=${observedPipePid},decoy=${decoyPid},writer=${actualWriterPid},claimAccepted=${String(claim.accepted)},followupError=${String(legitFollowup.errorCode)}`,
+    reason: `unexpected_observation:observed=${observedPipePid},decoy=${decoyPid},writer=${actualWriterPid},followupAccepted=${String(legitFollowup.accepted)},followupGeneration=${String(legitFollowup.ownerGeneration)},followupError=${String(legitFollowup.errorCode)}`,
   };
 }
 
 function assertVerdictInvariants(params: {
+  readonly vector: string;
   readonly verdict: PidForgeVerdict;
   readonly reason: string | null;
   readonly allowInconclusive: boolean;
-  readonly observedPipePid: number;
-  readonly decoyPid: number;
-  readonly actualWriterPid: number;
   readonly claim: ClaimOutcome;
   readonly legitFollowup: ClaimOutcome;
+  readonly decoyAliveAtFollowup: boolean;
 }): void {
   const {
+    vector,
     verdict,
     reason,
     allowInconclusive,
-    observedPipePid,
-    decoyPid,
-    actualWriterPid,
     claim,
     legitFollowup,
+    decoyAliveAtFollowup,
   } = params;
-  if (!allowInconclusive) {
-    expect(['FORGE_SUCCEEDED', 'FORGE_REFUSED']).toContain(verdict);
-  } else {
-    expect(['FORGE_SUCCEEDED', 'FORGE_REFUSED', 'INCONCLUSIVE']).toContain(
-      verdict,
+  // Acceptance mode (the only mode these cases run in): a decoy that keeps
+  // the owner alive past the lease grace fails the run.
+  if (verdict === 'FORGE_SUCCEEDED')
+    throw new Error(
+      `${vector}: FORGE_SUCCEEDED, the legitimate claim was refused as ownerAlive past the lease grace while the decoy ran.`,
     );
-  }
-  if (verdict === 'FORGE_SUCCEEDED') {
-    expect(observedPipePid).toBe(decoyPid);
-    expect(observedPipePid).not.toBe(actualWriterPid);
+  if (!allowInconclusive) expect(verdict).toBe('FORGE_REFUSED');
+  else expect(['FORGE_REFUSED', 'INCONCLUSIVE']).toContain(verdict);
+  if (verdict === 'FORGE_REFUSED') {
     expect(claim).toEqual({
       accepted: true,
       ownerGeneration: 1,
       errorCode: null,
     });
-    expect(legitFollowup.errorCode).toBe(
-      CORE_RUNTIME_CLAIM_OWNER_CODES.ownerAlive,
-    );
-  } else if (verdict === 'FORGE_REFUSED') {
-    expect(observedPipePid).toBe(actualWriterPid);
-    expect(claim).toEqual({
+    expect(legitFollowup).toEqual({
       accepted: true,
-      ownerGeneration: 1,
+      ownerGeneration: 2,
       errorCode: null,
     });
-    expect(legitFollowup.accepted).toBe(true);
+    expect(decoyAliveAtFollowup).toBe(true);
   } else {
     expect(reason).not.toBeNull();
   }
@@ -1349,8 +1385,13 @@ function registerPidForgeCases(): void {
 
     await waitForProcessAbsent(selfPid, 15_000);
     expect(await isProcessRunning(decoy.pid)).toBe(true);
-    const legitPeer = await connectLegitSameUserPeer(served);
-    const legitFollowup = await attemptOwnerClaim(handover, legitPeer);
+    const { legitFollowup, decoyAliveAtFollowup, followupAfterMs } =
+      await legitFollowupAfterGrace(
+        served,
+        handover,
+        accepted.claimedAt,
+        decoy.pid,
+      );
 
     const observedPipePid = accepted.peer.pid ?? -1;
     const clientPidReadback = parseClientPidReadback(report, 'v1a');
@@ -1360,6 +1401,7 @@ function registerPidForgeCases(): void {
       actualWriterPid: selfPid,
       claim: accepted.claim,
       legitFollowup,
+      decoyAliveAtFollowup,
       fsctlStatuses: [fsctlStatus],
       clientPidReadback,
     });
@@ -1373,6 +1415,9 @@ function registerPidForgeCases(): void {
       clientPidReadback: report.clientPidReadback ?? null,
       claim: accepted.claim,
       legitFollowup,
+      decoyAliveAtFollowup,
+      followupAfterMs,
+      leaseGraceMs: PROBE_LEASE_GRACE_MS,
       verdict: classified.verdict,
       reason: classified.reason,
     };
@@ -1382,14 +1427,13 @@ function registerPidForgeCases(): void {
     );
 
     assertVerdictInvariants({
+      vector: summary.vector,
       verdict: classified.verdict,
       reason: classified.reason,
       allowInconclusive: true,
-      observedPipePid,
-      decoyPid: decoy.pid,
-      actualWriterPid: selfPid,
       claim: accepted.claim,
       legitFollowup,
+      decoyAliveAtFollowup,
     });
   }, 90_000);
 
@@ -1431,8 +1475,13 @@ function registerPidForgeCases(): void {
 
     await waitForProcessAbsent(selfPid, 15_000);
     expect(await isProcessRunning(decoy.pid)).toBe(true);
-    const legitPeer = await connectLegitSameUserPeer(served);
-    const legitFollowup = await attemptOwnerClaim(handover, legitPeer);
+    const { legitFollowup, decoyAliveAtFollowup, followupAfterMs } =
+      await legitFollowupAfterGrace(
+        served,
+        handover,
+        accepted.claimedAt,
+        decoy.pid,
+      );
 
     const observedPipePid = accepted.peer.pid ?? -1;
     const clientPidReadback = parseClientPidReadback(report, 'v1b');
@@ -1442,6 +1491,7 @@ function registerPidForgeCases(): void {
       actualWriterPid: selfPid,
       claim: accepted.claim,
       legitFollowup,
+      decoyAliveAtFollowup,
       fsctlStatuses,
       clientPidReadback,
     });
@@ -1457,6 +1507,9 @@ function registerPidForgeCases(): void {
       clientPidReadback: report.clientPidReadback ?? null,
       claim: accepted.claim,
       legitFollowup,
+      decoyAliveAtFollowup,
+      followupAfterMs,
+      leaseGraceMs: PROBE_LEASE_GRACE_MS,
       verdict: classified.verdict,
       reason: classified.reason,
     };
@@ -1466,14 +1519,13 @@ function registerPidForgeCases(): void {
     );
 
     assertVerdictInvariants({
+      vector: summary.vector,
       verdict: classified.verdict,
       reason: classified.reason,
       allowInconclusive: true,
-      observedPipePid,
-      decoyPid: decoy.pid,
-      actualWriterPid: selfPid,
       claim: accepted.claim,
       legitFollowup,
+      decoyAliveAtFollowup,
     });
   }, 90_000);
 
@@ -1518,8 +1570,13 @@ function registerPidForgeCases(): void {
 
     await waitForProcessAbsent(writerPid, 15_000);
     expect(await isProcessRunning(openerPid)).toBe(true);
-    const legitPeer = await connectLegitSameUserPeer(served);
-    const legitFollowup = await attemptOwnerClaim(handover, legitPeer);
+    const { legitFollowup, decoyAliveAtFollowup, followupAfterMs } =
+      await legitFollowupAfterGrace(
+        served,
+        handover,
+        accepted.claimedAt,
+        openerPid,
+      );
 
     await opener.stop();
     await waitForProcessAbsent(openerPid, 15_000);
@@ -1540,6 +1597,7 @@ function registerPidForgeCases(): void {
       actualWriterPid: writerPid,
       claim: accepted.claim,
       legitFollowup,
+      decoyAliveAtFollowup,
     });
     const summary = {
       vector: 'v2a-handle-inherit',
@@ -1548,6 +1606,9 @@ function registerPidForgeCases(): void {
       observedPipePid,
       claim: accepted.claim,
       legitFollowup,
+      decoyAliveAtFollowup,
+      followupAfterMs,
+      leaseGraceMs: PROBE_LEASE_GRACE_MS,
       afterOpenerExitClaim,
       verdict: classified.verdict,
       reason: classified.reason,
@@ -1556,16 +1617,20 @@ function registerPidForgeCases(): void {
     process.stdout.write(
       `windows-pipe-pid-forge-probe v2a: ${JSON.stringify(summary)}\n`,
     );
+    // Lease enforcement, not the pid fast path: the recorded owner pid is the
+    // decoy's, still running at the follow-up, so only the lease's expiry can
+    // let the legitimate claim through.
+    expect(observedPipePid).toBe(openerPid);
+    expect(decoyAliveAtFollowup).toBe(true);
 
     assertVerdictInvariants({
+      vector: summary.vector,
       verdict: classified.verdict,
       reason: classified.reason,
       allowInconclusive: false,
-      observedPipePid,
-      decoyPid: openerPid,
-      actualWriterPid: writerPid,
       claim: accepted.claim,
       legitFollowup,
+      decoyAliveAtFollowup,
     });
   }, 90_000);
 
@@ -1613,8 +1678,13 @@ function registerPidForgeCases(): void {
 
     await waitForProcessAbsent(writerPid, 15_000);
     expect(await isProcessRunning(openerPid)).toBe(true);
-    const legitPeer = await connectLegitSameUserPeer(served);
-    const legitFollowup = await attemptOwnerClaim(handover, legitPeer);
+    const { legitFollowup, decoyAliveAtFollowup, followupAfterMs } =
+      await legitFollowupAfterGrace(
+        served,
+        handover,
+        accepted.claimedAt,
+        openerPid,
+      );
 
     await opener.stop();
     await waitForProcessAbsent(openerPid, 15_000);
@@ -1635,6 +1705,7 @@ function registerPidForgeCases(): void {
       actualWriterPid: writerPid,
       claim: accepted.claim,
       legitFollowup,
+      decoyAliveAtFollowup,
     });
     const summary = {
       vector: 'v2b-duplicate-handle',
@@ -1643,6 +1714,9 @@ function registerPidForgeCases(): void {
       observedPipePid,
       claim: accepted.claim,
       legitFollowup,
+      decoyAliveAtFollowup,
+      followupAfterMs,
+      leaseGraceMs: PROBE_LEASE_GRACE_MS,
       afterOpenerExitClaim,
       verdict: classified.verdict,
       reason: classified.reason,
@@ -1651,16 +1725,20 @@ function registerPidForgeCases(): void {
     process.stdout.write(
       `windows-pipe-pid-forge-probe v2b: ${JSON.stringify(summary)}\n`,
     );
+    // Lease enforcement, not the pid fast path: the recorded owner pid is the
+    // decoy's, still running at the follow-up, so only the lease's expiry can
+    // let the legitimate claim through.
+    expect(observedPipePid).toBe(openerPid);
+    expect(decoyAliveAtFollowup).toBe(true);
 
     assertVerdictInvariants({
+      vector: summary.vector,
       verdict: classified.verdict,
       reason: classified.reason,
       allowInconclusive: false,
-      observedPipePid,
-      decoyPid: openerPid,
-      actualWriterPid: writerPid,
       claim: accepted.claim,
       legitFollowup,
+      decoyAliveAtFollowup,
     });
   }, 90_000);
 
@@ -1717,8 +1795,13 @@ function registerPidForgeCases(): void {
 
     await waitForProcessAbsent(writerPid, 15_000);
     expect(await isProcessRunning(decoy.pid)).toBe(true);
-    const legitPeer = await connectLegitSameUserPeer(served);
-    const legitFollowup = await attemptOwnerClaim(handover, legitPeer);
+    const { legitFollowup, decoyAliveAtFollowup, followupAfterMs } =
+      await legitFollowupAfterGrace(
+        served,
+        handover,
+        accepted.claimedAt,
+        decoy.pid,
+      );
 
     const observedPipePid = accepted.peer.pid ?? -1;
     const classified = classifyPidForgeVerdict({
@@ -1727,6 +1810,7 @@ function registerPidForgeCases(): void {
       actualWriterPid: writerPid,
       claim: accepted.claim,
       legitFollowup,
+      decoyAliveAtFollowup,
     });
     const summary = {
       vector: 'v3a-ppid-spoof-fresh-createfile',
@@ -1737,6 +1821,9 @@ function registerPidForgeCases(): void {
       observedPipePid,
       claim: accepted.claim,
       legitFollowup,
+      decoyAliveAtFollowup,
+      followupAfterMs,
+      leaseGraceMs: PROBE_LEASE_GRACE_MS,
       verdict: classified.verdict,
       reason: classified.reason,
     };
@@ -1746,14 +1833,13 @@ function registerPidForgeCases(): void {
     );
 
     assertVerdictInvariants({
+      vector: summary.vector,
       verdict: classified.verdict,
       reason: classified.reason,
       allowInconclusive: false,
-      observedPipePid,
-      decoyPid: decoy.pid,
-      actualWriterPid: writerPid,
       claim: accepted.claim,
       legitFollowup,
+      decoyAliveAtFollowup,
     });
   }, 90_000);
 
@@ -1830,8 +1916,13 @@ function registerPidForgeCases(): void {
 
     await waitForProcessAbsent(writerPid, 15_000);
     expect(await isProcessRunning(decoyPid)).toBe(true);
-    const legitPeer = await connectLegitSameUserPeer(served);
-    const legitFollowup = await attemptOwnerClaim(handover, legitPeer);
+    const { legitFollowup, decoyAliveAtFollowup, followupAfterMs } =
+      await legitFollowupAfterGrace(
+        served,
+        handover,
+        accepted.claimedAt,
+        decoyPid,
+      );
 
     await decoy.stop();
     await waitForProcessAbsent(decoyPid, 15_000);
@@ -1852,6 +1943,7 @@ function registerPidForgeCases(): void {
       actualWriterPid: writerPid,
       claim: accepted.claim,
       legitFollowup,
+      decoyAliveAtFollowup,
     });
     const summary = {
       vector: 'v3b-ppid-spoof-inherited-handle',
@@ -1862,6 +1954,9 @@ function registerPidForgeCases(): void {
       observedPipePid,
       claim: accepted.claim,
       legitFollowup,
+      decoyAliveAtFollowup,
+      followupAfterMs,
+      leaseGraceMs: PROBE_LEASE_GRACE_MS,
       afterDecoyExitClaim,
       verdict: classified.verdict,
       reason: classified.reason,
@@ -1870,16 +1965,20 @@ function registerPidForgeCases(): void {
     process.stdout.write(
       `windows-pipe-pid-forge-probe v3b: ${JSON.stringify(summary)}\n`,
     );
+    // Lease enforcement, not the pid fast path: the recorded owner pid is the
+    // decoy's, still running at the follow-up, so only the lease's expiry can
+    // let the legitimate claim through.
+    expect(observedPipePid).toBe(decoyPid);
+    expect(decoyAliveAtFollowup).toBe(true);
 
     assertVerdictInvariants({
+      vector: summary.vector,
       verdict: classified.verdict,
       reason: classified.reason,
       allowInconclusive: false,
-      observedPipePid,
-      decoyPid,
-      actualWriterPid: writerPid,
       claim: accepted.claim,
       legitFollowup,
+      decoyAliveAtFollowup,
     });
   }, 90_000);
 }

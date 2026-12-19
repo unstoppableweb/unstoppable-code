@@ -81,7 +81,9 @@ function buildCanonicalResourceUrl(mcpUrl: string): string {
   return parsed.toString();
 }
 
-function getCanonicalUpstreamUrl(definition: McpServerDefinitionData): string {
+function getCanonicalUpstreamUrl(
+  definition: Pick<McpServerDefinitionData, 'url'>,
+): string {
   return buildCanonicalResourceUrl(definition.url ?? '');
 }
 
@@ -943,8 +945,14 @@ export async function getMcpOAuthAuthStatus(
 }
 
 export async function getMcpOAuthAuthStatusForDefinition(
-  definition: McpServerDefinitionData,
-  config: McpServerConfigData,
+  // Only the fields status reads, so the daemon's redacted view fits too.
+  definition: Pick<McpServerDefinitionData, 'id' | 'url'> & {
+    readonly oauth?: Pick<
+      NonNullable<McpServerDefinitionData['oauth']>,
+      'clientId' | 'tokenUrl'
+    >;
+  },
+  config: Pick<McpServerConfigData, 'id'>,
 ): Promise<McpOAuthAuthStatusResult> {
   try {
     const token = await getMcpOAuthToken(definition.id, config.id);

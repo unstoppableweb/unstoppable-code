@@ -2,6 +2,8 @@ import {
   CORE_INTEGRATION_LINEAR_ISSUES_QUERY_DEFINITIONS,
   CoreIntegrationLinearIssueAttachmentSchema,
   CoreIntegrationLinearIssueSearchItemSchema,
+  type CoreIntegrationLinearCredentialCheckParams,
+  type CoreIntegrationLinearCredentialCheckResult,
   type CoreIntegrationLinearIssueAttachment,
   type CoreIntegrationLinearIssueSearchItem,
   type CoreIntegrationLinearIssuesSearchErrorCode,
@@ -21,7 +23,10 @@ import type {
   GitHubCredentialReason,
   GitHubCredentialUse,
 } from '../git/github-credential-lease';
-import { LINEAR_GRAPHQL_ENDPOINT } from './validate-api-token';
+import {
+  LINEAR_GRAPHQL_ENDPOINT,
+  validateLinearApiToken,
+} from './validate-api-token';
 
 const REQUEST_TIMEOUT_MS = 20_000;
 const MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
@@ -681,6 +686,110 @@ function resolveIdentifier(
   return LINEAR_ISSUE_IDENTIFIER_PATTERN.test(upper) ? upper : null;
 }
 
+const CHECK_UNREACHABLE: CoreIntegrationLinearCredentialCheckResult = {
+  valid: false,
+  errorKind: 'unreachable',
+};
+const CHECK_ABSENT: CoreIntegrationLinearCredentialCheckResult = {
+  valid: false,
+  errorKind: 'absent',
+};
+
+/**
+ * The saved-token verdict: the issue-search guards (endpoint, egress, mirror
+ * resolution, vault `admit` with a synchronous egress check), then the same
+ * viewer probe and classification as the candidate `validate`.
+ */
+async function checkStoredLinearCredential(input: {
+  readonly params: CoreIntegrationLinearCredentialCheckParams;
+  readonly options: CoreIntegrationLinearIssuesSearchOptions;
+  readonly endpoint: string | null;
+  readonly timeoutMs: number;
+  readonly signal: AbortSignal;
+  readonly deadlineAtMs?: number;
+}): Promise<CoreIntegrationLinearCredentialCheckResult> {
+  const { params, options, endpoint, deadlineAtMs } = input;
+  if (
+    endpoint === null ||
+    (params.expectedEndpoint !== undefined &&
+      !linearEndpointsMatch(endpoint, params.expectedEndpoint)) ||
+    (params.requireGuardedEgress === true && !options.isGuardedEgress)
+  ) {
+    return CHECK_UNREACHABLE;
+  }
+  if (await options.isBlockedByEgress?.(endpoint)) return CHECK_UNREACHABLE;
+
+  const resolved = await options.resolveToken();
+  if (resolved.kind === 'stale') {
+    throw searchError('core.integration.linear.credentialStale');
+  }
+  if (resolved.kind === 'blocked') return CHECK_UNREACHABLE;
+  if (resolved.kind === 'absent') return CHECK_ABSENT;
+  let apiKey = '';
+  try {
+    apiKey = new TextDecoder('utf-8').decode(resolved.material).trim();
+  } finally {
+    resolved.material.fill(0);
+  }
+  if (!apiKey) return CHECK_ABSENT;
+
+  const remainingMs =
+    deadlineAtMs !== undefined
+      ? Math.min(input.timeoutMs, deadlineAtMs - Date.now())
+      : input.timeoutMs;
+  if (remainingMs <= 0) throw deadlineExceededError();
+
+  // `validateLinearApiToken` reports any send failure as unreachable; keep the
+  // admission refusal and deadline so they answer as issue search does.
+  const sendFailure: { error?: unknown } = {};
+  const admittedSend: typeof fetch = async (target, init) => {
+    try {
+      const admitted = await resolved.admit(() => {
+        if (deadlineAtMs !== undefined && Date.now() >= deadlineAtMs) {
+          throw deadlineExceededError();
+        }
+        if (options.isBlockedByEgressSync?.(endpoint)) {
+          throw new LinearEgressBlockedError();
+        }
+        return options.send(target, init);
+      });
+      if (admitted.kind !== 'admitted') {
+        throw new LinearAdmissionRefusedError(admitted.reason);
+      }
+      return await admitted.value;
+    } catch (error) {
+      sendFailure.error = error;
+      throw error;
+    }
+  };
+  const verdict = await validateLinearApiToken(apiKey, {
+    send: admittedSend,
+    endpoint,
+    timeoutMs: remainingMs,
+    signal: input.signal,
+  });
+  input.signal.throwIfAborted();
+  const failure = sendFailure.error;
+  if (failure instanceof LinearAdmissionRefusedError) {
+    if (failure.reason === 'stale') {
+      throw searchError('core.integration.linear.credentialStale');
+    }
+    return failure.reason === 'absent' ? CHECK_ABSENT : CHECK_UNREACHABLE;
+  }
+  if (
+    failure instanceof CanopyOperationError &&
+    failure.payload.kind === 'deadline_exceeded'
+  ) {
+    throw failure;
+  }
+  if (!verdict.valid) return { valid: false, errorKind: verdict.errorKind };
+  const { displayName } = verdict;
+  return displayName === undefined ||
+    containsCredentialForm(displayName, tokenRedactionForms(apiKey))
+    ? { valid: true }
+    : { valid: true, displayName };
+}
+
 export interface CoreIntegrationLinearIssuesSearchOptions {
   readonly resolveToken: () => Promise<LinearTokenResolution>;
   readonly isBlockedByEgress?: (endpoint: string) => Promise<boolean>;
@@ -902,6 +1011,24 @@ export function createCoreIntegrationLinearIssuesSearchModule(
             }
             return { issues: [] };
           }
+        },
+        'core.integration.linear.credential.check': async (
+          params: CoreIntegrationLinearCredentialCheckParams,
+          context,
+        ): Promise<CoreIntegrationLinearCredentialCheckResult> => {
+          const parsedDeadline = context.metadata.deadlineAt
+            ? Date.parse(context.metadata.deadlineAt)
+            : Number.NaN;
+          return checkStoredLinearCredential({
+            params,
+            options,
+            endpoint,
+            timeoutMs,
+            signal: context.signal,
+            ...(Number.isFinite(parsedDeadline)
+              ? { deadlineAtMs: parsedDeadline }
+              : {}),
+          });
         },
       },
       instructions: {},

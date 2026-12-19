@@ -15,6 +15,7 @@ import {
 import { createCoreConfigDocumentHandlers } from '@canopy/core-runtime/node/preferences/document-handlers';
 import type { PreferencesLog } from '@canopy/core-runtime/node/preferences/document';
 import {
+  DEFAULT_PREFERENCES,
   DESKTOP_PREFERENCES_CODEC,
   installPreferencesNormalizationEnvironment,
 } from '@canopy/core-runtime/node/preferences/domain';
@@ -27,6 +28,7 @@ import {
   CORE_CONFIG_QUERY_DEFINITIONS,
   type ConfigGetResult,
 } from '@canopy/protocol/canopy-core';
+import type { PreferencesData } from '@canopy/protocol/preferences';
 import { USAGE_DATA_KEYS } from '@canopy/protocol/usage-data';
 import { createDaemonPreferenceModelFacts } from './preference-model-facts';
 
@@ -63,15 +65,23 @@ function configReadsStopped(notAdmitted = false): CanopyOperationError {
   });
 }
 
+export interface DaemonConfigReadService {
+  readonly module: RuntimeModule;
+  readonly readTyped: () => Promise<{
+    preferences: PreferencesData;
+    authority: 'ok' | 'absent' | 'unreadable';
+  }>;
+}
+
 /**
  * Strictly read-only `core.config.*` query handlers on the core daemon
  * (CAN-3166). While `preferences` remains `transitionOwner: legacy`, every
  * read uses `readMayRecover: () => false` and never writes to disk; write
  * instructions stay unregistered until CAN-8422 transfers writer authority.
  */
-export function createDaemonConfigReadModule(
+export function createDaemonConfigReadService(
   options: DaemonConfigReadOptions,
-): RuntimeModule {
+): DaemonConfigReadService {
   let stopped = false;
   const ownsDocumentQueries = options.existingPreferences === undefined;
   let preferences: DaemonPreferences;
@@ -95,6 +105,17 @@ export function createDaemonConfigReadModule(
       platform: options.platform,
     });
   }
+
+  const readTyped: DaemonConfigReadService['readTyped'] = async () => {
+    const read = await preferences.repository.readAuthority();
+    return {
+      preferences: {
+        ...DEFAULT_PREFERENCES,
+        ...DESKTOP_PREFERENCES_CODEC.normalize(read.preferences, 'persisted'),
+      },
+      authority: read.authority,
+    };
+  };
 
   const readNamespace = async (params: {
     readonly namespace: string;
@@ -137,7 +158,7 @@ export function createDaemonConfigReadModule(
   };
 
   if (!ownsDocumentQueries) {
-    return defineRuntimeModule({
+    const module = defineRuntimeModule({
       name: 'core.config.reads',
       plane: 'core',
       services: [
@@ -164,6 +185,7 @@ export function createDaemonConfigReadModule(
         streams: {},
       },
     });
+    return { module, readTyped };
   }
 
   const documentHandlers = createCoreConfigDocumentHandlers({
@@ -173,7 +195,7 @@ export function createDaemonConfigReadModule(
     events: createConfigCommitEvents({ epoch: 'read-only' }),
   });
 
-  return defineRuntimeModule({
+  const module = defineRuntimeModule({
     name: 'core.config.reads',
     plane: 'core',
     services: [
@@ -217,4 +239,11 @@ export function createDaemonConfigReadModule(
       streams: {},
     },
   });
+  return { module, readTyped };
+}
+
+export function createDaemonConfigReadModule(
+  options: DaemonConfigReadOptions,
+): RuntimeModule {
+  return createDaemonConfigReadService(options).module;
 }

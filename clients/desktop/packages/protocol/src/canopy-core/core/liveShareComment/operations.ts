@@ -30,6 +30,11 @@ import { inherentOperationErrorSchema } from '../shared';
  * relay's attestation and is admitted again against the host's grant list,
  * as `core.liveShareHost.*` does), and `owner` for the owner's own reads,
  * deletes and quotes.
+ *
+ * Room mode (CAN-10563) adds the owner's own room messages
+ * (`owner.create`), stored beside viewers' and never sent to the agent, and
+ * who is in which chat now: a viewer holds `viewer.here` open while it
+ * shows a chat, and the owner reads `owner.here`.
  */
 
 export const LIVE_SHARE_COMMENT_GRANTS = {
@@ -58,7 +63,19 @@ export const LIVE_SHARE_COMMENT_ERROR_CODES = {
   /** The chat isn't one the viewer can see in this share. */
   chatNotShared: 'core.liveShareComment.chatNotShared',
   storeUnavailable: 'core.liveShareComment.storeUnavailable',
+  /** The owner wrote in an entry this computer doesn't share (CAN-10563). */
+  notShared: 'core.liveShareComment.notShared',
 } as const;
+
+/**
+ * The grant a room message the owner wrote is stored under (CAN-10563): no
+ * web grant has this id, so the owner's messages keep the version 1 file
+ * shape an earlier build still reads, and no viewer can delete one.
+ */
+export const LIVE_SHARE_OWNER_COMMENT_GRANT_ID =
+  '00000000-0000-4000-8000-000000000000';
+/** The account an owner's room message is stored under. */
+export const LIVE_SHARE_OWNER_COMMENT_USER_ID = 'live-share-owner';
 
 const entityId = z.string().min(1).max(256);
 const isoInstant = z.iso.datetime({ offset: true });
@@ -115,6 +132,13 @@ export const LiveShareCommentSchema = z.strictObject({
   own: z.boolean(),
   body: z.string().min(1).max(LIVE_SHARE_COMMENT_MAX_BYTES),
   createdAt: isoInstant,
+  /**
+   * The owner wrote it, in room mode (CAN-10563). Sent only to the owner and
+   * to viewers whose hello asked for room mode: an earlier viewer's strict
+   * schema would refuse it, so it reads the owner's messages as ordinary
+   * ones under the owner's name.
+   */
+  byOwner: z.literal(true).optional(),
 });
 export type LiveShareComment = z.output<typeof LiveShareCommentSchema>;
 
@@ -174,6 +198,44 @@ export const LiveShareCommentCreateParamsSchema = z.strictObject({
   anchorMessageId: entityId.nullable().optional(),
 });
 
+/** The owner's own room message (CAN-10563). */
+export const LiveShareOwnerCommentCreateParamsSchema = z.strictObject({
+  ...ownerChat,
+  commentId: z.uuid(),
+  body: LiveShareCommentCreateParamsSchema.shape.body,
+  /**
+   * The owner's name as the owner's computer shows it, recorded with the
+   * message so a viewer on an earlier version reads it as the author.
+   */
+  authorName: z.string().trim().min(1).max(256),
+});
+
+/**
+ * Who is in which of the entry's chats now (CAN-10563): one row per viewer
+ * stream open on a chat. `viewerId` is the person's grant, which only the
+ * owner sees.
+ */
+export const LiveShareOwnerHereSchema = z.strictObject({
+  people: z
+    .array(z.strictObject({ viewerId: z.uuid(), chatId: entityId }))
+    .max(256),
+});
+export type LiveShareOwnerHere = z.output<typeof LiveShareOwnerHereSchema>;
+
+/**
+ * Who else is in the viewer's chat now (CAN-10563), by the person keys the
+ * hello names people by (`liveSharePersonKey`), never by grant or email.
+ * The viewer itself isn't listed.
+ */
+export const LiveShareViewerHereItemSchema = z.strictObject({
+  occurredAt: isoInstant,
+  chatId: entityId,
+  people: z.array(z.string().regex(/^[0-9a-f]{64}$/)).max(256),
+});
+export type LiveShareViewerHereItem = z.output<
+  typeof LiveShareViewerHereItemSchema
+>;
+
 const viewerErrors = inherentOperationErrorSchema([
   LIVE_SHARE_HOST_ERROR_CODES.notAdmitted,
   LIVE_SHARE_HOST_ERROR_CODES.storeUnavailable,
@@ -198,6 +260,17 @@ const deleteErrors = inherentOperationErrorSchema([
 const ownerErrors = inherentOperationErrorSchema([
   LIVE_SHARE_COMMENT_ERROR_CODES.notFound,
   LIVE_SHARE_COMMENT_ERROR_CODES.storeUnavailable,
+]);
+const ownerCreateErrors = inherentOperationErrorSchema([
+  LIVE_SHARE_COMMENT_ERROR_CODES.tooLarge,
+  LIVE_SHARE_COMMENT_ERROR_CODES.rateLimited,
+  LIVE_SHARE_COMMENT_ERROR_CODES.chatFull,
+  LIVE_SHARE_COMMENT_ERROR_CODES.notFound,
+  LIVE_SHARE_COMMENT_ERROR_CODES.notShared,
+  LIVE_SHARE_COMMENT_ERROR_CODES.storeUnavailable,
+]);
+const ownerHereErrors = inherentOperationErrorSchema([
+  LIVE_SHARE_HOST_ERROR_CODES.storeUnavailable,
 ]);
 
 export const CORE_LIVE_SHARE_COMMENT_QUERY_DEFINITIONS =
@@ -228,7 +301,8 @@ export const CORE_LIVE_SHARE_COMMENT_QUERY_DEFINITIONS =
      * One comment as the untrusted, attributed block the owner's Send adds
      * to its turn (P6): the body JSON-encoded, the author named, and a
      * notice to treat it as data. Only the owner's send path calls it, with
-     * the comment id the owner attached; no caller supplies quote text.
+     * the comment id the owner attached; no caller supplies quote text. An
+     * owner's own room message (CAN-10563) comes back as their own words.
      */
     'core.liveShareComment.owner.quote': defineCanopyQuery({
       plane: 'core',
@@ -242,8 +316,30 @@ export const CORE_LIVE_SHARE_COMMENT_QUERY_DEFINITIONS =
         commentId: z.uuid(),
         authorName: z.string().min(1).max(256),
         text: z.string().min(1),
+        /**
+         * The message's own length in UTF-8 bytes, for the attached room
+         * messages' budget (CAN-10563).
+         */
+        bodyBytes: z.number().int().min(0).optional(),
+        /** The owner wrote it: `text` reads as the owner's own request. */
+        byOwner: z.literal(true).optional(),
       }),
       error: ownerErrors,
+    }),
+    /**
+     * Who is in which of the entry's chats now (CAN-10563), for the owner's
+     * composer: room mode while someone is in the chat it shows.
+     */
+    'core.liveShareComment.owner.here': defineCanopyQuery({
+      plane: 'core',
+      domain: 'liveShareComment',
+      version: 1,
+      placement: 'core-only',
+      idempotency: 'inherent',
+      requiredGrants: ['core.liveShareComment.owner'],
+      params: z.strictObject({ projectId: entityId, entryId: entityId }),
+      result: LiveShareOwnerHereSchema,
+      error: ownerHereErrors,
     }),
   });
 
@@ -282,6 +378,23 @@ export const CORE_LIVE_SHARE_COMMENT_INSTRUCTION_DEFINITIONS =
       result: z.strictObject({ deleted: z.boolean() }),
       error: ownerErrors,
     }),
+    /**
+     * The owner's own room message (CAN-10563): everyone in the chat sees
+     * it, and it never starts a turn or reaches the agent. Only the owner's
+     * computer holds the grant; no viewer, agent or automation can write as
+     * the owner.
+     */
+    'core.liveShareComment.owner.create': defineCanopyInstruction({
+      plane: 'core',
+      domain: 'liveShareComment',
+      version: 1,
+      placement: 'core-only',
+      idempotency: 'inherent',
+      requiredGrants: ['core.liveShareComment.owner'],
+      params: LiveShareOwnerCommentCreateParamsSchema,
+      result: z.strictObject({ comment: LiveShareCommentSchema }),
+      error: ownerCreateErrors,
+    }),
   });
 
 export const CORE_LIVE_SHARE_COMMENT_STREAM_DEFINITIONS =
@@ -306,6 +419,30 @@ export const CORE_LIVE_SHARE_COMMENT_STREAM_DEFINITIONS =
         occurredAt: isoInstant,
         change: LiveShareCommentChangeSchema,
       }),
+      end: CanopyStreamEndSchema.extend({ error: viewerErrors.nullable() }),
+      error: viewerErrors,
+    }),
+    /**
+     * Held open while the viewer shows one chat (CAN-10563): while it is
+     * open, the viewer is in that chat. Each item says who else is in it.
+     */
+    'core.liveShareComment.viewer.here': defineCanopyStream({
+      plane: 'core',
+      domain: 'liveShareComment',
+      version: 1,
+      placement: 'core-only',
+      idempotency: 'inherent',
+      requiredGrants: ['core.liveShareComment.transport'],
+      params: z.strictObject({
+        viewer,
+        chatId: entityId,
+        cursor: CanopyStreamCursorSchema.nullable().optional(),
+      }),
+      openResult: z.strictObject({
+        subscriptionId: z.string().min(1).max(512),
+        acceptedCursor: CanopyStreamCursorSchema.nullable(),
+      }),
+      item: LiveShareViewerHereItemSchema,
       end: CanopyStreamEndSchema.extend({ error: viewerErrors.nullable() }),
       error: viewerErrors,
     }),

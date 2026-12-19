@@ -19,6 +19,7 @@ import {
   forkPanelLayoutForTabs,
   type ForkedPanelTabBinding,
 } from '@canopy/desktop-shared/panels/fork-layout';
+import type { SerializablePanelLayoutFile } from '@canopy/protocol/panels';
 import { forkCodexThreadByIdViaOneShot } from '@canopy/core-runtime/node/agent/providers/codex';
 import { settlePersistedForkMessages } from './persisted-chat-settle';
 import { withWorktreeRelocationInstruction } from '@canopy/desktop-shared/lib/pending-system-instructions';
@@ -81,8 +82,12 @@ interface ForkOpenWorktreeTabsDependencies {
   forkCodexThread: typeof forkCodexThreadByIdViaOneShot;
   nextId: () => string;
   now: () => Date;
-  loadPanelLayout: typeof panelLayoutPersistenceStore.loadWorktreeLayout;
-  savePanelLayout: typeof panelLayoutPersistenceStore.saveWorktreeLayout;
+  loadPanelLayout: (projectId: string, worktreeId: string) => unknown;
+  savePanelLayout: (
+    projectId: string,
+    worktreeId: string,
+    layout: SerializablePanelLayoutFile,
+  ) => void | Promise<void>;
   nextAuxWindowId: () => string;
 }
 
@@ -700,12 +705,12 @@ async function forkOpenWorktreeTabsLocked(
 
   if (request.forkPanelLayout !== false) {
     const panelLayout = forkPanelLayoutForTabs(
-      deps.loadPanelLayout(request.projectId, request.sourceWorktreeId),
+      await deps.loadPanelLayout(request.projectId, request.sourceWorktreeId),
       tabBindings,
       { nextAuxWindowId: deps.nextAuxWindowId },
     );
     if (panelLayout !== null) {
-      deps.savePanelLayout(
+      await deps.savePanelLayout(
         request.projectId,
         request.destinationWorktreeId,
         panelLayout,

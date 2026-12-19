@@ -1,4 +1,4 @@
-import { TextLink, ControlButton } from '@canopy/ui-shared/components';
+import { TextLink, TranscriptFileLink } from '@canopy/ui-shared/components';
 import {
   useContext,
   useEffect,
@@ -7,9 +7,7 @@ import {
   type ComponentPropsWithoutRef,
   type JSX,
 } from 'react';
-import { Tooltip } from '@canopy/ui-shared/components';
 import { parseFileLinkLineSuffix } from '@canopy/ui-shared/lib/file-link-line-suffix';
-import { REPLAY_MASK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
 import { useChatStore } from '@/stores/chatStore';
 import { useAgentFilePresentationStore } from '@/stores/agentFilePresentationStore';
 import { requestFilePanelPlacementBesideChat } from '@/lib/panels/chat-panel-sync';
@@ -222,33 +220,19 @@ export function ChatMarkdownLink({
   };
   return (
     <FileLinkStatus failure={error}>
-      {/* The link text can name the file differently from its path, so the
-          tip shows where it points. It portals out of the transcript's
-          replay mask, so it carries its own. */}
-      <Tooltip
-        label={<span className={REPLAY_MASK_CLASS}>{href}</span>}
-        delay="long"
-        contentClassName="max-w-96 break-all"
+      <TranscriptFileLink
+        href={href}
+        location={location}
+        opening={opening}
+        dataTestId="chat-local-file-link"
+        onClick={(event) => {
+          event.preventDefault();
+          event.stopPropagation();
+          void open();
+        }}
       >
-        <ControlButton
-          type="button"
-          data-testid="chat-local-file-link"
-          presentation="transcript-file-link"
-          disabled={opening}
-          data-file-link-line={
-            location
-              ? `${location.line}${location.lineEnd !== undefined ? `-${location.lineEnd}` : ''}`
-              : undefined
-          }
-          onClick={(event) => {
-            event.preventDefault();
-            event.stopPropagation();
-            void open();
-          }}
-        >
-          {children}
-        </ControlButton>
-      </Tooltip>
+        {children}
+      </TranscriptFileLink>
     </FileLinkStatus>
   );
 }

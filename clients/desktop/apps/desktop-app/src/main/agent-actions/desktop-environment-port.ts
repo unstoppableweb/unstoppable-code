@@ -43,6 +43,7 @@ import { getDesktopCanopyRuntime } from '../canopy-runtime/desktop-runtime-acces
 import {
   daemonChatScopeDecided,
   daemonServesChatScope,
+  ownerDecisionScope,
 } from '../canopy-runtime/daemon-chat-scope-route';
 import {
   desktopChatReader,
@@ -1220,7 +1221,10 @@ export async function runningAutomationQueueTurn(
     await import('../services/chat-queue-service');
   if (isMainChatQueueAdmitted())
     return getChatQueueService().runningAutomationTurn(target);
-  if (!daemonServesChatScope(target) && daemonChatScopeDecided(target))
+  if (
+    !daemonServesChatScope(target) &&
+    daemonChatScopeDecided(ownerDecisionScope(target))
+  )
     return false;
   return (await readDaemonRunningTurn(target, runtime))?.automation === true;
 }

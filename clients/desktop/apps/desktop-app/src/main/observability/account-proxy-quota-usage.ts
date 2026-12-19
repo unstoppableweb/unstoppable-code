@@ -22,6 +22,7 @@ export interface AccountProxyQuotaUsagePorts {
 export interface AccountProxyQuotaUsageRefreshOptions {
   readonly interactive?: boolean;
   readonly provider?: 'claude' | 'codex';
+  readonly signal?: AbortSignal;
 }
 
 interface AccountState {
@@ -131,8 +132,9 @@ export class AccountProxyQuotaUsage {
   public async refresh(
     options: AccountProxyQuotaUsageRefreshOptions = {},
   ): Promise<void> {
-    if (this.disposed) return;
+    if (this.disposed || options.signal?.aborted) return;
     this.reconcile();
+    if (options.signal?.aborted) return;
 
     const freshnessMs =
       options.interactive === true
@@ -145,7 +147,7 @@ export class AccountProxyQuotaUsage {
 
     await Promise.all(
       selectedAccounts.map((account) =>
-        this.refreshAccount(account, freshnessMs),
+        this.refreshAccount(account, freshnessMs, options.signal),
       ),
     );
   }
@@ -163,14 +165,19 @@ export class AccountProxyQuotaUsage {
   private async refreshAccount(
     account: AccountState,
     freshnessMs: number,
+    callerSignal?: AbortSignal,
   ): Promise<void> {
+    if (callerSignal?.aborted) return;
+    const readSignal = callerSignal
+      ? AbortSignal.any([account.controller.signal, callerSignal])
+      : account.controller.signal;
     let result: ClaudeUsageFetchGateResult<AccountProxyUsageReadResult>;
     try {
       result = await account.fetchGate.run(
         null,
         freshnessMs,
         (): Promise<AccountProxyUsageReadResult> =>
-          this.readWithSlot(account.entry, account.controller.signal),
+          this.readWithSlot(account.entry, readSignal),
         (readResult) =>
           readResult.status === 'success'
             ? { status: 'success' }
@@ -188,6 +195,7 @@ export class AccountProxyQuotaUsage {
       if (
         !this.isCurrentAccount(account) ||
         account.controller.signal.aborted ||
+        callerSignal?.aborted ||
         isAbortError(error)
       ) {
         return;
@@ -198,6 +206,7 @@ export class AccountProxyQuotaUsage {
     if (
       result.kind !== 'completed' ||
       !this.isCurrentAccount(account) ||
+      callerSignal?.aborted ||
       this.appliedGateResults.has(result)
     ) {
       return;
@@ -240,8 +249,11 @@ export class AccountProxyQuotaUsage {
     return this.withReadSlot(
       signal,
       async (): Promise<AccountProxyUsageReadResult> => {
+        if (signal.aborted) throw createAbortError();
         try {
-          return await this.read(entry, signal);
+          const result = await this.read(entry, signal);
+          if (signal.aborted) throw createAbortError();
+          return result;
         } catch (error: unknown) {
           if (signal.aborted || isAbortError(error)) throw error;
           return { status: 'failure', errorInfo: { kind: 'unknown' } };

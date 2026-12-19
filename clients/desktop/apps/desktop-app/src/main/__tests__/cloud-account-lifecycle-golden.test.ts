@@ -5259,6 +5259,8 @@ describe('shared skills through core-daemon (CAN-9911 S2)', () => {
     advertised: true,
     lanes: false,
     capable: true,
+    // The account main's share credentials resolve to (CAN-10540).
+    credAccount: 'acct-1',
     send: ((): Promise<unknown> => Promise.resolve(undefined)) as (
       op: string,
     ) => Promise<unknown>,
@@ -5277,6 +5279,24 @@ describe('shared skills through core-daemon (CAN-9911 S2)', () => {
   const DETAIL = { id: 'sk-1', owner: { type: 'user', id: 'u1' }, extra: [1] };
   const PAGE = { skills: [DETAIL], nextCursor: 'c2' };
   const PUBLIC = { externalId: 'pub-1', sharePath: '/s/1' };
+  // CAN-10540: a create's or update's answer, and the local skill it links.
+  const SHARED = {
+    ...DETAIL,
+    name: 'review',
+    description: 'Review the diff.',
+    contentHash: 'h1',
+    shareScope: 'organization',
+    createdBy: { id: 'u1', name: 'Alice', email: null },
+    createdAt: '2026-12-18T00:00:00.000Z',
+    updatedAt: '2026-12-18T00:00:00.000Z',
+    canUpdate: true,
+    canDelete: true,
+    publicShare: null,
+    rawSkill: '---\nname: review\n---\nReview the diff.\n',
+  };
+  const SOURCE = 'custom:app/review';
+  const RAW = '---\nname: review\n---\nReview the diff.\n';
+  const link = jest.fn<void, unknown[]>();
   const actual = <T extends object>(path: string): T =>
     jest.requireActual<T>(path);
 
@@ -5400,6 +5420,12 @@ describe('shared skills through core-daemon (CAN-9911 S2)', () => {
         requestCanopyCloudJson: cloud.json,
         requestCanopyCloudJsonConditional: cloud.conditional,
         requestCanopyCloudNoContent: cloud.noContent,
+        resolveCanopyCloudCredentialContext: () =>
+          Promise.resolve({
+            baseUrl: 'https://cloud.test',
+            apiKey: 'k',
+            account: { id: sk.credAccount },
+          }),
         runWithCanopyCloudAccountBinding: (
           _account: unknown,
           _changed: unknown,
@@ -5427,6 +5453,20 @@ describe('shared skills through core-daemon (CAN-9911 S2)', () => {
       () => ({
         ...actual('../skills/skill-install-context'),
         getSharedSkillInstallIds: () => Promise.resolve(new Set(['b', 'a'])),
+        // The local source a share reads under resource contexts.
+        assertStoredSkillContext: () => Promise.resolve(),
+        assertSkillShareOrigin: () => Promise.resolve(),
+      }),
+    ],
+    [
+      '../skills/skill-service',
+      () => ({
+        ...actual('../skills/skill-service'),
+        readRawSkill: () => Promise.resolve(RAW),
+        writeSkillRemoteMetadata: (...args: unknown[]) => {
+          link(...args);
+          return Promise.resolve();
+        },
       }),
     ],
   ];
@@ -5449,8 +5489,20 @@ describe('shared skills through core-daemon (CAN-9911 S2)', () => {
       { publicShare: PUBLIC },
     ],
     ['revokePublic', 'revokeSkillPublicShareViaDaemon', 'sk-1', null],
-    // CAN-10540: the hosted delete.
+    // CAN-10540: the hosted delete, create and update.
     ['delete', 'deleteSharedSkillViaDaemon', 'sk-1', null],
+    [
+      'create',
+      'createSharedSkillViaDaemon',
+      { rawSkill: RAW, shareScope: 'private' },
+      SHARED,
+    ],
+    [
+      'update',
+      'updateSharedSkillViaDaemon',
+      { skillId: 'sk-1', rawSkill: RAW },
+      SHARED,
+    ],
   ];
   /** Main's in-process cloud client answers what the cloud sent the daemon. */
   const mainAnswers = (answer: unknown): void => {
@@ -5464,7 +5516,8 @@ describe('shared skills through core-daemon (CAN-9911 S2)', () => {
     Object.assign(sk, initial, { platform });
     callers.length = 0;
     sent.length = 0;
-    for (const fn of [...Object.values(cloud), capability]) fn.mockReset();
+    for (const fn of [...Object.values(cloud), capability, link])
+      fn.mockReset();
     for (const fn of Object.values(cloud))
       fn.mockRejectedValue(new Error('in-process cloud call'));
   }
@@ -5635,6 +5688,205 @@ describe('shared skills through core-daemon (CAN-9911 S2)', () => {
       expect(sent.map(([op]) => op)).toEqual(['core.catalog.skill.shared.get']);
       expect(cloud.noContent).not.toHaveBeenCalled();
     }
+  });
+
+  // CAN-10540: create and update. The share dialog's IPC calls them.
+  const share = async (channel: string, request: object): Promise<unknown> => {
+    let result: unknown;
+    // One module registry for the handler and the route it imports, so the
+    // share classifier sees the route's error classes. The outer handlers
+    // are restored after, so nothing registered here leaks.
+    const saved = new Map(handlers);
+    try {
+      await jest.isolateModulesAsync(async () => {
+        (await import('../skills/skill-handlers')).registerSkillHandlers();
+        result = await (handlers.get(channel) as Handler)(WINDOW, request);
+      });
+    } finally {
+      handlers.clear();
+      for (const [key, value] of saved) handlers.set(key, value);
+    }
+    return result;
+  };
+
+  it('create and update: the IPC channels send the body main built after its checks, then link the local skill', async () => {
+    sk.send = (): Promise<unknown> => Promise.resolve(SHARED);
+    const sha = createHash('sha256').update(RAW).digest('hex');
+    await expect(
+      share(SKILLS_CHANNELS.SHARED_CREATE, {
+        sourceSkillId: SOURCE,
+        expectedSourceSha256: sha,
+        rawSkill: RAW,
+        shareScope: 'organization',
+        teamId: 't-1',
+        organizationId: 'org-1',
+        committedPackageUploadId: 'up-1',
+        expectedAudience: 'organization',
+      }),
+    ).resolves.toEqual({ ok: true, value: SHARED });
+    await expect(
+      share(SKILLS_CHANNELS.SHARED_UPDATE, {
+        sourceSkillId: SOURCE,
+        skillId: 'sk-1',
+        rawSkill: RAW,
+        preservePackage: false,
+        expectedContentHash: 'h0',
+        expectedCurrentPackageDigest: null,
+      }),
+    ).resolves.toEqual({ ok: true, value: SHARED });
+    // Main's local source fields never cross; the body is main's, in order.
+    expect(sent.map(([op, params]) => [op, JSON.stringify(params)])).toEqual([
+      [
+        'core.catalog.skill.shared.create',
+        JSON.stringify({
+          rawSkill: RAW,
+          shareScope: 'organization',
+          organizationId: 'org-1',
+          committedPackageUploadId: 'up-1',
+          expectedAudience: 'organization',
+          _meta: { expectedCloudAccountId: 'acct-1' },
+        }),
+      ],
+      [
+        'core.catalog.skill.shared.update',
+        JSON.stringify({
+          skillId: 'sk-1',
+          rawSkill: RAW,
+          expectedContentHash: 'h0',
+          expectedCurrentPackageDigest: null,
+          _meta: { expectedCloudAccountId: 'acct-1' },
+        }),
+      ],
+    ]);
+    expect(callers).toEqual([
+      expect.objectContaining({
+        clientInstanceId: 'electron-main:skill-shared-write',
+      }),
+      expect.objectContaining({
+        clientInstanceId: 'electron-main:skill-shared-write',
+      }),
+    ]);
+    expect(cloud.json).not.toHaveBeenCalled();
+    const linked = {
+      accountId: 'acct-1',
+      remoteId: 'sk-1',
+      contentHash: 'h1',
+      shareScope: 'organization',
+      sharedAt: '2026-12-18T00:00:00.000Z',
+    };
+    expect(link.mock.calls.map((call) => call.slice(0, 2))).toEqual([
+      [SOURCE, linked],
+      [SOURCE, linked],
+    ]);
+    // A create the cloud answers more widely than the person agreed is never
+    // linked (CAN-7037).
+    reset();
+    sk.send = (): Promise<unknown> => Promise.resolve(SHARED);
+    await expect(
+      share(SKILLS_CHANNELS.SHARED_CREATE, {
+        sourceSkillId: SOURCE,
+        rawSkill: RAW,
+        shareScope: 'private',
+        expectedAudience: 'private',
+      }),
+    ).resolves.toMatchObject({
+      ok: false,
+      failure: { httpStatus: 409, serverCode: 'audience_changed' },
+    });
+    expect(sent).toHaveLength(1);
+    expect(link).not.toHaveBeenCalled();
+  });
+
+  it('create and update: a changed account, a secret or a window outage refuses before the send and links nothing', async () => {
+    const secret = `gh${'p'}_${'Q'.repeat(30)}`;
+    const refusals: Array<[string, () => void, object]> = [
+      // Main's share credentials are for another account than the call's.
+      [
+        'authentication',
+        () => {
+          sk.credAccount = 'acct-2';
+        },
+        { sourceSkillId: SOURCE, rawSkill: RAW },
+      ],
+      // The secret scan runs before the send, on the routed path too.
+      ['unavailable', () => undefined, { rawSkill: `Use ${secret}.\n` }],
+      // A window's daemon outage before the send: retryable.
+      [
+        'connection',
+        () => {
+          sk.down = true;
+        },
+        { rawSkill: RAW },
+      ],
+    ];
+    for (const [kind, arrange, request] of refusals)
+      for (const [channel, extra] of [
+        [SKILLS_CHANNELS.SHARED_CREATE, { shareScope: 'private' }],
+        [SKILLS_CHANNELS.SHARED_UPDATE, { skillId: 'sk-1' }],
+      ] as const) {
+        reset();
+        arrange();
+        sk.send = (): Promise<unknown> => Promise.resolve(SHARED);
+        const result = await share(channel, { ...request, ...extra });
+        expect(result).toMatchObject({
+          ok: false,
+          failure: {
+            kind,
+            stage: 'access',
+            commitState: 'not-committed',
+            retryable: kind === 'connection',
+          },
+        });
+        expect(JSON.stringify(result)).not.toContain(secret);
+        expect(sent).toEqual([]);
+        expect(cloud.json).not.toHaveBeenCalled();
+        expect(link).not.toHaveBeenCalled();
+      }
+  });
+
+  it('create and update: a daemon reply missing rawSkill fails with an unknown outcome and links nothing', async () => {
+    const incomplete = Object.fromEntries(
+      Object.entries(SHARED).filter(([key]) => key !== 'rawSkill'),
+    );
+    for (const [channel, request] of [
+      [SKILLS_CHANNELS.SHARED_CREATE, { sourceSkillId: SOURCE, rawSkill: RAW }],
+      [
+        SKILLS_CHANNELS.SHARED_UPDATE,
+        { sourceSkillId: SOURCE, skillId: 'sk-1', rawSkill: RAW },
+      ],
+    ] as const) {
+      reset();
+      sk.send = (): Promise<unknown> => Promise.resolve(incomplete);
+      await expect(share(channel, request)).resolves.toMatchObject({
+        ok: false,
+        failure: { kind: 'unknown', stage: 'publish', commitState: 'unknown' },
+      });
+      expect(sent).toHaveLength(1);
+      expect(link).not.toHaveBeenCalled();
+    }
+  });
+
+  it('update: under resource contexts the share is read in process just before the send, and its authorized bytes are sent', async () => {
+    sk.lanes = true;
+    sk.send = (): Promise<unknown> => Promise.resolve(SHARED);
+    cloud.json.mockImplementation((path: string) => {
+      sent.push(['in-process read', path]);
+      return Promise.resolve(SHARED);
+    });
+    await expect(
+      share(SKILLS_CHANNELS.SHARED_UPDATE, {
+        sourceSkillId: SOURCE,
+        skillId: 'sk-1',
+        rawSkill: 'caller bytes',
+      }),
+    ).resolves.toEqual({ ok: true, value: SHARED });
+    expect(sent.map(([op]) => op)).toEqual([
+      'in-process read',
+      'core.catalog.skill.shared.update',
+    ]);
+    expect(sent[0]?.[1]).toMatch(/\/skills\/sk-1$/);
+    expect(sent[1]?.[1]).toMatchObject({ skillId: 'sk-1', rawSkill: RAW });
+    expect(link).toHaveBeenCalledTimes(1);
   });
 
   it('keeps lanes, owner checks and installed copies in main; serves the IPC channels', async () => {
@@ -7068,6 +7320,7 @@ describe('chat transfer list on core-daemon (CAN-9199 L2 T1)', () => {
     key: 'key-1',
     // Main holds no account snapshot yet: the stored state is read instead.
     cold: false,
+    coldRead: 'ok' as 'ok' | 'unreadable' | 'reject',
     guest: false,
     admitted: 'acct-1' as string | undefined,
     otherRoot: false,
@@ -7082,8 +7335,72 @@ describe('chat transfer list on core-daemon (CAN-9199 L2 T1)', () => {
   interface Host {
     list: (request: unknown) => Promise<unknown>;
   }
+  // Main's registered session transfer IPC handlers, and the in-process
+  // runtime they dispatch on: the real dispatcher over the transfer adapter,
+  // with a hook between the IPC's key derivation and the dispatch.
+  const ipc: {
+    handlers: Map<string, (event: unknown, request: unknown) => unknown>;
+    instruction?: (
+      name: string,
+      params: unknown,
+      options: unknown,
+    ) => Promise<unknown>;
+    beforeDispatch?: () => void;
+  } = { handlers: new Map() };
+  // Calls a daemon session stopped locally before forwarding them.
+  const preForward = new WeakSet<object>();
+  // The daemon idempotency key of the nth delete sent.
+  const keyAt = (n: number): string => {
+    const params = (sent[n] ?? [])[1];
+    if (
+      typeof params !== 'object' ||
+      params === null ||
+      !('_meta' in params) ||
+      typeof params._meta !== 'object' ||
+      params._meta === null ||
+      !('idempotencyKey' in params._meta) ||
+      typeof params._meta.idempotencyKey !== 'string'
+    )
+      throw new Error('Expected delete params with _meta.idempotencyKey');
+    return params._meta.idempotencyKey;
+  };
 
   const MOCKS: ReadonlyArray<[string, () => unknown]> = [
+    [
+      '../canopy-runtime/electron-daemon-connection',
+      () => ({
+        ...actual('../canopy-runtime/electron-daemon-connection'),
+        isElectronDaemonPreForwardRefusal: (error: unknown): boolean =>
+          typeof error === 'object' && error !== null && preForward.has(error),
+      }),
+    ],
+    [
+      '../ipc/register',
+      () => ({
+        registerIpcHandler: (
+          channel: string,
+          handler: (event: unknown, request: unknown) => unknown,
+        ): void => {
+          ipc.handlers.set(channel, handler);
+        },
+      }),
+    ],
+    [
+      '../canopy-runtime/desktop-runtime',
+      () => ({
+        getActiveDesktopRuntime: () => ({
+          instruction: (
+            name: string,
+            params: unknown,
+            options: unknown,
+          ): Promise<unknown> => {
+            ipc.beforeDispatch?.();
+            if (!ipc.instruction) throw new Error('No dispatcher.');
+            return ipc.instruction(name, params, options);
+          },
+        }),
+      }),
+    ],
     [
       '@canopy/core-platform',
       () => ({
@@ -7157,17 +7474,22 @@ describe('chat transfer list on core-daemon (CAN-9199 L2 T1)', () => {
                 authMode: ct.guest ? 'guest' : 'oauth',
               },
         loadCanopyCloudAccountPublicState: () =>
-          Promise.resolve({
-            read: 'ok',
-            account: ct.accountId === null ? null : { id: ct.accountId },
-            authMode: ct.guest ? 'guest' : 'oauth',
-          }),
+          ct.coldRead === 'reject'
+            ? Promise.reject(new Error('account store unreadable'))
+            : Promise.resolve({
+                read: ct.coldRead,
+                account:
+                  ct.coldRead !== 'ok' || ct.accountId === null
+                    ? null
+                    : { id: ct.accountId },
+                authMode: ct.guest ? 'guest' : 'oauth',
+              }),
       }),
     ],
     [
-      // Main's own session transfer must never serve the list.
+      // Main's own session transfer must never serve the list or delete.
       '../lib/session-transfer',
-      () => ({ listSessionExports: legacy }),
+      () => ({ listSessionExports: legacy, deleteSessionExport: legacy }),
     ],
   ];
 
@@ -7177,6 +7499,14 @@ describe('chat transfer list on core-daemon (CAN-9199 L2 T1)', () => {
       host: Host,
       ClientError: typeof CanopyClientErrorType,
       dispatch: (params: object) => Promise<unknown>,
+      remove: (
+        transferId: string,
+        key: string,
+        principal?: string,
+        signal?: AbortSignal,
+        expectedCloudAccountId?: string,
+      ) => Promise<unknown>,
+      ipcDelete: (exportId: string) => Promise<unknown>,
     ) => Promise<void>,
   ): Promise<void> =>
     jest.isolateModulesAsync(async () => {
@@ -7187,9 +7517,73 @@ describe('chat transfer list on core-daemon (CAN-9199 L2 T1)', () => {
       const { LOCAL_DESKTOP_AUTHORITY_ID } =
         await import('../canopy-runtime/desktop-runtime-identity');
       const host = createDesktopChatTransferHost();
-      // The dispatcher's handler over the same host.
-      const handler =
-        createCoreChatTransferAdapter(host).queries['core.chat.transfer.list'];
+      // The dispatcher's handlers over the same host.
+      const adapter = createCoreChatTransferAdapter(host);
+      const handler = adapter.queries['core.chat.transfer.list'];
+      const remove = (
+        transferId: string,
+        idempotencyKey: string,
+        principalId = 'p1',
+        signal: AbortSignal = new AbortController().signal,
+        expectedCloudAccountId?: string,
+      ): Promise<unknown> =>
+        Promise.resolve(
+          adapter.instructions['core.chat.transfer.delete'](
+            { transferId, _meta: { idempotencyKey } },
+            {
+              caller: {
+                principalId,
+                authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+                interfaceKind: 'desktop',
+              },
+              metadata: {
+                idempotencyKey,
+                ...(expectedCloudAccountId !== undefined && {
+                  expectedCloudAccountId,
+                }),
+              },
+              signal,
+            } as never,
+          ),
+        );
+      // The registered IPC channel, dispatched by the real dispatcher.
+      const { createCanopyDispatcher } = await import('@canopy/core-runtime');
+      const { CORE_CHAT_TRANSFER_INSTRUCTION_DEFINITIONS } =
+        await import('@canopy/protocol/canopy-core');
+      const dispatcher = createCanopyDispatcher({
+        profile: 'core',
+        definitions: {
+          queries: {},
+          instructions: {
+            'core.chat.transfer.delete':
+              CORE_CHAT_TRANSFER_INSTRUCTION_DEFINITIONS[
+                'core.chat.transfer.delete'
+              ],
+          },
+          streams: {},
+        },
+        handlers: {
+          queries: {},
+          instructions: {
+            'core.chat.transfer.delete':
+              adapter.instructions['core.chat.transfer.delete'],
+          },
+          streams: {},
+        },
+      } as never);
+      ipc.instruction = (name, params, options): Promise<unknown> =>
+        dispatcher.instruction(name as never, params, options as never);
+      ipc.handlers.clear();
+      const { registerSessionTransferHandlers } =
+        await import('../ipc/session-transfer');
+      registerSessionTransferHandlers(() => null);
+      const ipcDelete = (exportId: string): Promise<unknown> => {
+        const handler = ipc.handlers.get(
+          IPC_CHANNELS.chatSessionCloudExportDelete,
+        );
+        if (!handler) throw new Error('No session transfer delete handler.');
+        return Promise.resolve(handler({}, { exportId }));
+      };
       const dispatch = (params: object): Promise<unknown> =>
         Promise.resolve(
           handler(
@@ -7202,7 +7596,7 @@ describe('chat transfer list on core-daemon (CAN-9199 L2 T1)', () => {
             } as never,
           ),
         );
-      await run(host as never, CanopyClientError, dispatch);
+      await run(host as never, CanopyClientError, dispatch, remove, ipcDelete);
     });
   // jest hands an isolated require a mock instance already cached outside
   // isolation before it calls this block's factory, and doMock/dontMock do
@@ -7216,6 +7610,7 @@ describe('chat transfer list on core-daemon (CAN-9199 L2 T1)', () => {
     Object.assign(ct, initial);
     callers.length = 0;
     sent.length = 0;
+    ipc.beforeDispatch = undefined;
     legacy.mockReset();
   });
 
@@ -7362,6 +7757,250 @@ describe('chat transfer list on core-daemon (CAN-9199 L2 T1)', () => {
       await expect(host.list({})).rejects.toMatchObject({
         payload: { kind: 'unavailable' },
       });
+      expect(legacy).not.toHaveBeenCalled();
+    }));
+
+  it('deletes through the daemon with the caller key, and an in-doubt delete runs again with it', () =>
+    withHost(async (_host, ClientError, _dispatch, remove) => {
+      const deleted = (): Promise<unknown> =>
+        Promise.resolve({ deleted: true });
+      ct.reply = deleted;
+      await expect(remove('exp-1', 'k1')).resolves.toEqual({ deleted: true });
+      const key = keyAt(0);
+      expect(key).toMatch(/^chat-transfer-delete:[0-9a-f]{64}$/);
+      expect(sent[0]).toEqual([
+        'core.chat.transfer.delete',
+        { transferId: 'exp-1', _meta: { idempotencyKey: key } },
+        expect.objectContaining({
+          metadata: { expectedCloudAccountId: 'acct-1', idempotencyKey: key },
+        }),
+      ]);
+      expect(callers).toEqual([
+        expect.objectContaining({
+          clientInstanceId: 'electron-main:chat-transfer',
+          grants: ['core.chat.write'],
+        }),
+      ]);
+      // Main keeps no replay of its own: a repeat goes to the daemon, which
+      // pins the account first, with the same key; another caller's same
+      // key is its own.
+      await expect(remove('exp-1', 'k1')).resolves.toEqual({ deleted: true });
+      expect(keyAt(1)).toBe(key);
+      await remove('exp-1', 'k1', 'p2');
+      expect(keyAt(2)).not.toBe(key);
+      // After an account switch the repeat never reaches a replay.
+      ct.accountId = 'acct-2';
+      ct.admitted = 'acct-2';
+      await remove('exp-1', 'k1');
+      expect(sent[3]?.[2]).toMatchObject({
+        metadata: { expectedCloudAccountId: 'acct-2' },
+      });
+      Object.assign(ct, initial);
+      ct.reply = deleted;
+      // The daemon's in-doubt answer is kept, and the same key runs again.
+      const inDoubt = {
+        kind: 'unavailable',
+        retry: { kind: 'same_idempotency_key' },
+      };
+      const doubtful = (): Promise<unknown> =>
+        Promise.reject(
+          new ClientError({
+            kind: 'unavailable',
+            message: 'Chat sessions in the cloud could not be reached.',
+            retry: { kind: 'same_idempotency_key' },
+          }),
+        );
+      ct.reply = doubtful;
+      await expect(remove('exp-2', 'k2')).rejects.toMatchObject({
+        payload: inDoubt,
+      });
+      ct.reply = deleted;
+      await expect(remove('exp-2', 'k2')).resolves.toEqual({ deleted: true });
+      expect(sent).toHaveLength(6);
+      expect(sent[5]?.[1]).toEqual(sent[4]?.[1]);
+      // A lost daemon call is in doubt too.
+      ct.reply = (): Promise<unknown> =>
+        Promise.reject(new Error('socket closed'));
+      await expect(remove('exp-3', 'k3')).rejects.toMatchObject({
+        payload: inDoubt,
+      });
+      // A key renewed while the delete ran does not hide its doubt.
+      ct.reply = (): Promise<unknown> => {
+        ct.key = 'key-2';
+        return doubtful();
+      };
+      await expect(remove('exp-3', 'k3')).rejects.toMatchObject({
+        payload: inDoubt,
+      });
+      // So does an account switch: only the same key and account settle it.
+      ct.key = 'key-1';
+      ct.reply = (): Promise<unknown> => {
+        ct.accountId = 'acct-2';
+        return doubtful();
+      };
+      await expect(remove('exp-3', 'k3')).rejects.toMatchObject({
+        payload: inDoubt,
+      });
+      Object.assign(ct, initial);
+      ct.reply = deleted;
+      await expect(remove('exp-3', 'k3')).resolves.toEqual({ deleted: true });
+      expect(sent).toHaveLength(10);
+      // A caller that left before forwarding never starts the delete.
+      const left = new AbortController();
+      left.abort();
+      await expect(
+        remove('exp-4', 'k4', 'p1', left.signal),
+      ).rejects.toMatchObject({ payload: { kind: 'cancelled' } });
+      // A guest is refused before any daemon call.
+      ct.guest = true;
+      await expect(remove('exp-5', 'k5')).rejects.toMatchObject({
+        payload: { kind: 'unauthenticated' },
+      });
+      expect(sent).toHaveLength(10);
+      expect(legacy).not.toHaveBeenCalled();
+    }));
+
+  it('answers a delete the session stopped before forwarding as plainly unavailable, and only a lost reply as in doubt', () =>
+    withHost(async (_host, ClientError, _dispatch, remove) => {
+      // Stopped locally: the daemon never saw it, so nothing is in doubt.
+      ct.reply = (): Promise<unknown> => {
+        const error = new ClientError({
+          kind: 'unavailable',
+          message: "The app's background service is unavailable.",
+          retry: { kind: 'same_request' },
+        });
+        preForward.add(error);
+        return Promise.reject(error);
+      };
+      const local = await remove('exp-1', 'k1').catch((e: unknown) => e);
+      expect(local).toMatchObject({
+        payload: { kind: 'unavailable', retry: { kind: 'never' } },
+      });
+      expect(local).not.toMatchObject({
+        payload: { retry: { kind: 'same_idempotency_key' } },
+      });
+      // Forwarded and lost: the delete may have landed.
+      ct.reply = (): Promise<unknown> =>
+        Promise.reject(new Error('socket closed'));
+      await expect(remove('exp-1', 'k1')).rejects.toMatchObject({
+        payload: {
+          kind: 'unavailable',
+          retry: { kind: 'same_idempotency_key' },
+        },
+      });
+      expect(sent).toHaveLength(2);
+      expect(legacy).not.toHaveBeenCalled();
+    }));
+
+  it('refuses a delete whose caller derived its key under another account before any daemon call', () =>
+    withHost(async (_host, _ClientError, _dispatch, remove) => {
+      ct.reply = (): Promise<unknown> => Promise.resolve({ deleted: true });
+      await expect(
+        remove('exp-1', 'k1', 'p1', undefined, 'acct-2'),
+      ).rejects.toMatchObject({ payload: { kind: 'failed_precondition' } });
+      expect(callers).toHaveLength(0);
+      expect(sent).toHaveLength(0);
+      // The caller's own account forwards, named to the daemon.
+      await expect(
+        remove('exp-1', 'k1', 'p1', undefined, 'acct-1'),
+      ).resolves.toEqual({ deleted: true });
+      expect(sent[0]?.[2]).toMatchObject({
+        metadata: { expectedCloudAccountId: 'acct-1' },
+      });
+    }));
+
+  it.each(['darwin', 'linux', 'win32'] as const)(
+    'the registered IPC delete forwards on %s under one account-scoped key, cold or warm, and never under a switched account',
+    (platform) =>
+      withHost(async (_host, _ClientError, _dispatch, _remove, ipcDelete) => {
+        const deleted = (): Promise<unknown> =>
+          Promise.resolve({ deleted: true });
+        ct.platform = platform;
+        ct.reply = deleted;
+        await expect(ipcDelete('exp-1')).resolves.toEqual({ deleted: true });
+        const key = keyAt(0);
+        expect(key).toMatch(/^chat-transfer-delete:[0-9a-f]{64}$/);
+        expect(sent[0]).toEqual([
+          'core.chat.transfer.delete',
+          { transferId: 'exp-1', _meta: { idempotencyKey: key } },
+          expect.objectContaining({
+            metadata: { expectedCloudAccountId: 'acct-1', idempotencyKey: key },
+          }),
+        ]);
+        expect(callers).toEqual([
+          expect.objectContaining({
+            clientInstanceId: 'electron-main:chat-transfer',
+            grants: ['core.chat.write'],
+          }),
+        ]);
+        // Cold: no account cached; the stored one derives the same key.
+        ct.cold = true;
+        await expect(ipcDelete('exp-1')).resolves.toEqual({ deleted: true });
+        expect(keyAt(1)).toBe(key);
+        ct.cold = false;
+        // Another transfer has its own key.
+        await ipcDelete('exp-2');
+        expect(keyAt(2)).not.toBe(key);
+        // The account switches after the IPC derived acct-1's key and before
+        // the route admits: refused, nothing opened or forwarded.
+        ipc.beforeDispatch = (): void => {
+          ct.accountId = 'acct-2';
+          ct.admitted = 'acct-2';
+          ipc.beforeDispatch = undefined;
+        };
+        const opened = callers.length;
+        await expect(ipcDelete('exp-1')).rejects.toMatchObject({
+          payload: { kind: 'failed_precondition' },
+        });
+        expect(callers).toHaveLength(opened);
+        expect(sent).toHaveLength(3);
+        // Back on acct-1, its key still deletes.
+        Object.assign(ct, initial, { platform, reply: deleted });
+        await expect(ipcDelete('exp-1')).resolves.toEqual({ deleted: true });
+        expect(keyAt(3)).toBe(key);
+        // Signed in as acct-2 throughout: its own key, named to the daemon.
+        ct.accountId = 'acct-2';
+        ct.admitted = 'acct-2';
+        await expect(ipcDelete('exp-1')).resolves.toEqual({ deleted: true });
+        expect(keyAt(4)).not.toBe(key);
+        expect(sent[4]?.[2]).toMatchObject({
+          metadata: { expectedCloudAccountId: 'acct-2' },
+        });
+        expect(legacy).not.toHaveBeenCalled();
+      }),
+  );
+
+  it('the registered IPC delete distinguishes a cold public-state read error from signed-out and guest accounts before any daemon call (CAN-9908)', () =>
+    withHost(async (_host, _ClientError, _dispatch, _remove, ipcDelete) => {
+      // Cold public-state read errors must answer unavailable, never a sign-in prompt.
+      for (const coldRead of ['unreadable', 'reject'] as const) {
+        Object.assign(ct, initial, { cold: true, coldRead });
+        const err = await ipcDelete('exp-1').catch((e: unknown) => e);
+        expect(err).toMatchObject({
+          payload: { kind: 'unavailable' },
+        });
+        expect(err).not.toMatchObject({
+          payload: {
+            kind: 'unauthenticated',
+            message: 'Sign in to transfer chat sessions.',
+          },
+        });
+      }
+      // Signed-out and guest accounts still answer unauthenticated with the sign-in message.
+      for (const state of [
+        { cold: true, coldRead: 'ok' as const, accountId: null },
+        { cold: true, coldRead: 'ok' as const, guest: true },
+      ]) {
+        Object.assign(ct, initial, state);
+        await expect(ipcDelete('exp-1')).rejects.toMatchObject({
+          payload: {
+            kind: 'unauthenticated',
+            message: 'Sign in to transfer chat sessions.',
+          },
+        });
+      }
+      expect(callers).toHaveLength(0);
+      expect(sent).toHaveLength(0);
       expect(legacy).not.toHaveBeenCalled();
     }));
 });

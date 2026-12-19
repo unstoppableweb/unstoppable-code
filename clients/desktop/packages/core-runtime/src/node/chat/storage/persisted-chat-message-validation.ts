@@ -284,6 +284,9 @@ export function isPersistedChatBlock(
     // the display list from the comment store and must never be stored.
     case 'live_share_comment':
       return false;
+    // Display-only (CAN-10563): a live share arrival or departure line.
+    case 'live_share_presence':
+      return false;
     default:
       return false;
   }

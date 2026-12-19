@@ -234,7 +234,7 @@ export type PersistedFileAuthority = 'ok' | 'absent' | 'unreadable';
  * tests inject read and write faults.
  */
 export interface W5FileStore {
-  read(filePath: string): Promise<W5FileRead>;
+  read(filePath: string, signal?: AbortSignal): Promise<W5FileRead>;
   remove(
     filePath: string,
     storage: W5StorageTarget,
@@ -273,10 +273,26 @@ function errorCode(error: unknown): unknown {
 }
 
 /** One direct Node read of a W5 file, outside the commit log. */
-export async function readNodeW5File(filePath: string): Promise<W5FileRead> {
+export async function readNodeW5File(
+  filePath: string,
+  signal?: AbortSignal,
+): Promise<W5FileRead> {
+  signal?.throwIfAborted();
   try {
-    return { state: 'present', raw: await readFile(filePath, 'utf8') };
+    return {
+      state: 'present',
+      raw: await readFile(filePath, {
+        encoding: 'utf8',
+        ...(signal ? { signal } : {}),
+      }),
+    };
   } catch (error) {
+    if (
+      signal?.aborted ||
+      (error instanceof Error && error.name === 'AbortError')
+    ) {
+      throw error;
+    }
     if (errorCode(error) === 'ENOENT') return { state: 'absent' };
     const failure = isNativeError(error)
       ? error
@@ -296,7 +312,8 @@ export function createNodeW5FileStore(
   writeFileAtomically: W5AtomicFileWriter,
 ): W5FileStore {
   return {
-    read: (filePath: string): Promise<W5FileRead> => readNodeW5File(filePath),
+    read: (filePath: string, signal?: AbortSignal): Promise<W5FileRead> =>
+      readNodeW5File(filePath, signal),
     async remove(filePath): Promise<void> {
       await rm(filePath, { force: true });
     },

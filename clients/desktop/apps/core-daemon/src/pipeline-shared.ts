@@ -62,7 +62,7 @@ export interface DaemonCloudShareFamily {
   code: 'core.pipeline.shared' | 'core.automation.shared';
   service: 'workflow' | 'automation';
   /** An unbranded catalog under `/api/v1/`, read in place of the resource. */
-  catalog?: 'curated-automations';
+  catalog?: 'curated-automations' | 'curated-bot-templates';
   /**
    * CAN-9910: the resource's package API, unbranded under `/api/v1/`
    * (`/api/v1/pipelines/{id}/package`), with the resource's own semantics.
@@ -616,6 +616,122 @@ export function createDaemonCloudShareTransport(
   };
 }
 
+/** One package read under the current client version, stepping down once on 426. */
+export async function readPackageVersioned(
+  read: (version: number) => Promise<unknown>,
+): Promise<unknown> {
+  try {
+    return await read(PIPELINE_PACKAGE_CLIENT_VERSION);
+  } catch (error) {
+    const details =
+      error instanceof CanopyOperationError ? error.payload.details : undefined;
+    if (
+      !details ||
+      typeof details !== 'object' ||
+      Array.isArray(details) ||
+      details.httpStatus !== 426 ||
+      details.serverCode !== 'pipeline_package_client_upgrade_required'
+    )
+      throw error;
+    const required = details.requiredPackageVersion;
+    if (
+      typeof required !== 'number' ||
+      required < 1 ||
+      required >= PIPELINE_PACKAGE_CLIENT_VERSION
+    )
+      throw error;
+    return await read(required);
+  }
+}
+
+/** Unauthenticated GET transport to a hosted public-shares resource (no credentials). */
+export interface DaemonPublicCloudTransport {
+  fresh: (
+    ctx: CanopyHandlerContext,
+    path: string,
+    opts?: Pick<RequestOptions, 'version'>,
+  ) => Promise<unknown>;
+}
+
+/**
+ * Unauthenticated GET requests to `/api/v1/public-shares/<resource>` on the
+ * build's Cloud origin. Never reads or attaches any Cloud account credential
+ * and never follows cross-origin redirects.
+ */
+export function createDaemonPublicCloudTransport(
+  cloud: DaemonCloudEndpoint,
+  family: DaemonCloudShareFamily,
+): DaemonPublicCloudTransport {
+  const base = `${cloud.baseUrl}/api/v1/public-shares/${family.resource}`;
+
+  async function attempt(
+    ctx: CanopyHandlerContext,
+    path: string,
+    opts: Pick<RequestOptions, 'version'> = {},
+  ): Promise<unknown> {
+    const headers = new Headers({ Accept: 'application/json' });
+    if (opts.version)
+      headers.set(PIPELINE_PACKAGE_VERSION_HEADER, String(opts.version));
+    const signal = AbortSignal.any([ctx.signal, AbortSignal.timeout(15000)]);
+    let response: Response;
+    let body: unknown;
+    try {
+      response = await fetch(base + path, {
+        method: 'GET',
+        headers,
+        signal,
+        redirect: 'error',
+      });
+    } catch {
+      throw unavailable(family, true);
+    }
+    try {
+      body = await readJson(response);
+    } catch {
+      if (response.ok) throw unavailable(family, true);
+      body = undefined;
+    }
+    if (!response.ok) throw failure(family, response, body);
+    return body;
+  }
+
+  async function fresh(
+    ctx: CanopyHandlerContext,
+    path: string,
+    opts: Pick<RequestOptions, 'version'> = {},
+  ): Promise<unknown> {
+    for (const wait of [400, 1500]) {
+      try {
+        return await attempt(ctx, path, opts);
+      } catch (error) {
+        const details =
+          error instanceof CanopyOperationError
+            ? error.payload.details
+            : undefined;
+        if (
+          !details ||
+          typeof details !== 'object' ||
+          Array.isArray(details) ||
+          ctx.signal.aborted ||
+          (details.networkFailure !== true &&
+            ![502, 503, 504].some((status) => status === details.httpStatus))
+        )
+          throw error;
+        const ms =
+          typeof details.retryAfterMs === 'number'
+            ? Math.min(5000, details.retryAfterMs)
+            : wait;
+        await delay(ms, undefined, { signal: ctx.signal }).catch(() => {
+          throw error;
+        });
+      }
+    }
+    return attempt(ctx, path, opts);
+  }
+
+  return { fresh };
+}
+
 // Only the inner definition operation is keyed. Honor its replay directive
 // with one key and one time budget, even if the outer caller disconnects.
 export async function settleDefinitionLink(
@@ -683,36 +799,7 @@ export function createDaemonPipelineSharedModule(
     );
   }
   /** One read under the package client version, or the older one it names. */
-  async function readVersioned(
-    read: (version: number) => Promise<unknown>,
-  ): Promise<unknown> {
-    let body: unknown;
-    try {
-      body = await read(PIPELINE_PACKAGE_CLIENT_VERSION);
-    } catch (error) {
-      const details =
-        error instanceof CanopyOperationError
-          ? error.payload.details
-          : undefined;
-      if (
-        !details ||
-        typeof details !== 'object' ||
-        Array.isArray(details) ||
-        details.httpStatus !== 426 ||
-        details.serverCode !== 'pipeline_package_client_upgrade_required'
-      )
-        throw error;
-      const required = details.requiredPackageVersion;
-      if (
-        typeof required !== 'number' ||
-        required < 1 ||
-        required >= PIPELINE_PACKAGE_CLIENT_VERSION
-      )
-        throw error;
-      body = await read(required);
-    }
-    return body;
-  }
+  const readVersioned = readPackageVersioned;
   /*
    * CAN-9910: a schedule's pin of a shared workflow. The detail decides the
    * pin; a package pin is checked against the manifest the cloud serves for

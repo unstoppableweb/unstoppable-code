@@ -29,6 +29,7 @@ import {
   realpathSync,
   rmSync,
   symlinkSync,
+  truncateSync,
   writeFileSync,
 } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
@@ -37,10 +38,18 @@ import {
   CoreWorkspaceCreateParamsSchema,
   CoreWorkspaceDeleteParamsSchema,
   CoreWorkspaceImportParamsSchema,
+  CORE_WORKSPACE_EXTERNAL_PROJECT_LEDGER_FULL_CODE,
+  CORE_WORKSPACE_EXTERNAL_PROJECT_LEDGER_MAX_SESSIONS,
   type CanopyCallerDescriptor,
 } from '@canopy/protocol/canopy-core';
 import { readErrorClassification } from '@canopy/protocol/app-errors/classification';
-import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
+import {
+  IPC_CHANNELS,
+  type ExternalProjectImportItemResult,
+  type PersistedChatTab,
+} from '@canopy/desktop-shared/types';
+import { CanopyClientError, toCanopyClientError } from '@canopy/core-client';
+import { markCanopyAnswer } from '@canopy/core-client/outcome';
 
 const mockHandlers = new Map<
   string,
@@ -106,11 +115,19 @@ import { nodeW5FileStore } from '../lib/w5-file-store';
 import { isRecord } from '../lib/type-guards';
 import { settleDetachedWork } from '@canopy/desktop-shared/node/lib/detached-work';
 import * as coworkWorkEntries from '../lib/cowork-work-entries';
+import * as browserProfileLifecycle from '../browser/browser-profile-lifecycle';
+import * as browserServiceRegistry from '../browser/browser-service-registry';
+import type { PanelLayoutModePersistence } from '../ipc/panel-layout';
 import { createWorkEntry, listWorkEntryIds } from '../lib/cowork-work-entries';
 import * as destructiveRecovery from '../lib/w5-destructive-recovery';
-import { getWorkspaceWorkEntriesFilePath } from '../lib/paths';
+import {
+  getWorkspaceWorkEntriesFilePath,
+  getWorktreeDataDir,
+} from '../lib/paths';
 import { discoverExternalProjects } from '../external-projects/discovery';
 import { importExternalProjects } from '../external-projects/import';
+import { MAX_IMPORT_TRANSCRIPT_BYTES } from '../external-projects/chat-projection';
+import { resolveWorktreeCwd } from '../lib/resolve-worktree';
 import type { ChatScopeImportTabsRoute } from '../canopy-runtime/daemon-chat-scope-import-tabs-route';
 import {
   codexProviderRuntime,
@@ -127,11 +144,33 @@ import { getBrandOwnedDataDirRoots } from '@canopy/execution-engine/canopy-paths
 import { brandOwnedDataRoots } from '@canopy/core-runtime/node/external-projects/excluded-roots';
 import { registerExternalProjectHandlers } from '../ipc/external-projects';
 import { readProviderPresenceByProvider } from '../external-projects/invite';
+import type { DiscoveredSession } from '../external-projects/types';
 import * as presenceAccess from '../canopy-runtime/electron-daemon-external-provider-presence-access';
 import { createDaemonExternalProviderPresenceModule } from '../../../../core-daemon/src/external-provider-presence';
 import { desktopSharedWorkspaceConfigNormalizer } from '../../../../core-daemon/src/canopy-json-source';
 import { closeChatSearchService } from '../chat-search/service';
-import { disposeElectronDaemonConnections } from '../canopy-runtime/electron-daemon-access';
+import {
+  disposeElectronDaemonConnections,
+  getElectronDaemonConnections,
+} from '../canopy-runtime/electron-daemon-access';
+import * as electronDaemonAccess from '../canopy-runtime/electron-daemon-access';
+import * as electronDaemonHealth from '../canopy-runtime/electron-daemon-health';
+import {
+  createCoreExternalProjectLedgerModule,
+  createExternalProjectLedgerStore,
+} from '@canopy/core-runtime/node/external-projects/ledger-store';
+import { DESKTOP_DISPATCH_TAG_PRINCIPAL } from '@canopy/core-runtime/runtime/dispatch-tag-scope';
+import {
+  markExternalProjectScan,
+  readExternalProjectImportLedger,
+  recordExternalProjectChatDestination,
+  recordExternalProjectImport,
+  recordExternalProjectSessionImports,
+  removeExternalProjectImport,
+} from '../external-projects/ledger';
+import { upsertPersistedChatTabs } from '../lib/chat-tab-dispatch-utils';
+import { readChatTabsFile } from '../lib/chat-tabs-reader';
+import { getChatStateService } from '../services/chat-state-service';
 import { CORE_WORKSPACE_LIFECYCLE_CALLER_REFUSED_MESSAGE } from '@canopy/core-runtime/node/workspace/lifecycle-commands';
 import { PERSONAL_WORKSPACE_CONTEXT } from '@canopy/protocol/workspace-context';
 import { projectedWorkspaceLifecycleCommands } from '../canopy-runtime/workspace-lifecycle-dispatch';
@@ -328,6 +367,150 @@ function daemonLocalRepositoryModule(): ReturnType<
 
 let startPageRoute: jest.SpyInstance | undefined;
 let importCheckRoute: jest.SpyInstance | undefined;
+let ledgerContextSpy: jest.SpyInstance | undefined;
+let ledgerConnectionsSpy: jest.SpyInstance | undefined;
+let ledgerHealthSpy: jest.SpyInstance | undefined;
+let ledgerModule: ReturnType<typeof createCoreExternalProjectLedgerModule>;
+/** Runs before each routed ledger query; may rewrite its params. */
+let ledgerQueryHook: ((params: unknown) => Promise<unknown>) | undefined;
+/** Runs before each routed ledger write; a rejection stands for its failure. */
+let ledgerInstructionHook: ((params: unknown) => Promise<void>) | undefined;
+
+function installDaemonLedgerSpy(): {
+  readonly calls: {
+    kind: 'query' | 'instruction';
+    name: string;
+    params: unknown;
+    caller: CanopyCallerDescriptor;
+  }[];
+} {
+  const calls: {
+    kind: 'query' | 'instruction';
+    name: string;
+    params: unknown;
+    caller: CanopyCallerDescriptor;
+  }[] = [];
+  ledgerModule = createCoreExternalProjectLedgerModule(
+    createExternalProjectLedgerStore({
+      dataRoot: dataDir,
+      platform: hostPlatformOperatingSystem(),
+    }),
+  );
+  const actualConnections = getElectronDaemonConnections();
+  ledgerContextSpy?.mockRestore();
+  ledgerConnectionsSpy?.mockRestore();
+  ledgerHealthSpy?.mockRestore();
+  // The spy stands in for a reachable core-daemon. Each test starts unlatched
+  // as it would alone: an earlier test's real (absent) daemon latches the
+  // shared health record, which would unroute every later ledger call.
+  const actualHealth = electronDaemonHealth.getElectronDaemonHealth();
+  ledgerHealthSpy = jest
+    .spyOn(electronDaemonHealth, 'getElectronDaemonHealth')
+    .mockReturnValue({ ...actualHealth, isLatched: () => false });
+  ledgerContextSpy = jest
+    .spyOn(electronDaemonAccess, 'getElectronDaemonFilesContext')
+    .mockImplementation(() =>
+      Promise.resolve({
+        authorityId: 'local-desktop',
+        canonicalDataRoot: dataDir,
+        endpointPath: join(dataDir, 'daemon.sock'),
+        pid: process.pid,
+        tokenRef: join(dataDir, 'daemon.token'),
+        startedAt: new Date().toISOString(),
+      }),
+    );
+  ledgerConnectionsSpy = jest
+    .spyOn(electronDaemonAccess, 'getElectronDaemonConnections')
+    .mockImplementation(
+      () =>
+        ({
+          ...actualConnections,
+          get: async (
+            reqCaller: CanopyCallerDescriptor,
+            signal: AbortSignal,
+          ): Promise<unknown> => {
+            if (
+              reqCaller.clientInstanceId !==
+              'electron-main:external-project-ledger'
+            )
+              return actualConnections.get(reqCaller, signal);
+            return {
+              client: {
+                manifest: {
+                  has: (_kind: string, name: string): boolean =>
+                    name === 'core.workspace.externalProjectLedger.read' ||
+                    name === 'core.workspace.externalProjectLedger.mutate',
+                },
+                query: (
+                  name: string,
+                  params: unknown,
+                  opts?: {
+                    signal?: AbortSignal;
+                    metadata?: { deadlineAt?: string };
+                  },
+                ): Promise<unknown> => {
+                  calls.push({
+                    kind: 'query',
+                    name,
+                    params,
+                    caller: reqCaller,
+                  });
+                  return (
+                    ledgerQueryHook?.(params) ?? Promise.resolve(params)
+                  ).then((p) =>
+                    ledgerModule.handlers.queries[name](p, {
+                      caller: {
+                        ...reqCaller,
+                        dispatchTagPrincipal: DESKTOP_DISPATCH_TAG_PRINCIPAL,
+                      },
+                      signal: opts?.signal ?? new AbortController().signal,
+                      metadata: opts?.metadata ?? {},
+                    } as unknown as CanopyHandlerContext),
+                  );
+                },
+                instruction: (
+                  name: string,
+                  params: unknown,
+                  opts?: {
+                    signal?: AbortSignal;
+                    metadata?: { deadlineAt?: string };
+                  },
+                ): Promise<unknown> => {
+                  calls.push({
+                    kind: 'instruction',
+                    name,
+                    params,
+                    caller: reqCaller,
+                  });
+                  return (
+                    ledgerInstructionHook?.(params) ?? Promise.resolve()
+                  ).then(() =>
+                    Promise.resolve()
+                      .then(() =>
+                        ledgerModule.handlers.instructions[name](params, {
+                          caller: {
+                            ...reqCaller,
+                            dispatchTagPrincipal:
+                              DESKTOP_DISPATCH_TAG_PRINCIPAL,
+                          },
+                          signal: opts?.signal ?? new AbortController().signal,
+                          metadata: opts?.metadata ?? {},
+                        } as unknown as CanopyHandlerContext),
+                      )
+                      // The real client marks an error reply as the
+                      // daemon's answer; a hook failure stays unmarked.
+                      .catch((e: unknown) => {
+                        throw markCanopyAnswer(toCanopyClientError(e));
+                      }),
+                  );
+                },
+              },
+            };
+          },
+        }) as unknown as ReturnType<typeof getElectronDaemonConnections>,
+    );
+  return { calls };
+}
 
 function onDaemon(name: string, params: object): Promise<unknown> {
   const handler = daemonLocalRepositoryModule().handlers.queries[name];
@@ -410,6 +593,7 @@ beforeEach(() => {
     );
   gate();
   adds.length = 0;
+  installDaemonLedgerSpy();
 });
 
 // CAN-9252: the window's archive lock reaches its owner through
@@ -1620,7 +1804,7 @@ function writeRollout(codexHome: string, id: string, cwd: string): string {
 }
 
 // Chosen folders live outside the OS-temp roots discovery excludes.
-test('external import registers a Git folder without a manifest and a plain folder as Cowork, and rolls back the empty chat destination of each', async () => {
+test('external import registers a Git folder without a manifest and a plain folder as Cowork, keeps the new worktree and rolls back the empty Work Entry', async () => {
   const fixture = realpathSync(
     mkdtempSync(join(homedir(), '.canopy-create-capture-')),
   );
@@ -1664,12 +1848,16 @@ test('external import registers a Git folder without a manifest and a plain fold
     expect(indexIds()).toEqual(expect.arrayContaining([gitId, coworkId]));
     // The repository is registered as it is: no manifest is written into it.
     expect(existsSync(join(repo, 'canopy.json'))).toBe(false);
-    // The single-repo rollback archives its worktree and deletes its branch.
+    // A single-repo rollback keeps its worktree and branch: the checkout may
+    // already hold the user's edits, so no worktree removal runs.
     const worktrees = join(dataDir, 'workspaces', gitId, 'worktrees.json');
     expect(JSON.parse(readFileSync(worktrees, 'utf8'))).toMatchObject({
-      worktrees: [],
+      worktrees: [expect.anything()],
     });
-    expect(git(repo, 'branch', '--format=%(refname:short)')).toBe('main');
+    expect(
+      git(repo, 'branch', '--format=%(refname:short)').split('\n'),
+    ).toHaveLength(2);
+    expect(results[0].message).toContain('worktree was kept');
     // The Cowork rollback removes its Work Entry.
     await expect(listWorkEntryIds(coworkId)).resolves.toEqual([]);
     expect(adds).toEqual([
@@ -1872,6 +2060,2502 @@ test('CAN-9912 L6: provider presence comes from core-daemon over the W5 records 
     });
     rmSync(fixture, { recursive: true, force: true });
   }
+});
+
+test('CAN-9912 L6: external project ledger routes writes and reads to core-daemon, surfaces refusals, and never writes in main', async () => {
+  const { calls } = installDaemonLedgerSpy();
+  const ledgerFile = join(dataDir, 'external-project-imports.json');
+  rmSync(ledgerFile, { force: true });
+  registerExternalProjectHandlers();
+
+  // IPC acknowledge-invite routes through core.workspace.externalProjectLedger.mutate,
+  // and read-invite reads the retired ledger via core.workspace.externalProjectLedger.read.
+  await ipc(IPC_CHANNELS.externalProjectsAcknowledgeInvite);
+  expect(calls.at(-1)).toMatchObject({
+    kind: 'instruction',
+    name: 'core.workspace.externalProjectLedger.mutate',
+    params: { action: { kind: 'acknowledgeInvite' } },
+    caller: {
+      clientInstanceId: 'electron-main:external-project-ledger',
+      grants: ['core.workspace.externalProjectLedger.host'],
+    },
+  });
+  await expect(ipc(IPC_CHANNELS.externalProjectsReadInvite)).resolves.toEqual({
+    show: false,
+    providerStoresPresent: false,
+  });
+  expect(calls.at(-1)).toMatchObject({
+    kind: 'query',
+    name: 'core.workspace.externalProjectLedger.read',
+    caller: {
+      clientInstanceId: 'electron-main:external-project-ledger',
+      grants: ['core.workspace.externalProjectLedger.host'],
+    },
+  });
+  const persisted: unknown = JSON.parse(readFileSync(ledgerFile, 'utf8'));
+  expect(persisted).toMatchObject({ version: 1 });
+  expect(
+    isRecord(persisted) && typeof persisted.inviteShownAt === 'string',
+  ).toBe(true);
+
+  // Scan mark + import lifecycle route to core-daemon.
+  await markExternalProjectScan('2026-12-17T03:00:00.000Z');
+  await recordExternalProjectImport({
+    candidateId: 'c1',
+    workspaceId: 'constructor',
+    rootPath: '/tmp/c1',
+    providers: ['claude'],
+    importedAt: '2026-12-17T03:05:00.000Z',
+  });
+  expect(calls.at(-1)).toMatchObject({
+    kind: 'instruction',
+    name: 'core.workspace.externalProjectLedger.mutate',
+    params: {
+      action: {
+        kind: 'recordImport',
+        candidateId: 'c1',
+        workspaceId: 'constructor',
+        providers: ['claude'],
+      },
+    },
+  });
+  expect(JSON.stringify(calls.at(-1)?.params)).not.toContain('/tmp/c1');
+  await recordExternalProjectChatDestination({
+    candidateId: 'c1',
+    worktreeId: 'wt1',
+  });
+  await recordExternalProjectSessionImports({
+    candidateId: 'c1',
+    sessions: [{ sessionId: 's1', chatId: 'ch1', worktreeId: 'wt1' }],
+    importedAt: '2026-12-17T03:06:00.000Z',
+  });
+  await recordExternalProjectImport({
+    candidateId: 'c2',
+    workspaceId: 'w2',
+    rootPath: '/tmp/c2',
+    providers: ['codex'],
+  });
+  await removeExternalProjectImport('c2');
+  // Chats recorded on a missing entry surface not_found, never a silent drop.
+  await expect(
+    recordExternalProjectSessionImports({
+      candidateId: 'c2',
+      sessions: [{ sessionId: 's9', chatId: 'ch9', worktreeId: 'wt1' }],
+    }),
+  ).rejects.toMatchObject({ payload: { kind: 'not_found' } });
+  const UNKNOWN_CODE = 'core.workspace.externalProjectLedger.outcomeUnknown';
+  // A write that fails after it went out without a daemon error reply may
+  // have committed, a typed transport close included; an error the daemon
+  // answered (the client's reply-origin marker) keeps its own shape.
+  const lost = new CanopyClientError({
+    kind: 'unavailable',
+    message: 'Connection closed.',
+    retry: { kind: 'never' },
+  });
+  const unknown = {
+    kind: 'unavailable',
+    code: UNKNOWN_CODE,
+    details: { outcomeUnknown: true },
+  } as const;
+  for (const [failure, expected] of [
+    [
+      new CanopyClientError({
+        kind: 'resource_exhausted',
+        message: 'Frame too large; connection closed.',
+        retry: { kind: 'never' },
+      }),
+      unknown,
+    ],
+    [
+      new CanopyClientError({
+        kind: 'deadline_exceeded',
+        message: 'Client deadline passed.',
+        retry: { kind: 'never' },
+      }),
+      unknown,
+    ],
+    [
+      markCanopyAnswer(
+        new CanopyClientError({
+          kind: 'internal',
+          message: 'Store defect.',
+          retry: { kind: 'never' },
+        }),
+      ),
+      { kind: 'internal', message: 'Store defect.' },
+    ],
+    [
+      lost,
+      {
+        kind: 'unavailable',
+        code: UNKNOWN_CODE,
+        details: { outcomeUnknown: true },
+      },
+    ],
+    [
+      new Error('socket hang up'),
+      {
+        kind: 'unavailable',
+        code: UNKNOWN_CODE,
+        details: { outcomeUnknown: true },
+      },
+    ],
+    // The daemon's dispatcher answers a deadline or a cancellation on its
+    // own, which can race a ledger replacement the store already started:
+    // the write may have been applied.
+    [
+      markCanopyAnswer(
+        new CanopyClientError({
+          kind: 'deadline_exceeded',
+          message: 'Deadline passed.',
+          retry: { kind: 'never' },
+        }),
+      ),
+      {
+        kind: 'deadline_exceeded',
+        code: UNKNOWN_CODE,
+        details: { outcomeUnknown: true },
+      },
+    ],
+    [
+      markCanopyAnswer(
+        new CanopyClientError({
+          kind: 'cancelled',
+          message: 'Cancelled.',
+          retry: { kind: 'never' },
+        }),
+      ),
+      {
+        kind: 'cancelled',
+        code: UNKNOWN_CODE,
+        details: { outcomeUnknown: true },
+      },
+    ],
+  ] as const) {
+    ledgerInstructionHook = (): Promise<never> => Promise.reject(failure);
+    try {
+      const error: unknown = await markExternalProjectScan().catch(
+        (e: unknown) => e,
+      );
+      expect(error).toMatchObject({ payload: expected });
+      expect(
+        JSON.parse(
+          toIpcRejection(IPC_CHANNELS.externalProjectsAcknowledgeInvite, error)
+            .message,
+        ),
+      ).toMatchObject({
+        operationFailure: { status: expected.kind },
+      });
+    } finally {
+      ledgerInstructionHook = undefined;
+    }
+  }
+  const snapshot = await readExternalProjectImportLedger();
+  expect(snapshot.lastScanAt).toBe('2026-12-17T03:00:00.000Z');
+  expect(snapshot.imports.c1?.workspaceId).toBe('constructor');
+  expect('rootPath' in (snapshot.imports.c1 ?? {})).toBe(false);
+  expect(snapshot.imports.c1?.chatWorktreeId).toBe('wt1');
+  expect(snapshot.imports.c1?.sessions.s1?.chatId).toBe('ch1');
+  expect(snapshot.imports.c2).toBeUndefined();
+
+  // A mutation between pages makes the cursor stale; the reader restarts
+  // from page one and returns the newer ledger.
+  let hooked = 0;
+  ledgerQueryHook = async (params): Promise<unknown> => {
+    if (++hooked !== 1) return params;
+    await markExternalProjectScan('2026-12-17T03:30:00.000Z');
+    return {
+      cursor: { generation: 'stale', importOffset: 0, sessionOffset: 0 },
+    };
+  };
+  try {
+    const restarted = await readExternalProjectImportLedger();
+    expect(restarted.lastScanAt).toBe('2026-12-17T03:30:00.000Z');
+    expect(restarted.imports.c1?.sessions.s1?.chatId).toBe('ch1');
+    expect(hooked).toBe(2);
+  } finally {
+    ledgerQueryHook = undefined;
+  }
+
+  // Malformed file refusal from core-daemon surfaces as error and is not overwritten.
+  const corrupt = '{broken-json';
+  writeFileSync(ledgerFile, corrupt, 'utf8');
+  await expect(
+    ipc(IPC_CHANNELS.externalProjectsAcknowledgeInvite),
+  ).rejects.toThrow();
+  // Discovery cannot offer candidates without the ledger, so it fails too.
+  const savedCodexHome = process.env.CODEX_HOME;
+  process.env.CODEX_HOME = join(dir, 'no-codex-home');
+  try {
+    const refused: unknown = await ipc(IPC_CHANNELS.externalProjectsDiscover, {
+      providers: ['codex'],
+    }).catch((e: unknown) => e);
+    // What the renderer and the Remote Control tunnel receive: the text plus
+    // the operation status and retry advice.
+    const wire: unknown = JSON.parse(
+      toIpcRejection(IPC_CHANNELS.externalProjectsDiscover, refused).message,
+    );
+    expect(wire).toMatchObject({
+      operationFailure: {
+        status: 'unavailable',
+        code: 'core.workspace.externalProjectLedger.corrupt',
+        retry: { kind: 'never' },
+      },
+    });
+    expect(JSON.stringify(wire)).toContain('Malformed JSON');
+  } finally {
+    if (savedCodexHome === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = savedCodexHome;
+  }
+  expect(readFileSync(ledgerFile, 'utf8')).toBe(corrupt);
+
+  // Latched daemon: refusal surfaces as error, zero calls sent, no main write.
+  rmSync(ledgerFile, { force: true });
+  const beforeLatch = calls.length;
+  const unlatched = electronDaemonHealth.getElectronDaemonHealth();
+  ledgerHealthSpy?.mockReturnValue({ ...unlatched, isLatched: () => true });
+  try {
+    const latched: unknown = await ipc(
+      IPC_CHANNELS.externalProjectsAcknowledgeInvite,
+    ).catch((e: unknown) => e);
+    expect(String(latched)).toMatch(/not routed/i);
+    expect(latched).toMatchObject({
+      payload: { kind: 'unavailable', retry: { kind: 'never' } },
+    });
+    expect(calls.length).toBe(beforeLatch);
+    expect(existsSync(ledgerFile)).toBe(false);
+  } finally {
+    ledgerHealthSpy?.mockReturnValue(unlatched);
+  }
+
+  // Other data root refuses without writing in main.
+  ledgerContextSpy?.mockResolvedValueOnce({
+    authorityId: 'local-desktop',
+    canonicalDataRoot: join(dir, 'other-data'),
+    endpointPath: join(dir, 'other.sock'),
+    pid: process.pid,
+    tokenRef: join(dir, 'other.token'),
+    startedAt: new Date().toISOString(),
+  });
+  const otherRoot: unknown = await ipc(
+    IPC_CHANNELS.externalProjectsAcknowledgeInvite,
+  ).catch((e: unknown) => e);
+  expect(String(otherRoot)).toMatch(/another data root/i);
+  expect(otherRoot).toMatchObject({ payload: { kind: 'failed_precondition' } });
+  expect(existsSync(ledgerFile)).toBe(false);
+
+  // A refused import record or chat destination saves no chat, since the
+  // next scan would offer it again; a retry then imports it exactly once.
+  const fixture = realpathSync(
+    mkdtempSync(join(homedir(), '.canopy-create-capture-')),
+  );
+  const savedHome = process.env.CODEX_HOME;
+  const refuseWrite =
+    (kind: string) =>
+    (params: unknown): Promise<void> =>
+      JSON.stringify(params).includes(`"kind":"${kind}"`)
+        ? Promise.reject(
+            new CanopyClientError({
+              kind: 'not_found',
+              code: 'core.workspace.externalProjectLedger.notFound',
+              message: 'No import entry.',
+              retry: { kind: 'never' },
+            }),
+          )
+        : Promise.resolve();
+  try {
+    const folder = join(fixture, 'unrecorded-notes');
+    mkdirSync(folder);
+    process.env.CODEX_HOME = join(fixture, 'codex');
+    const rollout = writeRollout(
+      process.env.CODEX_HOME,
+      '01a16b49-4d4b-7460-aee8-869cae209912',
+      folder,
+    );
+    const payload = {
+      type: 'message',
+      role: 'user',
+      content: [{ type: 'input_text', text: 'Plan the release' }],
+    };
+    writeFileSync(
+      rollout,
+      `${readFileSync(rollout, 'utf8')}${JSON.stringify({ timestamp: '2026-11-03T10:00:01.000Z', type: 'response_item', payload })}\n`,
+    );
+    const importOnce = async (): Promise<unknown> => {
+      const scan = await discoverExternalProjects({ providers: ['codex'] });
+      const found = scan.candidates.find((c) => c.rootPath === folder);
+      const { results } = await importExternalProjects({
+        scanId: scan.scanId,
+        selections: [{ candidateId: found?.id ?? folder, importChats: true }],
+      });
+      return results;
+    };
+    for (const kind of ['recordImport', 'recordChatDestination']) {
+      ledgerInstructionHook = refuseWrite(kind);
+      try {
+        const results = await importOnce();
+        expect(results).toMatchObject([
+          { chatsImported: 0, chatsSkipped: 1, retryable: true },
+        ]);
+        expect(JSON.stringify(results)).toContain('Chats were not imported');
+      } finally {
+        ledgerInstructionHook = undefined;
+      }
+    }
+    await expect(importOnce()).resolves.toMatchObject([
+      { status: 'imported', chatsImported: 1 },
+    ]);
+    await expect(importOnce()).resolves.toMatchObject([
+      { chatsImported: 0, chatsSkipped: 0 },
+    ]);
+  } finally {
+    if (savedHome === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = savedHome;
+    rmSync(fixture, { recursive: true, force: true });
+  }
+
+  // Main's ledger module no longer touches fs or resolves the ledger path.
+  const ledgerSource = readFileSync(
+    join(__dirname, '../external-projects/ledger.ts'),
+    'utf8',
+  );
+  expect(ledgerSource).not.toMatch(/node:fs|getExternalProjectImportsFilePath/);
+});
+
+// CAN-9912 L6 extproj5: the chat destination is acknowledged only when the
+// ledger names it, a rollback never purges a chat the user saved meanwhile,
+// and the ledger's session cap is reserved before any chat is saved.
+describe('external chat import destination and ledger room (CAN-9912 L6)', () => {
+  let fixture = '';
+  let savedHome: string | undefined;
+  let store: ReturnType<typeof createExternalProjectLedgerStore>;
+  let rollouts = 0;
+  const addChat = (folder: string): void => {
+    rollouts += 1;
+    const id = `01a16b49-4d4b-7460-aee8-${String(rollouts).padStart(12, '0')}`;
+    const file = writeRollout(process.env.CODEX_HOME ?? '', id, folder);
+    const payload = {
+      type: 'message',
+      role: 'user',
+      content: [{ type: 'input_text', text: `Chat ${rollouts}` }],
+    };
+    const line = {
+      timestamp: '2026-11-03T10:00:01.000Z',
+      type: 'response_item',
+      payload,
+    };
+    writeFileSync(
+      file,
+      `${readFileSync(file, 'utf8')}${JSON.stringify(line)}\n`,
+    );
+  };
+  const project = (name: string): string => {
+    const folder = join(fixture, name);
+    mkdirSync(folder);
+    addChat(folder);
+    return folder;
+  };
+  const importOnce = async (
+    folder: string,
+    importChats = true,
+  ): Promise<{
+    candidateId: string;
+    result: ExternalProjectImportItemResult;
+  }> => {
+    const scan = await discoverExternalProjects({ providers: ['codex'] });
+    const found = scan.candidates.find((c) => c.rootPath === folder);
+    const candidateId = found?.id ?? folder;
+    const { results } = await importExternalProjects({
+      scanId: scan.scanId,
+      selections: [{ candidateId, importChats }],
+    });
+    return { candidateId, result: results[0] };
+  };
+  beforeEach(() => {
+    installDaemonLedgerSpy();
+    fixture = realpathSync(
+      mkdtempSync(join(homedir(), '.canopy-create-capture-')),
+    );
+    savedHome = process.env.CODEX_HOME;
+    process.env.CODEX_HOME = join(fixture, 'codex');
+    store = createExternalProjectLedgerStore({
+      dataRoot: dataDir,
+      platform: hostPlatformOperatingSystem(),
+    });
+  });
+  afterEach(() => {
+    ledgerInstructionHook = undefined;
+    if (savedHome === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = savedHome;
+    rmSync(fixture, { recursive: true, force: true });
+  });
+
+  test('a no-op destination write that kept another destination saves no chat and undoes the new one', async () => {
+    // Backward clock correction: the ledger keeps a later-stamped destination
+    // the user removed, so the new destination's write is a no-op. That is no
+    // acknowledgement: no chat is saved and the new destination is undone.
+    const clock = project('clock-notes');
+    const first = await importOnce(clock, false);
+    expect(first.result).toMatchObject({ status: 'imported' });
+    const workspaceId = first.result.workspaceId ?? '';
+    await store.mutate({
+      kind: 'recordChatDestination',
+      candidateId: first.candidateId,
+      worktreeId: 'removed-destination',
+      at: '2999-01-01T00:00:00.000Z',
+    });
+    const entriesBefore = await listWorkEntryIds(workspaceId);
+    const stale = await importOnce(clock);
+    expect(stale.result).toMatchObject({
+      chatsImported: 0,
+      chatsSkipped: 1,
+      retryable: true,
+    });
+    expect(stale.result.message).toContain(
+      'another chat destination is recorded',
+    );
+    expect(await listWorkEntryIds(workspaceId)).toEqual(entriesBefore);
+    expect(
+      (await readExternalProjectImportLedger()).imports[first.candidateId]
+        ?.chatWorktreeId,
+    ).toBe('removed-destination');
+  });
+
+  test.each(['live', 'archived'] as const)(
+    "a refused destination record keeps the user's %s chat in the new destination",
+    async (state) => {
+      // A chat the user saved (and maybe archived) in the new destination
+      // while its record was pending survives the rollback a refused record
+      // triggers.
+      const busy = project(`busy-${state}-notes`);
+      const userTab: PersistedChatTab = {
+        id: `user-chat-${state}`,
+        title: 'Mine',
+        messages: [],
+        createdAt: '2026-12-18T03:00:00.000Z',
+      };
+      let saved: { projectId: string; worktreeId: string } | undefined;
+      ledgerInstructionHook = async (params): Promise<void> => {
+        const action = isRecord(params) ? params.action : undefined;
+        if (!isRecord(action) || action.kind !== 'recordChatDestination')
+          return;
+        const entry = (await readExternalProjectImportLedger()).imports[
+          String(action.candidateId)
+        ];
+        saved = {
+          projectId: entry?.workspaceId ?? '',
+          worktreeId: String(action.worktreeId),
+        };
+        await upsertPersistedChatTabs({ ...saved, tabs: [userTab] });
+        if (state === 'archived')
+          await getChatStateService().archiveCompatibilityTab(saved, {
+            tab: userTab,
+            archivedAt: '2026-12-18T03:01:00.000Z',
+            turnCount: 0,
+          });
+        throw new CanopyClientError({
+          kind: 'unavailable',
+          code: 'core.workspace.externalProjectLedger.unavailable',
+          message: 'Ledger unavailable.',
+          retry: { kind: 'never' },
+        });
+      };
+      let kept: Awaited<ReturnType<typeof importOnce>>;
+      try {
+        kept = await importOnce(busy);
+      } finally {
+        ledgerInstructionHook = undefined;
+      }
+      expect(kept.result).toMatchObject({ chatsImported: 0, retryable: true });
+      expect(kept.result.message).toContain('destination was kept');
+      if (!saved) throw new Error('destination record was not attempted');
+      expect(await listWorkEntryIds(saved.projectId)).toContain(
+        saved.worktreeId,
+      );
+      const chats = getChatStateService();
+      const [live, archived] = await Promise.all([
+        chats.getCompatibilityTabs(saved),
+        chats.getCompatibilityArchives(saved),
+      ]);
+      expect([
+        ...live.tabs.map((tab) => tab.id),
+        ...archived.archived.map((entry) => entry.tab.id),
+      ]).toEqual([userTab.id]);
+    },
+  );
+
+  test.each([
+    ['renamed', { title: 'My notes' }],
+    ['pinned', { pinned: true }],
+    ['marked done', { status: 'done' }],
+  ] as const)(
+    'a refused destination record keeps a new Work Entry the user %s while it was pending, with its data',
+    async (_label, patch) => {
+      // The new Work Entry is in the sidebar while its record is pending. A
+      // user change to it (no chat saved) is the user's: the rollback a
+      // refused record triggers keeps the entry, the change, and its data.
+      const named = project(`customized-${_label.replace(' ', '-')}-notes`);
+      let saved: { projectId: string; worktreeId: string } | undefined;
+      ledgerInstructionHook = async (params): Promise<void> => {
+        const action = isRecord(params) ? params.action : undefined;
+        if (!isRecord(action) || action.kind !== 'recordChatDestination')
+          return;
+        const entry = (await readExternalProjectImportLedger()).imports[
+          String(action.candidateId)
+        ];
+        saved = {
+          projectId: entry?.workspaceId ?? '',
+          worktreeId: String(action.worktreeId),
+        };
+        expect(
+          await coworkWorkEntries.updateWorkEntry(
+            saved.projectId,
+            saved.worktreeId,
+            patch,
+          ),
+        ).toBe(true);
+        throw new CanopyClientError({
+          kind: 'unavailable',
+          code: 'core.workspace.externalProjectLedger.unavailable',
+          message: 'Ledger unavailable.',
+          retry: { kind: 'never' },
+        });
+      };
+      let kept: Awaited<ReturnType<typeof importOnce>>;
+      try {
+        kept = await importOnce(named);
+      } finally {
+        ledgerInstructionHook = undefined;
+      }
+      expect(kept.result).toMatchObject({ chatsImported: 0, retryable: true });
+      expect(kept.result.message).toContain('destination was kept');
+      if (!saved) throw new Error('destination record was not attempted');
+      const row = (
+        await coworkWorkEntries.readWorkEntriesFileStrict(saved.projectId)
+      ).entries.find((entry) => entry.id === saved?.worktreeId);
+      expect(row).toMatchObject({ hasUserChanges: true, ...patch });
+    },
+  );
+
+  test('a user change that lands while the rollback is starting keeps the Work Entry and its data', async () => {
+    // The pin lands after the browser retirement is prepared and before the
+    // row is decided: the decision keeps the row, the prepared retirement is
+    // aborted, and nothing of the entry's browser session or data is touched.
+    const racing = project('racing-pin-notes');
+    let saved: { projectId: string; worktreeId: string } | undefined;
+    const realRemove = coworkWorkEntries.removeWorkEntryRow;
+    let sidecar = '';
+    // The browser service is reached only to dispose the entry's views and
+    // downloads or to finish its retirement.
+    const browser = jest
+      .spyOn(browserServiceRegistry, 'getBrowserService')
+      .mockReturnValue(null);
+    const removal = jest
+      .spyOn(coworkWorkEntries, 'removeWorkEntryRow')
+      .mockImplementation(async (projectId, worktreeId, options) => {
+        await coworkWorkEntries.updateWorkEntry(projectId, worktreeId, {
+          pinned: true,
+        });
+        return realRemove(projectId, worktreeId, options);
+      });
+    ledgerInstructionHook = async (params): Promise<void> => {
+      const action = isRecord(params) ? params.action : undefined;
+      if (!isRecord(action) || action.kind !== 'recordChatDestination') return;
+      const entry = (await readExternalProjectImportLedger()).imports[
+        String(action.candidateId)
+      ];
+      saved = {
+        projectId: entry?.workspaceId ?? '',
+        worktreeId: String(action.worktreeId),
+      };
+      const dir = getWorktreeDataDir(saved.projectId, saved.worktreeId);
+      mkdirSync(dir, { recursive: true });
+      sidecar = join(dir, 'user-sidecar.json');
+      writeFileSync(sidecar, '{"kept":true}\n');
+      throw new CanopyClientError({
+        kind: 'unavailable',
+        code: 'core.workspace.externalProjectLedger.unavailable',
+        message: 'Ledger unavailable.',
+        retry: { kind: 'never' },
+      });
+    };
+    let kept: Awaited<ReturnType<typeof importOnce>>;
+    let attempts = 0;
+    let browserReached = 0;
+    try {
+      kept = await importOnce(racing);
+    } finally {
+      attempts = removal.mock.calls.length;
+      ledgerInstructionHook = undefined;
+      browserReached = browser.mock.calls.length;
+      removal.mockRestore();
+      browser.mockRestore();
+    }
+    expect(attempts).toBe(1);
+    expect(browserReached).toBe(0);
+    expect(kept.result.message).toContain('destination was kept');
+    if (!saved) throw new Error('destination record was not attempted');
+    const row = (
+      await coworkWorkEntries.readWorkEntriesFileStrict(saved.projectId)
+    ).entries.find((entry) => entry.id === saved?.worktreeId);
+    expect(row).toMatchObject({ hasUserChanges: true, pinned: true });
+    expect(readFileSync(sidecar, 'utf8')).toBe('{"kept":true}\n');
+  });
+
+  test('a refused destination record still removes a new Work Entry nobody changed', async () => {
+    const plain = project('untouched-notes');
+    let saved: { projectId: string; worktreeId: string } | undefined;
+    // The browser service is reached only to dispose the entry's views and
+    // downloads or to finish its retirement.
+    const browser = jest
+      .spyOn(browserServiceRegistry, 'getBrowserService')
+      .mockReturnValue(null);
+    ledgerInstructionHook = async (params): Promise<void> => {
+      const action = isRecord(params) ? params.action : undefined;
+      if (!isRecord(action) || action.kind !== 'recordChatDestination') return;
+      const entry = (await readExternalProjectImportLedger()).imports[
+        String(action.candidateId)
+      ];
+      saved = {
+        projectId: entry?.workspaceId ?? '',
+        worktreeId: String(action.worktreeId),
+      };
+      throw new CanopyClientError({
+        kind: 'unavailable',
+        code: 'core.workspace.externalProjectLedger.unavailable',
+        message: 'Ledger unavailable.',
+        retry: { kind: 'never' },
+      });
+    };
+    let undone: Awaited<ReturnType<typeof importOnce>>;
+    let browserReached = 0;
+    try {
+      undone = await importOnce(plain);
+    } finally {
+      browserReached = browser.mock.calls.length;
+      ledgerInstructionHook = undefined;
+      browser.mockRestore();
+    }
+    // Removed: its browser views are disposed and its retirement finished
+    // once the row is gone.
+    expect(browserReached).toBeGreaterThan(0);
+    expect(undone.result).toMatchObject({ chatsImported: 0, retryable: true });
+    expect(undone.result.message).not.toContain('destination was kept');
+    if (!saved) throw new Error('destination record was not attempted');
+    expect(await listWorkEntryIds(saved.projectId)).not.toContain(
+      saved.worktreeId,
+    );
+  });
+
+  test('a Work Entry removal that fails is reported as kept, so the import does not claim it was undone', async () => {
+    const stuck = project('stuck-notes');
+    let saved: { projectId: string; worktreeId: string } | undefined;
+    const removal = jest
+      .spyOn(browserProfileLifecycle, 'withBrowserTaskOwnerRemoval')
+      .mockRejectedValue(new Error('registry write failed'));
+    ledgerInstructionHook = async (params): Promise<void> => {
+      const action = isRecord(params) ? params.action : undefined;
+      if (!isRecord(action) || action.kind !== 'recordChatDestination') return;
+      const entry = (await readExternalProjectImportLedger()).imports[
+        String(action.candidateId)
+      ];
+      saved = {
+        projectId: entry?.workspaceId ?? '',
+        worktreeId: String(action.worktreeId),
+      };
+      throw new CanopyClientError({
+        kind: 'unavailable',
+        code: 'core.workspace.externalProjectLedger.unavailable',
+        message: 'Ledger unavailable.',
+        retry: { kind: 'never' },
+      });
+    };
+    let kept: Awaited<ReturnType<typeof importOnce>>;
+    let attempts = 0;
+    try {
+      kept = await importOnce(stuck);
+    } finally {
+      attempts = removal.mock.calls.length;
+      ledgerInstructionHook = undefined;
+      removal.mockRestore();
+    }
+    expect(attempts).toBe(1);
+    expect(kept.result).toMatchObject({ chatsImported: 0, retryable: true });
+    expect(kept.result.message).toContain('destination was kept');
+    if (!saved) throw new Error('destination record was not attempted');
+    expect(await listWorkEntryIds(saved.projectId)).toContain(saved.worktreeId);
+  });
+
+  test('a layout change is marked on its Work Entry before it is written, and one for an entry a rollback already removed writes nothing', async () => {
+    const { registerPanelLayoutHandlers } = await import('../ipc/panel-layout');
+    const first = await importOnce(project('layout-notes'), false);
+    const workspaceId = first.result.workspaceId ?? '';
+    const order: string[] = [];
+    const modePersistence: PanelLayoutModePersistence = {
+      load: () => Promise.resolve(null),
+      initialize: (_p, _w, mode) => Promise.resolve(mode),
+      save: (_p, worktreeId) => {
+        order.push(`save ${worktreeId}`);
+        return Promise.resolve();
+      },
+    };
+    const realUpdate = coworkWorkEntries.updateWorkEntry;
+    const update = jest
+      .spyOn(coworkWorkEntries, 'updateWorkEntry')
+      .mockImplementation((projectId, entryId, patch) => {
+        order.push(`mark ${entryId}`);
+        return realUpdate(projectId, entryId, patch);
+      });
+    registerPanelLayoutHandlers(modePersistence);
+    const saveMode = mockHandlers.get(IPC_CHANNELS.panelLayoutSaveMode);
+    if (!saveMode) throw new Error('layout mode handler not registered');
+    try {
+      const { entry: kept } = await createWorkEntry(workspaceId, {
+        id: 'layout-kept',
+      });
+      const { entry: gone } = await createWorkEntry(workspaceId, {
+        id: 'layout-gone',
+      });
+      let goneKept = false;
+      await coworkWorkEntries.removeWorkEntryRow(workspaceId, gone.id, {
+        onlyIfUncustomized: true,
+        onKept: (): void => {
+          goneKept = true;
+        },
+      });
+      expect(goneKept).toBe(false);
+      await saveMode(
+        {},
+        { projectId: workspaceId, worktreeId: kept.id, mode: 'advanced' },
+      );
+      await saveMode(
+        {},
+        { projectId: workspaceId, worktreeId: gone.id, mode: 'advanced' },
+      );
+      expect(order).toEqual([
+        `mark ${kept.id}`,
+        `save ${kept.id}`,
+        `mark ${gone.id}`,
+      ]);
+      const row = (
+        await coworkWorkEntries.readWorkEntriesFileStrict(workspaceId)
+      ).entries.find((entry) => entry.id === kept.id);
+      expect(row).toMatchObject({ hasUserChanges: true });
+      // A marked entry is never removed by a rollback.
+      let keptFlag = false;
+      await coworkWorkEntries.removeWorkEntryRow(workspaceId, kept.id, {
+        onlyIfUncustomized: true,
+        onKept: (): void => {
+          keptFlag = true;
+        },
+      });
+      expect(keptFlag).toBe(true);
+    } finally {
+      update.mockRestore();
+    }
+  });
+
+  test('ledger room is reserved before any chat is saved', async () => {
+    // Room for one more chat: one of two new chats is saved and recorded, the
+    // other is turned away before saving, not offered as retryable.
+    const full = project('full-notes');
+    const seeded = await importOnce(full);
+    expect(seeded.result).toMatchObject({ chatsImported: 1 });
+    const fill = CORE_WORKSPACE_EXTERNAL_PROJECT_LEDGER_MAX_SESSIONS - 2;
+    await store.mutate({
+      kind: 'recordSessionImports',
+      candidateId: seeded.candidateId,
+      sessions: Array.from({ length: fill }, (_, i) => ({
+        sessionId: `filler-${i}`,
+        chatId: `filler-${i}`,
+        worktreeId: 'filler',
+      })),
+    });
+    addChat(full);
+    addChat(full);
+    const capped = await importOnce(full);
+    expect(capped.result).toMatchObject({
+      chatsImported: 1,
+      chatsSkipped: 1,
+      retryable: false,
+    });
+    expect(capped.result.message).toContain('import record is full');
+    expect(capped.result.message).not.toContain('could not be saved');
+    const recorded = (await readExternalProjectImportLedger()).imports[
+      seeded.candidateId
+    ];
+    expect(Object.keys(recorded?.sessions ?? {})).toHaveLength(
+      CORE_WORKSPACE_EXTERNAL_PROJECT_LEDGER_MAX_SESSIONS,
+    );
+    const destination = recorded?.chatWorktreeId ?? '';
+    expect(
+      (await readChatTabsFile(seeded.result.workspaceId ?? '', destination))
+        .tabs,
+    ).toHaveLength(2);
+    // A full ledger saves nothing and creates no destination; the chat
+    // turned away above is still pending beside the new one.
+    addChat(full);
+    const entries = await listWorkEntryIds(seeded.result.workspaceId ?? '');
+    const refused = await importOnce(full);
+    expect(refused.result).toMatchObject({
+      chatsImported: 0,
+      chatsSkipped: 2,
+      retryable: false,
+    });
+    expect(await listWorkEntryIds(seeded.result.workspaceId ?? '')).toEqual(
+      entries,
+    );
+    expect(
+      (await readChatTabsFile(seeded.result.workspaceId ?? '', destination))
+        .tabs,
+    ).toHaveLength(2);
+  });
+
+  test('a batch the daemon finds past the ledger file limit saves no chat and creates no destination', async () => {
+    const sized = project('sized-notes');
+    const first = await importOnce(sized, false);
+    const workspaceId = first.result.workspaceId ?? '';
+    const entries = await listWorkEntryIds(workspaceId);
+    let checked = 0;
+    ledgerInstructionHook = (params): Promise<void> => {
+      const action = isRecord(params) ? params.action : undefined;
+      if (!isRecord(action) || action.dryRun !== true) return Promise.resolve();
+      checked += 1;
+      return Promise.reject(
+        markCanopyAnswer(
+          new CanopyClientError({
+            kind: 'resource_exhausted',
+            code: CORE_WORKSPACE_EXTERNAL_PROJECT_LEDGER_FULL_CODE,
+            message: 'The import record is full.',
+            retry: { kind: 'never' },
+          }),
+        ),
+      );
+    };
+    let refused: Awaited<ReturnType<typeof importOnce>>;
+    try {
+      refused = await importOnce(sized);
+    } finally {
+      ledgerInstructionHook = undefined;
+    }
+    expect(checked).toBe(1);
+    expect(refused.result).toMatchObject({
+      chatsImported: 0,
+      chatsSkipped: 1,
+      retryable: false,
+    });
+    expect(refused.result.message).toContain('import record is full');
+    expect(await listWorkEntryIds(workspaceId)).toEqual(entries);
+  });
+  test('a refused destination record keeps a new single-repo worktree and the uncommitted edit made in it', async () => {
+    const repo = join(fixture, 'kept-app');
+    mkdirSync(repo);
+    git(repo, 'init', '-q', '-b', 'main');
+    git(repo, 'commit', '--allow-empty', '-qm', 'initial');
+    addChat(repo);
+    let edited = '';
+    ledgerInstructionHook = async (params): Promise<void> => {
+      const action = isRecord(params) ? params.action : undefined;
+      if (!isRecord(action) || action.kind !== 'recordChatDestination') return;
+      const entry = (await readExternalProjectImportLedger()).imports[
+        String(action.candidateId)
+      ];
+      // The user edits the new checkout while its record is pending.
+      edited = join(
+        resolveWorktreeCwd(entry?.workspaceId ?? '', String(action.worktreeId)),
+        'draft.txt',
+      );
+      writeFileSync(edited, 'unsaved work\n');
+      throw new CanopyClientError({
+        kind: 'unavailable',
+        code: 'core.workspace.externalProjectLedger.unavailable',
+        message: 'Ledger unavailable.',
+        retry: { kind: 'never' },
+      });
+    };
+    let kept: Awaited<ReturnType<typeof importOnce>>;
+    try {
+      kept = await importOnce(repo);
+    } finally {
+      ledgerInstructionHook = undefined;
+    }
+    expect(kept.result).toMatchObject({
+      workspaceType: 'single-repo',
+      chatsImported: 0,
+      retryable: true,
+    });
+    expect(kept.result.message).toContain('worktree was kept');
+    expect(edited).not.toBe('');
+    expect(readFileSync(edited, 'utf8')).toBe('unsaved work\n');
+    const worktrees = join(
+      dataDir,
+      'workspaces',
+      kept.result.workspaceId ?? '',
+      'worktrees.json',
+    );
+    expect(JSON.parse(readFileSync(worktrees, 'utf8'))).toMatchObject({
+      worktrees: [expect.anything()],
+    });
+  });
+
+  test('daemon backpressure on the ledger check is retryable, not a full ledger', async () => {
+    const busy = project('backpressure-notes');
+    await importOnce(busy, false);
+    ledgerInstructionHook = (params): Promise<void> => {
+      const action = isRecord(params) ? params.action : undefined;
+      if (!isRecord(action) || action.dryRun !== true) return Promise.resolve();
+      // In-flight backpressure: resource_exhausted without the ledger's code.
+      return Promise.reject(
+        markCanopyAnswer(
+          new CanopyClientError({
+            kind: 'resource_exhausted',
+            message: 'Too many requests in flight.',
+            retry: { kind: 'same_request' },
+          }),
+        ),
+      );
+    };
+    let pushed: Awaited<ReturnType<typeof importOnce>>;
+    try {
+      pushed = await importOnce(busy);
+    } finally {
+      ledgerInstructionHook = undefined;
+    }
+    expect(pushed.result).toMatchObject({
+      chatsImported: 0,
+      chatsSkipped: 1,
+      retryable: true,
+    });
+    expect(pushed.result.message).toContain('could not be saved');
+    expect(pushed.result.message).not.toContain('import record is full');
+    // Once the daemon has room again, a Retry imports the chat.
+    const retried = await importOnce(busy);
+    expect(retried.result).toMatchObject({ chatsImported: 1 });
+  });
+
+  test('two projects importing at once check, save and record one at a time, so a ledger with room for one batch turns the other away before it saves', async () => {
+    const roots = [project('queue-one-notes'), project('queue-two-notes')];
+    const scan = await discoverExternalProjects({ providers: ['codex'] });
+    const ids = roots.map(
+      (root) => scan.candidates.find((c) => c.rootPath === root)?.id ?? root,
+    );
+    // Room for one more batch: once one project's chats are recorded, any
+    // other project's batch (or its check) is full.
+    const recorded = new Set<string>();
+    let checks = 0;
+    let secondCheck = (): void => undefined;
+    const bothChecked = new Promise<void>((resolve) => {
+      secondCheck = resolve;
+    });
+    ledgerInstructionHook = async (params): Promise<void> => {
+      const action = isRecord(params) ? params.action : undefined;
+      if (!isRecord(action) || action.kind !== 'recordSessionImports') return;
+      const candidateId = String(action.candidateId);
+      if (recorded.size > 0 && !recorded.has(candidateId))
+        throw markCanopyAnswer(
+          new CanopyClientError({
+            kind: 'resource_exhausted',
+            code: CORE_WORKSPACE_EXTERNAL_PROJECT_LEDGER_FULL_CODE,
+            message: 'The import record is full.',
+            retry: { kind: 'never' },
+          }),
+        );
+      if (action.dryRun !== true) {
+        recorded.add(candidateId);
+        return;
+      }
+      checks += 1;
+      // The first check waits for the other project's check, so both would
+      // pass before either records, unless the checks run one at a time.
+      if (checks === 1)
+        await Promise.race([
+          bothChecked,
+          new Promise((resolve) => setTimeout(resolve, 2_000)),
+        ]);
+      else secondCheck();
+    };
+    let results: ExternalProjectImportItemResult[];
+    try {
+      results = (
+        await Promise.all(
+          ids.map((candidateId) =>
+            importExternalProjects({
+              scanId: scan.scanId,
+              selections: [{ candidateId, importChats: true }],
+            }),
+          ),
+        )
+      ).map((response) => response.results[0]);
+    } finally {
+      ledgerInstructionHook = undefined;
+    }
+    expect(results.map((r) => r.chatsImported).sort()).toEqual([0, 1]);
+    const refused = results.find((r) => r.chatsImported === 0);
+    expect(refused).toMatchObject({ chatsSkipped: 1, retryable: false });
+    expect(refused?.message).toContain('import record is full');
+    for (const result of results)
+      expect(result.message ?? '').not.toContain('could not be saved');
+    const ledger = await readExternalProjectImportLedger();
+    expect(
+      Object.keys(ledger.imports[refused?.candidateId ?? '']?.sessions ?? {}),
+    ).toEqual([]);
+  });
+
+  test('an oversized transcript takes no ledger room and is left out of the ledger check', async () => {
+    const sized = project('oversized-room-notes');
+    const seeded = await importOnce(sized, false);
+    // Room for one more chat.
+    await store.mutate({
+      kind: 'recordSessionImports',
+      candidateId: seeded.candidateId,
+      sessions: Array.from(
+        { length: CORE_WORKSPACE_EXTERNAL_PROJECT_LEDGER_MAX_SESSIONS - 1 },
+        (_, i) => ({
+          sessionId: `filler-${i}`,
+          chatId: `filler-${i}`,
+          worktreeId: 'filler',
+        }),
+      ),
+    });
+    // The newest chat is over the per-chat size cap.
+    rollouts += 1;
+    const huge = writeRollout(
+      process.env.CODEX_HOME ?? '',
+      `01a16b49-4d4b-7460-aee8-${String(rollouts).padStart(12, '0')}`,
+      sized,
+    );
+    writeFileSync(
+      huge,
+      readFileSync(huge, 'utf8').replaceAll(
+        '2026-11-03T10:00:00.000Z',
+        '2026-11-09T10:00:00.000Z',
+      ),
+    );
+    truncateSync(huge, MAX_IMPORT_TRANSCRIPT_BYTES + 1);
+    const checked: unknown[] = [];
+    ledgerInstructionHook = (params): Promise<void> => {
+      const action = isRecord(params) ? params.action : undefined;
+      if (isRecord(action) && action.dryRun === true)
+        checked.push(action.sessions);
+      return Promise.resolve();
+    };
+    let result: Awaited<ReturnType<typeof importOnce>>;
+    try {
+      result = await importOnce(sized);
+    } finally {
+      ledgerInstructionHook = undefined;
+    }
+    // The importable chat takes the last slot; the oversized one is skipped
+    // as too large, never as full.
+    expect(result.result).toMatchObject({
+      chatsImported: 1,
+      chatsSkipped: 1,
+      retryable: false,
+    });
+    expect(result.result.message).toContain('import limit');
+    expect(result.result.message).not.toContain('import record is full');
+    expect(checked).toHaveLength(1);
+    expect(checked[0]).toHaveLength(1);
+  });
+  test('a full project record with only oversized recent chats offers no Retry for the older chats left out', async () => {
+    // The 200 newest chats are all over the per-chat cap, so the batch is
+    // empty; the older chat beyond the 200 cannot be recorded either.
+    const folder = join(fixture, 'oversized-full-notes');
+    mkdirSync(folder);
+    addChat(folder);
+    for (let i = 0; i < 200; i += 1) {
+      rollouts += 1;
+      const huge = writeRollout(
+        process.env.CODEX_HOME ?? '',
+        `01a16b49-4d4b-7460-aee8-${String(rollouts).padStart(12, '0')}`,
+        folder,
+      );
+      writeFileSync(
+        huge,
+        readFileSync(huge, 'utf8').replaceAll(
+          '2026-11-03T10:00:00.000Z',
+          '2026-11-09T10:00:00.000Z',
+        ),
+      );
+      truncateSync(huge, MAX_IMPORT_TRANSCRIPT_BYTES + 1);
+    }
+    ledgerInstructionHook = (params): Promise<void> => {
+      const action = isRecord(params) ? params.action : undefined;
+      if (!isRecord(action) || action.kind !== 'recordImport')
+        return Promise.resolve();
+      return Promise.reject(
+        markCanopyAnswer(
+          new CanopyClientError({
+            kind: 'resource_exhausted',
+            code: CORE_WORKSPACE_EXTERNAL_PROJECT_LEDGER_FULL_CODE,
+            message: 'The import record is full.',
+            retry: { kind: 'never' },
+          }),
+        ),
+      );
+    };
+    let refused: Awaited<ReturnType<typeof importOnce>>;
+    try {
+      refused = await importOnce(folder);
+    } finally {
+      ledgerInstructionHook = undefined;
+    }
+    expect(refused.result).toMatchObject({
+      chatsImported: 0,
+      chatsSkipped: 201,
+      retryable: false,
+    });
+    expect(refused.result.message).toContain('import record is full');
+    expect(refused.result.message).not.toContain('Import again to add');
+  }, 60_000);
+
+  test('a project record written while another import holds its ledger commit waits for that commit, so it cannot take the room the dry run found', async () => {
+    const holder = project('commit-holder-notes');
+    const latecomerRoot = project('commit-latecomer-notes');
+    // Both candidates come from one scan taken first, so the latecomer's only
+    // ledger write is its project record.
+    const scan = await discoverExternalProjects({ providers: ['codex'] });
+    const holderId =
+      scan.candidates.find((c) => c.rootPath === holder)?.id ?? holder;
+    const latecomerId =
+      scan.candidates.find((c) => c.rootPath === latecomerRoot)?.id ??
+      latecomerRoot;
+    const order: string[] = [];
+    let holderChecked = (): void => undefined;
+    const checked = new Promise<void>((resolve) => {
+      holderChecked = resolve;
+    });
+    let recordArrived = (): void => undefined;
+    const arrived = new Promise<void>((resolve) => {
+      recordArrived = resolve;
+    });
+    ledgerInstructionHook = async (params): Promise<void> => {
+      const action = isRecord(params) ? params.action : undefined;
+      if (!isRecord(action)) return;
+      const candidateId =
+        typeof action.candidateId === 'string' ? action.candidateId : '';
+      if (action.kind === 'recordImport' && candidateId !== holderId) {
+        order.push('other project record');
+        recordArrived();
+        return;
+      }
+      if (action.kind !== 'recordSessionImports') return;
+      // The ledger has room for the holder's batch only while nothing else
+      // grows it after the check.
+      if (action.dryRun !== true) {
+        if (order.includes('other project record'))
+          throw markCanopyAnswer(
+            new CanopyClientError({
+              kind: 'resource_exhausted',
+              code: CORE_WORKSPACE_EXTERNAL_PROJECT_LEDGER_FULL_CODE,
+              message: 'The import record is full.',
+              retry: { kind: 'never' },
+            }),
+          );
+        order.push('holder receipts');
+        return;
+      }
+      order.push('holder check');
+      holderChecked();
+      // Hold the commit until the latecomer has started its project record.
+      // A record that bypassed the queue would reach the ledger here; one
+      // that waits for the commit cannot, and the holder resumes.
+      await recordStarted;
+      await Promise.race([
+        arrived,
+        new Promise((resolve) => setTimeout(resolve, 250)),
+      ]);
+    };
+    const ledgerModule = await import('../external-projects/ledger');
+    const realRecord = ledgerModule.recordExternalProjectImport;
+    let startRecord = (): void => undefined;
+    const recordStarted = new Promise<void>((resolve) => {
+      startRecord = resolve;
+    });
+    const recordSpy = jest
+      .spyOn(ledgerModule, 'recordExternalProjectImport')
+      .mockImplementation((args) => {
+        if (args.candidateId === latecomerId) startRecord();
+        return realRecord(args);
+      });
+    let held: ExternalProjectImportItemResult | undefined;
+    try {
+      const holding = importExternalProjects({
+        scanId: scan.scanId,
+        selections: [{ candidateId: holderId, importChats: true }],
+      });
+      // Another project is imported (registration only) right after the
+      // holder's check passed, from outside the holder's import.
+      await checked;
+      const latecomer = importExternalProjects({
+        scanId: scan.scanId,
+        selections: [{ candidateId: latecomerId, importChats: false }],
+      });
+      ({
+        results: [held],
+      } = await holding);
+      await latecomer;
+    } finally {
+      ledgerInstructionHook = undefined;
+      recordSpy.mockRestore();
+    }
+    expect(held).toMatchObject({ chatsImported: 1, chatsSkipped: 0 });
+    expect(held?.message ?? '').not.toContain('could not be saved');
+    expect(order).toEqual([
+      'holder check',
+      'holder receipts',
+      'other project record',
+    ]);
+  });
+
+  test('a full ledger is reported as full and the Work Entry kept when the daemon owns the chat scope', async () => {
+    const constructionGate =
+      await import('../services/chat-state-construction-gate');
+    const owned = project('daemon-owned-notes');
+    const first = await importOnce(owned, false);
+    const workspaceId = first.result.workspaceId ?? '';
+    const before = await listWorkEntryIds(workspaceId);
+    const admitted = jest
+      .spyOn(constructionGate, 'isChatStateConstructionAdmitted')
+      .mockReturnValue(false);
+    ledgerInstructionHook = (params): Promise<void> => {
+      const action = isRecord(params) ? params.action : undefined;
+      if (!isRecord(action) || action.dryRun !== true) return Promise.resolve();
+      return Promise.reject(
+        markCanopyAnswer(
+          new CanopyClientError({
+            kind: 'resource_exhausted',
+            code: CORE_WORKSPACE_EXTERNAL_PROJECT_LEDGER_FULL_CODE,
+            message: 'The import record is full.',
+            retry: { kind: 'never' },
+          }),
+        ),
+      );
+    };
+    let refused: Awaited<ReturnType<typeof importOnce>>;
+    try {
+      refused = await importOnce(owned);
+    } finally {
+      ledgerInstructionHook = undefined;
+      admitted.mockRestore();
+    }
+    expect(refused.result).toMatchObject({
+      chatsImported: 0,
+      chatsSkipped: 1,
+      retryable: false,
+    });
+    expect(refused.result.message).toContain('import record is full');
+    expect(refused.result.message).toContain('destination was kept');
+    const after = await listWorkEntryIds(workspaceId);
+    expect(after).toHaveLength(before.length + 1);
+  });
+  test.each(['recordImport', 'recordChatDestination'] as const)(
+    'a full ledger refusing the %s is reported as full, not offered as Retry',
+    async (refusedKind) => {
+      const filled = project(`full-${refusedKind}-notes`);
+      ledgerInstructionHook = (params): Promise<void> => {
+        const action = isRecord(params) ? params.action : undefined;
+        if (!isRecord(action) || action.kind !== refusedKind)
+          return Promise.resolve();
+        return Promise.reject(
+          markCanopyAnswer(
+            new CanopyClientError({
+              kind: 'resource_exhausted',
+              code: CORE_WORKSPACE_EXTERNAL_PROJECT_LEDGER_FULL_CODE,
+              message: 'The import record is full.',
+              retry: { kind: 'never' },
+            }),
+          ),
+        );
+      };
+      let refused: Awaited<ReturnType<typeof importOnce>>;
+      try {
+        refused = await importOnce(filled);
+      } finally {
+        ledgerInstructionHook = undefined;
+      }
+      expect(refused.result).toMatchObject({
+        chatsImported: 0,
+        chatsSkipped: 1,
+        retryable: false,
+      });
+      expect(refused.result.message).toContain(
+        "this project's import record is full",
+      );
+      expect(refused.result.message).not.toContain('Try again');
+    },
+  );
+
+  test('receipts the daemon refused under backpressure before running them are resent, so saved chats are recorded', async () => {
+    const pressed = project('receipt-backpressure-notes');
+    let refusals = 0;
+    ledgerInstructionHook = (params): Promise<void> => {
+      const action = isRecord(params) ? params.action : undefined;
+      if (
+        !isRecord(action) ||
+        action.kind !== 'recordSessionImports' ||
+        action.dryRun === true ||
+        refusals >= 2
+      )
+        return Promise.resolve();
+      refusals += 1;
+      return Promise.reject(
+        markCanopyAnswer(
+          new CanopyClientError({
+            kind: 'resource_exhausted',
+            message: 'Too many requests in flight.',
+            retry: { kind: 'same_request' },
+          }),
+        ),
+      );
+    };
+    let landed: Awaited<ReturnType<typeof importOnce>>;
+    try {
+      landed = await importOnce(pressed);
+    } finally {
+      ledgerInstructionHook = undefined;
+    }
+    expect(refusals).toBe(2);
+    expect(landed.result).toMatchObject({ chatsImported: 1 });
+    expect(landed.result.message ?? '').not.toContain('could not be saved');
+    const recorded = (await readExternalProjectImportLedger()).imports[
+      landed.candidateId
+    ];
+    expect(Object.keys(recorded?.sessions ?? {})).toHaveLength(1);
+  });
+
+  test('an already-tracked project keeps its provisional entry when a rollback keeps the recorded Work Entry, so a Retry lands there', async () => {
+    const constructionGate =
+      await import('../services/chat-state-construction-gate');
+    const tracked = project('tracked-kept-notes');
+    const first = await importOnce(tracked, false);
+    const workspaceId = first.result.workspaceId ?? '';
+    // Tracked, but with no ledger entry: the chat import adds a provisional one.
+    await removeExternalProjectImport(first.candidateId);
+    const before = await listWorkEntryIds(workspaceId);
+    const admitted = jest
+      .spyOn(constructionGate, 'isChatStateConstructionAdmitted')
+      .mockReturnValue(false);
+    ledgerInstructionHook = (params): Promise<void> => {
+      const action = isRecord(params) ? params.action : undefined;
+      if (!isRecord(action) || action.dryRun !== true) return Promise.resolve();
+      return Promise.reject(
+        markCanopyAnswer(
+          new CanopyClientError({
+            kind: 'resource_exhausted',
+            message: 'Too many requests in flight.',
+            retry: { kind: 'same_request' },
+          }),
+        ),
+      );
+    };
+    let pushed: Awaited<ReturnType<typeof importOnce>>;
+    try {
+      pushed = await importOnce(tracked);
+    } finally {
+      ledgerInstructionHook = undefined;
+      admitted.mockRestore();
+    }
+    expect(pushed.result).toMatchObject({ chatsImported: 0, retryable: true });
+    expect(pushed.result.message).toContain('destination was kept');
+    const kept = await listWorkEntryIds(workspaceId);
+    expect(kept).toHaveLength(before.length + 1);
+    const retried = await importOnce(tracked);
+    expect(retried.result).toMatchObject({ chatsImported: 1 });
+    expect(await listWorkEntryIds(workspaceId)).toEqual(kept);
+  });
+
+  test('overlapping Work Entry layout saves persist the newer edit even when an earlier check finishes last', async () => {
+    const { registerPanelLayoutHandlers } = await import('../ipc/panel-layout');
+    // Grid layouts persist through core-daemon (CAN-9905); record the order
+    // the IPC handler submits them in.
+    const daemonPanelLayoutRoute =
+      await import('../panels/daemon-panel-layout-route');
+    const savedGridGroups: string[] = [];
+    const daemonSaveSpy = jest
+      .spyOn(daemonPanelLayoutRoute, 'saveWorktreePanelLayoutInDaemon')
+      .mockImplementation((_workspaceId, _worktreeId, layout) => {
+        savedGridGroups.push(layout.activeGroupId ?? '');
+        return Promise.resolve({ saved: true });
+      });
+    const first = await importOnce(project('layout-order-notes'), false);
+    const workspaceId = first.result.workspaceId ?? '';
+    const { entry } = await createWorkEntry(workspaceId, {
+      id: 'layout-order-entry',
+    });
+    // Mark customized once so subsequent saves fall through to the row-state check.
+    expect(
+      await coworkWorkEntries.updateWorkEntry(workspaceId, entry.id, {
+        hasUserChanges: true,
+      }),
+    ).toBe(true);
+    const savedModes: string[] = [];
+    const modePersistence: PanelLayoutModePersistence = {
+      load: () => Promise.resolve(null),
+      initialize: (_p, _w, mode) => Promise.resolve(mode),
+      save: (_p, _w, mode) => {
+        savedModes.push(mode);
+        return Promise.resolve();
+      },
+    };
+    registerPanelLayoutHandlers(modePersistence);
+    const saveGrid = mockHandlers.get(IPC_CHANNELS.panelLayoutSave);
+    const saveMode = mockHandlers.get(IPC_CHANNELS.panelLayoutSaveMode);
+    if (!saveGrid || !saveMode)
+      throw new Error('panel layout handlers not registered');
+
+    const makeLayout = (
+      activeGroupId: string,
+    ): {
+      version: 1;
+      grid: {
+        orientation: 1;
+        width: number;
+        height: number;
+        root: {
+          type: 'leaf';
+          groupId: string;
+          panels: Array<{ panelId: string; kind: 'chat' }>;
+          activePanelId: string;
+          size: number;
+        };
+      };
+      activeGroupId: string;
+      mostRecentActiveGroupIds: string[];
+    } => ({
+      version: 1 as const,
+      grid: {
+        orientation: 1 as const,
+        width: 1200,
+        height: 800,
+        root: {
+          type: 'leaf' as const,
+          groupId: activeGroupId,
+          panels: [{ panelId: 'p-1', kind: 'chat' as const }],
+          activePanelId: 'p-1',
+          size: 1200,
+        },
+      },
+      activeGroupId,
+      mostRecentActiveGroupIds: [activeGroupId],
+    });
+
+    const realRowState = coworkWorkEntries.readWorkEntryRegistryRowState;
+    let firstCheckReached = (): void => undefined;
+    let releaseFirstCheck = (): void => undefined;
+    let gridCheckCount = 0;
+    let firstCheckGate = new Promise<void>((resolve) => {
+      releaseFirstCheck = resolve;
+    });
+    let firstCheckStarted = new Promise<void>((resolve) => {
+      firstCheckReached = resolve;
+    });
+    const rowStateSpy = jest
+      .spyOn(coworkWorkEntries, 'readWorkEntryRegistryRowState')
+      .mockImplementation(async (projectId, entryId) => {
+        gridCheckCount += 1;
+        if (gridCheckCount === 1) {
+          firstCheckReached();
+          await firstCheckGate;
+        }
+        return realRowState(projectId, entryId);
+      });
+    try {
+      const olderGrid = saveGrid(
+        {},
+        {
+          projectId: workspaceId,
+          worktreeId: entry.id,
+          layout: makeLayout('group-older'),
+          hasUserChanges: true,
+        },
+      );
+      await firstCheckStarted;
+      const newerGrid = saveGrid(
+        {},
+        {
+          projectId: workspaceId,
+          worktreeId: entry.id,
+          layout: makeLayout('group-newer'),
+          hasUserChanges: true,
+        },
+      );
+      // Let an unserialized second save overtake before releasing the first.
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      releaseFirstCheck();
+      await Promise.all([olderGrid, newerGrid]);
+      expect(savedGridGroups).toEqual(['group-older', 'group-newer']);
+
+      // Repeat the same delayed-first-check race for layout-mode saves.
+      gridCheckCount = 0;
+      firstCheckGate = new Promise<void>((resolve) => {
+        releaseFirstCheck = resolve;
+      });
+      firstCheckStarted = new Promise<void>((resolve) => {
+        firstCheckReached = resolve;
+      });
+      const olderMode = saveMode(
+        {},
+        { projectId: workspaceId, worktreeId: entry.id, mode: 'minimal' },
+      );
+      await firstCheckStarted;
+      const newerMode = saveMode(
+        {},
+        { projectId: workspaceId, worktreeId: entry.id, mode: 'advanced' },
+      );
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      releaseFirstCheck();
+      await Promise.all([olderMode, newerMode]);
+      expect(savedModes).toEqual(['minimal', 'advanced']);
+    } finally {
+      rowStateSpy.mockRestore();
+      daemonSaveSpy.mockRestore();
+    }
+  });
+
+  test('a browser disposal failure after Work Entry row removal still cleans up sidecars and commits browser retirement', async () => {
+    const { BrowserService } = await import('../browser/browser-service');
+    const { getBrowserProfileService } =
+      await import('../browser/browser-profile-service');
+    const broken = project('disposal-fail-notes');
+    let saved: { projectId: string; worktreeId: string } | undefined;
+    let sidecar = '';
+    const browserService = new BrowserService({
+      getWindow: (): null => null,
+    });
+    const disposeSpy = jest
+      .spyOn(browserService, 'disposeWorktreeViews')
+      .mockRejectedValue(new Error('Browser live-view persistence failed.'));
+    const scratchSpy = jest
+      .spyOn(browserService, 'cleanupRetiredTaskScratch')
+      .mockResolvedValue(undefined);
+    const getBrowserSpy = jest
+      .spyOn(browserServiceRegistry, 'getBrowserService')
+      .mockReturnValue(browserService);
+    const profileService = getBrowserProfileService();
+    const commitSpy = jest.spyOn(profileService.repository, 'commitRetirement');
+    const abortSpy = jest.spyOn(profileService.repository, 'abortRetirement');
+    ledgerInstructionHook = async (params): Promise<void> => {
+      const action = isRecord(params) ? params.action : undefined;
+      if (!isRecord(action) || action.kind !== 'recordChatDestination') return;
+      const entry = (await readExternalProjectImportLedger()).imports[
+        String(action.candidateId)
+      ];
+      saved = {
+        projectId: entry?.workspaceId ?? '',
+        worktreeId: String(action.worktreeId),
+      };
+      const dir = getWorktreeDataDir(saved.projectId, saved.worktreeId);
+      mkdirSync(dir, { recursive: true });
+      sidecar = join(dir, 'user-sidecar.json');
+      writeFileSync(sidecar, '{"stranded":true}\n');
+      throw new CanopyClientError({
+        kind: 'unavailable',
+        code: 'core.workspace.externalProjectLedger.unavailable',
+        message: 'Ledger unavailable.',
+        retry: { kind: 'never' },
+      });
+    };
+    let undone: Awaited<ReturnType<typeof importOnce>>;
+    try {
+      undone = await importOnce(broken);
+    } finally {
+      ledgerInstructionHook = undefined;
+      getBrowserSpy.mockRestore();
+      await browserService.shutdown();
+    }
+    try {
+      expect(disposeSpy).toHaveBeenCalled();
+      expect(undone.result).toMatchObject({
+        chatsImported: 0,
+        retryable: true,
+      });
+      expect(undone.result.message).not.toContain('destination was kept');
+      if (!saved) throw new Error('destination record was not attempted');
+      expect(await listWorkEntryIds(saved.projectId)).not.toContain(
+        saved.worktreeId,
+      );
+      expect(existsSync(sidecar)).toBe(false);
+      expect(commitSpy).toHaveBeenCalledTimes(1);
+      expect(abortSpy).not.toHaveBeenCalled();
+    } finally {
+      commitSpy.mockRestore();
+      abortSpy.mockRestore();
+      scratchSpy.mockRestore();
+      disposeSpy.mockRestore();
+    }
+  });
+
+  test('an empty newest transcript releases its ledger slot to an older importable chat and dry-checks the replacement before saving', async () => {
+    const folder = project('empty-slot-refill-notes');
+    const seeded = await importOnce(folder);
+    expect(seeded.result).toMatchObject({ chatsImported: 1 });
+    // Leave exactly one receipt slot in the project's ledger record.
+    const fill = CORE_WORKSPACE_EXTERNAL_PROJECT_LEDGER_MAX_SESSIONS - 2;
+    await store.mutate({
+      kind: 'recordSessionImports',
+      candidateId: seeded.candidateId,
+      sessions: Array.from({ length: fill }, (_, i) => ({
+        sessionId: `filler-${i}`,
+        chatId: `filler-${i}`,
+        worktreeId: 'filler',
+      })),
+    });
+    const codexHome = process.env.CODEX_HOME ?? '';
+    const writeTimedRollout = (
+      sessionId: string,
+      timestamp: string,
+      messageText?: string,
+    ): void => {
+      const file = join(
+        codexHome,
+        'sessions',
+        '2026',
+        '11',
+        '09',
+        `rollout-${sessionId}.jsonl`,
+      );
+      mkdirSync(dirname(file), { recursive: true });
+      const records: unknown[] = [
+        {
+          timestamp,
+          type: 'session_meta',
+          payload: { id: sessionId, timestamp, cwd: folder },
+        },
+      ];
+      if (messageText !== undefined) {
+        records.push({
+          timestamp,
+          type: 'response_item',
+          payload: {
+            type: 'message',
+            role: 'user',
+            content: [{ type: 'input_text', text: messageText }],
+          },
+        });
+      }
+      writeFileSync(
+        file,
+        records.map((record) => `${JSON.stringify(record)}\n`).join(''),
+      );
+    };
+    const emptyId = '01a16b49-4d4b-7460-aee8-999900000001';
+    const validOlderId = '01a16b49-4d4b-7460-aee8-999900000002';
+    const fullOldestId = '01a16b49-4d4b-7460-aee8-999900000003';
+    writeTimedRollout(emptyId, '2026-11-09T12:00:00.000Z');
+    writeTimedRollout(validOlderId, '2026-11-08T12:00:00.000Z', 'Keep older');
+    writeTimedRollout(fullOldestId, '2026-11-07T12:00:00.000Z', 'Third full');
+
+    const workspaceId = seeded.result.workspaceId ?? '';
+    const destinationId =
+      (await readExternalProjectImportLedger()).imports[seeded.candidateId]
+        ?.chatWorktreeId ?? '';
+    const tabCount = async (): Promise<number> =>
+      (await readChatTabsFile(workspaceId, destinationId)).tabs.length;
+    const tabsBefore = await tabCount();
+    const seeds = join(dataDir, 'codex-reconstruction-seeds', 'v1');
+    const seedsBefore = new Set(existsSync(seeds) ? readdirSync(seeds) : []);
+    const dryCheckedBatches: string[][] = [];
+    // Tab count when the replacement's receipt was dry-checked.
+    let tabsAtReplacementDryRun: number | undefined;
+    ledgerInstructionHook = async (params): Promise<void> => {
+      const action = isRecord(params) ? params.action : undefined;
+      if (
+        isRecord(action) &&
+        action.kind === 'recordSessionImports' &&
+        action.dryRun === true &&
+        Array.isArray(action.sessions)
+      ) {
+        const ids = action.sessions
+          .filter(isRecord)
+          .map((entry) => String(entry.sessionId));
+        dryCheckedBatches.push(ids);
+        if (ids.includes(validOlderId))
+          tabsAtReplacementDryRun ??= await tabCount();
+      }
+    };
+    let refilled: Awaited<ReturnType<typeof importOnce>>;
+    try {
+      refilled = await importOnce(folder);
+    } finally {
+      ledgerInstructionHook = undefined;
+    }
+    expect(refilled.result).toMatchObject({
+      chatsImported: 1,
+      chatsSkipped: 2,
+      retryable: false,
+    });
+    expect(refilled.result.message).toContain('import record is full');
+    expect(refilled.result.message).toContain('no messages to import');
+    // The replacement receipt was dry-checked before saving: the chat was
+    // not in the destination yet when the dry run ran, and is after.
+    expect(dryCheckedBatches).toContainEqual([validOlderId]);
+    expect(tabsAtReplacementDryRun).toBe(tabsBefore);
+    expect(await tabCount()).toBe(tabsBefore + 1);
+    // The refill round admitted the oldest chat too, but the one free slot
+    // was filled first, so it was never projected: one new seed, for the
+    // replacement only, and nothing durable for a chat with no tab.
+    expect(
+      readdirSync(seeds).filter((name) => !seedsBefore.has(name)),
+    ).toHaveLength(1);
+    const recorded = (await readExternalProjectImportLedger()).imports[
+      seeded.candidateId
+    ];
+    expect(recorded?.sessions[validOlderId]).toBeDefined();
+    expect(recorded?.sessions[emptyId]).toBeUndefined();
+    expect(recorded?.sessions[fullOldestId]).toBeUndefined();
+  });
+
+  test('reimporting after every receipt attempt fails preserves a renamed chat and records its receipt without duplicating or broadcasting it', async () => {
+    const windowSend = await import('../lib/window-send');
+    const renamed = project('receipt-rename-notes');
+    ledgerInstructionHook = (params): Promise<void> => {
+      const action = isRecord(params) ? params.action : undefined;
+      if (
+        !isRecord(action) ||
+        action.kind !== 'recordSessionImports' ||
+        action.dryRun === true
+      )
+        return Promise.resolve();
+      return Promise.reject(
+        markCanopyAnswer(
+          new CanopyClientError({
+            kind: 'resource_exhausted',
+            message: 'Too many requests in flight.',
+            retry: { kind: 'same_request' },
+          }),
+        ),
+      );
+    };
+    let first: Awaited<ReturnType<typeof importOnce>>;
+    try {
+      first = await importOnce(renamed);
+    } finally {
+      ledgerInstructionHook = undefined;
+    }
+    // The receipts are missing but recoverable, so Try again is offered.
+    expect(first.result).toMatchObject({ chatsImported: 1, retryable: true });
+    const workspaceId = first.result.workspaceId ?? '';
+    const afterFirst = (await readExternalProjectImportLedger()).imports[
+      first.candidateId
+    ];
+    const worktreeId = afterFirst?.chatWorktreeId ?? '';
+    expect(worktreeId).not.toBe('');
+    expect(Object.keys(afterFirst?.sessions ?? {})).toEqual([]);
+
+    const tabsBefore = (await readChatTabsFile(workspaceId, worktreeId)).tabs;
+    expect(tabsBefore).toHaveLength(1);
+    const savedTab = tabsBefore[0];
+    await getChatStateService().updateCompatibilityTab(
+      { projectId: workspaceId, worktreeId },
+      savedTab.id,
+      (tab) => ({
+        ...tab,
+        title: 'User Renamed Chat',
+        customTitle: 'User Renamed Chat',
+      }),
+    );
+
+    const broadcastSpy = jest.spyOn(windowSend, 'sendToAllWindows');
+    let second: Awaited<ReturnType<typeof importOnce>>;
+    let announced: unknown[][];
+    try {
+      second = await importOnce(renamed);
+      // Read before mockRestore(), which clears the recorded calls.
+      announced = broadcastSpy.mock.calls.filter(
+        ([channel]) => channel === IPC_CHANNELS.chatSessionImported,
+      );
+    } finally {
+      broadcastSpy.mockRestore();
+    }
+    expect(second.result).toMatchObject({ chatsImported: 1, chatsSkipped: 0 });
+    const tabsAfter = (await readChatTabsFile(workspaceId, worktreeId)).tabs;
+    expect(tabsAfter).toHaveLength(1);
+    expect(tabsAfter[0]).toMatchObject({
+      id: savedTab.id,
+      title: 'User Renamed Chat',
+      customTitle: 'User Renamed Chat',
+    });
+    const afterSecond = (await readExternalProjectImportLedger()).imports[
+      first.candidateId
+    ];
+    expect(Object.values(afterSecond?.sessions ?? {})).toEqual([
+      expect.objectContaining({ chatId: savedTab.id }),
+    ]);
+    expect(announced).toEqual([]);
+  });
+
+  test('a run of empty newest transcripts cannot use up every budget round of every attempt before an older importable chat', async () => {
+    const folder = project('many-empty-notes');
+    const seeded = await importOnce(folder);
+    expect(seeded.result).toMatchObject({ chatsImported: 1 });
+    // One receipt slot left.
+    await store.mutate({
+      kind: 'recordSessionImports',
+      candidateId: seeded.candidateId,
+      sessions: Array.from(
+        { length: CORE_WORKSPACE_EXTERNAL_PROJECT_LEDGER_MAX_SESSIONS - 2 },
+        (_, i) => ({
+          sessionId: `filler-${i}`,
+          chatId: `filler-${i}`,
+          worktreeId: 'filler',
+        }),
+      ),
+    });
+    const codexHome = process.env.CODEX_HOME ?? '';
+    const writeTimed = (id: string, day: number, text?: string): void => {
+      const timestamp = `2026-11-${String(day).padStart(2, '0')}T12:00:00.000Z`;
+      const file = join(
+        codexHome,
+        'sessions',
+        '2026',
+        '11',
+        '10',
+        `rollout-${id}.jsonl`,
+      );
+      mkdirSync(dirname(file), { recursive: true });
+      const records: unknown[] = [
+        {
+          timestamp,
+          type: 'session_meta',
+          payload: { id, timestamp, cwd: folder },
+        },
+      ];
+      if (text !== undefined)
+        records.push({
+          timestamp,
+          type: 'response_item',
+          payload: {
+            type: 'message',
+            role: 'user',
+            content: [{ type: 'input_text', text }],
+          },
+        });
+      writeFileSync(
+        file,
+        records.map((r) => `${JSON.stringify(r)}\n`).join(''),
+      );
+    };
+    // Twenty empty transcripts, newest first, then the importable one.
+    for (let i = 0; i < 20; i += 1)
+      writeTimed(
+        `01a16b49-4d4b-7460-aee8-8888000000${String(i).padStart(2, '0')}`,
+        28 - i,
+      );
+    const validId = '01a16b49-4d4b-7460-aee8-888800000099';
+    writeTimed(validId, 5, 'The older chat');
+
+    const first = await importOnce(folder);
+    // The budget rounds stop before the older chat, which stays retryable.
+    expect(first.result).toMatchObject({ chatsImported: 0, retryable: true });
+    const retried = await importOnce(folder);
+    // The Retry skips the transcripts already read empty and reaches it.
+    expect(retried.result).toMatchObject({ chatsImported: 1 });
+    const recorded = (await readExternalProjectImportLedger()).imports[
+      seeded.candidateId
+    ];
+    expect(recorded?.sessions[validId]).toBeDefined();
+  });
+
+  /** A Codex rollout under CODEX_HOME for `folder`, with an optional user message. */
+  const writeDatedRollout = (
+    folder: string,
+    id: string,
+    day: number,
+    text?: string,
+  ): string => {
+    const timestamp = `2026-10-${String(day).padStart(2, '0')}T12:00:00.000Z`;
+    const file = join(
+      process.env.CODEX_HOME ?? '',
+      'sessions',
+      '2026',
+      '10',
+      String(day).padStart(2, '0'),
+      `rollout-${id}.jsonl`,
+    );
+    mkdirSync(dirname(file), { recursive: true });
+    const records: unknown[] = [
+      {
+        timestamp,
+        type: 'session_meta',
+        payload: { id, timestamp, cwd: folder },
+      },
+    ];
+    if (text !== undefined)
+      records.push({
+        timestamp,
+        type: 'response_item',
+        payload: {
+          type: 'message',
+          role: 'user',
+          content: [{ type: 'input_text', text }],
+        },
+      });
+    writeFileSync(file, records.map((r) => `${JSON.stringify(r)}\n`).join(''));
+    return file;
+  };
+
+  test('two hundred newer transcripts read empty take no place in the per-run chat cap, so a Retry reaches the older chat', async () => {
+    const folder = project('crowded-empty-notes');
+    const seeded = await importOnce(folder);
+    expect(seeded.result).toMatchObject({ chatsImported: 1 });
+    // More empty transcripts than one run plans, all newer than the chat.
+    for (let i = 0; i < 200; i += 1)
+      writeDatedRollout(
+        folder,
+        `01a16b49-4d4b-7460-aee8-7777${String(i).padStart(8, '0')}`,
+        28 - (i % 20),
+      );
+    const validId = '01a16b49-4d4b-7460-aee8-777799999999';
+    writeDatedRollout(folder, validId, 2, 'The crowded-out chat');
+
+    const first = await importOnce(folder);
+    // The cap took the 200 empty ones; the older chat waits for a Retry.
+    expect(first.result).toMatchObject({ chatsImported: 0, retryable: true });
+    const retried = await importOnce(folder);
+    expect(retried.result).toMatchObject({ chatsImported: 1 });
+    const recorded = (await readExternalProjectImportLedger()).imports[
+      seeded.candidateId
+    ];
+    expect(recorded?.sessions[validId]).toBeDefined();
+  });
+
+  /** A refill run over hand-built sessions, with the T3 store read spied. */
+  const refillRun = async (
+    sessions: DiscoveredSession[],
+    room: number,
+  ): Promise<{
+    prepared: DiscoveredSession[];
+    unadmitted: number;
+    t3Reads: number;
+    /** The thread ids of each T3 store read, in order. */
+    t3Requests: string[][];
+  }> => {
+    const { planChatImports, prepareChatImports } =
+      await import('../external-projects/import');
+    const { StoreReadRunner } =
+      await import('../external-projects/store-read-runner');
+    const runner = new StoreReadRunner();
+    const t3Requests: string[][] = [];
+    const read = jest.spyOn(runner, 'read').mockImplementation((request) => {
+      if (request.store === 't3code' && request.mode === 'threads')
+        t3Requests.push([...request.threadIds]);
+      return Promise.resolve({
+        ok: true,
+        data: Object.fromEntries(
+          sessions
+            .filter((session) => session.kind === 't3-thread')
+            .map((session) => [
+              session.storeId ?? session.id,
+              {
+                messages: [
+                  {
+                    id: `${session.id}-m1`,
+                    role: 'user',
+                    text: `T3 text of ${session.id}`,
+                    createdAt: '2026-10-01T12:00:00.000Z',
+                    attachmentIds: [],
+                  },
+                ],
+                items: [],
+                attachments: [],
+              },
+            ]),
+        ),
+      });
+    });
+    const cwd = join(fixture, `refill-cwd-${sessions[0]?.id ?? 'none'}`);
+    mkdirSync(cwd, { recursive: true });
+    try {
+      const { prepared, unadmitted } = await prepareChatImports({
+        plan: planChatImports(sessions, {}, room),
+        runner,
+        cwd,
+        attachmentsDir: join(cwd, 'attachments'),
+        outcome: {
+          chatsImported: 0,
+          chatsReadOnly: 0,
+          chatsSkipped: 0,
+          retryableSkips: 0,
+          notices: [],
+          messages: [],
+          imported: [],
+        },
+        onProgress: () => undefined,
+      });
+      return {
+        prepared: prepared.map(({ session }) => session),
+        unadmitted,
+        t3Reads: t3Requests.length,
+        t3Requests,
+      };
+    } finally {
+      read.mockRestore();
+    }
+  };
+  const codexSession = (
+    folder: string,
+    id: string,
+    day: number,
+    sizeBytes: number,
+    text?: string,
+  ): DiscoveredSession => ({
+    id,
+    provider: 'codex',
+    surface: 'codex-cli',
+    kind: 'codex-rollout',
+    cwd: folder,
+    sourcePath: writeDatedRollout(folder, id, day, text),
+    title: null,
+    startedAt: `2026-10-${String(day).padStart(2, '0')}T12:00:00.000Z`,
+    lastActivityAt: `2026-10-${String(day).padStart(2, '0')}T12:00:00.000Z`,
+    sizeBytes,
+    native: true,
+  });
+  const t3Session = (
+    folder: string,
+    threadId: string,
+    day: number,
+    sizeBytes: number,
+    backing?: DiscoveredSession,
+  ): DiscoveredSession => ({
+    id: threadId,
+    provider: 't3code',
+    surface: 't3-code',
+    kind: 't3-thread',
+    cwd: folder,
+    sourcePath: join(fixture, 't3-store', 'state.sqlite'),
+    title: null,
+    startedAt: `2026-10-${String(day).padStart(2, '0')}T12:00:00.000Z`,
+    lastActivityAt: `2026-10-${String(day).padStart(2, '0')}T12:00:00.000Z`,
+    sizeBytes,
+    native: true,
+    storeId: threadId,
+    ...(backing
+      ? {
+          backing: {
+            provider: 'codex' as const,
+            kind: 'codex-rollout' as const,
+            sourcePath: backing.sourcePath,
+            id: backing.id,
+            sizeBytes: backing.sizeBytes,
+          },
+        }
+      : {}),
+  });
+
+  test('a refill gives the last slot to a newer T3 thread waiting for its text, not to an older chat read after it', async () => {
+    const folder = project('refill-t3-order-notes');
+    const empty = codexSession(
+      folder,
+      '01a16b49-4d4b-7460-aee8-555500000001',
+      30,
+      200,
+    );
+    const thread = t3Session(folder, 'refill-order-thread', 29, 200);
+    const older = codexSession(
+      folder,
+      '01a16b49-4d4b-7460-aee8-555500000003',
+      28,
+      400,
+      'The older chat',
+    );
+    // One slot: the empty newest chat gives it back, and the refill round
+    // admits the T3 thread (newer) and the Codex chat (older) together.
+    const run = await refillRun([empty, thread, older], 1);
+    expect(run.prepared).toEqual([thread]);
+    expect(run.t3Reads).toBe(1);
+    expect(run.unadmitted).toBe(1);
+  });
+
+  test('a T3 text copy that would take the run past its byte budget is never read, and a later chat that fits still lands', async () => {
+    const folder = project('refill-t3-budget-notes');
+    const mib = 1024 * 1024;
+    const first = codexSession(
+      folder,
+      '01a16b49-4d4b-7460-aee8-555500000011',
+      30,
+      47 * mib,
+      'First',
+    );
+    const second = codexSession(
+      folder,
+      '01a16b49-4d4b-7460-aee8-555500000012',
+      29,
+      47 * mib,
+      'Second',
+    );
+    // Planned by its (empty) Codex record, it falls back to a 40 MiB text
+    // copy, which does not fit the 128 MiB budget after the two chats.
+    const emptyBacking = codexSession(
+      folder,
+      '01a16b49-4d4b-7460-aee8-555500000013',
+      28,
+      200,
+    );
+    const thread = t3Session(
+      folder,
+      'refill-budget-thread',
+      28,
+      40 * mib,
+      emptyBacking,
+    );
+    const later = codexSession(
+      folder,
+      '01a16b49-4d4b-7460-aee8-555500000014',
+      27,
+      300,
+      'Later',
+    );
+    const run = await refillRun([first, second, thread, later], 3);
+    expect(run.t3Reads).toBe(0);
+    expect(run.prepared).toEqual([first, second, later]);
+    expect(run.unadmitted).toBe(1);
+  });
+
+  test('a chat is not read while bytes it needs are held for an earlier T3 text copy, so no seed is written for a chat that gets no tab', async () => {
+    const folder = project('refill-reserved-bytes-notes');
+    const mib = 1024 * 1024;
+    const emptyBacking = codexSession(
+      folder,
+      '01a16b49-4d4b-7460-aee8-555500000021',
+      30,
+      200,
+    );
+    // Newest: planned by its empty Codex record, it reserves its 40 MiB text.
+    const thread = t3Session(
+      folder,
+      'refill-reserved-thread',
+      30,
+      40 * mib,
+      emptyBacking,
+    );
+    const first = codexSession(
+      folder,
+      '01a16b49-4d4b-7460-aee8-555500000022',
+      29,
+      47 * mib,
+      'Reserved first',
+    );
+    const second = codexSession(
+      folder,
+      '01a16b49-4d4b-7460-aee8-555500000023',
+      28,
+      47 * mib,
+      'Reserved second',
+    );
+    const seeds = join(dataDir, 'codex-reconstruction-seeds', 'v1');
+    const before = new Set(existsSync(seeds) ? readdirSync(seeds) : []);
+    const run = await refillRun([thread, first, second], 3);
+    expect(run.prepared).toEqual([thread, first]);
+    expect(run.unadmitted).toBe(1);
+    // 40 + 47 + 47 MiB is past the budget: the second chat was never read.
+    expect(readdirSync(seeds).filter((name) => !before.has(name))).toHaveLength(
+      1,
+    );
+  });
+
+  test('the T3 store read fetches only threads whose text fits the budget', async () => {
+    const folder = project('refill-prefetch-notes');
+    const mib = 1024 * 1024;
+    const first = codexSession(
+      folder,
+      '01a16b49-4d4b-7460-aee8-555500000031',
+      30,
+      47 * mib,
+      'Prefetch first',
+    );
+    const second = codexSession(
+      folder,
+      '01a16b49-4d4b-7460-aee8-555500000032',
+      29,
+      47 * mib,
+      'Prefetch second',
+    );
+    const emptyBacking = codexSession(
+      folder,
+      '01a16b49-4d4b-7460-aee8-555500000033',
+      28,
+      200,
+    );
+    const fits = t3Session(
+      folder,
+      'refill-prefetch-fits',
+      28,
+      20 * mib,
+      emptyBacking,
+    );
+    // Same store, no backing: its 20 MiB text no longer fits after the rest.
+    const over = t3Session(folder, 'refill-prefetch-over', 27, 20 * mib);
+    const run = await refillRun([first, second, fits, over], 4);
+    expect(run.t3Requests).toEqual([['refill-prefetch-fits']]);
+    expect(run.prepared).toEqual([first, second, fits]);
+    expect(run.unadmitted).toBe(1);
+  });
+
+  test('a Retry of the same scan reads again a transcript that was empty and has gained a message since', async () => {
+    const folder = project('grown-transcript-notes');
+    const seeded = await importOnce(folder);
+    expect(seeded.result).toMatchObject({ chatsImported: 1 });
+    const grownId = '01a16b49-4d4b-7460-aee8-666600000001';
+    const file = writeDatedRollout(folder, grownId, 20);
+    // The panel resubmits this scan for Try again, so its snapshot is stale.
+    const scan = await discoverExternalProjects({ providers: ['codex'] });
+    const candidateId =
+      scan.candidates.find((c) => c.rootPath === folder)?.id ?? folder;
+    const run = async (): Promise<ExternalProjectImportItemResult> =>
+      (
+        await importExternalProjects({
+          scanId: scan.scanId,
+          selections: [{ candidateId, importChats: true }],
+        })
+      ).results[0];
+    const empty = await run();
+    expect(empty).toMatchObject({ chatsImported: 0 });
+    expect(empty.message).toContain('no messages to import');
+    // The provider appends the first message after the empty read.
+    writeFileSync(
+      file,
+      `${readFileSync(file, 'utf8')}${JSON.stringify({
+        timestamp: '2026-10-20T12:00:01.000Z',
+        type: 'response_item',
+        payload: {
+          type: 'message',
+          role: 'user',
+          content: [{ type: 'input_text', text: 'Now it has a message' }],
+        },
+      })}\n`,
+    );
+    const grown = await run();
+    expect(grown).toMatchObject({ chatsImported: 1 });
+    const recorded = (await readExternalProjectImportLedger()).imports[
+      seeded.candidateId
+    ];
+    expect(recorded?.sessions[grownId]).toBeDefined();
+  });
+
+  test('a retry after the user deleted a chat whose receipt was refused neither restores nor announces it, and records its receipt', async () => {
+    const windowSend = await import('../lib/window-send');
+    const { removePersistedChatTab } =
+      await import('../lib/chat-tab-dispatch-utils');
+    const folder = project('receipt-deleted-notes');
+    ledgerInstructionHook = (params): Promise<void> => {
+      const action = isRecord(params) ? params.action : undefined;
+      if (
+        !isRecord(action) ||
+        action.kind !== 'recordSessionImports' ||
+        action.dryRun === true
+      )
+        return Promise.resolve();
+      return Promise.reject(new Error('Receipt write failed.'));
+    };
+    let first: Awaited<ReturnType<typeof importOnce>>;
+    try {
+      first = await importOnce(folder);
+    } finally {
+      ledgerInstructionHook = undefined;
+    }
+    expect(first.result).toMatchObject({ chatsImported: 1, retryable: true });
+    const workspaceId = first.result.workspaceId ?? '';
+    const worktreeId =
+      (await readExternalProjectImportLedger()).imports[first.candidateId]
+        ?.chatWorktreeId ?? '';
+    const [savedTab] = (await readChatTabsFile(workspaceId, worktreeId)).tabs;
+    await removePersistedChatTab({
+      projectId: workspaceId,
+      worktreeId,
+      chatId: savedTab.id,
+    });
+
+    const broadcastSpy = jest.spyOn(windowSend, 'sendToAllWindows');
+    let announced: unknown[][];
+    try {
+      await importOnce(folder);
+      // Read before mockRestore(), which clears the recorded calls.
+      announced = broadcastSpy.mock.calls.filter(
+        ([channel]) => channel === IPC_CHANNELS.chatSessionImported,
+      );
+    } finally {
+      broadcastSpy.mockRestore();
+    }
+    expect(announced).toEqual([]);
+    expect((await readChatTabsFile(workspaceId, worktreeId)).tabs).toEqual([]);
+    const recorded = (await readExternalProjectImportLedger()).imports[
+      first.candidateId
+    ];
+    expect(Object.values(recorded?.sessions ?? {})).toEqual([
+      expect.objectContaining({ chatId: savedTab.id }),
+    ]);
+  });
+
+  test('a T3 thread keeps one tab id whether or not its native record resolves, and a chat held under an earlier id is not saved again', async () => {
+    const { importedChatTabId, legacyImportedChatTabIds } =
+      await import('../external-projects/import');
+    const { insertMissingPersistedChatTabs } =
+      await import('../lib/chat-tab-dispatch-utils');
+    const threadId = 't3-thread-0001';
+    const nativeId = '01a16b49-4d4b-7460-aee8-777700000001';
+    const backed = {
+      provider: 't3code' as const,
+      id: nativeId,
+      storeId: threadId,
+      aliasIds: [nativeId],
+    };
+    const unbacked = {
+      provider: 't3code' as const,
+      id: threadId,
+      storeId: threadId,
+      aliasIds: [nativeId],
+    };
+    expect(importedChatTabId('p', 'w', backed)).toBe(
+      importedChatTabId('p', 'w', unbacked),
+    );
+
+    const folder = project('t3-alias-notes');
+    const seeded = await importOnce(folder);
+    const workspaceId = seeded.result.workspaceId ?? '';
+    const worktreeId =
+      (await readExternalProjectImportLedger()).imports[seeded.candidateId]
+        ?.chatWorktreeId ?? '';
+    const [template] = (await readChatTabsFile(workspaceId, worktreeId)).tabs;
+    // An earlier build saved the thread under its native-derived id.
+    const [legacyId] = legacyImportedChatTabIds(
+      workspaceId,
+      worktreeId,
+      unbacked,
+    );
+    await upsertPersistedChatTabs({
+      projectId: workspaceId,
+      worktreeId,
+      tabs: [{ ...template, id: legacyId, title: 'Earlier import' }],
+    });
+    const stableId = importedChatTabId(workspaceId, worktreeId, unbacked);
+    const result = await insertMissingPersistedChatTabs({
+      projectId: workspaceId,
+      worktreeId,
+      tabs: [{ ...template, id: stableId, title: 'Again' }],
+      aliasIdsByTabId: new Map([[stableId, [legacyId]]]),
+    });
+    expect(result.insertedIds).toEqual([]);
+    expect(result.heldAs.get(stableId)).toBe(legacyId);
+    const ids = (await readChatTabsFile(workspaceId, worktreeId)).tabs.map(
+      (tab) => tab.id,
+    );
+    expect(ids).not.toContain(stableId);
+    expect(ids).toContain(legacyId);
+  });
+
+  test('a rollback keeps a new Work Entry a browser was opened in, with its browser data', async () => {
+    const { getBrowserProfileService } =
+      await import('../browser/browser-profile-service');
+    const browsed = project('browsed-notes');
+    let saved: { projectId: string; worktreeId: string } | undefined;
+    const browser = jest
+      .spyOn(browserServiceRegistry, 'getBrowserService')
+      .mockReturnValue(null);
+    const profileService = getBrowserProfileService();
+    const commitSpy = jest.spyOn(profileService.repository, 'commitRetirement');
+    ledgerInstructionHook = async (params): Promise<void> => {
+      const action = isRecord(params) ? params.action : undefined;
+      if (!isRecord(action) || action.kind !== 'recordChatDestination') return;
+      const entry = (await readExternalProjectImportLedger()).imports[
+        String(action.candidateId)
+      ];
+      saved = {
+        projectId: entry?.workspaceId ?? '',
+        worktreeId: String(action.worktreeId),
+      };
+      // The user opened a browser in the entry (it may have saved a file)
+      // without changing its layout.
+      await profileService.taskContext(saved.projectId, saved.worktreeId);
+      throw new CanopyClientError({
+        kind: 'unavailable',
+        code: 'core.workspace.externalProjectLedger.unavailable',
+        message: 'Ledger unavailable.',
+        retry: { kind: 'never' },
+      });
+    };
+    let kept: Awaited<ReturnType<typeof importOnce>>;
+    try {
+      kept = await importOnce(browsed);
+    } finally {
+      ledgerInstructionHook = undefined;
+      browser.mockRestore();
+    }
+    try {
+      expect(kept.result.message).toContain('destination was kept');
+      if (!saved) throw new Error('destination record was not attempted');
+      expect(await listWorkEntryIds(saved.projectId)).toContain(
+        saved.worktreeId,
+      );
+      expect(commitSpy).not.toHaveBeenCalled();
+    } finally {
+      commitSpy.mockRestore();
+    }
+  });
+
+  test('a rollback keeps a new Work Entry whose first browser opens while the retirement is being prepared', async () => {
+    const { getBrowserProfileService } =
+      await import('../browser/browser-profile-service');
+    const raced = project('raced-browser-notes');
+    let saved: { projectId: string; worktreeId: string } | undefined;
+    const browser = jest
+      .spyOn(browserServiceRegistry, 'getBrowserService')
+      .mockReturnValue(null);
+    const profileService = getBrowserProfileService();
+    const commitSpy = jest.spyOn(profileService.repository, 'commitRetirement');
+    const prepare = profileService.repository.prepareRetirement.bind(
+      profileService.repository,
+    );
+    let opened = false;
+    // The user's first browser open for the entry lands after the rollback
+    // resolved the owner and before the retirement is marked pending.
+    const prepareSpy = jest
+      .spyOn(profileService.repository, 'prepareRetirement')
+      .mockImplementation(async (...args) => {
+        if (saved && !opened) {
+          opened = true;
+          await profileService.taskContext(saved.projectId, saved.worktreeId);
+        }
+        return prepare(...args);
+      });
+    ledgerInstructionHook = async (params): Promise<void> => {
+      const action = isRecord(params) ? params.action : undefined;
+      if (!isRecord(action) || action.kind !== 'recordChatDestination') return;
+      const entry = (await readExternalProjectImportLedger()).imports[
+        String(action.candidateId)
+      ];
+      saved = {
+        projectId: entry?.workspaceId ?? '',
+        worktreeId: String(action.worktreeId),
+      };
+      throw new CanopyClientError({
+        kind: 'unavailable',
+        code: 'core.workspace.externalProjectLedger.unavailable',
+        message: 'Ledger unavailable.',
+        retry: { kind: 'never' },
+      });
+    };
+    let kept: Awaited<ReturnType<typeof importOnce>>;
+    try {
+      kept = await importOnce(raced);
+    } finally {
+      ledgerInstructionHook = undefined;
+      browser.mockRestore();
+      prepareSpy.mockRestore();
+    }
+    try {
+      expect(opened).toBe(true);
+      expect(kept.result.message).toContain('destination was kept');
+      if (!saved) throw new Error('destination record was not attempted');
+      expect(await listWorkEntryIds(saved.projectId)).toContain(
+        saved.worktreeId,
+      );
+      expect(commitSpy).not.toHaveBeenCalled();
+    } finally {
+      commitSpy.mockRestore();
+    }
+  });
 });
 
 // CAN-9884: the seed an imported Codex chat continues from is sent back to
@@ -2576,7 +5260,7 @@ describe('core.workspace.delete on a Cowork project fences Work Entry registry w
 describe('CAN-9908: an external import saves its chats through core.chat.scope.importTabs once main composes no chat state service', () => {
   type ImportTabsRoute = ChatScopeImportTabsRoute['importTabs'];
 
-  test('sends the prepared tab under a fresh key and keeps the destination; a refusal rolls it back; an unknown outcome keeps it', async () => {
+  test('sends the prepared tab under a fresh key and keeps the destination; a refusal keeps it too, since main cannot fence the daemon-owned scope; an unknown outcome keeps it', async () => {
     const fixture = realpathSync(
       mkdtempSync(join(homedir(), '.canopy-create-capture-')),
     );
@@ -2702,8 +5386,11 @@ describe('CAN-9908: an external import saves its chats through core.chat.scope.i
         chatsSkipped: 1,
       });
       expect(refused.result.message).toContain('Chats could not be saved');
-      // Nothing landed, so the Work Entry made for the chats is undone.
-      expect(refused.entries).toEqual([]);
+      // Nothing landed, but main cannot fence a chat scope the daemon owns,
+      // so it never removes the Work Entry (a chat may have been saved there
+      // meanwhile) and the item says it was kept.
+      expect(refused.entries).toHaveLength(1);
+      expect(refused.result.message).toContain('destination was kept');
 
       sent.length = 0;
       answer = (): ReturnType<ImportTabsRoute> =>
@@ -2719,9 +5406,10 @@ describe('CAN-9908: an external import saves its chats through core.chat.scope.i
       });
       // The chats may have landed, so their destination stays.
       expect(unknown.entries).toHaveLength(1);
-      // A Retry lands in that destination with the same tab ids under the
-      // same key, so the daemon replays the first write instead of adding a
-      // second copy.
+      // A Retry lands in that destination with the same tab ids under a new
+      // key: the daemon refuses the ids an earlier run landed (counted as
+      // held, never announced) instead of replaying that run's `applied`
+      // answer for tabs the user may have archived or deleted since.
       const [lostScope, lostTabs, lostOptions] = sent[0] ?? [];
       sent.length = 0;
       answer = (_scope, tabs): ReturnType<ImportTabsRoute> =>
@@ -2738,9 +5426,13 @@ describe('CAN-9908: an external import saves its chats through core.chat.scope.i
         1,
       );
       expect(sent).toHaveLength(1);
-      // The whole request, activation included, so the daemon's
-      // request-bound replay answers it rather than refusing it.
-      expect(sent[0]).toEqual([lostScope, lostTabs, lostOptions]);
+      const [retriedScope, retriedTabs, retriedOptions] = sent[0] ?? [];
+      expect(retriedScope).toEqual(lostScope);
+      expect(retriedTabs).toEqual(lostTabs);
+      expect(retriedOptions).not.toHaveProperty('activeTabId');
+      expect(retriedOptions?.idempotencyKey).not.toBe(
+        lostOptions?.idempotencyKey,
+      );
 
       // A lost reply after a commit, then the transcript grew: the Retry's
       // request differs (new key), the daemon refuses the ids it holds, and
@@ -2921,8 +5613,13 @@ describe('CAN-9908: an external import saves its chats through core.chat.scope.i
         });
       const retried = await run(true);
       expect(retried.chatsImported + retried.chatsReadOnly).toBe(1);
-      // The same destination and the same request, never a second copy.
-      expect(sent).toEqual([first]);
+      // The same destination and the same tab ids, so the daemon refuses any
+      // it already holds and never writes a second copy; a new key, so it
+      // never replays the earlier run's answer.
+      expect(sent).toHaveLength(1);
+      expect(sent[0]?.[0]).toEqual(first?.[0]);
+      expect(sent[0]?.[1]).toEqual(first?.[1]);
+      expect(sent[0]?.[2]?.idempotencyKey).not.toBe(first?.[2]?.idempotencyKey);
       await expect(listWorkEntryIds(workspaceId)).resolves.toEqual([
         lostScope?.worktreeId,
       ]);

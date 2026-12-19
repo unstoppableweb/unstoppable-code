@@ -78,6 +78,7 @@ import { getMcpHttpAuthDefault } from '@canopy/execution-engine/lib/mcp-http-aut
 import { stableStringify } from '@canopy/desktop-shared/lib/stable-hash';
 import {
   readMcpAccountIndexEntry,
+  readMcpAccountIndexLookup,
   withAccountMcpProxy,
 } from '../mcp/account-routing';
 import { spawnMcpConnectionProbe } from '../mcp/connection-process';
@@ -125,6 +126,7 @@ import {
   setMcpConfigEnabledInDaemon,
   testMcpServerConnectionInDaemon,
   type McpServerCallOptions,
+  type McpServerReadOptions,
 } from '../lib/daemon-mcp-server-route';
 import type { BrowserWindow, IpcMainInvokeEvent, WebContents } from 'electron';
 import { DEFAULT_MCP_HTTP_AUTH_HANDLER } from '@canopy/desktop-shared/types';
@@ -1509,11 +1511,12 @@ async function resolveDefinitionForTest(
 
 export async function resolveStandaloneHttpHandler(
   definition: McpServerDefinitionData,
+  options?: McpServerReadOptions,
 ): Promise<McpHttpAuthHandler> {
   const preferences = await readPreferencesFile();
   return getMcpHttpAuthDefault(
     definition,
-    await readMcpAccountIndexEntry(definition.id),
+    await readMcpAccountIndexEntry(definition.id, options),
     preferences.mcpHttpAuthDefaultHandler ?? DEFAULT_MCP_HTTP_AUTH_HANDLER,
   );
 }
@@ -2674,8 +2677,15 @@ async function verifyDeviceTools(
   let rejectedOAuthTokenRevision: string | undefined;
   let expiresAtMs: number | undefined;
   try {
-    const source = await mcpToolsSourceFingerprint(definition, config);
-    if ((await resolveStandaloneHttpHandler(definition)) !== 'canopy')
+    const source = await mcpToolsSourceFingerprint(
+      definition,
+      config,
+      undefined,
+      { lookup: await readMcpAccountIndexLookup(serverId, { signal }) },
+    );
+    if (
+      (await resolveStandaloneHttpHandler(definition, { signal })) !== 'canopy'
+    )
       return { status: 'failed' };
     const before = await getMcpOAuthCredentialRevision(serverId, configId);
     if (!scopeIsCurrent()) return { status: 'failed' };
@@ -2741,6 +2751,7 @@ async function verifyDeviceTools(
       definition,
       config,
       credential,
+      { lookup: await readMcpAccountIndexLookup(serverId, { signal }) },
     );
     const canPublish = (): boolean =>
       scopeIsCurrent() &&
@@ -2755,9 +2766,18 @@ async function verifyDeviceTools(
         selected?.enabled === true &&
         deviceConfigurationRevision(server.definition, selected) ===
           configurationRevision &&
-        (await resolveStandaloneHttpHandler(server.definition)) === 'canopy' &&
-        (await mcpToolsSourceFingerprint(server.definition, selected)) ===
-          source &&
+        (await resolveStandaloneHttpHandler(server.definition, { signal })) ===
+          'canopy' &&
+        (await mcpToolsSourceFingerprint(
+          server.definition,
+          selected,
+          undefined,
+          {
+            lookup: await readMcpAccountIndexLookup(server.definition.id, {
+              signal,
+            }),
+          },
+        )) === source &&
         (await getMcpOAuthCredentialRevision(serverId, configId)) ===
           credential &&
         canPublish()
@@ -3596,7 +3616,7 @@ export function registerMcpServerHandlers(
 
   registerIpcHandler(MCP_SERVER_CHANNELS.LIST_STATUS, async (event) => {
     const { value: daemonStatuses, servedByDaemon } =
-      await listMcpServerStatusesInDaemon(listMcpServerStatuses, {
+      await listMcpServerStatusesInDaemon(() => listMcpServerStatuses(), {
         windowCall: isLocalWindowCall(event),
       });
     if (!servedByDaemon) return daemonStatuses;
@@ -4036,7 +4056,9 @@ export function registerMcpServerHandlers(
           (target.configurationRevision !== undefined &&
             deviceConfigurationRevision(definition, config) !==
               target.configurationRevision) ||
-          (await resolveStandaloneHttpHandler(definition)) !== 'canopy' ||
+          (await resolveStandaloneHttpHandler(definition, {
+            signal: verification.signal,
+          })) !== 'canopy' ||
           !scopeIsCurrent()
         )
           return { status: 'failed' };
@@ -4093,7 +4115,7 @@ export function registerMcpServerHandlers(
           getMcpHttpProxyService(),
           (await readPreferencesFile()).mcpProxyPort,
           discoverHttpTools,
-          connection.id,
+          { accountConnectionId: connection.id },
         );
         return { tools, discoveredAt: new Date().toISOString() };
       }

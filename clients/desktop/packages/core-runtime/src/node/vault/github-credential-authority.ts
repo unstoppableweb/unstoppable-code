@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { randomUUID, timingSafeEqual } from 'node:crypto';
 import type {
   VaultAdmission,
   VaultBlockReason,
@@ -75,6 +75,8 @@ export interface GitHubCredentialWrite {
 export type GitHubCredentialMutation =
   | { readonly kind: 'committed' }
   | { readonly kind: 'unchanged' }
+  /** An `install-once` seed over different held bytes; nothing was written. */
+  | { readonly kind: 'conflict' }
   | Exclude<GitHubCredentialResolution, { readonly kind: 'available' }>;
 /**
  * One family's authority (CAN-10238): save, clear, seed and resolve, with
@@ -98,7 +100,10 @@ export interface VaultFamilyAuthority<Purpose extends string = string> {
    * `create-only` is `unchanged` for an available copy its record pins,
    * `stale` for a cleared family, replaces only a placeholder its own failed
    * create (or failed replace of it) left, and otherwise fails,
-   * never overwriting committed bytes; an unserved seed is refused (`denied`).
+   * never overwriting committed bytes; `install-once` is `create-only`, except
+   * a held copy is `unchanged` only for equal bytes and otherwise a
+   * `conflict`, and a cleared family of a never-cleared row takes the seed;
+   * an unserved seed is refused (`denied`).
    */
   importIfAbsent(
     input: GitHubCredentialWrite,
@@ -300,6 +305,13 @@ export function createVaultFamilyAuthority<Purpose extends string = string>(
   const owned = row.custody === 'owned';
   const label = row.label;
   const seed = servedVaultFamilySeed(row);
+  /** Seeds that never overwrite committed bytes. */
+  const createOnly = seed === 'create-only' || seed === 'install-once';
+  /**
+   * A never-cleared install-once family loses its entry only out of band, the
+   * documented conflict recovery: its next seed installs again.
+   */
+  const reinstallsCleared = seed === 'install-once' && row.clear === 'never';
   const purposes: readonly string[] = [...row.readPurposes];
   const identity = Object.freeze({
     brandId: options.identity.brandId,
@@ -385,10 +397,10 @@ export function createVaultFamilyAuthority<Purpose extends string = string>(
     return mutationFailure(result);
   }
   /**
-   * A create-only seed's replace of its own placeholder that failed too: the
-   * record names a later revision of the same, still unconfirmed entry. Only
-   * seeds wrote that entry (a create-only seed never writes after a set), so
-   * it stays a placeholder and the next import retries it.
+   * A create-only (or install-once) seed's replace of its own placeholder
+   * that failed too: the record names a later revision of the same, still
+   * unconfirmed entry. Only seeds wrote that entry (such a seed never writes
+   * after a set), so it stays a placeholder and the next import retries it.
    */
   function seedRetry(
     record: VaultFamilyCustodyRecord,
@@ -396,7 +408,7 @@ export function createVaultFamilyAuthority<Purpose extends string = string>(
   ): boolean {
     const { pin } = record.fence;
     return (
-      seed === 'create-only' &&
+      createOnly &&
       record.by === 'seed' &&
       entry.state === 'unconfirmed' &&
       pin.ref.vaultId === entry.ref.vaultId &&
@@ -645,6 +657,30 @@ export function createVaultFamilyAuthority<Purpose extends string = string>(
     locallyUnconfirmed.delete(result.pin.ref.entryId);
     return { kind: 'committed' };
   }
+  /**
+   * An install-once seed over a held copy: `unchanged` only for the same
+   * bytes, compared in constant time; any other copy is a `conflict`, and the
+   * copy and its record stay as they are.
+   */
+  async function installedMatch(
+    repository: VaultRepository,
+    entry: VaultEntryMetadata,
+    material: Uint8Array,
+  ): Promise<GitHubCredentialMutation> {
+    const read = await repository.get(entry.ref);
+    if (read.kind === 'blocked') return blocked(blockReason(read.reason));
+    if (read.kind !== 'available') return blocked('unconfirmed');
+    try {
+      if (!samePin(read.pin, { ref: entry.ref, revision: entry.revision }))
+        return blocked('unconfirmed');
+      return read.material.length === material.length &&
+        timingSafeEqual(read.material, material)
+        ? { kind: 'unchanged' }
+        : { kind: 'conflict' };
+    } finally {
+      read.material.fill(0);
+    }
+  }
   async function journaledWrite(
     repository: VaultRepository,
     request: WriteRequest,
@@ -671,11 +707,12 @@ export function createVaultFamilyAuthority<Purpose extends string = string>(
         break;
       case 'cleared':
         // A vault-authoritative family stays cleared until an explicit set.
-        if (ifAbsent && seed === 'create-only') return absent('stale');
+        if (ifAbsent && createOnly && !reinstallsCleared)
+          return absent('stale');
         break;
       case 'unpinned':
         // An owned copy the record doesn't name may hold committed bytes.
-        if (ifAbsent && seed === 'create-only') return blocked('unconfirmed');
+        if (ifAbsent && createOnly) return blocked('unconfirmed');
         entry = state.entry;
         break;
       default:
@@ -690,7 +727,10 @@ export function createVaultFamilyAuthority<Purpose extends string = string>(
         }
         // create-only never overwrites committed bytes, and replaces only the
         // placeholder of its own failed create, never one a failed set left.
-        if (state.kind === 'held') return { kind: 'unchanged' };
+        if (state.kind === 'held')
+          return seed === 'install-once'
+            ? installedMatch(repository, state.entry, request.material)
+            : { kind: 'unchanged' };
         if (state.kind === 'pinned-unusable')
           return entryFailure(state.entry.state);
         if (state.record.by !== 'seed') return blocked('unconfirmed');

@@ -17,6 +17,7 @@ import {
 import {
   CanopyOperationError,
   canopyCancelledError,
+  canopyDeadlineExceededError,
 } from '../../runtime/errors';
 import type {
   CanopyDispatcherHandlerMap,
@@ -276,53 +277,81 @@ export function createCoreSkillCatalogHandlers(options: {
     params: { _meta: { idempotencyKey: string } } & Record<string, unknown>;
     decode: (outcome: unknown) => Result | null;
     effect: () => Promise<Result>;
-    /** True when a failure follows the caller's abort before any change. */
-    cancelled?: () => boolean;
+    /** Pre-commit abort error when a failure follows caller cancel or deadline. */
+    abortError?: () => CanopyOperationError | null;
+    cleanup?: () => void;
   }): Promise<Result> =>
-    runs.run({
-      kind: request.kind,
-      context: request.context,
-      params: request.params,
-      codes: CORE_CATALOG_SKILL_CODES[request.operation],
-      keyReused: keyReusedConflict,
-      decode: request.decode,
-      effect: async () => {
-        try {
-          return await guarded(request.operation, request.effect);
-        } catch (error) {
-          // Recorded as cancelled: a same-key retry replays it (CAN-9910 D2e).
-          if (request.cancelled?.()) throw canopyCancelledError();
-          throw error;
-        }
-      },
-    });
+    runs
+      .run({
+        kind: request.kind,
+        context: request.context,
+        params: request.params,
+        codes: CORE_CATALOG_SKILL_CODES[request.operation],
+        keyReused: keyReusedConflict,
+        decode: request.decode,
+        effect: async () => {
+          try {
+            return await guarded(request.operation, request.effect);
+          } catch (error) {
+            // Recorded as cancelled/deadline_exceeded: a same-key retry replays it (CAN-9910 D2e).
+            const abortErr = request.abortError?.();
+            if (abortErr) throw abortErr;
+            throw error;
+          }
+        },
+      })
+      .finally(() => request.cleanup?.());
 
   /**
-   * The abort a host checks for one call. Once the host commits, a cancel is
-   * answered as outcome unknown and the change finishes. A deadline does not
-   * stop the work: its answer invites a same-key retry, which then replays
-   * the finished outcome.
+   * The abort a host checks for one call. Once committed, cancel/deadline is
+   * answered outcome unknown and the change finishes; with `stopOnDeadline`
+   * (install, CAN-9911 S6), a pre-commit deadline aborts before `source.json`.
    */
   const abortOf = (
     context: CanopyHandlerContext,
-  ): { abort: CatalogSkillAbort; cancelled: () => boolean } => {
+    stopOnDeadline = false,
+  ): {
+    abort: CatalogSkillAbort;
+    abortError: () => CanopyOperationError | null;
+    cleanup: () => void;
+  } => {
+    let committed = false;
     const stop = new AbortController();
+    const expired = (): boolean =>
+      stopOnDeadline &&
+      Date.parse(context.metadata?.deadlineAt ?? '') <= Date.now();
     const onAbort = (): void => {
-      if (context.signal.reason !== 'deadline')
+      if (
+        !committed &&
+        (stopOnDeadline || context.signal.reason !== 'deadline')
+      )
         stop.abort(context.signal.reason);
     };
     if (context.signal.aborted) onAbort();
+    else if (expired()) stop.abort('deadline');
     else context.signal.addEventListener('abort', onAbort, { once: true });
-    let committed = false;
+    const cleanup = (): void =>
+      context.signal.removeEventListener('abort', onAbort);
+    const abortError = (): CanopyOperationError | null => {
+      if (committed) return null;
+      if (!stop.signal.aborted && expired()) stop.abort('deadline');
+      if (!stop.signal.aborted) return null;
+      return stop.signal.reason === 'deadline'
+        ? canopyDeadlineExceededError(undefined, NEVER)
+        : canopyCancelledError();
+    };
+    const beforeCommit = (): void => {
+      if (committed) return;
+      const err = abortError();
+      if (err) throw err;
+      committed = true;
+      cleanup();
+      context.markDispatched?.();
+    };
     return {
-      abort: {
-        signal: stop.signal,
-        beforeCommit: () => {
-          committed = true;
-          context.markDispatched?.();
-        },
-      },
-      cancelled: () => stop.signal.aborted && !committed,
+      abort: { signal: stop.signal, beforeCommit },
+      abortError,
+      cleanup,
     };
   };
 
@@ -349,30 +378,33 @@ export function createCoreSkillCatalogHandlers(options: {
         guarded('discover', () => host.discover(params.source)),
     },
     instructions: {
-      'core.catalog.skill.install': (params, context) =>
-        keyed({
+      'core.catalog.skill.install': (params, context) => {
+        const { abort, ...ctl } = abortOf(context, true);
+        return keyed({
           kind: 'core.catalog.skill.install',
           operation: 'install',
           context,
           params,
           decode: decodeWith(CatalogSkillInstallResultSchema),
+          ...ctl,
           effect: async () => {
-            const { sourceId, skillNames } = await host.install({
-              source: params.source,
-              skillNames: params.skillNames,
-            });
+            const { sourceId, skillNames } = await host.install(
+              { source: params.source, skillNames: params.skillNames },
+              abort,
+            );
             return installResult(sourceId, skillNames);
           },
-        }),
+        });
+      },
       'core.catalog.skill.update': (params, context) => {
-        const { abort, cancelled } = abortOf(context);
+        const { abort, ...ctl } = abortOf(context);
         return keyed({
           kind: 'core.catalog.skill.update',
           operation: 'update',
           context,
           params,
           decode: decodeWith(CatalogSkillUpdateResultSchema),
-          cancelled,
+          ...ctl,
           effect: async () => {
             await host.update(params.skill, abort);
             return { entryId: skillEntryId(params.skill) };
@@ -418,14 +450,14 @@ export function createCoreSkillCatalogHandlers(options: {
           },
         }),
       'core.catalog.skill.updates.check': (params, context) => {
-        const { abort, cancelled } = abortOf(context);
+        const { abort, ...ctl } = abortOf(context);
         return keyed({
           kind: 'core.catalog.skill.updates.check',
           operation: 'updatesCheck',
           context,
           params,
           decode: decodeWith(CatalogSkillUpdatesCheckResultSchema),
-          cancelled,
+          ...ctl,
           effect: async () =>
             updatesCheckResult(await host.checkUpdates(abort)),
         });

@@ -1,17 +1,24 @@
 import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
 import {
   LiveShareOwnerCommentRequestSchema,
+  LiveShareOwnerLayoutRequestSchema,
+  LiveShareOwnerLayoutWantedRequestSchema,
   LiveShareOwnerRequestSchema,
+  LiveShareOwnerTitlesRequestSchema,
   LiveShareViewerRequestSchema,
   type LiveShareOwnerCommentResult,
+  type LiveShareOwnerLayoutResult,
+  type LiveShareOwnerLayoutWantedResult,
   type LiveShareOwnerResult,
+  type LiveShareOwnerTitlesResult,
   type LiveShareViewerResult,
 } from '@canopy/protocol/live-share';
 import type {
   RendererRelayEvent,
   RendererRelaySurfaceResolution,
 } from '../canopy-runtime/renderer-relay/relay';
-import { getLiveShare } from '../live-share';
+import { getLiveShare, liveShareOwnerLayoutOptions } from '../live-share';
+import { publishOwnerLayout } from '../live-share/owner-layout';
 import { handleOwnerCommentRequest } from '../live-share/owner-comments';
 import { registerIpcHandler } from './register';
 
@@ -35,9 +42,32 @@ export function registerLiveShareHandlers(
 
   registerIpcHandler<
     [unknown],
-    LiveShareOwnerResult | LiveShareOwnerCommentResult
+    | LiveShareOwnerResult
+    | LiveShareOwnerCommentResult
+    | LiveShareOwnerTitlesResult
+    | LiveShareOwnerLayoutResult
+    | LiveShareOwnerLayoutWantedResult
   >(IPC_CHANNELS.liveShareOwner, async (event, input) => {
     const liveShare = getLiveShare();
+    if (LiveShareOwnerLayoutWantedRequestSchema.safeParse(input).success)
+      return mainWindowOnly(event) && liveShare
+        ? { ok: true, entries: liveShare.hosting.layoutWanted() }
+        : { ok: false, reason: 'unavailable' };
+    // The owner's layout for a shared entry, to follow (CAN-10565).
+    const layout = LiveShareOwnerLayoutRequestSchema.safeParse(input);
+    if (layout.success)
+      return mainWindowOnly(event) && liveShare
+        ? publishOwnerLayout(
+            liveShareOwnerLayoutOptions(liveShare),
+            layout.data,
+          )
+        : { ok: false, reason: 'unavailable' };
+    // The owner's current row titles, kept on shared entries (CAN-10561).
+    const titles = LiveShareOwnerTitlesRequestSchema.safeParse(input);
+    if (titles.success)
+      return mainWindowOnly(event) && liveShare
+        ? liveShare.owner.titles(titles.data.entries)
+        : { ok: false, reason: 'unavailable' };
     // Viewers' messages in the owner's own chats (CAN-10119).
     const comments = LiveShareOwnerCommentRequestSchema.safeParse(input);
     if (comments.success)

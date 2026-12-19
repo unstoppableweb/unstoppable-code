@@ -78,6 +78,7 @@ import {
   readWorkspaceWorktrees,
 } from '../lib/workspace-persistence';
 import { isProviderNativelyAuthenticatedForRouting } from '../auth/provider-auth-state';
+import { registerAiCreditsRoutingModeCommitApplier } from '../account-proxy/preference-commits';
 import { isProviderQuotaReached } from './ai-credits-quota-state';
 import {
   billedProviderFor,
@@ -864,6 +865,12 @@ let cachedRoutingMode: {
   value: AiCreditsRoutingMode;
   expiresAt: number;
 } | null = null;
+/**
+ * Monotonic generation advanced on every authoritative cache write or clear
+ * (CAN-9909). Asynchronous preference reads capture this before awaiting and
+ * never overwrite a newer committed mode.
+ */
+let routingModeCacheGeneration = 0;
 let routingModeRefreshInFlight = false;
 const routingModeListeners = new Set<() => void>();
 
@@ -893,6 +900,7 @@ function notifyRoutingModeChanged(): void {
  */
 export function setAiCreditsRoutingModeCache(mode: AiCreditsRoutingMode): void {
   const previousMode = cachedRoutingMode?.value ?? 'off';
+  routingModeCacheGeneration += 1;
   cachedRoutingMode = {
     value: mode,
     expiresAt: Date.now() + ROUTING_MODE_CACHE_TTL_MS,
@@ -900,9 +908,14 @@ export function setAiCreditsRoutingModeCache(mode: AiCreditsRoutingMode): void {
   if (mode !== previousMode) notifyRoutingModeChanged();
 }
 
+// A durable routing commit reaches the cache before any usage lookup is
+// fenced, so a re-read never sees the previous mode (CAN-9909).
+registerAiCreditsRoutingModeCommitApplier(setAiCreditsRoutingModeCache);
+
 /** Clear the memoized routing mode (test seam + explicit invalidation). */
 export function clearAiCreditsRoutingModeCache(): void {
   const previousMode = cachedRoutingMode?.value ?? 'off';
+  routingModeCacheGeneration += 1;
   cachedRoutingMode = null;
   if (previousMode !== 'off') notifyRoutingModeChanged();
 }
@@ -912,9 +925,11 @@ function refreshRoutingModeInBackground(): void {
     return;
   }
   routingModeRefreshInFlight = true;
+  const startedGeneration = routingModeCacheGeneration;
   void (async (): Promise<void> => {
     try {
       const preferences = await readPreferencesFile();
+      if (routingModeCacheGeneration !== startedGeneration) return;
       setAiCreditsRoutingModeCache(preferences.aiCreditsRoutingMode ?? 'off');
     } catch {
       // Keep the prior cache. The sync reader falls back to `'off'` when cold;
@@ -965,17 +980,25 @@ export function signedOutRoutesToAiCredits(): boolean | null {
  * read and no earlier value is cached: the mode is unknown, not `'off'`.
  */
 async function readAiCreditsRoutingModeForDecision(): Promise<AiCreditsRoutingMode | null> {
-  if (cachedRoutingMode && cachedRoutingMode.expiresAt > Date.now()) {
-    return cachedRoutingMode.value;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    if (cachedRoutingMode && cachedRoutingMode.expiresAt > Date.now()) {
+      return cachedRoutingMode.value;
+    }
+    const startedGeneration = routingModeCacheGeneration;
+    try {
+      const preferences = await readPreferencesFile();
+      const mode = preferences.aiCreditsRoutingMode ?? 'off';
+      if (routingModeCacheGeneration !== startedGeneration) {
+        if (cachedRoutingMode) return cachedRoutingMode.value;
+        continue;
+      }
+      setAiCreditsRoutingModeCache(mode);
+      return mode;
+    } catch {
+      return cachedRoutingMode?.value ?? null;
+    }
   }
-  try {
-    const preferences = await readPreferencesFile();
-    const mode = preferences.aiCreditsRoutingMode ?? 'off';
-    setAiCreditsRoutingModeCache(mode);
-    return mode;
-  } catch {
-    return cachedRoutingMode?.value ?? null;
-  }
+  return cachedRoutingMode?.value ?? null;
 }
 
 /**

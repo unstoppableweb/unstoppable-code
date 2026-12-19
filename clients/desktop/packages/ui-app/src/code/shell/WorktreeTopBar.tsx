@@ -16,17 +16,21 @@
  *   titlebar spacer in list view);
  * - the status region: {@link WorktreeTopBarProps.statusContent} (desktop:
  *   `PrStatusBar`) or, when absent, the built-in read-only branch/base summary
- *   plus the capability-gated native `Open ▾` (the portal path);
- * - the launch cluster: {@link WorktreeTopBarProps.launchControl} (desktop:
- *   `WorktreeLaunchButton`) or, when absent, the built-in Launch/Stop pair
- *   driven by the script props (the portal path);
+ *   (the portal path);
  * - {@link WorktreeTopBarProps.pinnedActions}: pinned scripts, rendered only
  *   when the host can execute them (`scriptActions` and `terminalPty`), so
  *   the Portal never shows an executable pin;
+ * - {@link WorktreeTopBarProps.shareControl}: presence and Share (desktop);
+ * - {@link WorktreeTopBarProps.openControl} (desktop: `OpenDropdown`) or the
+ *   built-in capability-gated native `Open ▾`;
+ * - the launch cluster: {@link WorktreeTopBarProps.launchControl} (desktop:
+ *   `WorktreeLaunchButton`) or, when absent, the built-in Launch/Stop pair
+ *   driven by the script props (the portal path). Launch is the bar's last
+ *   button: secondary actions come before it (CAN-10561);
  * - the capability-gated panel-layout toggle (dormant on every host until a
  *   real toggle handler exists);
- * - {@link WorktreeTopBarProps.trailingAccessory} (desktop:
- *   `SaveLayoutDefaultControl`).
+ * - {@link WorktreeTopBarProps.trailingAccessory}: the menus (desktop: ☰
+ *   and ⋯), furthest right.
  *
  * Boundary rules (locked by the transport slice; behavior authored here):
  * - Reuse the established shared script-action contract:
@@ -97,8 +101,7 @@ export interface WorktreeTopBarProps {
   /**
    * Fills the flexible status region (desktop: `PrStatusBar`). When absent the
    * bar renders its built-in read-only branch/base summary from
-   * {@link branchLabel}/{@link baseBranchLabel} plus the capability-gated
-   * native `Open ▾`.
+   * {@link branchLabel}/{@link baseBranchLabel}.
    */
   readonly statusContent?: ReactNode;
   /**
@@ -106,7 +109,19 @@ export interface WorktreeTopBarProps {
    * bar renders its built-in Launch/Stop pair from the script props below.
    */
   readonly launchControl?: ReactNode;
-  /** Trailing slot at the bar's right edge (desktop: `SaveLayoutDefaultControl`). */
+  /**
+   * Presence and Share, after the pins and before `Open in` (desktop:
+   * `DesktopLiveShareButton`). Secondary actions come first, then Launch,
+   * the primary one, then the menus (CAN-10561).
+   */
+  readonly shareControl?: ReactNode;
+  /**
+   * `Open in`, after Share and before the launch cluster (desktop:
+   * `OpenDropdown`). When absent, the bar renders its built-in
+   * capability-gated `Open ▾` in the same place.
+   */
+  readonly openControl?: ReactNode;
+  /** Trailing slot at the bar's right edge: the menus (desktop: ☰ and ⋯). */
   readonly trailingAccessory?: ReactNode;
   /**
    * Pinned scripts, placed before the launch cluster. Hosts pass only
@@ -183,6 +198,8 @@ export function WorktreeTopBar({
   leadingAccessory,
   statusContent,
   launchControl,
+  shareControl,
+  openControl,
   trailingAccessory,
   pinnedActions,
   statusActions,
@@ -260,8 +277,8 @@ export function WorktreeTopBar({
              RTL tail-truncation with an LRM guard, container-query max
              widths), chevron separator, base-branch breadcrumb (chevron-down
              included — on desktop it is the base-branch selector trigger; here
-             it is read-only until a portal base-branch flow exists), and the
-             right-aligned `Open ▾` slot position. */
+             it is read-only until a portal base-branch flow exists). `Open ▾`
+             sits in the trailing cluster, before Launch. */
           <div
             data-testid="worktree-top-status"
             className="@container/prbar electron-drag min-h-11.5 px-4 py-2.5"
@@ -337,30 +354,37 @@ export function WorktreeTopBar({
                   {primaryAction}
                 </div>
               )}
-              {openAvailable && (
-                <div
-                  className={`${statusActions == null ? 'ml-auto ' : ''}electron-no-drag`}
-                >
-                  <Button
-                    variant="ghost"
-                    size="compact"
-                    className="electron-no-drag"
-                    data-testid="worktree-top-open"
-                    onClick={onOpenWorktreeMenu}
-                    aria-haspopup="menu"
-                    aria-expanded={openMenuExpanded === true}
-                  >
-                    Open
-                    <ChevronDownIcon size="sm" className="shrink-0" />
-                  </Button>
-                </div>
-              )}
             </div>
           </div>
         )}
       </div>
+      {/* Every control in this drag strip carries `electron-no-drag`, or a
+          click on macOS drags the window instead (CAN-10561). Order:
+          pins, presence and Share, Open in, Launch, then the menus. */}
       <div className="electron-drag flex shrink-0 items-center gap-2 pr-2.25">
         <WorktreeTopBarPins pins={pins} />
+        {shareControl != null && (
+          // `empty:hidden`: a host's control that renders nothing (Share
+          // unavailable) leaves no gap in the strip.
+          <div className="electron-no-drag flex shrink-0 items-center empty:hidden">
+            {shareControl}
+          </div>
+        )}
+        {openControl ??
+          (openAvailable && (
+            <Button
+              variant="ghost"
+              size="compact"
+              className="electron-no-drag"
+              data-testid="worktree-top-open"
+              onClick={onOpenWorktreeMenu}
+              aria-haspopup="menu"
+              aria-expanded={openMenuExpanded === true}
+            >
+              Open
+              <ChevronDownIcon size="sm" className="shrink-0" />
+            </Button>
+          ))}
         {launchControl ?? (
           <div className="flex items-center gap-1.5">
             {showStop && (

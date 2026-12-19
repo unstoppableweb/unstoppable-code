@@ -124,15 +124,28 @@ function blockedKeys(contents: BlockListContents): Set<string> {
   return keys;
 }
 
-export function createSlackInterestBlockList(
-  deps: SlackInterestBlockListDeps,
-): {
+export interface SlackInterestBlockListService {
   read(): Promise<CoreSlackInterestBlockListReadResult>;
+  readWithGeneration(): Promise<
+    | {
+        readonly state: 'read';
+        readonly keys: readonly string[];
+        readonly generation: number;
+      }
+    | { readonly state: 'unreadable' }
+  >;
   add(
     params: CoreSlackInterestBlockListAddParams,
     end?: SlackInterestBlockListCallEnd,
   ): Promise<CoreSlackInterestBlockListAddResult>;
-} {
+  generation(): number;
+  addsInFlight(): number;
+  onAdded(listener: () => void): () => void;
+}
+
+export function createSlackInterestBlockList(
+  deps: SlackInterestBlockListDeps,
+): SlackInterestBlockListService {
   const readFileContents = async (): Promise<BlockListRead> => {
     let raw: string;
     try {
@@ -166,22 +179,49 @@ export function createSlackInterestBlockList(
   };
 
   let writes: Promise<unknown> = Promise.resolve();
+  let currentGeneration = 0;
+  let inFlightAdds = 0;
+  const addedListeners = new Set<() => void>();
+
+  const readWithGeneration = async (): Promise<
+    | {
+        readonly state: 'read';
+        readonly keys: readonly string[];
+        readonly generation: number;
+      }
+    | { readonly state: 'unreadable' }
+  > => {
+    // After every add already admitted, so a read never sees the file
+    // from before an add whose answer it follows.
+    await writes;
+    const generation = currentGeneration;
+    const read = await readFileContents();
+    if (read.kind === 'unreadable') return { state: 'unreadable' };
+    const keys = [...blockedKeys(read)];
+    // More than the wire carries (a later version's larger cap): fail
+    // closed, as for any file this version can't read.
+    if (keys.length > 2 * SLACK_INTEREST_BLOCK_LIST_MAX) {
+      deps.warn('Slack interest block list too large');
+      return { state: 'unreadable' };
+    }
+    return { state: 'read', keys, generation };
+  };
 
   return {
     read: async () => {
-      // After every add already admitted, so a read never sees the file
-      // from before an add whose answer it follows.
-      await writes;
-      const read = await readFileContents();
-      if (read.kind === 'unreadable') return { state: 'unreadable' };
-      const keys = [...blockedKeys(read)];
-      // More than the wire carries (a later version's larger cap): fail
-      // closed, as for any file this version can't read.
-      if (keys.length > 2 * SLACK_INTEREST_BLOCK_LIST_MAX) {
-        deps.warn('Slack interest block list too large');
-        return { state: 'unreadable' };
-      }
-      return { state: 'read', keys };
+      const result = await readWithGeneration();
+      return result.state === 'read'
+        ? { state: 'read', keys: [...result.keys] }
+        : { state: 'unreadable' };
+    },
+    readWithGeneration,
+    generation: () => currentGeneration,
+    addsInFlight: () => inFlightAdds,
+    onAdded: (listener) => {
+      addedListeners.add(listener);
+      return () => {
+        addedListeners.delete(listener);
+      };
     },
     /**
      * Removes a term from the profile for good: it never syncs again.
@@ -204,8 +244,9 @@ export function createSlackInterestBlockList(
         );
       const ended = callEnded(end);
       if (ended) return Promise.reject(ended);
-      const write = writes.then(
-        async (): Promise<CoreSlackInterestBlockListAddResult> => {
+      inFlightAdds += 1;
+      const write = writes
+        .then(async (): Promise<CoreSlackInterestBlockListAddResult> => {
           const queued = callEnded(end);
           if (queued) throw queued;
           const read = await readFileContents();
@@ -259,9 +300,19 @@ export function createSlackInterestBlockList(
               await rm(temp, { force: true }).catch(() => undefined);
             throw error;
           }
+          currentGeneration += 1;
+          for (const listener of Array.from(addedListeners)) {
+            try {
+              listener();
+            } catch {
+              // A listener failure never unwinds a committed block-list write.
+            }
+          }
           return { outcome: 'added' };
-        },
-      );
+        })
+        .finally(() => {
+          inFlightAdds -= 1;
+        });
       writes = write.catch(() => undefined);
       return write;
     },
@@ -270,9 +321,11 @@ export function createSlackInterestBlockList(
 
 /** `core.slack.interestBlockList.*` over one block list file. */
 export function createCoreSlackInterestBlockListModule(
-  deps: SlackInterestBlockListDeps,
+  deps: SlackInterestBlockListDeps & {
+    readonly blockList?: SlackInterestBlockListService;
+  },
 ): RuntimeModule {
-  const blockList = createSlackInterestBlockList(deps);
+  const blockList = deps.blockList ?? createSlackInterestBlockList(deps);
   return defineRuntimeModule({
     name: 'core.slack.interestBlockList',
     plane: 'core',

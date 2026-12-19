@@ -160,6 +160,16 @@ export interface PreferencesPort<T extends object> extends Pick<
    * process.
    */
   hasPendingOverlay(): Promise<boolean>;
+  /**
+   * Strictly read-only runtime projection of the disk base and any queued
+   * outbox overlay using the outbox owner's parser, replay rules, and loaded
+   * state without writing, quarantining, or contacting the daemon (CAN-9905).
+   * Absent in process.
+   */
+  projectReadOnly?(signal?: AbortSignal): Promise<{
+    readonly base: T;
+    readonly projected: T;
+  }>;
   /** Whether the daemon owns the preferences document behind this port. */
   isDaemonOwned(): boolean;
 }

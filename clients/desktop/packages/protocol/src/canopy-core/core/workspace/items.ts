@@ -30,7 +30,21 @@ export const CoreWorkspaceItemTimestampSchema = timestamp;
 export const CORE_WORKSPACE_ITEM_GRANTS = {
   read: 'core.workspace.read',
   write: 'core.workspace.write',
+  /**
+   * Marker grant held only by the launching desktop's proven peer
+   * (`CAN-9912`). Required alongside `core.workspace.write` for daemon-only
+   * desktop peer instructions such as `core.workspace.item.rollbackPromoted`.
+   */
+  peerWrite: 'core.workspace.items.write',
 } as const;
+
+/**
+ * Minor schema revision S2 will advertise on `core.workspace.item.{get,list,
+ * import,delete}` once Cowork attachment I/O is served by `core-daemon`
+ * (`CAN-4735` / `CAN-9912`). Defined in S1 so the desktop route can expose
+ * one shared capability gate for both S1 rollback and S2 Cowork I/O.
+ */
+export const CORE_WORKSPACE_ITEM_COWORK_ATTACHMENTS_SCHEMA_REVISION = 2;
 
 export const CORE_WORKSPACE_ITEM_KINDS = [
   'note',
@@ -44,6 +58,15 @@ export type CoreWorkspaceItemKind = z.output<
 
 export const CORE_WORKSPACE_ITEM_LIST_MAX_LIMIT = 500;
 export const CORE_WORKSPACE_ITEM_IMPORT_MAX_SOURCES = 100;
+export const CORE_WORKSPACE_ITEM_ROLLBACK_MAX_RECEIPTS = 500;
+/**
+ * Connection-local notification (`{ requestId }`) that aborts one in-flight
+ * `core.workspace.item.rollbackPromoted` on that connection (`CAN-9912`).
+ * The core answers the request once its handler has stopped, so a client
+ * that waits for that answer knows no file is removed after it.
+ */
+export const CORE_WORKSPACE_ITEM_ROLLBACK_PROMOTED_CANCEL =
+  'core.workspace.item.rollbackPromoted.cancel';
 /** Largest raw inline attachment payload carried over the protocol (4 MiB). */
 export const CORE_WORKSPACE_ITEM_IMPORT_INLINE_MAX_BYTES = 4 * 1024 * 1024;
 /** Base64 length bound matching {@link CORE_WORKSPACE_ITEM_IMPORT_INLINE_MAX_BYTES}. */
@@ -90,6 +113,14 @@ export const CORE_WORKSPACE_ITEM_DELETE_ERROR_CODES = [
   'core.workspace.item.idempotencyKeyReused',
 ] as const;
 
+/** Codes of a promoted Cowork attachment rollback or reconciliation. */
+export const CORE_WORKSPACE_ITEM_ROLLBACK_ERROR_CODES = [
+  'core.workspace.item.invalidScope',
+  'core.workspace.item.readOnlyScope',
+  'core.workspace.item.unsupportedScope',
+  'core.workspace.item.coworkFolderMissing',
+] as const;
+
 /** Codes of a note or prompt `upsert`. */
 export const CORE_WORKSPACE_ITEM_UPSERT_ERROR_CODES = [
   'core.workspace.item.invalidScope',
@@ -115,6 +146,8 @@ export type CoreWorkspaceItemSourceErrorCode =
   (typeof CORE_WORKSPACE_ITEM_SOURCE_ERROR_CODES)[number];
 export type CoreWorkspaceItemImportErrorCode =
   (typeof CORE_WORKSPACE_ITEM_IMPORT_ERROR_CODES)[number];
+export type CoreWorkspaceItemRollbackErrorCode =
+  (typeof CORE_WORKSPACE_ITEM_ROLLBACK_ERROR_CODES)[number];
 
 export const CoreWorkspaceItemSchema = z.strictObject({
   itemId: id,
@@ -246,6 +279,48 @@ export const CoreWorkspaceItemDeleteResultSchema = z.strictObject({
   deleted: z.literal(true),
 });
 
+export const CoreWorkspaceAttachmentReceiptSchema = z.strictObject({
+  filename: z.string().min(1).max(255),
+  sizeBytes: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
+  createdAt: timestamp,
+});
+export type CoreWorkspaceAttachmentReceipt = z.output<
+  typeof CoreWorkspaceAttachmentReceiptSchema
+>;
+
+export const CoreWorkspaceItemRollbackPromotedParamsSchema = z.strictObject({
+  workspaceId: id,
+  receipts: z
+    .array(CoreWorkspaceAttachmentReceiptSchema)
+    .max(CORE_WORKSPACE_ITEM_ROLLBACK_MAX_RECEIPTS),
+  reconcileOnly: z.literal(true).optional(),
+});
+export type CoreWorkspaceItemRollbackPromotedParams = z.output<
+  typeof CoreWorkspaceItemRollbackPromotedParamsSchema
+>;
+
+export const CoreWorkspaceItemRollbackPromotedResultSchema = z.strictObject({
+  removed: z
+    .array(z.string().min(1).max(255))
+    .max(CORE_WORKSPACE_ITEM_ROLLBACK_MAX_RECEIPTS),
+  kept: z
+    .array(z.string().min(1).max(255))
+    .max(CORE_WORKSPACE_ITEM_ROLLBACK_MAX_RECEIPTS),
+  verified: z
+    .array(z.string().min(1).max(255))
+    .max(CORE_WORKSPACE_ITEM_ROLLBACK_MAX_RECEIPTS)
+    .optional(),
+});
+export type CoreWorkspaceItemRollbackPromotedResult = z.output<
+  typeof CoreWorkspaceItemRollbackPromotedResultSchema
+>;
+
+export const CoreWorkspaceItemRollbackPromotedErrorSchema =
+  CanopyErrorPayloadSchema.extend({
+    code: z.enum(CORE_WORKSPACE_ITEM_ROLLBACK_ERROR_CODES).optional(),
+    retry: CanopyQueryRetryDirectiveSchema,
+  });
+
 export const CoreWorkspaceItemUpsertErrorSchema =
   CanopyErrorPayloadSchema.extend({
     code: z.enum(CORE_WORKSPACE_ITEM_UPSERT_ERROR_CODES).optional(),
@@ -360,3 +435,28 @@ export const CORE_WORKSPACE_ITEM_INSTRUCTIONS = defineCanopyInstructionRegistry(
     }),
   },
 );
+
+/**
+ * Daemon-only promoted Cowork attachment rollback and reconciliation
+ * (`CAN-4735` / `CAN-9912`). Kept separate from `CORE_WORKSPACE_ITEM_INSTRUCTIONS`
+ * so Electron main's in-process desktop dispatcher never registers a handler for
+ * it, and requires both `core.workspace.write` and `core.workspace.items.write`
+ * so only the launching desktop's proven peer sees or invokes it.
+ */
+export const CORE_WORKSPACE_ITEM_ROLLBACK_INSTRUCTIONS =
+  defineCanopyInstructionRegistry('core', {
+    'core.workspace.item.rollbackPromoted': defineCanopyInstruction({
+      plane: 'core',
+      domain: 'workspace',
+      version: 1,
+      placement: 'core-only',
+      idempotency: 'inherent',
+      requiredGrants: [
+        CORE_WORKSPACE_ITEM_GRANTS.write,
+        CORE_WORKSPACE_ITEM_GRANTS.peerWrite,
+      ],
+      params: CoreWorkspaceItemRollbackPromotedParamsSchema,
+      result: CoreWorkspaceItemRollbackPromotedResultSchema,
+      error: CoreWorkspaceItemRollbackPromotedErrorSchema,
+    }),
+  });

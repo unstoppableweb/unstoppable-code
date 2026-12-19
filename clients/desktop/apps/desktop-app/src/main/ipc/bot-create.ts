@@ -14,11 +14,12 @@
  *   (`AGENTS.md`). Without them, the home keeps the orchestration template
  *   that creation scaffolds. A save that fails leaves the Bot created and
  *   says so; replaying the same request saves them once.
- * - A template the dialog names (CAN-10491) is checked against the closed
- *   list before anything is written: an unknown id or a version other than
- *   the list's is `invalid_input`. Once the Bot exists, it records the
- *   template once (`templateSetupSaved`); the snapshot it stores comes from
- *   the list, never from the window. A replay records it at most once.
+ * - A template the dialog names (CAN-10491) is resolved before anything is
+ *   written (CAN-10571: the verified curated catalog first, then the
+ *   bundled list): an unknown key or a version other than the one resolved
+ *   is `invalid_input`. Once the Bot exists, it records the template once
+ *   (`templateSetupSaved`); the snapshot it stores comes from the resolver,
+ *   never from the window. A replay records it at most once.
  * - Then the template's routines (CAN-10492) are added off and held, each
  *   under the dialog's key and its id, with content from the list only.
  *   `templateSetupSaved` covers them: true once every one has its record. A
@@ -48,16 +49,16 @@ import {
   type CanopyCallerDescriptor,
 } from '@canopy/protocol/canopy-core';
 import { BOT_INSTRUCTIONS_MAX_LENGTH } from '@canopy/agent-actions/families/bots/actions';
-import {
-  botTemplateSnapshot,
-  resolveBotTemplate,
-  type BotTemplateProvenance,
-} from '@canopy/protocol/bots/bot-templates';
+import type { BotTemplateProvenance } from '@canopy/protocol/bots/bot-templates';
 import type { BotId } from '@canopy/protocol/chat-targets';
 import {
   installBotTemplateRoutines,
   type CreateBotTemplateRoutine,
 } from '../bots/bot-template-routines';
+import {
+  bundledBotTemplate,
+  type BotTemplateResolver,
+} from '../bots/curated-bot-template-catalog';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from '../canopy-runtime/desktop-runtime-identity';
 import type { DesktopCanopyDispatcher } from '../canopy-runtime/desktop-runtime';
 import { registerIpcHandler } from './register';
@@ -134,9 +135,13 @@ export interface BotCreateDependencies {
   ) => Promise<unknown>;
 }
 
-/** New Bot's own dependencies: also the template routines' create. */
+/**
+ * New Bot's own dependencies: also the template routines' create, and the
+ * template resolver (the bundled list without one).
+ */
 export interface NewBotCreateDependencies extends BotCreateDependencies {
   createTemplateRoutine?: CreateBotTemplateRoutine;
+  resolveTemplate?: BotTemplateResolver;
 }
 
 export interface BotCreateHandlerDependencies extends NewBotCreateDependencies {
@@ -177,8 +182,11 @@ export async function createBotAsPerson(
   const { idempotencyKey, instructions, template, ...fields } = request;
   // CAN-10491: refused before anything is written. CAN-10567: main is the
   // one resolver; core and the routines get what it resolved.
-  const resolved =
-    template === undefined ? undefined : resolveBotTemplate(template);
+  const resolve =
+    dependencies.resolveTemplate ??
+    ((ref): Promise<ReturnType<typeof bundledBotTemplate>> =>
+      Promise.resolve(bundledBotTemplate(ref)));
+  const resolved = template === undefined ? undefined : await resolve(template);
   if (template !== undefined && resolved === undefined)
     return { ok: false, reason: 'invalid_input' };
   const metadata = { idempotencyKey: `${keyScope}:${idempotencyKey}` };
@@ -213,7 +221,7 @@ export async function createBotAsPerson(
           (await recordBotTemplateAsPerson(
             dependencies,
             bot.botId,
-            botTemplateSnapshot(resolved),
+            resolved.snapshot,
           )) &&
           // Only on a Bot that records this template.
           (await installBotTemplateRoutines(

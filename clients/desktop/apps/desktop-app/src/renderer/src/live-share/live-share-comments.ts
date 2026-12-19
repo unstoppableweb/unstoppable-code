@@ -1,7 +1,10 @@
 import { createContext, useContext } from 'react';
 import { create } from 'zustand';
 import type { LiveShareComment } from '@canopy/protocol/canopy-core';
-import type { LiveShareCommentBlock } from '@canopy/agent-transcript';
+import type {
+  LiveShareCommentBlock,
+  LiveSharePresenceBlock,
+} from '@canopy/agent-transcript';
 import type { ChatMessage } from '@/stores/chat/types';
 
 /*
@@ -11,7 +14,15 @@ import type { ChatMessage } from '@/stores/chat/types';
  * `live_share_comment` block. They never enter the chat store, so nothing
  * persists, projects or sends them; the storage validator refuses the block
  * if one ever reached it.
+ *
+ * Room mode (CAN-10563): the owner's own room messages come the same way
+ * (`byOwner`), messages in a row from one person stack under one name, and
+ * arrival and departure lines merge in by time on `live_share_presence`
+ * rows, which are never stored either.
  */
+
+/** A run of messages from one person stacks while each follows within this. */
+const RUN_GAP_MS = 5 * 60_000;
 
 /** Synthetic row ids; never a transcript message id. */
 const ROW_PREFIX = 'live-share-comment:';
@@ -40,6 +51,7 @@ const rowCache = new Map<
   {
     readonly comment: LiveShareComment;
     readonly excerpt: string | null;
+    readonly continued: boolean;
     readonly row: ChatMessage;
   }
 >();
@@ -57,13 +69,15 @@ function sameComment(a: LiveShareComment, b: LiveShareComment): boolean {
       a.authorRemoved === b.authorRemoved &&
       a.own === b.own &&
       a.createdAt === b.createdAt &&
-      a.anchorMessageId === b.anchorMessageId)
+      a.anchorMessageId === b.anchorMessageId &&
+      a.byOwner === b.byOwner)
   );
 }
 
 function commentRow(
   comment: LiveShareComment,
   byId: ReadonlyMap<string, ChatMessage>,
+  continued: boolean,
 ): ChatMessage {
   const anchor =
     comment.anchorMessageId === null
@@ -77,6 +91,7 @@ function commentRow(
   if (
     cached !== undefined &&
     cached.excerpt === excerpt &&
+    cached.continued === continued &&
     sameComment(cached.comment, comment)
   )
     return cached.row;
@@ -91,6 +106,8 @@ function commentRow(
     timestamp,
     anchorMessageId: comment.anchorMessageId,
     replyExcerpt: excerpt,
+    ...(comment.byOwner === true && { byOwner: true }),
+    ...(continued && { continued: true }),
   };
   const row: ChatMessage = {
     id: `${ROW_PREFIX}${comment.commentId}`,
@@ -99,7 +116,7 @@ function commentRow(
     timestamp,
   };
   rowCache.delete(comment.commentId);
-  rowCache.set(comment.commentId, { comment, excerpt, row });
+  rowCache.set(comment.commentId, { comment, excerpt, continued, row });
   if (rowCache.size > ROW_CACHE_LIMIT) {
     const oldest = rowCache.keys().next().value;
     if (oldest !== undefined) rowCache.delete(oldest);
@@ -107,24 +124,92 @@ function commentRow(
   return row;
 }
 
+/** An arrival or departure line, while the chat is open (CAN-10563). */
+export interface LiveSharePresenceLineEntry {
+  readonly lineId: string;
+  readonly text: string;
+  /** Unix ms. */
+  readonly at: number;
+}
+
+function presenceRow(line: LiveSharePresenceLineEntry): ChatMessage {
+  const block: LiveSharePresenceBlock = {
+    type: 'live_share_presence',
+    lineId: line.lineId,
+    text: line.text,
+    timestamp: line.at,
+  };
+  return {
+    id: `${PRESENCE_ROW_PREFIX}${line.lineId}`,
+    role: 'system',
+    blocks: [block],
+    timestamp: line.at,
+  };
+}
+
+/** Synthetic presence row ids; never a transcript message id. */
+const PRESENCE_ROW_PREFIX = 'live-share-presence:';
+
+/** Who wrote it, for runs: the owner, or the recorded author. */
+function authorKey(comment: LiveShareComment): string {
+  return comment.byOwner === true ? '\0owner' : comment.authorName;
+}
+
 /**
  * The chat's messages with its comments placed by time: each after the last
  * message at or before it was written. Returns `messages` itself when there
  * are none, so memoized rendering is unchanged. While older pages aren't
  * loaded, comments older than the first loaded message wait for their page
- * instead of stacking at the top.
+ * instead of stacking at the top. A comment that follows one from the same
+ * person, with nothing between them, stacks under it (CAN-10563); presence
+ * lines merge in by time.
  */
 export function mergeLiveShareComments(
   messages: ChatMessage[],
   comments: readonly LiveShareComment[],
-  options: { readonly olderNotLoaded?: boolean } = {},
+  options: {
+    readonly olderNotLoaded?: boolean;
+    readonly presence?: readonly LiveSharePresenceLineEntry[];
+  } = {},
 ): ChatMessage[] {
-  if (comments.length === 0) return messages;
+  const presence = options.presence ?? [];
+  if (comments.length === 0 && presence.length === 0) return messages;
   const byId = new Map(messages.map((message) => [message.id, message]));
   const loadedFrom =
     options.olderNotLoaded === true ? messages[0]?.timestamp : undefined;
-  const rows = comments
-    .map((comment) => commentRow(comment, byId))
+  const sorted = [...comments].sort(
+    (a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt),
+  );
+  // Every other row's time, sorted, to tell whether one falls inside a run.
+  const times = [
+    ...messages.map((message) => message.timestamp),
+    ...presence.map((line) => line.at),
+  ].sort((a, b) => a - b);
+  const between = (from: number, to: number): boolean => {
+    // The first time at or after `from`, by binary search.
+    let low = 0;
+    let high = times.length;
+    while (low < high) {
+      const middle = (low + high) >>> 1;
+      if ((times[middle] ?? Infinity) < from) low = middle + 1;
+      else high = middle;
+    }
+    return (times[low] ?? Infinity) < to;
+  };
+  const rows = [
+    ...sorted.map((comment, index) => {
+      const previous = sorted[index - 1];
+      const at = Date.parse(comment.createdAt);
+      const continued =
+        previous !== undefined &&
+        authorKey(previous) === authorKey(comment) &&
+        comment.anchorMessageId === null &&
+        at - Date.parse(previous.createdAt) <= RUN_GAP_MS &&
+        !between(Date.parse(previous.createdAt), at);
+      return commentRow(comment, byId, continued);
+    }),
+    ...presence.map(presenceRow),
+  ]
     .filter((row) => loadedFrom === undefined || row.timestamp >= loadedFrom)
     .sort((a, b) => a.timestamp - b.timestamp);
   const merged: ChatMessage[] = [];
@@ -149,6 +234,26 @@ export interface LiveShareCommentActions {
   readonly reply?: (messageId: string) => void;
   /** Who wrote the comment a sent message quotes, while the chat has it. */
   readonly quotedAuthor?: (commentId: string) => string | null;
+  /**
+   * The owner's Send to agent on their own room message (CAN-10563): a turn
+   * with its text, as if sent with `@agent`.
+   */
+  readonly sendToAgent?: (block: LiveShareCommentBlock) => void;
+  /**
+   * Who the owner is, for the owner's room messages: their recorded name,
+   * or `name` where it's known better (a viewer's share row).
+   */
+  readonly owner?: {
+    readonly name?: string;
+    readonly image: string | null;
+    /** The person reading is the owner: their messages carry "You". */
+    readonly reading: boolean;
+  };
+  /**
+   * The person reading, for highlighting messages that mention them
+   * (`@Priya`, CAN-10563); null when unknown.
+   */
+  readonly readerName?: string | null;
 }
 
 export const LiveShareCommentActionsContext =

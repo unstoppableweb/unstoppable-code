@@ -2862,9 +2862,11 @@ describe('workspace metadata decided only by the daemon (CAN-9912 C1)', () => {
       let lose = false;
       let meanwhile: (() => void) | undefined;
       // Stands in for production's afterSave plus the commit-event
-      // reconcile (CAN-10387): one plugin-layer reconcile per sent save,
-      // never another in the Cowork wrapper.
+      // reconcile (CAN-10387): one plugin-layer mark and reconcile per sent
+      // save, never another in the Cowork wrapper.
       const afterSaves: string[] = [];
+      const commitEventReconcile =
+        pluginDefaultsLayer.reconcileManifestPluginDefaults;
       const wrapperReconciles = jest.spyOn(
         pluginDefaultsLayer,
         'reconcileManifestPluginDefaults',
@@ -2872,7 +2874,11 @@ describe('workspace metadata decided only by the daemon (CAN-9912 C1)', () => {
       settingsDaemon(order, {
         afterSave: async ({ workspaceId }) => {
           afterSaves.push(workspaceId);
-          await pluginDefaultsLayer.reconcileDaemonPluginDefaults(workspaceId);
+          pluginDefaultsLayer.markDaemonPluginDefaultsUnsettled(
+            workspaceId,
+            true,
+          );
+          await commitEventReconcile(workspaceId, false);
         },
         plugins: pluginsSent,
         pluginsAnswer: (params, call) => {

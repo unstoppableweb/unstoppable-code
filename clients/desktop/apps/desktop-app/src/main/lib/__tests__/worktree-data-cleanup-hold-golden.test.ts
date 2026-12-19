@@ -4,7 +4,9 @@
  * file is removed, and released only once they are gone. A daemon session
  * that exists is asked whatever the read routes' latch says. A failed
  * publish does not block the deletion; the worktree is queued, and the next
- * owner session holds, removes and releases it again.
+ * owner session holds, removes and releases it again. The daemon alone
+ * removes the detected-plans file (CAN-4494); a clear it can't take now
+ * keeps the file and queues the worktree, and a damaged file is not queued.
  */
 // Loaded first: it mocks node:worker_threads for the W5 authority's worker.
 import { installRoutedW5GoldenStore } from './fixtures/w5-routed-golden-store';
@@ -28,6 +30,12 @@ import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
 import type * as BackgroundServiceStatusModule from '@canopy/desktop-shared/lib/background-service-status';
 import type { ElectronDaemonHealth } from '../../canopy-runtime/electron-daemon-health';
 import type * as InProcessPlanWrites from '../../__tests__/helpers/in-process-plan-writes';
+import type * as FsPromises from 'node:fs/promises';
+import type * as RuntimeErrors from '@canopy/core-runtime/runtime/errors';
+import type * as WorktreeFenceKey from '@canopy/core-runtime/node/filesystem/worktree-fence-key';
+import type * as DetectedWriteRoute from '../daemon-plan-detected-write-route';
+import type * as WorkspaceTargetExclusion from '../workspace-target-exclusion';
+import type * as DaemonPanelLayoutRouteModule from '../../panels/daemon-panel-layout-route';
 import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 
 // No daemon process here: the tracked-plans clear runs the daemon's own
@@ -42,6 +50,96 @@ jest.mock('../daemon-plan-write-route', () => {
   return {
     ...route,
     writePlanRecordOnDaemon: jest.fn(route.writePlanRecordOnDaemon),
+  };
+});
+// CAN-4494 B2: the detected-plans clear runs the daemon's own handler in
+// process. A dataCleanup hold a confirmer acknowledged stands for the daemon
+// fence's hold; with no confirmer, or one that refused, the daemon holds
+// nothing and refuses the clear, as it does with no owner session.
+const mockHeld = new Map<string, number>();
+// Pass-through removals, so a case can show main removes no detected file.
+jest.mock('node:fs/promises', () => {
+  const actual = jest.requireActual<typeof FsPromises>('node:fs/promises');
+  return { ...actual, rm: jest.fn(actual.rm), unlink: jest.fn(actual.unlink) };
+});
+jest.mock('../daemon-plan-detected-write-route', () => {
+  const { CanopyOperationError: Refusal } = jest.requireActual<
+    typeof RuntimeErrors
+  >('@canopy/core-runtime/runtime/errors');
+  return {
+    ...jest.requireActual<typeof DetectedWriteRoute>(
+      '../daemon-plan-detected-write-route',
+    ),
+    clearDetectedPlansOnDaemon: jest.fn(
+      jest
+        .requireActual<
+          typeof InProcessPlanWrites
+        >('../../__tests__/helpers/in-process-plan-writes')
+        .inProcessDetectedPlanClear((key) => {
+          if (!mockHeld.get(key))
+            throw new Refusal({
+              kind: 'failed_precondition',
+              message:
+                "This worktree's data is not being deleted, so nothing was changed.",
+              retry: { kind: 'never' },
+            });
+        }),
+    ),
+  };
+});
+jest.mock('../workspace-target-exclusion', () => {
+  const actual = jest.requireActual<typeof WorkspaceTargetExclusion>(
+    '../workspace-target-exclusion',
+  );
+  const { worktreeDataFenceKey } = jest.requireActual<typeof WorktreeFenceKey>(
+    '@canopy/core-runtime/node/filesystem/worktree-fence-key',
+  );
+  return {
+    ...actual,
+    setWorkspaceTargetHoldConfirmer: (
+      confirm: Parameters<typeof actual.setWorkspaceTargetHoldConfirmer>[0],
+    ): ReturnType<typeof actual.setWorkspaceTargetHoldConfirmer> =>
+      actual.setWorkspaceTargetHoldConfirmer(
+        async (projectId, worktreeId, hold) => {
+          const release = await confirm(projectId, worktreeId, hold);
+          if (hold !== 'dataCleanup') return release;
+          const key = worktreeDataFenceKey(projectId, worktreeId);
+          mockHeld.set(key, (mockHeld.get(key) ?? 0) + 1);
+          let released = false;
+          return (): void => {
+            if (!released) {
+              released = true;
+              mockHeld.set(key, (mockHeld.get(key) ?? 1) - 1);
+            }
+            release();
+          };
+        },
+      ),
+  };
+});
+let mockPanelLayoutCleanupImpl:
+  | ((
+      workspaceId: string,
+      worktreeId: string,
+      storageKey: string,
+    ) => Promise<void>)
+  | null = null;
+jest.mock('../../panels/daemon-panel-layout-route', () => {
+  const actual = jest.requireActual<typeof DaemonPanelLayoutRouteModule>(
+    '../../panels/daemon-panel-layout-route',
+  );
+  return {
+    ...actual,
+    cleanupWorktreePanelLayoutInDaemon: jest.fn(
+      (
+        workspaceId: string,
+        worktreeId: string,
+        storageKey: string,
+      ): Promise<void> =>
+        mockPanelLayoutCleanupImpl
+          ? mockPanelLayoutCleanupImpl(workspaceId, worktreeId, storageKey)
+          : Promise.resolve(),
+    ),
   };
 });
 jest.mock('../worktree-live-cleanup', () => ({
@@ -140,6 +238,7 @@ import {
   getWorkspaceConfigPath,
   getWorkspaceIndexFilePath,
   getWorkspaceWorkEntriesFilePath,
+  w5RecordReadPaths,
 } from '../paths';
 import {
   resolveDetectedPlansFilePath,
@@ -163,11 +262,14 @@ import {
   pendingWorktreeDataPurges,
   queueWorktreeDataPurge,
   listWorktreePageThroughCore,
+  requestWorktreeDataPurgeSweep,
   setPanelLayoutModeFolderCommitForTests,
   sweepPendingWorktreeDataPurges,
   type ListWorktreePage,
 } from '../worktree-data-purge-queue';
 import { writePlanRecordOnDaemon } from '../daemon-plan-write-route';
+import { clearDetectedPlansOnDaemon } from '../daemon-plan-detected-write-route';
+import * as fsPromises from 'node:fs/promises';
 import {
   createTrackedPlan,
   readTrackedPlansFileForIndex,
@@ -322,10 +424,21 @@ it('deletes anyway when the hold cannot be published, and queues the worktree fo
   await expect(pendingWorktreeDataPurges()).resolves.toEqual([]);
 });
 
-it('publishes nothing and queues nothing without a daemon to hold the data', async () => {
+// CAN-4494 B2 contract change: with no owner session the daemon holds nothing
+// and refuses the detected-plans clear, so the file stays and the worktree is
+// queued for the next owner lease (tracked plans clear in process here).
+it('publishes nothing without a daemon to hold the data, keeps the detected plans and queues the worktree', async () => {
   await cleanupPersistedWorktreeData(PROJECT, WORKTREE);
   expect(existsSync(plansFile())).toBe(false);
-  await expect(pendingWorktreeDataPurges()).resolves.toEqual([]);
+  expect(existsSync(detectedFile())).toBe(true);
+  await expect(pendingWorktreeDataPurges()).resolves.toEqual([
+    {
+      projectId: PROJECT,
+      worktreeId: WORKTREE,
+      storageKey: WORKTREE,
+      checkoutName: WORKTREE,
+    },
+  ]);
 });
 
 it('deletes anyway when the worktree cannot be queued either', async () => {
@@ -334,11 +447,126 @@ it('deletes anyway when the worktree cannot be queued either', async () => {
   );
   // The queue file can't be read or written.
   mkdirSync(join(root, 'worktree-data-purges.json'));
-  await expect(
-    cleanupPersistedWorktreeData(PROJECT, WORKTREE),
-  ).resolves.toBeDefined();
+  const warnings = await cleanupPersistedWorktreeData(PROJECT, WORKTREE);
   expect(existsSync(plansFile())).toBe(false);
+  // CAN-4494 B2 contract change, as tracked plans: main never removes the
+  // detected-plans file, and the daemon holds nothing to clear it under.
+  expect(existsSync(detectedFile())).toBe(true);
+  // Nothing was queued, so the warning promises no automatic removal.
+  expect(warnings).toContain(
+    "Failed to remove detected plans for this worktree: Couldn't remove these detected plans, and couldn't schedule their removal for later.",
+  );
+});
+
+it('promises no automatic removal when the detected-plans clear is unavailable and the worktree cannot be queued', async () => {
+  // The route itself refuses: latched, it sends nothing.
+  mockLatched = true;
+  jest
+    .mocked(clearDetectedPlansOnDaemon)
+    .mockImplementationOnce(
+      jest.requireActual<typeof DetectedWriteRoute>(
+        '../daemon-plan-detected-write-route',
+      ).clearDetectedPlansOnDaemon,
+    );
+  const events: string[] = [];
+  recordingConfirmer(events);
+  mkdirSync(join(root, 'worktree-data-purges.json'));
+  const warnings = await cleanupPersistedWorktreeData(PROJECT, WORKTREE);
+  // The hold was published, so the clear's own refusal is what went unqueued.
+  expect(events[0]).toBe(
+    `hold dataCleanup ${PROJECT}/${WORKTREE} plans=true detected=true`,
+  );
+  expect(existsSync(detectedFile())).toBe(true);
+  expect(warnings).toContain(
+    "Failed to remove detected plans for this worktree: Couldn't remove these detected plans, and couldn't schedule their removal for later.",
+  );
+  expect(warnings.join('\n')).not.toContain('removed automatically');
+});
+
+it('queues the worktree when the hold is published but the detected-plans clear is unavailable, and a sweep clears it', async () => {
+  // The route itself refuses: latched, it sends nothing.
+  mockLatched = true;
+  jest
+    .mocked(clearDetectedPlansOnDaemon)
+    .mockImplementationOnce(
+      jest.requireActual<typeof DetectedWriteRoute>(
+        '../daemon-plan-detected-write-route',
+      ).clearDetectedPlansOnDaemon,
+    );
+  const events: string[] = [];
+  recordingConfirmer(events);
+  const warnings = await cleanupPersistedWorktreeData(PROJECT, WORKTREE);
+  expect(events).toEqual([
+    `hold dataCleanup ${PROJECT}/${WORKTREE} plans=true detected=true`,
+    'release dataCleanup plans=false detected=true',
+  ]);
+  expect(warnings).toContain(
+    "Failed to remove detected plans for this worktree: Couldn't remove these detected plans because the app's background service is unavailable. They'll be removed automatically once it's back.",
+  );
+  await expect(pendingWorktreeDataPurges()).resolves.toEqual([
+    {
+      projectId: PROJECT,
+      worktreeId: WORKTREE,
+      storageKey: WORKTREE,
+      checkoutName: WORKTREE,
+    },
+  ]);
+  mockLatched = false;
+  listWorktrees([LIVE]);
+  await sweepPendingWorktreeDataPurges(listedPage);
   expect(existsSync(detectedFile())).toBe(false);
+  await expect(pendingWorktreeDataPurges()).resolves.toEqual([]);
+});
+
+it('refuses a damaged detected-plans file, keeps its bytes and does not queue it', async () => {
+  writeFileSync(detectedFile(), '{bad');
+  const events: string[] = [];
+  recordingConfirmer(events);
+  await cleanupPersistedWorktreeData(PROJECT, WORKTREE);
+  expect(readFileSync(detectedFile(), 'utf8')).toBe('{bad');
+  await expect(pendingWorktreeDataPurges()).resolves.toEqual([]);
+});
+
+it("clears a legacy-keyed worktree's detected plans on a reachable daemon under its captured key, and main removes nothing itself", async () => {
+  seed('legacy-key');
+  const events: string[] = [];
+  recordingConfirmer(events);
+  const rm = jest.mocked(fsPromises.rm);
+  const unlink = jest.mocked(fsPromises.unlink);
+  rm.mockClear();
+  unlink.mockClear();
+  const clear = jest.mocked(clearDetectedPlansOnDaemon);
+  const daemonClear = clear.getMockImplementation();
+  let removedByDaemon: unknown[] = [];
+  clear.mockImplementationOnce(async (params) => {
+    const before = rm.mock.calls.length;
+    const result = await (daemonClear as typeof clearDetectedPlansOnDaemon)(
+      params,
+    );
+    removedByDaemon = rm.mock.calls.slice(before).map(([path]) => path);
+    return result;
+  });
+  await cleanupPersistedWorktreeData(PROJECT, WORKTREE, {
+    captured: {
+      workspaceId: PROJECT,
+      worktreeId: WORKTREE,
+      storageKey: 'legacy-key',
+      checkoutName: 'legacy-checkout',
+    },
+  });
+  expect(clear).toHaveBeenCalledWith({
+    scope: { projectId: PROJECT, worktreeId: WORKTREE },
+    storageKey: 'legacy-key',
+  });
+  expect(existsSync(detectedFile('legacy-key'))).toBe(false);
+  expect(existsSync(detectedFile())).toBe(true);
+  // The only removal of a detected-plans file is the daemon's clear.
+  const detectedRemovals = [...rm.mock.calls, ...unlink.mock.calls]
+    .map(([path]) => String(path))
+    .filter((path) => path.includes('detected-plans'));
+  expect(detectedRemovals).toEqual([detectedFile('legacy-key')]);
+  expect(removedByDaemon).toContain(detectedFile('legacy-key'));
+  await expect(pendingWorktreeDataPurges()).resolves.toEqual([]);
 });
 
 it("sweeps a legacy-keyed worktree's data under the key captured when it was queued", async () => {
@@ -683,6 +911,70 @@ it('keeps a queued worktree when the complete listing is empty', async () => {
   );
   expect(events).toEqual([]);
   await expectKept();
+});
+
+it("sweeps a project's last deleted worktree once worktrees.json is a verified empty list, and keeps it while that file is missing or malformed (CAN-9905)", async () => {
+  // CLI deletion of the final worktree leaves the project's list empty: the
+  // empty listing alone proves nothing, the file itself does.
+  await queuedWithData();
+  const emptyListing: ListWorktreePage = () =>
+    Promise.resolve({
+      worktreeIds: [],
+      nextCursor: null,
+      collectionRevision: 1,
+    });
+  const events: string[] = [];
+  recordingConfirmer(events);
+  const listPath = w5RecordReadPaths.worktrees(PROJECT);
+  mkdirSync(dirname(listPath), { recursive: true });
+  writeFileSync(listPath, '{"version":2,"worktrees":');
+  await sweepPendingWorktreeDataPurges(emptyListing);
+  expect(events).toEqual([]);
+  await expectKept();
+  // A row the reader can't read leaves the list incomplete: still kept.
+  writeFileSync(
+    listPath,
+    JSON.stringify({ version: 2, worktrees: [{ uuid: LIVE }] }),
+  );
+  await sweepPendingWorktreeDataPurges(emptyListing);
+  expect(events).toEqual([]);
+  await expectKept();
+  writeFileSync(listPath, JSON.stringify({ version: 2, worktrees: [] }));
+  await sweepPendingWorktreeDataPurges(emptyListing);
+  expect(events).toEqual([
+    `hold dataCleanup ${PROJECT}/${WORKTREE} plans=true detected=true`,
+    'release dataCleanup plans=false detected=false',
+  ]);
+  await expect(pendingWorktreeDataPurges()).resolves.toEqual([]);
+});
+
+it('runs one follow-up sweep for entries queued while a sweep is in flight (CAN-9905)', async () => {
+  // Boot discovery can queue a CLI deletion's preserved layout after the
+  // owner snapshot already swept; a requested sweep picks it up at once.
+  listWorktrees([LIVE]);
+  const events: string[] = [];
+  recordingConfirmer(events);
+  let releaseFirstList!: () => void;
+  const firstListHeld = new Promise<void>((resolve) => {
+    releaseFirstList = resolve;
+  });
+  let lists = 0;
+  const heldPage: ListWorktreePage = async (projectId, cursor) => {
+    lists += 1;
+    if (lists === 1) await firstListHeld;
+    return listedPage(projectId, cursor);
+  };
+  await queueWorktreeDataPurge({ projectId: PROJECT, worktreeId: 'first' });
+  const first = requestWorktreeDataPurgeSweep(heldPage);
+  await queuedWithData();
+  const second = requestWorktreeDataPurgeSweep(heldPage);
+  const third = requestWorktreeDataPurgeSweep(heldPage);
+  expect(third).toBe(second);
+  releaseFirstList();
+  await Promise.all([first, second]);
+  expect(existsSync(plansFile())).toBe(false);
+  expect(existsSync(detectedFile())).toBe(false);
+  await expect(pendingWorktreeDataPurges()).resolves.toEqual([]);
 });
 
 it('keeps a queued worktree when the listing cursor repeats', async () => {
@@ -2440,5 +2732,518 @@ describe('panel layout mode exclusion across work-entry cleanup and row removal 
     await expect(
       readExistingWorkEntryIdentityStrict(coworkWs, 'entry-0'),
     ).rejects.toThrow(/Invalid work entries registry/);
+  });
+
+  it('delegates panel-layout.json unlink to daemon cleanup during teardown and deferred purge, preserving the file and pending purge when daemon cleanup fails (CAN-9905)', async () => {
+    const projectId = 'proj-layout-cleanup';
+    const worktreeId = 'wt-layout-cleanup';
+    const storageKey = 'legacy-layout-key';
+    const wtDir = join(
+      root,
+      'workspaces',
+      projectId,
+      'worktree-data',
+      storageKey,
+    );
+    const layoutFile = join(wtDir, 'panel-layout.json');
+    const siblingFile = join(wtDir, 'other-state.json');
+    mkdirSync(wtDir, { recursive: true });
+    writeFileSync(layoutFile, '{"version":1}', 'utf8');
+    writeFileSync(siblingFile, '{"sibling":true}', 'utf8');
+
+    const cleanupCalls: Array<{
+      workspaceId: string;
+      worktreeId: string;
+      storageKey: string;
+    }> = [];
+    // Simulate daemon fence publication failure + daemon cleanup unavailable.
+    undoConfirmer = setWorkspaceTargetHoldConfirmer(() =>
+      Promise.reject(new Error('Fence publish failed.')),
+    );
+    mockPanelLayoutCleanupImpl = (ws, wt, key): Promise<void> => {
+      cleanupCalls.push({ workspaceId: ws, worktreeId: wt, storageKey: key });
+      return Promise.reject(
+        new CanopyOperationError({
+          kind: 'unavailable',
+          code: 'core.panelLayout.daemonUnavailable',
+          message: 'Daemon unavailable.',
+          retry: { kind: 'same_request' },
+        }),
+      );
+    };
+    try {
+      await cleanupPersistedWorktreeData(projectId, worktreeId, {
+        captured: {
+          workspaceId: projectId,
+          worktreeId,
+          storageKey,
+          checkoutName: storageKey,
+        },
+      });
+      // Fence confirmation failed, so teardown suppressed immediate daemon
+      // cleanup (zero unlink RPCs sent), removed sibling metadata, preserved
+      // panel-layout.json, and queued deferred purge.
+      expect(cleanupCalls).toEqual([]);
+      expect(existsSync(siblingFile)).toBe(false);
+      expect(existsSync(layoutFile)).toBe(true);
+      await expect(pendingWorktreeDataPurges()).resolves.toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            projectId,
+            worktreeId,
+            storageKey,
+          }),
+        ]),
+      );
+
+      // Deferred purge while daemon cleanup still fails keeps both panel-layout.json and queue entry.
+      undoConfirmer();
+      listWorktrees([LIVE]);
+      const sweepEvents: string[] = [];
+      recordingConfirmer(sweepEvents);
+      await expect(sweepPendingWorktreeDataPurges(listedPage)).rejects.toThrow(
+        'Some deleted worktree data could not be removed again.',
+      );
+      expect(cleanupCalls).toEqual([
+        { workspaceId: projectId, worktreeId, storageKey },
+      ]);
+      expect(existsSync(layoutFile)).toBe(true);
+      await expect(pendingWorktreeDataPurges()).resolves.toHaveLength(1);
+
+      // Once daemon cleanup succeeds under the confirmed dataCleanup hold,
+      // the daemon unlinks panel-layout.json and the purge entry is dropped.
+      mockPanelLayoutCleanupImpl = (ws, wt, key): Promise<void> => {
+        cleanupCalls.push({ workspaceId: ws, worktreeId: wt, storageKey: key });
+        rmSync(
+          join(
+            root,
+            'workspaces',
+            ws,
+            'worktree-data',
+            key,
+            'panel-layout.json',
+          ),
+          {
+            force: true,
+          },
+        );
+        return Promise.resolve();
+      };
+      await sweepPendingWorktreeDataPurges(listedPage);
+      expect(existsSync(layoutFile)).toBe(false);
+      expect(existsSync(wtDir)).toBe(false);
+      await expect(pendingWorktreeDataPurges()).resolves.toEqual([]);
+
+      // Whole-workspace removal also preserves panel-layout.json when daemon
+      // cleanup fails, queues a workspaceDeleted deferred purge, and sweeps it
+      // once the workspace is absent from workspaces/index.json.
+      const wsId = 'ws-full-delete';
+      const wsStorageKey = 'ws-legacy-key';
+      const wsDir = join(root, 'workspaces', wsId);
+      const wsWtDir = join(wsDir, 'worktree-data', wsStorageKey);
+      const wsLayoutFile = join(wsWtDir, 'panel-layout.json');
+      const wsSiblingFile = join(wsWtDir, 'sibling.json');
+      mkdirSync(wsWtDir, { recursive: true });
+      writeFileSync(wsLayoutFile, '{"version":1}', 'utf8');
+      writeFileSync(wsSiblingFile, '{"sibling":true}', 'utf8');
+      writeFileSync(
+        join(root, 'workspaces', 'index.json'),
+        JSON.stringify({ version: 1, workspaces: [] }),
+        'utf8',
+      );
+      undoConfirmer();
+      undoConfirmer = setWorkspaceTargetHoldConfirmer(() =>
+        Promise.reject(
+          new Error('Fence publish failed during workspace delete.'),
+        ),
+      );
+      const { removeWorkspaceNonW5Children } =
+        await import('../w5-workspace-directory-removal');
+      await removeWorkspaceNonW5Children(wsId);
+      expect(existsSync(wsSiblingFile)).toBe(false);
+      expect(existsSync(wsLayoutFile)).toBe(true);
+      await expect(pendingWorktreeDataPurges()).resolves.toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            projectId: wsId,
+            worktreeId: wsStorageKey,
+            storageKey: wsStorageKey,
+            includePanelLayout: true,
+            workspaceDeleted: true,
+          }),
+        ]),
+      );
+      undoConfirmer();
+      recordingConfirmer(sweepEvents);
+      await sweepPendingWorktreeDataPurges(listedPage);
+      expect(existsSync(wsLayoutFile)).toBe(false);
+      expect(existsSync(wsWtDir)).toBe(false);
+      await expect(pendingWorktreeDataPurges()).resolves.toEqual([]);
+    } finally {
+      mockPanelLayoutCleanupImpl = null;
+    }
+  });
+
+  it('keeps workspace panel-layout holds active through record removal, adopts late holds, avoids queuing on refused commit, and sweeps sentinel registries strictly (CAN-9905)', async () => {
+    const wsId = 'ws-hold-continuity';
+    const wtId = 'wt-legacy-uuid';
+    const wtStorageKey = 'wt-legacy-storage';
+    const lateWtId = 'wt-late-arrival';
+    const wsDir = join(root, 'workspaces', wsId);
+    const wtDir = join(wsDir, 'worktree-data', wtStorageKey);
+    const lateDir = join(wsDir, 'worktree-data', lateWtId);
+    const wtLayoutFile = join(wtDir, 'panel-layout.json');
+    const lateLayoutFile = join(lateDir, 'panel-layout.json');
+    mkdirSync(wtDir, { recursive: true });
+    writeFileSync(
+      join(wsDir, 'worktrees.json'),
+      JSON.stringify({
+        version: 1,
+        worktrees: [{ uuid: wtId, storageKey: wtStorageKey }],
+      }),
+      'utf8',
+    );
+    writeFileSync(wtLayoutFile, '{"version":1}', 'utf8');
+    writeFileSync(join(wsDir, '.w5-incarnation'), 'incarnation-1', 'utf8');
+
+    const holdEvents: string[] = [];
+    undoConfirmer();
+    recordingConfirmer(holdEvents);
+    mockPanelLayoutCleanupImpl = (ws, wt, key): Promise<void> => {
+      holdEvents.push(`cleanup:${ws}/${wt}/${key}`);
+      const target = join(
+        root,
+        'workspaces',
+        ws,
+        'worktree-data',
+        key,
+        'panel-layout.json',
+      );
+      rmSync(target, { force: true });
+      return Promise.resolve();
+    };
+    const {
+      acquireWorkspacePanelLayoutCleanupHolds,
+      removeWorkspaceNonW5Children,
+    } = await import('../w5-workspace-directory-removal');
+    const { hasConfirmedWorktreeDataHold } =
+      await import('../worktree-data-purge-queue');
+    try {
+      const holds = await acquireWorkspacePanelLayoutCleanupHolds(wsId, {
+        extraTargets: [{ worktreeId: wtId, storageKey: wtStorageKey }],
+      });
+      try {
+        expect(hasConfirmedWorktreeDataHold(wsId, wtId)).toBe(true);
+        // Simulate a late worktree-data entry appearing after initial hold enumeration.
+        mkdirSync(lateDir, { recursive: true });
+        writeFileSync(lateLayoutFile, '{"version":1}', 'utf8');
+
+        await removeWorkspaceNonW5Children(wsId);
+        // Both the initial hold AND the late-adopted hold MUST still be held
+        // after daemon cleanup succeeds, until workspace record removal commits
+        // and the caller releases them.
+        expect(hasConfirmedWorktreeDataHold(wsId, wtId)).toBe(true);
+        expect(hasConfirmedWorktreeDataHold(wsId, lateWtId)).toBe(true);
+        expect(holdEvents.filter((e) => e.startsWith('release:'))).toEqual([]);
+        expect(existsSync(wtLayoutFile)).toBe(false);
+        expect(existsSync(lateLayoutFile)).toBe(false);
+      } finally {
+        holds.releaseAll();
+      }
+      expect(hasConfirmedWorktreeDataHold(wsId, wtId)).toBe(false);
+      expect(hasConfirmedWorktreeDataHold(wsId, lateWtId)).toBe(false);
+      expect(
+        holdEvents.filter((e) => e.startsWith('release dataCleanup')),
+      ).toHaveLength(2);
+
+      // Failed daemon cleanup inside a scoped workspace hold does NOT queue
+      // before commit; only calling queueFailedForPostCommit() enqueues it.
+      const ws2 = 'ws-refused-vs-committed';
+      const wt2 = 'wt-2';
+      const ws2Dir = join(root, 'workspaces', ws2);
+      const wt2Dir = join(ws2Dir, 'worktree-data', wt2);
+      const wt2Layout = join(wt2Dir, 'panel-layout.json');
+      mkdirSync(wt2Dir, { recursive: true });
+      writeFileSync(wt2Layout, '{"version":1}', 'utf8');
+      writeFileSync(join(ws2Dir, '.w5-incarnation'), 'incarnation-2', 'utf8');
+      mockPanelLayoutCleanupImpl = (): Promise<void> =>
+        Promise.reject(new Error('Daemon busy.'));
+
+      const holdsRefused = await acquireWorkspacePanelLayoutCleanupHolds(ws2);
+      try {
+        await removeWorkspaceNonW5Children(ws2);
+        // Refused commit path: do not call queueFailedForPostCommit().
+        await expect(pendingWorktreeDataPurges()).resolves.toEqual([]);
+      } finally {
+        holdsRefused.releaseAll();
+      }
+
+      // Committed path: queueFailedForPostCommit() enqueues workspaceDeleted,
+      // and sweep tidies panel-layout.json + .w5-incarnation + workspace dir.
+      const holdsCommitted = await acquireWorkspacePanelLayoutCleanupHolds(ws2);
+      try {
+        await removeWorkspaceNonW5Children(ws2);
+        await holdsCommitted.queueFailedForPostCommit();
+      } finally {
+        holdsCommitted.releaseAll();
+      }
+      writeFileSync(
+        join(root, 'workspaces', 'index.json'),
+        JSON.stringify({ version: 1, workspaces: [] }),
+        'utf8',
+      );
+      mockPanelLayoutCleanupImpl = (ws, _wt, key): Promise<void> => {
+        rmSync(
+          join(
+            root,
+            'workspaces',
+            ws,
+            'worktree-data',
+            key,
+            'panel-layout.json',
+          ),
+          { force: true },
+        );
+        return Promise.resolve();
+      };
+      await sweepPendingWorktreeDataPurges(listedPage);
+      expect(existsSync(wt2Layout)).toBe(false);
+      expect(existsSync(wt2Dir)).toBe(false);
+      if (nativeFolderCommit !== null) {
+        expect(existsSync(ws2Dir)).toBe(false);
+      }
+      await expect(pendingWorktreeDataPurges()).resolves.toEqual([]);
+
+      // Sentinel registries (plan-explore / code-review): acquireWorktreePanelLayoutCleanupHold
+      // keeps the hold open until release(), preserves panel-layout.json on failure,
+      // fails closed when registry.json is corrupt, and sweeps once absent.
+      const { PLAN_EXPLORE_CHAT_PROJECT_ID } =
+        await import('@canopy/desktop-shared/types');
+      const {
+        acquireWorktreePanelLayoutCleanupHold,
+        removeWorktreeDataDirectoryPreservingPanelLayout,
+      } = await import('../worktree-item-store');
+      const { getPlanExploreRegistryFilePath, getWorktreeDataRootDir } =
+        await import('../paths');
+      const planId = 'plan-sentinel-1';
+      const sentinelRoot = getWorktreeDataRootDir(PLAN_EXPLORE_CHAT_PROJECT_ID);
+      const sentinelDir = join(sentinelRoot, planId);
+      const sentinelLayout = join(sentinelDir, 'panel-layout.json');
+      const sentinelSibling = join(sentinelDir, 'terminal-state.json');
+      mkdirSync(sentinelDir, { recursive: true });
+      writeFileSync(sentinelLayout, '{"version":1}', 'utf8');
+      writeFileSync(sentinelSibling, '{}', 'utf8');
+
+      mockPanelLayoutCleanupImpl = (): Promise<void> =>
+        Promise.reject(new Error('Daemon down.'));
+      const sentinelHold = await acquireWorktreePanelLayoutCleanupHold(
+        PLAN_EXPLORE_CHAT_PROJECT_ID,
+        planId,
+        planId,
+      );
+      try {
+        expect(
+          hasConfirmedWorktreeDataHold(PLAN_EXPLORE_CHAT_PROJECT_ID, planId),
+        ).toBe(true);
+        await removeWorktreeDataDirectoryPreservingPanelLayout(
+          PLAN_EXPLORE_CHAT_PROJECT_ID,
+          planId,
+          {
+            worktreeDataRootDir: sentinelRoot,
+            worktreeDataTargetPath: sentinelDir,
+          },
+        );
+        expect(existsSync(sentinelSibling)).toBe(false);
+        expect(existsSync(sentinelLayout)).toBe(true);
+        await sentinelHold.queueDeferredPurge();
+      } finally {
+        sentinelHold.release();
+      }
+      expect(
+        hasConfirmedWorktreeDataHold(PLAN_EXPLORE_CHAT_PROJECT_ID, planId),
+      ).toBe(false);
+
+      // Missing (ENOENT) and malformed-entry plan-explore registries must fail closed.
+      const registryPath = getPlanExploreRegistryFilePath();
+      rmSync(registryPath, { force: true });
+      mockPanelLayoutCleanupImpl = (_ws, _wt, key): Promise<void> => {
+        rmSync(join(sentinelRoot, key, 'panel-layout.json'), { force: true });
+        return Promise.resolve();
+      };
+      await sweepPendingWorktreeDataPurges(listedPage);
+      expect(existsSync(sentinelLayout)).toBe(true);
+      await expect(pendingWorktreeDataPurges()).resolves.toHaveLength(1);
+
+      mkdirSync(dirname(registryPath), { recursive: true });
+      writeFileSync(
+        registryPath,
+        JSON.stringify({ version: 1, targets: { other: { bad: true } } }),
+        'utf8',
+      );
+      await sweepPendingWorktreeDataPurges(listedPage);
+      expect(existsSync(sentinelLayout)).toBe(true);
+      await expect(pendingWorktreeDataPurges()).resolves.toHaveLength(1);
+
+      // Corrupt plan-explore registry.json must fail closed (never sweep).
+      writeFileSync(registryPath, '{corrupt-json', 'utf8');
+      await sweepPendingWorktreeDataPurges(listedPage);
+      expect(existsSync(sentinelLayout)).toBe(true);
+      await expect(pendingWorktreeDataPurges()).resolves.toHaveLength(1);
+
+      // Valid empty registry proves the target is gone and sweeps cleanly.
+      writeFileSync(
+        registryPath,
+        JSON.stringify({ version: 1, targets: {} }),
+        'utf8',
+      );
+      await sweepPendingWorktreeDataPurges(listedPage);
+      expect(existsSync(sentinelLayout)).toBe(false);
+      expect(existsSync(sentinelDir)).toBe(false);
+      await expect(pendingWorktreeDataPurges()).resolves.toEqual([]);
+
+      // [M4] Single workspace-wide confirmation failure short-circuits remaining
+      // targets without serial retries in acquireWorkspacePanelLayoutCleanupHolds
+      // or removeWorkspaceNonW5Children.
+      const ws3 = 'ws-budget-short-circuit';
+      const ws3Dir = join(root, 'workspaces', ws3);
+      for (const id of ['wt-a', 'wt-b', 'wt-c']) {
+        const dir = join(ws3Dir, 'worktree-data', id);
+        mkdirSync(dir, { recursive: true });
+        writeFileSync(join(dir, 'panel-layout.json'), '{"version":1}', 'utf8');
+      }
+      let confirmCalls = 0;
+      undoConfirmer();
+      undoConfirmer = setWorkspaceTargetHoldConfirmer(() => {
+        confirmCalls += 1;
+        return Promise.reject(new Error('Daemon stalled'));
+      });
+      const budgetHolds = await acquireWorkspacePanelLayoutCleanupHolds(ws3);
+      try {
+        expect(confirmCalls).toBe(1);
+        await removeWorkspaceNonW5Children(ws3);
+        expect(confirmCalls).toBe(1);
+        // Per-entry cleanup inside the same workspace deletion (Cowork) reuses
+        // its scope: no entry, listed or late, confirms a hold of its own.
+        for (const id of ['wt-a', 'wt-b', 'wt-late'])
+          await cleanupPersistedWorktreeData(ws3, id, {
+            deferLocalWatcherCancellationCommit: true,
+            deferTerminalRecordRetirement: true,
+          });
+        expect(confirmCalls).toBe(1);
+        await budgetHolds.queueFailedForPostCommit();
+        const deferred = await pendingWorktreeDataPurges();
+        expect(
+          deferred
+            .filter((entry) => entry.projectId === ws3)
+            .map((entry) => [entry.worktreeId, entry.workspaceDeleted === true])
+            .sort(),
+        ).toEqual([
+          ['wt-a', true],
+          ['wt-b', true],
+          ['wt-c', true],
+          ['wt-late', true],
+        ]);
+      } finally {
+        budgetHolds.releaseAll();
+      }
+
+      // [M3] Uncertain staged W5 removal retains daemon holds until
+      // answerUncertainDirectoryDeletions settles and queues ALL targets.
+      const ws4 = 'ws-uncertain-staged';
+      const wt4 = 'wt-cleaned-before-staged';
+      const ws4Dir = join(root, 'workspaces', ws4);
+      const wt4Dir = join(ws4Dir, 'worktree-data', wt4);
+      mkdirSync(wt4Dir, { recursive: true });
+      writeFileSync(join(wt4Dir, 'panel-layout.json'), '{"version":1}', 'utf8');
+      undoConfirmer();
+      const uncertainEvents: string[] = [];
+      recordingConfirmer(uncertainEvents);
+      mockPanelLayoutCleanupImpl = (ws, _wt, key): Promise<void> => {
+        rmSync(
+          join(
+            root,
+            'workspaces',
+            ws,
+            'worktree-data',
+            key,
+            'panel-layout.json',
+          ),
+          { force: true },
+        );
+        return Promise.resolve();
+      };
+      const { beginDirectoryDeletion, answerUncertainDirectoryDeletions } =
+        await import('../directory-effect-admission');
+      const dirLease = beginDirectoryDeletion(ws4Dir);
+      const uncertainHolds = await acquireWorkspacePanelLayoutCleanupHolds(ws4);
+      await removeWorkspaceNonW5Children(ws4);
+      await uncertainHolds.queueAllForUncertainCommit();
+      uncertainHolds.detachScope();
+      dirLease.retainUntilUncertainSettled(uncertainHolds.releaseAll);
+      dirLease.settle('uncertain');
+      expect(hasConfirmedWorktreeDataHold(ws4, wt4)).toBe(true);
+      await expect(pendingWorktreeDataPurges()).resolves.toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            projectId: ws4,
+            worktreeId: wt4,
+            includePanelLayout: true,
+            workspaceDeleted: true,
+          }),
+        ]),
+      );
+      answerUncertainDirectoryDeletions(ws4Dir);
+      expect(hasConfirmedWorktreeDataHold(ws4, wt4)).toBe(false);
+
+      // [S3] Shared removePersistedWorktreeDataDirectory (used by CLI) preserves
+      // daemon-owned panel-layout.json while removing sibling files.
+      const { removePersistedWorktreeDataDirectory } =
+        await import('@canopy/desktop-shared/node/lib/worktree-data-cleanup');
+      const cliWs = 'ws-cli-preserve';
+      const cliWt = 'wt-cli-preserve';
+      const cliRoot = join(root, 'workspaces', cliWs, 'worktree-data');
+      const cliDir = join(cliRoot, cliWt);
+      mkdirSync(cliDir, { recursive: true });
+      writeFileSync(join(cliDir, 'panel-layout.json'), '{"version":1}', 'utf8');
+      writeFileSync(join(cliDir, 'sibling.json'), '{}', 'utf8');
+      await removePersistedWorktreeDataDirectory(cliWs, cliWt, {
+        worktreeDataRootDir: cliRoot,
+        worktreeDataTargetPath: cliDir,
+      });
+      expect(existsSync(join(cliDir, 'sibling.json'))).toBe(false);
+      expect(existsSync(join(cliDir, 'panel-layout.json'))).toBe(true);
+    } finally {
+      mockPanelLayoutCleanupImpl = null;
+    }
+  });
+});
+
+describe('Plan Explore teardown ownership (CAN-9905)', () => {
+  it("keeps the sentinel's layout and reports a warning while the registry can't be read", async () => {
+    const { removePlanExploreChat } = await import('../plan-explore-cleanup');
+    const { getPlanExploreRegistryFilePath } = await import('../paths');
+    const registry = getPlanExploreRegistryFilePath();
+    mkdirSync(dirname(registry), { recursive: true });
+    writeFileSync(registry, '{"version":1,"targets":');
+    const cleaned: string[] = [];
+    recordingConfirmer([]);
+    mockPanelLayoutCleanupImpl = (ws, wt): Promise<void> => {
+      cleaned.push(`${ws}/${wt}`);
+      return Promise.resolve();
+    };
+    try {
+      const warnings = await removePlanExploreChat('plan-1', {
+        projectId: PROJECT,
+        worktreeId: WORKTREE,
+      });
+      expect(warnings).toEqual([expect.stringContaining('could not be read')]);
+      // Nothing sentinel-keyed was unlinked, and the row-removal step that
+      // follows a clean teardown never ran.
+      expect(cleaned).toEqual([]);
+      expect(readFileSync(registry, 'utf8')).toBe('{"version":1,"targets":');
+      await expect(pendingWorktreeDataPurges()).resolves.toEqual([]);
+    } finally {
+      mockPanelLayoutCleanupImpl = null;
+    }
   });
 });

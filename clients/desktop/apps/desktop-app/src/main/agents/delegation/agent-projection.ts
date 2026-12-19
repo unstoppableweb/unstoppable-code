@@ -44,7 +44,7 @@ import {
 import { loadMarketplacesCacheOnly } from '../../plugins/plugin-service';
 import { getMcpServerFilePath } from '../../lib/paths';
 import { readPreferencesFile } from '../../lib/preferences-store';
-import { readMcpAccountIndexEntry } from '../../mcp/account-routing';
+import { mcpAccountIndexEntriesOnce } from '../../mcp/account-routing';
 import {
   accountMcpConnectionsAvailable,
   loadAccountMcpRefConnections,
@@ -413,6 +413,8 @@ interface SingleProjectionOptions {
     typeof loadAccountMcpRefConnections
   >;
   readonly defaultHttpAuthHandler: () => Promise<McpHttpAuthHandler>;
+  /** Shared across the whole projection: one index read and snapshot. */
+  readonly accountIndexEntry: ReturnType<typeof mcpAccountIndexEntriesOnce>;
   readonly usedNames: Map<string, number>;
 }
 
@@ -795,7 +797,7 @@ async function materializeSingleAgentPluginItem(
         serverId: ref.serverId,
         configId: ref.configId,
       };
-      const indexEntry = await readMcpAccountIndexEntry(ref.serverId);
+      const indexEntry = await options.accountIndexEntry(ref.serverId);
       const { handler, source } = getMcpHttpAuthHandler(
         effectiveSelections,
         target,
@@ -907,6 +909,8 @@ export async function materializeDelegationCapabilities(
     accountConnections ??= loadAccountMcpRefConnections();
     return accountConnections;
   };
+  // One device index read per projection, not per item (CAN-10371, rule 4).
+  const accountIndexEntry = mcpAccountIndexEntriesOnce();
 
   const commit = (
     projection: AgentPluginProjection,
@@ -1012,6 +1016,7 @@ export async function materializeDelegationCapabilities(
               marketplaceCache,
               loadAccountConnections,
               defaultHttpAuthHandler,
+              accountIndexEntry,
               usedNames: localNames,
             },
           );
@@ -1063,6 +1068,7 @@ export async function materializeDelegationCapabilities(
               marketplaceCache,
               loadAccountConnections,
               defaultHttpAuthHandler,
+              accountIndexEntry,
               usedNames: localNames,
             },
           );
@@ -1152,6 +1158,7 @@ export async function materializeDelegationCapabilities(
               marketplaceCache,
               loadAccountConnections,
               defaultHttpAuthHandler,
+              accountIndexEntry,
               usedNames: new Map(usedNames),
             },
           );

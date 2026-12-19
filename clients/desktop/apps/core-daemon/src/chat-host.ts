@@ -135,6 +135,7 @@ import {
   chatScopeDeletingError,
   chatScopeStorageIdentity,
   createDaemonChatScopeModule,
+  isRetiringWorkEntry,
   DAEMON_CHAT_SCOPE_OPERATIONS,
   wrapChatModuleWithScopeAdmission,
 } from './chat-host-scope';
@@ -470,6 +471,8 @@ function compose(
       seams.repositoryOptions?.deltaJournalIdleCheckpointMs,
     delegationReadMetadata: readDaemonDelegationRecordMetadata,
     format4Promotion: (): boolean => false,
+    isRetiringWorkEntry: (scope): Promise<boolean> =>
+      isRetiringWorkEntry(options.canonicalDataRoot, scope),
     // As desktop does: a scope whose queue still holds rows stays loaded,
     // so an idle unload never drops a row the queue has not settled.
     hasLiveDependency: (scope): boolean =>

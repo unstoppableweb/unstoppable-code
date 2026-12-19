@@ -8,13 +8,17 @@ import { mkdir, readFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import {
   createWorkflowRecordSealer,
+  decodeWorkflowRecordKeyDocument,
+  encodeWorkflowRecordKeyDocument,
   isWorkflowSealedEnvelope,
   WORKFLOW_RECORD_KEY_BYTES as KEY_BYTES,
   WorkflowSealedStorageError,
   type WorkflowKeyPurpose,
   type WorkflowRecordAad,
+  type WorkflowRecordKeyBuffers,
   type WorkflowRecordSealer,
 } from '@canopy/core-runtime/node/workflow/sealed-records';
+import { daemonCredentialRoute } from '../canopy-runtime/daemon-credential-route';
 import { writeFileAtomically } from '../lib/atomic-file';
 import { getWorkflowVaultKeysFilePath } from '../lib/paths';
 import {
@@ -22,7 +26,7 @@ import {
   getSecureStorageFailure,
   type SecretStoragePolicy,
 } from '../lib/secure-storage-policy';
-import { isErrnoException, isRecord } from '../lib/type-guards';
+import { isErrnoException } from '../lib/type-guards';
 
 export {
   isWorkflowSealedEnvelope,
@@ -51,9 +55,7 @@ export interface WorkflowSealedStorage {
   ): Promise<Buffer>;
 }
 
-const KEY_FILE_VERSION = 1;
-
-type WorkflowVaultKeys = Readonly<Record<WorkflowKeyPurpose, Buffer>>;
+type WorkflowVaultKeys = WorkflowRecordKeyBuffers;
 
 function secureStorageError(error: unknown): WorkflowSealedStorageError {
   return new WorkflowSealedStorageError(
@@ -62,39 +64,16 @@ function secureStorageError(error: unknown): WorkflowSealedStorageError {
   );
 }
 
-function decodeKey(value: unknown): Buffer | null {
-  if (typeof value !== 'string') return null;
-  const key = Buffer.from(value, 'base64');
-  return key.byteLength === KEY_BYTES && key.toString('base64') === value
-    ? key
-    : null;
-}
-
+/** The shared decoder: the daemon's vault copy holds the same document. */
 function parseKeyFile(text: string): WorkflowVaultKeys {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(text);
-  } catch {
-    throw new WorkflowSealedStorageError('key_file_invalid');
-  }
-  if (!isRecord(parsed) || parsed.version !== KEY_FILE_VERSION) {
-    throw new WorkflowSealedStorageError('key_file_invalid');
-  }
-  const transcript = decodeKey(parsed.transcriptDekBase64);
-  const attachment = decodeKey(parsed.attachmentDekBase64);
-  const metadata = decodeKey(parsed.metadataDekBase64);
-  if (!transcript || !attachment || !metadata) {
-    throw new WorkflowSealedStorageError('key_file_invalid');
-  }
-  return Object.freeze({ transcript, attachment, metadata });
+  return decodeWorkflowRecordKeyDocument(text);
 }
 
 function newKeyFileText(): string {
-  return JSON.stringify({
-    version: KEY_FILE_VERSION,
-    transcriptDekBase64: randomBytes(KEY_BYTES).toString('base64'),
-    attachmentDekBase64: randomBytes(KEY_BYTES).toString('base64'),
-    metadataDekBase64: randomBytes(KEY_BYTES).toString('base64'),
+  return encodeWorkflowRecordKeyDocument({
+    transcript: randomBytes(KEY_BYTES),
+    attachment: randomBytes(KEY_BYTES),
+    metadata: randomBytes(KEY_BYTES),
   });
 }
 
@@ -122,10 +101,12 @@ async function readKeyFile(
 /**
  * Reads the key file, creating it on first use. An existing key file is never
  * replaced: losing it would make every sealed record unreadable.
+ * `onKeysInstalled` runs only after this call's own install commits.
  */
 async function loadOrCreateKeys(
   keysFilePath: string,
   encryption: WorkflowVaultEncryptionPort,
+  onKeysInstalled: (() => void) | undefined,
 ): Promise<WorkflowVaultKeys> {
   const existing = await readKeyFile(keysFilePath, encryption);
   if (existing) return existing;
@@ -152,12 +133,20 @@ async function loadOrCreateKeys(
     }
     throw error;
   }
-  return parseKeyFile(text);
+  const keys = parseKeyFile(text);
+  try {
+    onKeysInstalled?.();
+  } catch {
+    // Seeding the daemon copy never blocks main's own keys.
+  }
+  return keys;
 }
 
 export function createWorkflowSealedStorage(options: {
   keysFilePath: string;
   encryption: WorkflowVaultEncryptionPort;
+  /** CAN-10549: called once after this storage installs a new key file. */
+  onKeysInstalled?: () => void;
 }): WorkflowSealedStorage {
   let sealer: Promise<WorkflowRecordSealer> | null = null;
   const getSealer = (): Promise<WorkflowRecordSealer> => {
@@ -165,6 +154,7 @@ export function createWorkflowSealedStorage(options: {
     const loading = loadOrCreateKeys(
       options.keysFilePath,
       options.encryption,
+      options.onKeysInstalled,
     ).then(createWorkflowRecordSealer);
     sealer = loading;
     // A failure isn't cached: secure storage can become available later.
@@ -200,6 +190,9 @@ export function getWorkflowSealedStorage(): WorkflowSealedStorage {
     storage = createWorkflowSealedStorage({
       keysFilePath,
       encryption: getSecretStoragePolicy(),
+      // CAN-10549: the daemon's vault copy; attach seeds an existing file.
+      onKeysInstalled: () =>
+        void daemonCredentialRoute.seedFamily('workflow-vault-keys'),
     });
     sealedStorageByKeysFile.set(keysFilePath, storage);
   }

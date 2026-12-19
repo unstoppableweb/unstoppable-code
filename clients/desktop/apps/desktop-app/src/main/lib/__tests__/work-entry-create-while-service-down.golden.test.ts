@@ -2077,3 +2077,111 @@ describe('CAN-9909 8a-5 preceding failure evidence', () => {
     // Each case loads the writer and scheduler in a fresh module registry.
   }, 30_000);
 });
+
+describe('cowork empty-entry reuse panel-layout verification (CAN-9905)', () => {
+  it('skips reusing candidates whose panel-layout.json is oversized, corrupt, or a symlink, and reuses only confirmed absent or uncustomized layouts', async () => {
+    const { mkdir, symlink, writeFile } = await import('node:fs/promises');
+    const { getWorktreeDataDir } = await import('../paths');
+    const { CORE_PANEL_LAYOUT_WORKTREE_MAX_BYTES } =
+      await import('@canopy/protocol/canopy-core');
+
+    const wsOversized = 'cowork-reuse-oversized';
+    const wsCorrupt = 'cowork-reuse-corrupt';
+    const wsSymlink = 'cowork-reuse-symlink';
+    const wsDeep = 'cowork-reuse-deep';
+    const wsLiteralNull = 'cowork-reuse-null';
+    const wsAbsent = 'cowork-reuse-absent';
+    publishWorkspaceRegistry(
+      beginWorkspaceRegistryRead(getWorkspacesRootDir()),
+      new Map([
+        [PERSONAL, 'cowork'],
+        [wsOversized, 'cowork'],
+        [wsCorrupt, 'cowork'],
+        [wsSymlink, 'cowork'],
+        [wsDeep, 'cowork'],
+        [wsLiteralNull, 'cowork'],
+        [wsAbsent, 'cowork'],
+      ]),
+      new Map([
+        [PERSONAL, null],
+        [wsOversized, null],
+        [wsCorrupt, null],
+        [wsSymlink, null],
+        [wsDeep, null],
+        [wsLiteralNull, null],
+        [wsAbsent, null],
+      ]),
+      { completeIndex: true },
+    );
+
+    // 1) Oversized panel-layout.json (>4 MiB) must NOT be treated as absent/reusable.
+    const firstOversized = await createWorkEntry(wsOversized);
+    const oversizedDir = getWorktreeDataDir(
+      wsOversized,
+      firstOversized.entry.id,
+    );
+    await mkdir(oversizedDir, { recursive: true });
+    await writeFile(
+      join(oversizedDir, 'panel-layout.json'),
+      JSON.stringify({
+        pad: 'a'.repeat(CORE_PANEL_LAYOUT_WORKTREE_MAX_BYTES + 64),
+      }),
+      'utf8',
+    );
+    const secondOversized = await createWorkEntry(wsOversized);
+    expect(secondOversized.entry.id).not.toBe(firstOversized.entry.id);
+
+    // 2) Corrupt JSON panel-layout.json must NOT be treated as absent/reusable.
+    const firstCorrupt = await createWorkEntry(wsCorrupt);
+    const corruptDir = getWorktreeDataDir(wsCorrupt, firstCorrupt.entry.id);
+    await mkdir(corruptDir, { recursive: true });
+    await writeFile(join(corruptDir, 'panel-layout.json'), '{bad-json', 'utf8');
+    const secondCorrupt = await createWorkEntry(wsCorrupt);
+    expect(secondCorrupt.entry.id).not.toBe(firstCorrupt.entry.id);
+
+    // 3) Symlinked panel-layout.json (confinement failure) must NOT be reused.
+    const firstSymlink = await createWorkEntry(wsSymlink);
+    const symlinkDir = getWorktreeDataDir(wsSymlink, firstSymlink.entry.id);
+    await mkdir(symlinkDir, { recursive: true });
+    const outsideTarget = join(dataRoot, '..', 'outside-panel-layout.json');
+    await writeFile(
+      outsideTarget,
+      JSON.stringify({ hasUserChanges: false }),
+      'utf8',
+    );
+    await symlink(outsideTarget, join(symlinkDir, 'panel-layout.json'));
+    const secondSymlink = await createWorkEntry(wsSymlink);
+    expect(secondSymlink.entry.id).not.toBe(firstSymlink.entry.id);
+
+    // 4) Over-depth (>64) JSON panel-layout.json must fail CorePanelLayoutWorktreeRawSchema offline and skip reuse.
+    const firstDeep = await createWorkEntry(wsDeep);
+    const deepDir = getWorktreeDataDir(wsDeep, firstDeep.entry.id);
+    await mkdir(deepDir, { recursive: true });
+    let deep: unknown = { leaf: true };
+    for (let i = 0; i < 70; i += 1) deep = { child: deep };
+    await writeFile(
+      join(deepDir, 'panel-layout.json'),
+      JSON.stringify(deep),
+      'utf8',
+    );
+    const secondDeep = await createWorkEntry(wsDeep);
+    expect(secondDeep.entry.id).not.toBe(firstDeep.entry.id);
+
+    // 5) Literal JSON `null` is a present file, NOT confirmed absence, so reuse must skip it.
+    const firstNull = await createWorkEntry(wsLiteralNull);
+    const nullDir = getWorktreeDataDir(wsLiteralNull, firstNull.entry.id);
+    await mkdir(nullDir, { recursive: true });
+    await writeFile(join(nullDir, 'panel-layout.json'), 'null', 'utf8');
+    const secondNull = await createWorkEntry(wsLiteralNull);
+    expect(secondNull.entry.id).not.toBe(firstNull.entry.id);
+
+    // 6) Confirmed absent panel-layout.json (ENOENT) IS eligible for reuse unless skipEmptyEntryReuse is set.
+    const firstAbsent = await createWorkEntry(wsAbsent);
+    const secondAbsent = await createWorkEntry(wsAbsent);
+    expect(secondAbsent.entry.id).toBe(firstAbsent.entry.id);
+    const forcedFresh = await createWorkEntry(wsAbsent, {
+      skipEmptyEntryReuse: true,
+    });
+    expect(forcedFresh.entry.id).not.toBe(firstAbsent.entry.id);
+  });
+});

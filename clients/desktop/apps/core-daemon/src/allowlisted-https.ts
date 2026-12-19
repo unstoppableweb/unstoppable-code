@@ -84,6 +84,12 @@ export interface AllowlistedHttpsRequest {
   /** Body cap; a longer body is `tooLarge`. At most 16 MiB. */
   readonly maxBytes: number;
   readonly signal?: AbortSignal;
+  /**
+   * An `Authorization` value for the request's initial host only: once any
+   * redirect leaves that hostname, the header is permanently dropped for the
+   * rest of the redirect chain. Never logged or returned.
+   */
+  readonly authorization?: string;
 }
 
 export type AllowlistedHttpsFailure =
@@ -313,6 +319,13 @@ export function createAllowlistedHttpsClient(
       };
       try {
         let url = checkedTarget(request.url, allowed);
+        const credentialHost = url.hostname;
+        if (
+          request.authorization !== undefined &&
+          !/^[\x20-\x7e]+$/.test(request.authorization)
+        )
+          throw new RequestFailure('refused');
+        let authorization = request.authorization;
         for (let hop = 0; ; hop += 1) {
           const addresses = await publicAddresses(
             url.hostname,
@@ -322,7 +335,9 @@ export function createAllowlistedHttpsClient(
           const response = await get(
             url,
             addresses,
-            headers,
+            authorization !== undefined
+              ? { ...headers, Authorization: authorization }
+              : headers,
             controller.signal,
           );
           if (!REDIRECT_STATUSES.has(response.status)) {
@@ -345,7 +360,9 @@ export function createAllowlistedHttpsClient(
           } catch {
             throw new RequestFailure('refused');
           }
-          url = checkedTarget(next, allowed);
+          const nextUrl = checkedTarget(next, allowed);
+          if (nextUrl.hostname !== credentialHost) authorization = undefined;
+          url = nextUrl;
         }
       } catch (error) {
         if (timedOut) return { ok: false, reason: 'timeout' };
