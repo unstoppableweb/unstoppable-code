@@ -9377,8 +9377,8 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
   ConnectionView dco_decode_connection_view(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 12)
-      throw Exception('unexpected arr length: expect 12 but see ${arr.length}');
+    if (arr.length != 13)
+      throw Exception('unexpected arr length: expect 13 but see ${arr.length}');
     return ConnectionView(
       computerId: dco_decode_String(arr[0]),
       phase: dco_decode_link_phase(arr[1]),
@@ -9392,6 +9392,7 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
       voiceCall: dco_decode_bool(arr[9]),
       orchestratorName: dco_decode_opt_String(arr[10]),
       orchestratorGlyph: dco_decode_opt_box_autoadd_bot_glyph_view(arr[11]),
+      customBots: dco_decode_list_custom_bot_view(arr[12]),
     );
   }
 
@@ -9515,6 +9516,22 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
   CreditUnit dco_decode_credit_unit(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return CreditUnit.values[raw as int];
+  }
+
+  @protected
+  CustomBotView dco_decode_custom_bot_view(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    final arr = raw as List<dynamic>;
+    if (arr.length != 6)
+      throw Exception('unexpected arr length: expect 6 but see ${arr.length}');
+    return CustomBotView(
+      botId: dco_decode_String(arr[0]),
+      projectId: dco_decode_String(arr[1]),
+      primaryScopeId: dco_decode_String(arr[2]),
+      name: dco_decode_String(arr[3]),
+      glyph: dco_decode_opt_box_autoadd_bot_glyph_view(arr[4]),
+      primaryChatId: dco_decode_opt_String(arr[5]),
+    );
   }
 
   @protected
@@ -10510,6 +10527,12 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
   List<CoworkScopeView> dco_decode_list_cowork_scope_view(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return (raw as List<dynamic>).map(dco_decode_cowork_scope_view).toList();
+  }
+
+  @protected
+  List<CustomBotView> dco_decode_list_custom_bot_view(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return (raw as List<dynamic>).map(dco_decode_custom_bot_view).toList();
   }
 
   @protected
@@ -17059,6 +17082,7 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
     var var_orchestratorGlyph = sse_decode_opt_box_autoadd_bot_glyph_view(
       deserializer,
     );
+    var var_customBots = sse_decode_list_custom_bot_view(deserializer);
     return ConnectionView(
       computerId: var_computerId,
       phase: var_phase,
@@ -17072,6 +17096,7 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
       voiceCall: var_voiceCall,
       orchestratorName: var_orchestratorName,
       orchestratorGlyph: var_orchestratorGlyph,
+      customBots: var_customBots,
     );
   }
 
@@ -17218,6 +17243,25 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
     // Codec=Sse (Serialization based), see doc to use other codecs
     var inner = sse_decode_i_32(deserializer);
     return CreditUnit.values[inner];
+  }
+
+  @protected
+  CustomBotView sse_decode_custom_bot_view(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var var_botId = sse_decode_String(deserializer);
+    var var_projectId = sse_decode_String(deserializer);
+    var var_primaryScopeId = sse_decode_String(deserializer);
+    var var_name = sse_decode_String(deserializer);
+    var var_glyph = sse_decode_opt_box_autoadd_bot_glyph_view(deserializer);
+    var var_primaryChatId = sse_decode_opt_String(deserializer);
+    return CustomBotView(
+      botId: var_botId,
+      projectId: var_projectId,
+      primaryScopeId: var_primaryScopeId,
+      name: var_name,
+      glyph: var_glyph,
+      primaryChatId: var_primaryChatId,
+    );
   }
 
   @protected
@@ -18417,6 +18461,20 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
     var ans_ = <CoworkScopeView>[];
     for (var idx_ = 0; idx_ < len_; ++idx_) {
       ans_.add(sse_decode_cowork_scope_view(deserializer));
+    }
+    return ans_;
+  }
+
+  @protected
+  List<CustomBotView> sse_decode_list_custom_bot_view(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    var len_ = sse_decode_i_32(deserializer);
+    var ans_ = <CustomBotView>[];
+    for (var idx_ = 0; idx_ < len_; ++idx_) {
+      ans_.add(sse_decode_custom_bot_view(deserializer));
     }
     return ans_;
   }
@@ -26532,6 +26590,7 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
       self.orchestratorGlyph,
       serializer,
     );
+    sse_encode_list_custom_bot_view(self.customBots, serializer);
   }
 
   @protected
@@ -26632,6 +26691,20 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
   void sse_encode_credit_unit(CreditUnit self, SseSerializer serializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_i_32(self.index, serializer);
+  }
+
+  @protected
+  void sse_encode_custom_bot_view(
+    CustomBotView self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_String(self.botId, serializer);
+    sse_encode_String(self.projectId, serializer);
+    sse_encode_String(self.primaryScopeId, serializer);
+    sse_encode_String(self.name, serializer);
+    sse_encode_opt_box_autoadd_bot_glyph_view(self.glyph, serializer);
+    sse_encode_opt_String(self.primaryChatId, serializer);
   }
 
   @protected
@@ -27615,6 +27688,18 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
     sse_encode_i_32(self.length, serializer);
     for (final item in self) {
       sse_encode_cowork_scope_view(item, serializer);
+    }
+  }
+
+  @protected
+  void sse_encode_list_custom_bot_view(
+    List<CustomBotView> self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_i_32(self.length, serializer);
+    for (final item in self) {
+      sse_encode_custom_bot_view(item, serializer);
     }
   }
 

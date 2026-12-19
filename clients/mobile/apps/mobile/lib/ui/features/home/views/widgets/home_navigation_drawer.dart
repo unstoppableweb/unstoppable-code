@@ -15,6 +15,7 @@ import 'package:mobile/ui/core/widgets/computer_status_dot.dart';
 import 'package:mobile/ui/core/orchestrator_glyph.dart';
 import 'package:mobile/ui/core/orchestrator_name.dart';
 import 'package:mobile/ui/core/navigation/home_orchestrator_destination.dart';
+import 'package:mobile/ui/core/navigation/home_recent_chats.dart';
 
 /// Chat-style side navigation panel for the authenticated mobile app.
 ///
@@ -40,8 +41,9 @@ import 'package:mobile/ui/core/navigation/home_orchestrator_destination.dart';
 /// [contextHomeTabs] (Timeline and Statistics) sit directly under the context
 /// row they are scoped to; then a Computers section lists [computers] with
 /// their connection, and a tap shows that computer on Home; the remaining
-/// destination rows (the Orchestrator) follow under Agents. Recent chats live
-/// on Home.
+/// destination rows (the Orchestrator) follow under Agents, then the selected
+/// computer's custom Bots, as the desktop's Agents list shows them; a Bot's
+/// row opens its Primary chat through [onOpenBot]. Recent chats live on Home.
 class HomeNavigationDrawer extends StatelessWidget {
   const HomeNavigationDrawer({
     required this.tabs,
@@ -53,6 +55,7 @@ class HomeNavigationDrawer extends StatelessWidget {
     this.onConnectComputer,
     this.onNewChat,
     this.onOpenSettings,
+    this.onOpenBot,
     super.key,
   });
 
@@ -80,6 +83,9 @@ class HomeNavigationDrawer extends StatelessWidget {
 
   /// Opens Settings from the pinned Settings button; null hides the button.
   final VoidCallback? onOpenSettings;
+
+  /// Opens a custom Bot's Primary chat; null leaves the Bots out.
+  final ValueChanged<HomeRecentChat>? onOpenBot;
 
   /// Gap between the pinned buttons and the drawer's side and bottom safe
   /// edges.
@@ -279,6 +285,21 @@ class HomeNavigationDrawer extends StatelessWidget {
           ),
         for (final tab in tabs)
           if (_isAgentRow(tab)) _tabRow(context, tab),
+        if (onOpenBot case final onOpenBot? when tabs.contains(HomeTab.advisor))
+          for (final bot
+              in HomeOrchestratorDestination.maybeOf(context)?.bots ??
+                  const <HomeBotDestination>[])
+            Padding(
+              padding: const EdgeInsets.only(bottom: 4),
+              child: HomeNavigationDrawerRow(
+                key: ValueKey('home-nav-bot-${bot.chat.key}'),
+                glyph: CanopyGlyph.orbit,
+                avatar: bot.glyph ?? const BotGlyphView.default_(),
+                label: bot.name,
+                selected: selectedTab == null && bot.chat.isCurrent(),
+                onTap: () => onOpenBot(bot.chat),
+              ),
+            ),
       ],
     );
   }

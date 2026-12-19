@@ -15,7 +15,7 @@
 use crate::{
     account::Scope,
     api::{
-        AccountView, AppLifecycle, BotGlyphView, ConnectionView, Notice, NoticeCode,
+        AccountView, AppLifecycle, BotGlyphView, ConnectionView, CustomBotView, Notice, NoticeCode,
         SavedComputerView, SetupRow, SwitcherRow,
     },
     bridge::{Inner, RelaySnapshot},
@@ -26,7 +26,7 @@ use crate::{
     ports::Notice as RelayNotice,
     push::{Delivery, Filter, Subscription},
 };
-use cc_domain::chat::bot::BotGlyph;
+use cc_domain::chat::bot::{BOT_PRIMARY_SCOPE_ID, BotGlyph};
 use cc_domain::computers::{
     self as rules, LinkPhase, SetupInputs, SetupStatus, policy, valid_computer_id,
 };
@@ -285,6 +285,8 @@ struct Link {
     orchestrator_kept: bool,
     /// A cue arrived while it ran: read again once it settles.
     orchestrator_again: bool,
+    /// The active custom Bots from the latest `bots:list` read.
+    custom_bots: Vec<rules::CustomBot>,
     /// `_target != null`: a computer to reconnect to.
     target: bool,
     recovery_expired: bool,
@@ -317,6 +319,7 @@ impl Link {
             orchestrator_read: None,
             orchestrator_kept: false,
             orchestrator_again: false,
+            custom_bots: Vec::new(),
             target: false,
             recovery_expired: false,
             revision: 0,
@@ -862,6 +865,7 @@ impl Actor {
             link.voice_call = false;
             link.orchestrator_name = None;
             link.orchestrator_glyph = None;
+            link.custom_bots.clear();
         }
         let (abort, aborted) = watch::channel(false);
         link.connecting = Some(Connecting {
@@ -956,8 +960,9 @@ impl Actor {
         self.read_orchestrator(id);
     }
 
-    /// Reads the Orchestrator's name and avatar from `bots:list`
-    /// (`PhoneOrchestratorIdentity`) for an online link; one read at a time.
+    /// Reads the Orchestrator's name and avatar (`PhoneOrchestratorIdentity`)
+    /// and the custom Bots (`PhoneCustomBot`) from `bots:list` for an online
+    /// link; one read at a time.
     fn read_orchestrator(&mut self, id: &str) {
         let (Some(inner), Some(scope)) = (self.inner.upgrade(), self.scope.clone()) else {
             return;
@@ -996,10 +1001,12 @@ impl Actor {
         });
     }
 
-    /// Applies a `bots:list` read's Orchestrator identity to the link it was
-    /// read for. A failed read, or a computer that predates the identity,
-    /// keeps what the link shows, except a picture kept from before the
-    /// hello, which gives way to the hello's own mark.
+    /// Applies a `bots:list` read to the link it was read for: the custom
+    /// Bots it lists replace the link's, and its Orchestrator identity
+    /// replaces the name and avatar. A failed read keeps both; a computer
+    /// that predates the identity keeps what the link shows, except a
+    /// picture kept from before the hello, which gives way to the hello's own
+    /// mark.
     fn orchestrator_read(&mut self, id: &str, rev: u64, reply: Option<Value>) {
         let Some(link) = self.link_mut(id) else {
             return;
@@ -1011,10 +1018,13 @@ impl Actor {
         if rev != link.revision || !link.online() {
             return;
         }
-        match reply
-            .as_ref()
-            .and_then(|reply| rules::orchestrator_identity(&desktop_value(reply)))
-        {
+        let reply = reply.as_ref().map(desktop_value);
+        // A failed read, or a reply with no `bots` list, keeps the Bots the
+        // link lists.
+        if let Some(bots) = reply.as_ref().and_then(rules::custom_bots) {
+            link.custom_bots = bots;
+        }
+        match reply.as_ref().and_then(rules::orchestrator_identity) {
             Some(identity) => {
                 link.orchestrator_name = identity.name;
                 link.orchestrator_glyph = identity.glyph;
@@ -1057,6 +1067,7 @@ impl Actor {
                 link.voice_call = false;
                 link.orchestrator_name = None;
                 link.orchestrator_glyph = None;
+                link.custom_bots.clear();
                 link.phase = LinkPhase::Failed;
                 link.recovery_expired = true;
                 link.code = None;
@@ -1115,6 +1126,7 @@ impl Actor {
         link.voice_call = false;
         link.orchestrator_name = None;
         link.orchestrator_glyph = None;
+        link.custom_bots.clear();
         self.stop_session(id);
     }
 
@@ -2368,6 +2380,18 @@ impl Actor {
                     voice_call: l.voice_call && l.phase == LinkPhase::Connected,
                     orchestrator_name: l.orchestrator_name.clone(),
                     orchestrator_glyph: l.orchestrator_glyph.as_ref().map(BotGlyphView::from),
+                    custom_bots: l
+                        .custom_bots
+                        .iter()
+                        .map(|bot| CustomBotView {
+                            bot_id: bot.bot_id.clone(),
+                            project_id: bot.project_id.clone(),
+                            primary_scope_id: BOT_PRIMARY_SCOPE_ID.into(),
+                            name: bot.name.clone(),
+                            glyph: bot.glyph.as_ref().map(BotGlyphView::from),
+                            primary_chat_id: bot.primary_chat_id.clone(),
+                        })
+                        .collect(),
                 })
                 .collect(),
         }

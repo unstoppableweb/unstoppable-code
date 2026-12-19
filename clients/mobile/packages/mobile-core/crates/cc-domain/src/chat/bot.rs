@@ -233,6 +233,17 @@ pub fn bot_image_url(value: &Dv) -> Option<String> {
     (host_ok && port_ok).then(|| url.to_owned())
 }
 
+/// `BOT_PRIMARY_SCOPE_ID`: the Bot-level scope in a Bot's project that holds
+/// its Primary chat. Never a work entry.
+pub const BOT_PRIMARY_SCOPE_ID: &str = "home";
+
+/// A custom Bot's own project, `bot--` and its ULID (`projectIdForBotId`);
+/// `None` for the Orchestrator or anything that is not a custom Bot's ID.
+pub fn custom_bot_project_id(bot_id: &str) -> Option<String> {
+    let ulid = bot_id.strip_prefix("bot_")?;
+    is_bot_id(bot_id).then(|| format!("bot--{ulid}"))
+}
+
 /// Whether `project_id` is a Bot's own project: the Orchestrator's
 /// (`app-advisor`) or a custom Bot's (`bot--` and its ULID), as
 /// `botIdForProjectId` reads it.

@@ -1064,6 +1064,9 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   CreditUnit dco_decode_credit_unit(dynamic raw);
 
   @protected
+  CustomBotView dco_decode_custom_bot_view(dynamic raw);
+
+  @protected
   DiffLineKind dco_decode_diff_line_kind(dynamic raw);
 
   @protected
@@ -1280,6 +1283,9 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
 
   @protected
   List<CoworkScopeView> dco_decode_list_cowork_scope_view(dynamic raw);
+
+  @protected
+  List<CustomBotView> dco_decode_list_custom_bot_view(dynamic raw);
 
   @protected
   List<DiffLineView> dco_decode_list_diff_line_view(dynamic raw);
@@ -3454,6 +3460,9 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   CreditUnit sse_decode_credit_unit(SseDeserializer deserializer);
 
   @protected
+  CustomBotView sse_decode_custom_bot_view(SseDeserializer deserializer);
+
+  @protected
   DiffLineKind sse_decode_diff_line_kind(SseDeserializer deserializer);
 
   @protected
@@ -3700,6 +3709,11 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
 
   @protected
   List<CoworkScopeView> sse_decode_list_cowork_scope_view(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  List<CustomBotView> sse_decode_list_custom_bot_view(
     SseDeserializer deserializer,
   );
 
@@ -6491,6 +6505,9 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   void sse_encode_credit_unit(CreditUnit self, SseSerializer serializer);
 
   @protected
+  void sse_encode_custom_bot_view(CustomBotView self, SseSerializer serializer);
+
+  @protected
   void sse_encode_diff_line_kind(DiffLineKind self, SseSerializer serializer);
 
   @protected
@@ -6811,6 +6828,12 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   @protected
   void sse_encode_list_cowork_scope_view(
     List<CoworkScopeView> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_custom_bot_view(
+    List<CustomBotView> self,
     SseSerializer serializer,
   );
 

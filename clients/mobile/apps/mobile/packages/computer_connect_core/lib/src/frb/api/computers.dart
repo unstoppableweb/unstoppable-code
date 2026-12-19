@@ -16,7 +16,7 @@ import 'voice.dart';
 import 'worktrees.dart';
 
 // These functions are ignored because they are not marked as `pub`: `new`, `viewed`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`
 
 // Rust type: RustOpaqueMoi<flutter_rust_bridge::for_generated::RustAutoOpaqueInner<AccountService>>
 abstract class AccountService implements RustOpaqueInterface {
@@ -304,6 +304,10 @@ class ConnectionView {
   /// its hello (CAN-10020): an icon or emoji only; none means its own mark.
   final BotGlyphView? orchestratorGlyph;
 
+  /// The computer's active custom Bots, which the menu lists under Agents
+  /// beside the Orchestrator; none from a computer that predates them.
+  final List<CustomBotView> customBots;
+
   const ConnectionView({
     required this.computerId,
     required this.phase,
@@ -317,6 +321,7 @@ class ConnectionView {
     required this.voiceCall,
     this.orchestratorName,
     this.orchestratorGlyph,
+    required this.customBots,
   });
 
   @override
@@ -332,7 +337,8 @@ class ConnectionView {
       session.hashCode ^
       voiceCall.hashCode ^
       orchestratorName.hashCode ^
-      orchestratorGlyph.hashCode;
+      orchestratorGlyph.hashCode ^
+      const DeepCollectionEquality().hash(customBots);
 
   @override
   bool operator ==(Object other) =>
@@ -350,7 +356,56 @@ class ConnectionView {
           session == other.session &&
           voiceCall == other.voiceCall &&
           orchestratorName == other.orchestratorName &&
-          orchestratorGlyph == other.orchestratorGlyph;
+          orchestratorGlyph == other.orchestratorGlyph &&
+          const DeepCollectionEquality().equals(customBots, other.customBots);
+}
+
+/// A custom Bot of a computer, as the menu lists it.
+class CustomBotView {
+  final String botId;
+
+  /// Its own project.
+  final String projectId;
+
+  /// The scope in [`Self::project_id`] that holds its Primary chat.
+  final String primaryScopeId;
+  final String name;
+
+  /// Its picture's URL, icon or emoji; none for the default mark.
+  final BotGlyphView? glyph;
+
+  /// Its Primary chat; none while it has none.
+  final String? primaryChatId;
+
+  const CustomBotView({
+    required this.botId,
+    required this.projectId,
+    required this.primaryScopeId,
+    required this.name,
+    this.glyph,
+    this.primaryChatId,
+  });
+
+  @override
+  int get hashCode =>
+      botId.hashCode ^
+      projectId.hashCode ^
+      primaryScopeId.hashCode ^
+      name.hashCode ^
+      glyph.hashCode ^
+      primaryChatId.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is CustomBotView &&
+          runtimeType == other.runtimeType &&
+          botId == other.botId &&
+          projectId == other.projectId &&
+          primaryScopeId == other.primaryScopeId &&
+          name == other.name &&
+          glyph == other.glyph &&
+          primaryChatId == other.primaryChatId;
 }
 
 enum LinkPhase {

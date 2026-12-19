@@ -1,5 +1,7 @@
 import 'dart:async';
 
+import 'package:computer_connect_core/computer_connect_core.dart'
+    show BotGlyphView, CustomBotView;
 import 'package:flutter/widgets.dart';
 import 'package:mobile/core/design-system/overlay-action/canopy_overlay_action.dart';
 import 'package:provider/provider.dart';
@@ -97,6 +99,71 @@ final class ComputerChatRows {
         return _cachedTranscript(computerId, chat.ref);
       },
     );
+  }
+
+  /// The menu's row for a custom Bot: its Primary chat, opened in the Bot's
+  /// Primary scope, as the desktop's Bot page lands there. Null while the
+  /// Bot has no Primary, which the phone can't open.
+  HomeRecentChat? bot(
+    String computerId,
+    String computerName,
+    CustomBotView bot,
+  ) {
+    final chatId = bot.primaryChatId;
+    if (chatId == null) return null;
+    final ref = DeviceChatRef(
+      projectId: bot.projectId,
+      worktreeId: bot.primaryScopeId,
+      id: chatId,
+      title: bot.name,
+    );
+    return HomeRecentChat(
+      key: keyFor(computerId, ref),
+      isCurrent: () =>
+          account.sessions.selectedId == computerId &&
+          account.sessions.sessions[computerId]?.chats.state?.ref.key ==
+              ref.key,
+      title: bot.name,
+      computerName: computerName,
+      avatar: bot.glyph ?? const BotGlyphView.default_(),
+      locationLabel: bot.name,
+      activityAt: null,
+      attention: RecentChatAttention.none,
+      open: (context, showChat) =>
+          _openBot(context, computerId, ref, bot.name, showChat),
+    );
+  }
+
+  /// Switches to the Bot's computer, then shows its Primary chat. A Bot's
+  /// chat belongs to the computer, not to a context, so no context check
+  /// applies, and it keeps no saved copy.
+  Future<void> _openBot(
+    BuildContext context,
+    String computerId,
+    DeviceChatRef ref,
+    String botName,
+    Future<void> Function(Widget page) showChat,
+  ) async {
+    final controller = account.sessions.sessions[computerId];
+    if (_opening || controller == null || !controller.chats.online) return;
+    _opening = true;
+    try {
+      final selecting = account.select(computerId);
+      if (!identical(account.sessions.selected, controller)) await selecting;
+      if (!context.mounted ||
+          !identical(account.sessions.selected, controller)) {
+        return;
+      }
+      controller.enterChat();
+      await _showLive(
+        controller,
+        ref,
+        showChat,
+        () => DeviceChatScreen(model: controller.chats, locationLabel: botName),
+      );
+    } finally {
+      _opening = false;
+    }
   }
 
   /// The computer's name for its Orchestrator, where its chats are listed
@@ -299,30 +366,44 @@ final class ComputerChatRows {
       }
       controller.enterChat();
       final preview = _cachedTranscript(computerId, ref);
-      final opening = controller.chats.open(ref);
-      var generation = controller.chats.chats.selectionGeneration;
-      try {
-        await showChat(
-          DeviceChatScreen(
-            model: controller.chats,
-            locationLabel: worktreeName,
-            worktree: controller.activityContext(ref),
-            cachedTranscript: preview == null
-                ? null
-                : (chatKey: ref.key, preview: preview),
-          ),
-        );
-        // The page owned the selection, including tab switches and reconnects
-        // inside it. Read it as the shell leaves the page:
-        // a chat opened after that, while this open finishes, keeps its own.
-        generation = controller.chats.chats.selectionGeneration;
-      } finally {
-        // Navigation must not wait for hydration or a full overview refresh.
-        // Generation checks keep retiring work off the next chat's selection.
-        unawaited(opening.then((_) => controller.restoreOverview(generation)));
-      }
+      await _showLive(
+        controller,
+        ref,
+        showChat,
+        () => DeviceChatScreen(
+          model: controller.chats,
+          locationLabel: worktreeName,
+          worktree: controller.activityContext(ref),
+          cachedTranscript: preview == null
+              ? null
+              : (chatKey: ref.key, preview: preview),
+        ),
+      );
     } finally {
       _opening = false;
+    }
+  }
+
+  /// Opens [ref] on [controller]'s chats, which the caller entered, and lets
+  /// the shell host [page], built once the open started.
+  Future<void> _showLive(
+    ComputerConnectController controller,
+    DeviceChatRef ref,
+    Future<void> Function(Widget page) showChat,
+    Widget Function() page,
+  ) async {
+    final opening = controller.chats.open(ref);
+    var generation = controller.chats.chats.selectionGeneration;
+    try {
+      await showChat(page());
+      // The page owned the selection, including tab switches and reconnects
+      // inside it. Read it as the shell leaves the page:
+      // a chat opened after that, while this open finishes, keeps its own.
+      generation = controller.chats.chats.selectionGeneration;
+    } finally {
+      // Navigation must not wait for hydration or a full overview refresh.
+      // Generation checks keep retiring work off the next chat's selection.
+      unawaited(opening.then((_) => controller.restoreOverview(generation)));
     }
   }
 }

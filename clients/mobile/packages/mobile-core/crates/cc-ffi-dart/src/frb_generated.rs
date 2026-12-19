@@ -11003,6 +11003,8 @@ impl SseDecode for crate::api::computers::ConnectionView {
         let mut var_orchestratorName = <Option<String>>::sse_decode(deserializer);
         let mut var_orchestratorGlyph =
             <Option<crate::api::chats::BotGlyphView>>::sse_decode(deserializer);
+        let mut var_customBots =
+            <Vec<crate::api::computers::CustomBotView>>::sse_decode(deserializer);
         return crate::api::computers::ConnectionView {
             computer_id: var_computerId,
             phase: var_phase,
@@ -11016,6 +11018,7 @@ impl SseDecode for crate::api::computers::ConnectionView {
             voice_call: var_voiceCall,
             orchestrator_name: var_orchestratorName,
             orchestrator_glyph: var_orchestratorGlyph,
+            custom_bots: var_customBots,
         };
     }
 }
@@ -11174,6 +11177,26 @@ impl SseDecode for crate::api::usage::CreditUnit {
             0 => crate::api::usage::CreditUnit::Usd,
             1 => crate::api::usage::CreditUnit::Credits,
             _ => unreachable!("Invalid variant for CreditUnit: {}", inner),
+        };
+    }
+}
+
+impl SseDecode for crate::api::computers::CustomBotView {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_botId = <String>::sse_decode(deserializer);
+        let mut var_projectId = <String>::sse_decode(deserializer);
+        let mut var_primaryScopeId = <String>::sse_decode(deserializer);
+        let mut var_name = <String>::sse_decode(deserializer);
+        let mut var_glyph = <Option<crate::api::chats::BotGlyphView>>::sse_decode(deserializer);
+        let mut var_primaryChatId = <Option<String>>::sse_decode(deserializer);
+        return crate::api::computers::CustomBotView {
+            bot_id: var_botId,
+            project_id: var_projectId,
+            primary_scope_id: var_primaryScopeId,
+            name: var_name,
+            glyph: var_glyph,
+            primary_chat_id: var_primaryChatId,
         };
     }
 }
@@ -12604,6 +12627,20 @@ impl SseDecode for Vec<crate::api::overview::CoworkScopeView> {
         let mut ans_ = Vec::with_capacity(len_ as usize);
         for idx_ in 0..len_ {
             ans_.push(<crate::api::overview::CoworkScopeView>::sse_decode(
+                deserializer,
+            ));
+        }
+        return ans_;
+    }
+}
+
+impl SseDecode for Vec<crate::api::computers::CustomBotView> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut len_ = <i32>::sse_decode(deserializer);
+        let mut ans_ = Vec::with_capacity(len_ as usize);
+        for idx_ in 0..len_ {
+            ans_.push(<crate::api::computers::CustomBotView>::sse_decode(
                 deserializer,
             ));
         }
@@ -20943,6 +20980,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::computers::ConnectionView {
             self.voice_call.into_into_dart().into_dart(),
             self.orchestrator_name.into_into_dart().into_dart(),
             self.orchestrator_glyph.into_into_dart().into_dart(),
+            self.custom_bots.into_into_dart().into_dart(),
         ]
         .into_dart()
     }
@@ -21144,6 +21182,31 @@ impl flutter_rust_bridge::IntoIntoDart<crate::api::usage::CreditUnit>
     for crate::api::usage::CreditUnit
 {
     fn into_into_dart(self) -> crate::api::usage::CreditUnit {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::api::computers::CustomBotView {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.bot_id.into_into_dart().into_dart(),
+            self.project_id.into_into_dart().into_dart(),
+            self.primary_scope_id.into_into_dart().into_dart(),
+            self.name.into_into_dart().into_dart(),
+            self.glyph.into_into_dart().into_dart(),
+            self.primary_chat_id.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for crate::api::computers::CustomBotView
+{
+}
+impl flutter_rust_bridge::IntoIntoDart<crate::api::computers::CustomBotView>
+    for crate::api::computers::CustomBotView
+{
+    fn into_into_dart(self) -> crate::api::computers::CustomBotView {
         self
     }
 }
@@ -28748,6 +28811,7 @@ impl SseEncode for crate::api::computers::ConnectionView {
         <bool>::sse_encode(self.voice_call, serializer);
         <Option<String>>::sse_encode(self.orchestrator_name, serializer);
         <Option<crate::api::chats::BotGlyphView>>::sse_encode(self.orchestrator_glyph, serializer);
+        <Vec<crate::api::computers::CustomBotView>>::sse_encode(self.custom_bots, serializer);
     }
 }
 
@@ -28853,6 +28917,18 @@ impl SseEncode for crate::api::usage::CreditUnit {
             },
             serializer,
         );
+    }
+}
+
+impl SseEncode for crate::api::computers::CustomBotView {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <String>::sse_encode(self.bot_id, serializer);
+        <String>::sse_encode(self.project_id, serializer);
+        <String>::sse_encode(self.primary_scope_id, serializer);
+        <String>::sse_encode(self.name, serializer);
+        <Option<crate::api::chats::BotGlyphView>>::sse_encode(self.glyph, serializer);
+        <Option<String>>::sse_encode(self.primary_chat_id, serializer);
     }
 }
 
@@ -29916,6 +29992,16 @@ impl SseEncode for Vec<crate::api::overview::CoworkScopeView> {
         <i32>::sse_encode(self.len() as _, serializer);
         for item in self {
             <crate::api::overview::CoworkScopeView>::sse_encode(item, serializer);
+        }
+    }
+}
+
+impl SseEncode for Vec<crate::api::computers::CustomBotView> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <i32>::sse_encode(self.len() as _, serializer);
+        for item in self {
+            <crate::api::computers::CustomBotView>::sse_encode(item, serializer);
         }
     }
 }

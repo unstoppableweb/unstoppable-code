@@ -97,6 +97,24 @@ pub struct ConnectionView {
     /// The avatar the person picked for the computer's Orchestrator, from
     /// its hello (CAN-10020): an icon or emoji only; none means its own mark.
     pub orchestrator_glyph: Option<super::chats::BotGlyphView>,
+    /// The computer's active custom Bots, which the menu lists under Agents
+    /// beside the Orchestrator; none from a computer that predates them.
+    pub custom_bots: Vec<CustomBotView>,
+}
+
+/// A custom Bot of a computer, as the menu lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CustomBotView {
+    pub bot_id: String,
+    /// Its own project.
+    pub project_id: String,
+    /// The scope in [`Self::project_id`] that holds its Primary chat.
+    pub primary_scope_id: String,
+    pub name: String,
+    /// Its picture's URL, icon or emoji; none for the default mark.
+    pub glyph: Option<super::chats::BotGlyphView>,
+    /// Its Primary chat; none while it has none.
+    pub primary_chat_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -234,6 +252,18 @@ impl From<cc_core::AccountView> for AccountView {
                     voice_call: c.voice_call,
                     orchestrator_name: c.orchestrator_name,
                     orchestrator_glyph: c.orchestrator_glyph.map(Into::into),
+                    custom_bots: c
+                        .custom_bots
+                        .into_iter()
+                        .map(|b| CustomBotView {
+                            bot_id: b.bot_id,
+                            project_id: b.project_id,
+                            primary_scope_id: b.primary_scope_id,
+                            name: b.name,
+                            glyph: b.glyph.map(Into::into),
+                            primary_chat_id: b.primary_chat_id,
+                        })
+                        .collect(),
                 })
                 .collect(),
         }

@@ -14,6 +14,7 @@ import 'package:mobile/ui/features/device_link/computer_connect/details_picker.d
 import 'package:mobile/ui/features/device_link/computer_connect/screen.dart';
 import 'package:mobile/ui/core/navigation/home_orchestrator_destination.dart';
 import 'package:mobile/ui/features/device_link/computer_connect/orchestrator/screen.dart';
+import 'package:mobile/ui/features/device_link/computer_connect/computer_chat_row.dart';
 import 'package:mobile/ui/features/device_link/computer_connect/recent_chats.dart';
 import 'package:mobile/ui/core/navigation/home_computers.dart';
 import 'package:mobile/ui/core/navigation/home_recent_chats.dart';
@@ -141,6 +142,24 @@ class _ComputerConnectScopeState extends State<ComputerConnectScope>
     );
   }
 
+  /// The selected computer's custom Bots that have a Primary chat to open,
+  /// while it is online to open them.
+  static List<HomeBotDestination> _botDestinations(
+    ComputerAccountModel account,
+    ComputerChatRows rows,
+  ) {
+    final id = account.sessions.selectedId;
+    final controller = account.sessions.selected;
+    if (id == null || controller == null || !controller.chats.online) {
+      return const [];
+    }
+    return [
+      for (final bot in controller.chats.connection.customBots)
+        if (rows.bot(id, account.selectedName ?? '', bot) case final chat?)
+          HomeBotDestination(name: bot.name, glyph: bot.glyph, chat: chat),
+    ];
+  }
+
   Widget _buildDestinations(BuildContext context) {
     final account = _account;
     final recentChats = _recentChats;
@@ -198,6 +217,7 @@ class _ComputerConnectScopeState extends State<ComputerConnectScope>
             ),
             glyph:
                 account.sessions.selected?.chats.connection.orchestratorGlyph,
+            bots: _botDestinations(account, recentChats.rows),
             child: child!,
           ),
         ),

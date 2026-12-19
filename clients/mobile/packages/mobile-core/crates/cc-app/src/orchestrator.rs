@@ -50,9 +50,8 @@ use tokio::{
 
 /// `orchestratorProjectId`.
 pub(crate) const PROJECT: &str = "app-advisor";
-/// `BOT_PRIMARY_SCOPE_ID`: the Bot-level scope that holds the Orchestrator's
-/// Primary chat. Never a work entry.
-const PRIMARY_SCOPE: &str = "home";
+/// The Bot-level scope that holds the Orchestrator's Primary chat.
+const PRIMARY_SCOPE: &str = cc_domain::chat::bot::BOT_PRIMARY_SCOPE_ID;
 /// `_event`'s single delay: one bounded refresh, not a debounce that busy
 /// chats can starve.
 const REFRESH: Duration = Duration::from_millis(500);

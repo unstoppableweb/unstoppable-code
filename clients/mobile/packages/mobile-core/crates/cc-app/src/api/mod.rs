@@ -65,8 +65,8 @@ pub use composer::{
 /// The catalog row view of a model, shared with Home's options (P8).
 pub(crate) use composer::{model_row, question_item};
 pub use computers::{
-    AccountService, AccountView, AppLifecycle, ConnectionService, ConnectionView, LinkPhase,
-    Notice, NoticeCode, SavedComputerView, SetupRow, StatusTone, SwitcherRow,
+    AccountService, AccountView, AppLifecycle, ConnectionService, ConnectionView, CustomBotView,
+    LinkPhase, Notice, NoticeCode, SavedComputerView, SetupRow, StatusTone, SwitcherRow,
 };
 pub use diagnostics::{CacheScope, Diagnostics, HttpHeader, HttpRequest, HttpResponse};
 pub use errors::{CoreFailure, FailureKind};

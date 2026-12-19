@@ -7,6 +7,7 @@ import 'package:computer_connect_core/computer_connect_core.dart'
         BotGlyphView,
         BotGlyphView_ImageUrl,
         BotIdentityView,
+        CustomBotView,
         VoiceCapabilitiesView,
         VoiceEventView,
         VoiceStartView;
@@ -52,7 +53,9 @@ import '../support/rust_test_computer.dart';
 // names after the hello reaches the phone's connection as its cloud URL, and
 // a `bots:changed` push (a picture stored, Reset) reads it again without a
 // reconnect, as it does the open Bot chat's identity. Drawn where the
-// picture can't load, the Orchestrator's own mark shows. Every kind of Bot
+// picture can't load, the Orchestrator's own mark shows. The custom Bots it
+// lists after the Orchestrator reach the connection, which the menu lists
+// under Agents, and follow the same push. Every kind of Bot
 // glyph, and voice mode's product mark, is a circle, so it sits evenly
 // inside voice mode's round rings.
 //
@@ -375,12 +378,19 @@ void main() {
 
     test('follows the picture the computer stores, and its Reset', () async {
       Object? identity = {'name': 'Juniper', 'imageUrl': url};
+      const quill = 'bot_01m9zvx6rrebc8brr8wr269a40';
+      var customBots = <Object?>[
+        {'botId': quill, 'primaryChatId': 'p1', 'name': 'Quill'},
+        // Not a custom Bot's ID: never listed.
+        {'botId': 'bot_bad', 'primaryChatId': 'p2', 'name': 'Bad'},
+      ];
       final computer = FakeDesktopComputer(
         answers: {
           ...fakeInventoryAnswers(),
           'bots:list': (_) => {
             'bots': [
               {'botId': 'app_advisor', 'primaryChatId': null},
+              ...customBots,
             ],
             'orchestrator': ?identity,
           },
@@ -396,11 +406,22 @@ void main() {
         await until(() => glyph() != null);
         expect(glyph(), const BotGlyphView.imageUrl(url: url));
         expect(link.connection.orchestratorName, 'Juniper');
-        // Reset: the computer's next read names no picture.
+        expect(link.connection.customBots, const [
+          CustomBotView(
+            botId: quill,
+            projectId: 'bot--01m9zvx6rrebc8brr8wr269a40',
+            primaryScopeId: 'home',
+            name: 'Quill',
+            primaryChatId: 'p1',
+          ),
+        ]);
+        // Reset, and the Bot archived: the next read names neither.
         identity = <String, Object?>{};
+        customBots = [];
         computer.pushChannel('bots:changed');
         await until(() => glyph() == null);
         expect(link.connection.orchestratorName, isNull);
+        expect(link.connection.customBots, isEmpty);
         // An older computer names none: what the phone shows stands.
         identity = {'imageUrl': url};
         computer.pushChannel('bots:changed');

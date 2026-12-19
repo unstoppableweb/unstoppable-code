@@ -2,7 +2,7 @@
 //! (`lib/device_link/desktop/saved_connection.dart`), and the status and
 //! timing rules of the account and its connections
 //! (`lib/ui/features/device_link/computer_connect/`).
-use crate::chat::bot::{BotGlyph, bot_glyph, bot_image_url};
+use crate::chat::bot::{BotGlyph, bot_glyph, bot_image_url, custom_bot_project_id};
 use crate::dart::Dv;
 
 /// A desktop device id: `^[A-Za-z0-9_-]{22}$` (base64url of 16 bytes).
@@ -210,6 +210,61 @@ pub fn orchestrator_identity(reply: &Dv) -> Option<OrchestratorIdentity> {
             .map(|url| BotGlyph::ImageUrl { url })
             .or_else(|| orchestrator_glyph(identity.get("glyph"))),
     })
+}
+
+/// A custom Bot as a phone's `bots:list` lists it after the Orchestrator
+/// (`PhoneCustomBot`): an active Bot the desktop's Agents list shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CustomBot {
+    pub bot_id: String,
+    /// Its own project, `bot--` and its ULID, whose Primary scope holds its
+    /// Primary chat.
+    pub project_id: String,
+    pub name: String,
+    /// Its picture's URL when there is one, else its icon or emoji; `None`
+    /// for the default mark.
+    pub glyph: Option<BotGlyph>,
+    /// The chat a person's send may address in its Primary scope; `None`
+    /// while it has none.
+    pub primary_chat_id: Option<String>,
+}
+
+/// The reply's custom Bots, in the computer's order; `None` when the reply
+/// has no `bots` list, which says nothing about them. An entry that isn't a
+/// custom Bot's (the Orchestrator's), has no valid ID or no name, or repeats
+/// a Bot already listed, is left out; a computer that predates them lists
+/// none.
+pub fn custom_bots(reply: &Dv) -> Option<Vec<CustomBot>> {
+    let bots = reply.get("bots").elements()?;
+    let mut seen = std::collections::HashSet::new();
+    let bots = bots
+        .into_iter()
+        .filter_map(|bot| {
+            let bot_id = bot.get("botId").as_str()?;
+            if !seen.insert(bot_id) {
+                return None;
+            }
+            let project_id = custom_bot_project_id(bot_id)?;
+            let name = bot.get("name").as_str()?.trim();
+            if name.is_empty() || name.encode_utf16().count() > BOT_NAME_MAX_LENGTH {
+                return None;
+            }
+            Some(CustomBot {
+                bot_id: bot_id.to_owned(),
+                project_id,
+                name: name.to_owned(),
+                glyph: bot_image_url(bot.get("imageUrl"))
+                    .map(|url| BotGlyph::ImageUrl { url })
+                    .or_else(|| orchestrator_glyph(bot.get("glyph"))),
+                primary_chat_id: bot
+                    .get("primaryChatId")
+                    .as_str()
+                    .filter(|id| !id.is_empty())
+                    .map(String::from),
+            })
+        })
+        .collect();
+    Some(bots)
 }
 
 /// Timing policies of the account and its connections. Each cites the Dart

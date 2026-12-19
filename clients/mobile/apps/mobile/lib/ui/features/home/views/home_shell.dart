@@ -422,6 +422,9 @@ class _HomeShellState extends State<HomeShell>
                                               HomeTab.account,
                                             )
                                           : null,
+                                      // Opens as a Recent row's chat does,
+                                      // which closes the menu.
+                                      onOpenBot: _openRecentChat,
                                     );
                                   },
                                 ),
