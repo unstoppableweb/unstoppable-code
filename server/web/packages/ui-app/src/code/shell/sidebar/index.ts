@@ -84,7 +84,9 @@ export * from './sidebar-ordering';
 export * from './standalone-work-entries';
 export {
   SidebarListMemoryContext,
+  sidebarSectionsListMemory,
   useProjectListPagination,
+  type SidebarListMemory,
 } from './useProjectListPagination';
 export {
   SIDEBAR_NAVIGATION_MASK_EDGE_PX,
@@ -119,3 +121,8 @@ export {
   SidebarAutoDeleteNotice,
 } from '../SidebarAutoDelete';
 export * from './SettingsSearchResults';
+export {
+  CustomizeSidebarModal,
+  type CustomizeSidebarLayout,
+  type CustomizeSidebarModalProps,
+} from './CustomizeSidebarModal';

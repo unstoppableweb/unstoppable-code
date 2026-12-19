@@ -3627,9 +3627,7 @@ function RemoteControlStandaloneChatView({
     state.standaloneChats.find((c) => c.localId === resolvedChatId),
   );
   // The first send that steers wears the first-steer note (CAN-10306).
-  const noteSteeredSend = useFirstSteerNoteArming(
-    coworkSteer.steerByDefaultEnabled,
-  );
+  const noteSteeredSend = useFirstSteerNoteArming();
   const standaloneChatsRef = useRef(state.standaloneChats);
   useLayoutEffect(() => {
     standaloneChatsRef.current = state.standaloneChats;

@@ -9,7 +9,7 @@
 // ---------------------------------------------------------------------------
 
 import 'server-only';
-import { BOT_TRIGGER_SOURCES } from '@canopy/protocol/bots';
+import { BOT_TRIGGER_CLOUD_SOURCES } from '@canopy/protocol/bots/bot-trigger-delivery';
 import { prisma } from '@/lib/prisma';
 import type { BotTriggerDeliveryStore, BotTriggerIdentity } from './delivery';
 
@@ -55,7 +55,7 @@ export const PRISMA_BOT_TRIGGER_DELIVERY_STORE: BotTriggerDeliveryStore = {
     });
     const identities: BotTriggerIdentity[] = [];
     for (const group of groups) {
-      const source = BOT_TRIGGER_SOURCES.find(
+      const source = BOT_TRIGGER_CLOUD_SOURCES.find(
         (known) => known === group.source,
       );
       if (source !== undefined)

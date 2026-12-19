@@ -25,6 +25,7 @@ import {
   WorkerAgentHelperUsageSchema,
   type WorkerAgentHelperKind,
 } from './agent-helpers';
+import { WORKER_AGENT_APPROVAL_MODES } from './agent-turns';
 
 /*
  * `worker.agent.hostRequests` and `worker.agent.hostRequest.respond`
@@ -51,6 +52,14 @@ import {
  *   non-secret route flags only—never keys, tokens, headers, URLs,
  *   environment values, or account-proxy connection ids. (Leased proxy routes
  *   for real daemon turns arrive with provider spawn.)
+ * - `claudeWorker.approval.open` / `claudeWorker.approval.check` /
+ *   `claudeWorker.approval.close` (CAN-9909 B2): a Claude worker the daemon
+ *   runs asks the owner's shared approval service about each tool call. The
+ *   owner keeps one unattended approval session per open worker session
+ *   (no window, so a check that would prompt is denied) and answers allow or
+ *   deny. Fail closed: an unknown or closed session, an owner that did not
+ *   opt in, no answer, or a timeout is a denial. Inert until the daemon
+ *   worker runner (B4) raises them.
  * Only the owner holds `worker.agent.host`; interface callers never reach
  * these operations.
  */
@@ -64,6 +73,9 @@ export const WORKER_AGENT_HOST_REQUEST_KINDS = [
   'owner.wakeLock.release',
   'owner.model.routing',
   'owner.model.invocation',
+  'claudeWorker.approval.open',
+  'claudeWorker.approval.check',
+  'claudeWorker.approval.close',
 ] as const;
 export type WorkerAgentHostRequestKind =
   (typeof WORKER_AGENT_HOST_REQUEST_KINDS)[number];
@@ -135,6 +147,66 @@ const ownerModelReqBase = {
   workOwner: boundOwner,
 };
 
+/*
+ * Claude worker tool approvals (CAN-9909 B2). The worker session id is the
+ * daemon's own id for one worker launch; the owner answers checks only for
+ * a session it opened and has not closed.
+ */
+
+/** At most this many Claude worker approval sessions are open on an owner. */
+export const WORKER_AGENT_CLAUDE_WORKER_APPROVAL_SESSIONS_MAX = 64;
+/** The largest tool input, as JSON, an approval check carries. */
+export const WORKER_AGENT_CLAUDE_WORKER_TOOL_INPUT_MAX = 1_048_576;
+
+/**
+ * The fixed session rules a worker launch may ask for, the same ones the
+ * desktop worker service seeds: native tool discovery, the structured
+ * result tool, the Ledger tools and the pipeline agent action tools. A
+ * daemon never names a rule target of its own.
+ */
+export const WORKER_AGENT_CLAUDE_WORKER_APPROVAL_ALLOWANCES = [
+  'toolSearch',
+  'reportStructuredResult',
+  'ledgerTools',
+  'pipelineAgentActions',
+] as const;
+export type WorkerAgentClaudeWorkerApprovalAllowance =
+  (typeof WORKER_AGENT_CLAUDE_WORKER_APPROVAL_ALLOWANCES)[number];
+
+const workerSessionId = z.string().min(1).max(128);
+
+export const WorkerAgentClaudeWorkerApprovalOpenRequestSchema = z.strictObject({
+  kind: z.literal('claudeWorker.approval.open'),
+  workerSessionId,
+  /**
+   * The workspace and worktree whose approval rules apply. No chat id: a
+   * worker's session never stands in for a chat's own approval session.
+   */
+  workspaceId: optId,
+  worktreeId: optId,
+  /** The worker's working directory, which tool paths are checked against. */
+  cwd: z.string().min(1).max(4_096),
+  mode: z.enum(WORKER_AGENT_APPROVAL_MODES),
+  /** The launch runs in plan mode: read-only tools only. */
+  planMode: flag,
+  allowances: z
+    .array(z.enum(WORKER_AGENT_CLAUDE_WORKER_APPROVAL_ALLOWANCES))
+    .max(WORKER_AGENT_CLAUDE_WORKER_APPROVAL_ALLOWANCES.length),
+});
+
+export const WorkerAgentClaudeWorkerApprovalCheckRequestSchema = z.strictObject(
+  {
+    kind: z.literal('claudeWorker.approval.check'),
+    workerSessionId,
+    /** Claude's `tool_name`, `tool_input` and `tool_use_id`, as the hook got them. */
+    toolName: z.string().min(1).max(256),
+    toolInput: canopyJsonValueSchemaWithin(
+      WORKER_AGENT_CLAUDE_WORKER_TOOL_INPUT_MAX,
+    ),
+    toolUseId: optId,
+  },
+);
+
 export const WorkerAgentHostActionRequestSchema = z.discriminatedUnion('kind', [
   WorkerAgentHelperPolicyCheckRequestSchema,
   WorkerAgentHelperRouteResolveRequestSchema,
@@ -155,6 +227,12 @@ export const WorkerAgentHostActionRequestSchema = z.discriminatedUnion('kind', [
     kind: z.literal('owner.model.invocation'),
     harness: ownerModelHarness,
     ...ownerModelReqBase,
+  }),
+  WorkerAgentClaudeWorkerApprovalOpenRequestSchema,
+  WorkerAgentClaudeWorkerApprovalCheckRequestSchema,
+  z.strictObject({
+    kind: z.literal('claudeWorker.approval.close'),
+    workerSessionId,
   }),
 ]);
 export type WorkerAgentHostActionRequest = z.output<
@@ -302,6 +380,16 @@ export const WorkerAgentHostResultSchema = z.discriminatedUnion('status', [
     status: z.literal('model.invocation'),
     invocation: ownerModelInvocation,
   }),
+  z.strictObject({ status: z.literal('claudeWorker.approval.opened') }),
+  z.strictObject({
+    /** The owner's decision on one tool call; anything but allow is a deny. */
+    status: z.literal('claudeWorker.approval.decision'),
+    decision: z.enum(['allow', 'deny']),
+    message: message.optional(),
+    /** The denial also stops the worker's turn. */
+    stopTurn: z.literal(true).optional(),
+  }),
+  z.strictObject({ status: z.literal('claudeWorker.approval.closed') }),
   z.strictObject({
     status: z.literal('failure'),
     /** The owner's refusal, such as a model no billing source pays for. */
@@ -315,10 +403,11 @@ export type WorkerAgentHostResult = z.output<
 /**
  * Minor schema revisions the agent worker advertises. Revision 2 of
  * `worker.agent.hostRequests` admits `proxyFreeHelperRoutes`, so an owner
- * sends it only to a worker that advertises 2 (CAN-9909 QR-4).
+ * sends it only to a worker that advertises 2 (CAN-9909 QR-4). Revision 3
+ * admits `claudeWorkerToolApprovals` (CAN-9909 B2), likewise.
  */
 export const WORKER_AGENT_HOST_REQUEST_SCHEMA_REVISIONS = {
-  'worker.agent.hostRequests': 2,
+  'worker.agent.hostRequests': 3,
 } as const;
 
 export const WorkerAgentHostRequestsParamsSchema = z.strictObject({
@@ -331,6 +420,13 @@ export const WorkerAgentHostRequestsParamsSchema = z.strictObject({
    * request itself for any other owner.
    */
   proxyFreeHelperRoutes: z.literal(true).optional(),
+  /**
+   * Revision 3: this owner answers Claude worker tool approvals on its
+   * shared approval service. The worker raises `claudeWorker.approval.*`
+   * only to an owner that says so, and denies the call itself for any
+   * other owner (CAN-9909 B2).
+   */
+  claudeWorkerToolApprovals: z.literal(true).optional(),
   _meta: CanopyQueryRequestMetadataSchema.optional(),
 });
 
@@ -384,7 +480,7 @@ export const WORKER_AGENT_HOST_REQUEST_STREAM_DEFINITIONS =
     'worker.agent.hostRequests': defineCanopyStream({
       plane: 'worker',
       domain: 'agent',
-      version: 2,
+      version: 3,
       placement: 'target-selectable',
       idempotency: 'inherent',
       requiredGrants: [WORKER_AGENT_GRANTS.host],

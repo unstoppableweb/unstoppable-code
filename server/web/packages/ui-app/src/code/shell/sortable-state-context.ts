@@ -1,5 +1,6 @@
 import { createContext } from 'react';
 import type { useSortable } from '@dnd-kit/sortable';
+import type { SidebarDragFrameStore } from './sidebar-drag';
 
 /**
  * The dnd-kit sortable state a wrapper shares with the handles and header
@@ -20,14 +21,9 @@ export const WorktreeSortableStateContext =
   createContext<SortableHandleState | null>(null);
 
 /**
- * Where a project drag would land: the project under the pointer and the edge
- * of it the dragged project would take. Provided by the sortable list, read by
- * the section it marks, so the line is seated inside that project.
+ * Where a project drag would land, frame by frame: the project under the
+ * pointer and the edge of it the dragged project would take. Provided by the
+ * sortable list as a store, so only the line inside that project re-renders.
  */
-export interface WorkspaceDropIndicatorState {
-  readonly workspaceLocalId: string;
-  readonly position: 'before' | 'after';
-}
-
 export const WorkspaceDropIndicatorContext =
-  createContext<WorkspaceDropIndicatorState | null>(null);
+  createContext<SidebarDragFrameStore | null>(null);

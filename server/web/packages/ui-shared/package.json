@@ -73,6 +73,7 @@
     "./lib/condensedCount": "./src/lib/condensedCount.ts",
     "./lib/badge": "./src/lib/badge.ts",
     "./lib/cron-description": "./src/lib/cron-description.ts",
+    "./lib/schedule-presets": "./src/lib/schedule-presets.ts",
     "./lib/github-tree-url": "./src/lib/github-tree-url.ts",
     "./lib/security-audit": "./src/lib/security-audit.ts",
     "./lib/sandboxed-html": "./src/lib/sandboxed-html.ts",

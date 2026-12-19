@@ -232,7 +232,7 @@ export const VAULT_ERROR_SPECS = {
     retry: NEVER,
     message: 'This core does not serve a seed for this family.',
     meaning:
-      "The family has no active, labeled row written by the family operation, or its seed mode isn't served under its custody (`newest-wins` until CAN-10239). Only `user-environment-secrets` is served today; every other family answers this code. The caller keeps its legacy store.",
+      "The family has no active, labeled row written by the family operation, or its seed mode isn't served under its custody (`newest-wins` until CAN-10239). `user-environment-secrets` is served, and on Windows `remote-control-device-key.mirror` (CAN-5865); every other family answers this code. The caller keeps its legacy store.",
     required: [],
     optional: [],
   },
@@ -268,7 +268,7 @@ export const VAULT_ERROR_SPECS = {
     retry: NEVER,
     message: 'The vault refused this seed.',
     meaning:
-      "The family's seed mode or fence refused the write, or its outcome could not be confirmed: a cleared `create-only` family stays cleared until a save, committed bytes are never overwritten, the family can't decode the material as its document, or the vault's copy changed while the seed ran. A legacy copy that changed while the seed ran is `core.vault.family.staleGeneration` instead. The caller keeps its legacy store.",
+      "The family's seed mode or fence refused the write, or its outcome could not be confirmed: a cleared `create-only` family stays cleared until a save, committed bytes are never overwritten, the family can't decode the material as its document, the vault's copy changed while the seed ran, or, for the Windows device key, the spawn owner epoch is closed, the seal doesn't open or the key doesn't match its public record. A legacy copy that changed while the seed ran is `core.vault.family.staleGeneration` instead. The caller keeps its legacy store.",
     required: [],
     optional: [],
   },

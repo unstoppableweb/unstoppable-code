@@ -66,6 +66,7 @@ import {
 } from 'react';
 import type { SharedMultiRepoCreationStatus } from '@canopy/protocol/org-projects';
 import type {
+  BotSchedulesRead,
   BotTriggersRead,
   CanopyCapabilities,
   CanopyClient,
@@ -164,7 +165,10 @@ import {
   COMPOSER_HERO_CHROME_ROW_CLASSNAME,
 } from './composer-hero-layout';
 import { ComposerLegalFootnote } from './composer-legal-footnote';
-import type { RemoteControlOpenIntent } from './remote-control-open-intent';
+import {
+  botIdOfOpenIntent,
+  type RemoteControlOpenIntent,
+} from './remote-control-open-intent';
 import { BrandLogo } from '@/components/canopy-logo';
 import {
   rebindNewTaskFileReferences,
@@ -210,6 +214,7 @@ import {
   botPinNames,
   WebBotTriggersTab,
 } from '@/components/bots/web-bot-triggers-tab';
+import { WebBotSchedulesTab } from '@/components/bots/web-bot-schedules-tab';
 import { LifecycleJournalQuarantineHost } from '@canopy/ui-app/lifecycle-journal';
 import {
   ProjectDeletionDiscardHost,
@@ -301,11 +306,8 @@ import {
   type ChatRouteHost,
   type ChatRouteTarget,
 } from './use-chat-route-sync';
-import {
-  readPersistedWorkspaceCollapse,
-  writePersistedWorkspaceCollapse,
-  type PersistedWorkspaceCollapse,
-} from './remote-control-workspace-collapse-persistence';
+import { useOptionalSidebarSectionCollapsed } from './sidebar/web-sidebar-sections';
+import { useSidebarSectionsStore } from './sidebar/sidebar-context';
 import { useRemoteControlModPanePanelSync } from './panels/remote-control-mod-pane-panels';
 import {
   CodeShell,
@@ -1227,6 +1229,12 @@ function RemoteControlShellContent({
 }: RemoteControlShellProps): ReactNode {
   const optimisticSidebarOrder = useOptimisticSidebarOrder(
     sidebarState ?? state,
+    // An acknowledged reorder the pushed projection never showed.
+    () =>
+      void onSendCommand({
+        type: 'portal.state.request',
+        payload: { scope: 'overview', refresh: true },
+      }).catch(() => {}),
   );
   const { catalog: organizationProjectCatalog } =
     useRemoteControlOrgProjectCatalog();
@@ -1584,33 +1592,30 @@ function RemoteControlShellContent({
     readonly nonce: number;
     readonly contextProject?: BotContextProject;
   }>({ nonce: 0 });
-  const [botsSectionCollapsed, setBotsSectionCollapsed] = useState(false);
+  // The Bots section's collapse is the account's, in the sidebar sections
+  // store, so it holds across routes and reloads as desktop's does.
+  const sidebarSections = useSidebarSectionsStore();
+  const botsSectionCollapsed = useOptionalSidebarSectionCollapsed(
+    sidebarSections,
+    'bots',
+  );
+  const setBotsSectionCollapsed = (collapsed: boolean): void => {
+    void sidebarSections?.setSectionCollapsed('bots', collapsed);
+  };
   const [advisorSessionId, setAdvisorSessionId] = useState(sessionId);
   if (advisorSessionId !== sessionId) {
     setAdvisorSessionId(sessionId);
     setAppAdvisorOpen(false);
   }
 
-  // Sidebar collapse the user chose, restored across reloads. Per-workspace
-  // choices also mirror to the paired desktop (`workspace.update`) so its
-  // sidebar index remembers them; the browser copy keeps cloud-only
-  // workspaces right and covers the window before the first snapshot.
-  const [workspaceCollapse, setWorkspaceCollapse] =
-    useState<PersistedWorkspaceCollapse>(() =>
-      readPersistedWorkspaceCollapse(sessionId),
-    );
+  // The sidebar sections store keeps each project's collapse for the
+  // account (restored across reloads, right for cloud-only workspaces and
+  // before the first snapshot). Each choice also mirrors to the paired
+  // desktop (`workspace.update`) so its sidebar index remembers it.
   const handleWorkspaceCollapsedChange = (
     workspaceLocalId: string,
     collapsed: boolean,
   ): void => {
-    setWorkspaceCollapse((current) => {
-      const next: PersistedWorkspaceCollapse = {
-        ...current,
-        workspaces: { ...current.workspaces, [workspaceLocalId]: collapsed },
-      };
-      writePersistedWorkspaceCollapse(sessionId, next);
-      return next;
-    });
     if (
       remoteControlClient &&
       !isWorkspaceCommandDisabled?.(workspaceLocalId)
@@ -1624,16 +1629,6 @@ function RemoteControlShellContent({
           // A view preference: the local copy already holds the choice.
         });
     }
-  };
-  const handleWorkspacesSectionCollapsedChange = (collapsed: boolean): void => {
-    setWorkspaceCollapse((current) => {
-      const next: PersistedWorkspaceCollapse = {
-        ...current,
-        section: collapsed,
-      };
-      writePersistedWorkspaceCollapse(sessionId, next);
-      return next;
-    });
   };
   const [selectedAppAdvisorWorkEntryId, setSelectedAppAdvisorWorkEntryId] =
     useState<string | null>(null);
@@ -1941,6 +1936,10 @@ function RemoteControlShellContent({
   // which intent was applied so repeats and re-renders do nothing.
   const [appliedOpenIntent, setAppliedOpenIntent] =
     useState<RemoteControlOpenIntent | null>(null);
+  // A Bots row handed off from another route: the Bots list or a Bot's
+  // page, opened once the computer's Bots are listed (below).
+  const [pendingBotsIntent, setPendingBotsIntent] =
+    useState<RemoteControlOpenIntent | null>(null);
   // The `workspaceLanding` request already landed on, so a repeat render
   // never re-asserts the landing over a newer user selection.
   const [landedWorkspace, setLandedWorkspace] =
@@ -1956,8 +1955,12 @@ function RemoteControlShellContent({
       // rather than assume: `defaultToNewTask` is read at mount, and a host
       // that resolves the intent late must still land on the chosen row.
       setNewTaskOpen(false);
-    } else {
+    } else if (openIntent === 'app-advisor') {
       setAppAdvisorOpen(true);
+    } else {
+      // The Bots list or a Bot's page: like a chosen row, never New Task.
+      setNewTaskOpen(false);
+      setPendingBotsIntent(openIntent);
     }
   }
 
@@ -4481,17 +4484,23 @@ function RemoteControlShellContent({
           type: 'portal.workspace.reorder',
           payload: { activeWorkspaceId, overWorkspaceId },
         });
-        if (response.error && optimisticGeneration !== null) {
-          optimisticSidebarOrder.revertWorkspaceOrder(optimisticGeneration);
+        if (response.error) {
+          if (optimisticGeneration !== null)
+            optimisticSidebarOrder.revertWorkspaceOrder(optimisticGeneration);
+          // A refused write may still have landed: read the order back.
+          void refreshOverview().catch(() => {});
           return;
         }
       } catch {
         if (optimisticGeneration !== null) {
           optimisticSidebarOrder.revertWorkspaceOrder(optimisticGeneration);
         }
+        void refreshOverview().catch(() => {});
         return;
       }
-      void refreshOverview().catch(() => {});
+      // The desktop pushes its projection; the move stays until it shows.
+      if (optimisticGeneration !== null)
+        optimisticSidebarOrder.acknowledgeWorkspaceOrder(optimisticGeneration);
     })();
   };
 
@@ -4520,11 +4529,14 @@ function RemoteControlShellContent({
             overWorktreeId,
           },
         });
-        if (response.error && optimisticGeneration !== null) {
-          optimisticSidebarOrder.revertWorktreeOrder(
-            workspaceLocalId,
-            optimisticGeneration,
-          );
+        if (response.error) {
+          if (optimisticGeneration !== null)
+            optimisticSidebarOrder.revertWorktreeOrder(
+              workspaceLocalId,
+              optimisticGeneration,
+            );
+          // A refused write may still have landed: read the order back.
+          void refreshOverview().catch(() => {});
           return;
         }
       } catch {
@@ -4534,9 +4546,15 @@ function RemoteControlShellContent({
             optimisticGeneration,
           );
         }
+        void refreshOverview().catch(() => {});
         return;
       }
-      void refreshOverview().catch(() => {});
+      // The desktop pushes its projection; the move stays until it shows.
+      if (optimisticGeneration !== null)
+        optimisticSidebarOrder.acknowledgeWorktreeOrder(
+          workspaceLocalId,
+          optimisticGeneration,
+        );
     })();
   };
 
@@ -5472,6 +5490,20 @@ function RemoteControlShellContent({
     webCore,
     openPath,
   });
+  // A handed-off Bots row opens once the Bots it names are listed; until
+  // then the page would close again for want of its Bot.
+  if (pendingBotsIntent !== null && botsSectionVisible) {
+    setPendingBotsIntent(null);
+    const pendingBotId = botIdOfOpenIntent(pendingBotsIntent);
+    if (pendingBotId === null) {
+      setBotsListFocusId(null);
+      setCenterOverlay('bots-list');
+    } else {
+      setShownBotId(pendingBotId);
+      setShownBotOpening((current) => ({ nonce: current.nonce + 1 }));
+      setCenterOverlay('bot');
+    }
+  }
   if (centerOverlay === 'bots-list' && !botsSectionVisible)
     setCenterOverlay(null);
   const botsListVisible = !archivedOpen && centerOverlay === 'bots-list';
@@ -5495,6 +5527,15 @@ function RemoteControlShellContent({
     const client = botsClient;
     return (botId) => client.botTriggers?.(botId) ?? Promise.resolve(null);
   }, [botTriggersEnabled, botsClient]);
+  // A custom Bot's schedules, read only, in its settings (CAN-10513): from a
+  // computer whose client reads them; they ride the Bots Labs switch there.
+  const botSchedulesRead = useMemo(():
+    | ((botId: string) => Promise<BotSchedulesRead | null>)
+    | undefined => {
+    if (botsClient?.botSchedules === undefined) return undefined;
+    const client = botsClient;
+    return (botId) => client.botSchedules?.(botId) ?? Promise.resolve(null);
+  }, [botsClient]);
   // Another computer: drop a confirmation asked of the last one.
   const { close: closeBotArchive } = botsArchive;
   useEffect(() => {
@@ -5745,18 +5786,8 @@ function RemoteControlShellContent({
     openFailedRemovalWorktreeRef.current = openFailedRemovalWorktree;
   });
 
-  const railBaseSnapshot =
-    Object.keys(workspaceCollapse.workspaces).length === 0
-      ? sidebarGroups.state
-      : {
-          ...sidebarGroups.state,
-          workspaces: sidebarGroups.state.workspaces.map((workspace) => {
-            const persisted = workspaceCollapse.workspaces[workspace.localId];
-            return persisted === undefined
-              ? workspace
-              : { ...workspace, collapsed: persisted };
-          }),
-        };
+  // The account's collapse choices overlay inside the surface.
+  const railBaseSnapshot = sidebarGroups.state;
   // The chat whose transcript is on screen: the one the reader is reading.
   const viewedStandaloneChatId =
     !archivedOpen &&
@@ -6403,7 +6434,7 @@ function RemoteControlShellContent({
       // (CAN-8318); its default Bot row opens the same overlay.
       ...(botsSectionVisible
         ? {
-            beforeProjectsSlot: botsSidebarSection,
+            botsSection: botsSidebarSection,
           }
         : {
             appAdvisorActive: appAdvisorOverlayVisible,
@@ -6427,9 +6458,6 @@ function RemoteControlShellContent({
         closeDrawer: sidebarDrawer.close,
       }),
       workspacesSectionCollapsible: sidebarOwnsChrome,
-      workspacesSectionInitiallyCollapsed: workspaceCollapse.section,
-      onWorkspacesSectionCollapsedChange:
-        handleWorkspacesSectionCollapsedChange,
       onWorkspaceCollapsedChange: handleWorkspaceCollapsedChange,
       headerSlot:
         sidebarOwnsChrome && brand ? (
@@ -6957,6 +6985,19 @@ function RemoteControlShellContent({
                       hasPinnedProjects={shownBot.pins.length > 0}
                       repositories={botPinNames(shownBot, botsListProjects)}
                       slack={slack}
+                      deviceId={syncedInventoryRelayDeviceId ?? null}
+                      onOpenPath={openPath}
+                    />
+                  ),
+                })}
+            {...(botSchedulesRead === undefined
+              ? {}
+              : {
+                  schedules: (): ReactNode => (
+                    <WebBotSchedulesTab
+                      key={shownBot.botId}
+                      read={botSchedulesRead}
+                      botId={shownBot.botId}
                     />
                   ),
                 })}

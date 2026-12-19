@@ -200,7 +200,34 @@ export type {
   BotThisComputerSetupHost,
   ThisComputerSetupRunResult,
 } from './triggers/this-computer-setup';
-export { BOT_CONVERSATIONS_COPY, BOT_TRIGGERS_COPY } from './bots-copy';
+export {
+  botTelegramLinkState,
+  useBotTelegramTrigger,
+  type BotTelegramLinkRead,
+  type BotTelegramLinkState,
+  type BotTelegramTrigger,
+  type BotTelegramTriggerHost,
+} from './triggers/telegram-link';
+export {
+  useBotGmailStatus,
+  type BotGmailStatusHost,
+  type BotGmailTrigger,
+} from './triggers/gmail-trigger';
+export {
+  BotSchedulesPanel,
+  type BotScheduleActions,
+  type BotSchedulesPanelProps,
+  type BotSchedulesState,
+} from './schedules/BotSchedulesPanel';
+export {
+  BotSchedulePresetPicker,
+  type BotSchedulePresetPickerProps,
+} from './schedules/BotSchedulePresetPicker';
+export {
+  BOT_CONVERSATIONS_COPY,
+  BOT_SCHEDULES_COPY,
+  BOT_TRIGGERS_COPY,
+} from './bots-copy';
 export {
   BOT_PRIMARY_CONVERSATION_KEY,
   BotConversationsButton,

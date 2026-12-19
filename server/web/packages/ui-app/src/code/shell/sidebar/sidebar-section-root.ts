@@ -80,6 +80,21 @@ export function useSidebarSectionRoot(
 }
 
 /**
+ * The elements inside a section that can scroll: the shared scroll areas and
+ * any element styled to overflow. Matched by selector so a reset reads a
+ * handful of containers, not every node in the section.
+ */
+const SCROLL_CONTAINER_SELECTOR = [
+  '[data-radix-scroll-area-viewport]',
+  '[data-slot="scroll-area-viewport"]',
+  '[class*="overflow-auto"]',
+  '[class*="overflow-scroll"]',
+  '[class*="overflow-y-auto"]',
+  '[class*="overflow-y-scroll"]',
+  '[style*="overflow"]',
+].join(',');
+
+/**
  * Scrolls a section back to its top: `element`, the ancestors it scrolls in
  * and the lists scrolled inside it, so it works whichever of them the page
  * scrolls with.
@@ -96,7 +111,7 @@ export function scrollSectionToTop(element: Element | null | undefined): void {
   ) {
     if (node.scrollTop !== 0) scrolled.push(node);
   }
-  for (const node of element.querySelectorAll('*')) {
+  for (const node of element.querySelectorAll(SCROLL_CONTAINER_SELECTOR)) {
     if (node.scrollTop !== 0) scrolled.push(node);
   }
   for (const node of scrolled) node.scrollTop = 0;

@@ -17,6 +17,11 @@
  * avatar with their profile pictures (`POST /bots/avatars`). It is stored
  * as a PNG keyed by its content hash under their own profile pictures,
  * after the profile picture safety check, and a repeat upload finds it.
+ *
+ * CAN-10551: only an admin writes a curated Bot template. A new one is
+ * inactive, an edit names the revision it read (If-Match) and is compared
+ * under the row lock, the content version moves only with the content, and
+ * a refusal never repeats what was sent.
  */
 jest.mock('server-only', () => ({}));
 jest.mock('@/lib/prisma', () => ({ prisma: {} }));
@@ -25,18 +30,60 @@ jest.mock('@/lib/share-analytics/share-analytics-service', () => ({
 }));
 jest.mock('@/lib/observability/api-route', () => ({
   v1Route: (_name: string, handler: unknown) => handler,
+  accountRoute: (_name: string, handler: unknown) => handler,
+  adminRoute: (_name: string, handler: unknown) => handler,
 }));
 // The public share route's brand check passes; it is not what these test.
+// The curated Bot template reads take the request's brand from here
+// (CAN-10557).
+let mockBrandKey = 'canopy';
 jest.mock('@/lib/brand', () => ({
   ...jest.requireActual<object>('@/lib/brand'),
   requireBrandForRoute: () => Promise.resolve({}),
+  requireBrandForRequest: () => Promise.resolve({ id: mockBrandKey }),
+}));
+
+// The admin guard's session path: no browser session in these tests, so a
+// key that isn't an admin's is refused (CAN-10551).
+jest.mock('@/lib/account/auth-gate-service', () => ({
+  getFreshSessionUser: () => Promise.resolve(null),
+  hasSatisfiedTwoFactorGate: () => false,
+}));
+// The Portal's template read: no session unless a test signs one in, and
+// Remote Control is available to it (CAN-10557).
+let mockSessionUser: Record<string, unknown> | null = null;
+jest.mock('@/lib/session-user', () => ({
+  jsonError: (status: number, error: string) =>
+    Response.json({ error }, { status }),
+  getCurrentSessionUser: () =>
+    Promise.resolve(
+      mockSessionUser === null
+        ? {
+            ok: false,
+            response: Response.json({ error: 'Unauthorized' }, { status: 401 }),
+          }
+        : { ok: true, user: mockSessionUser },
+    ),
+}));
+jest.mock('@/lib/remote-control-entitlement', () => ({
+  isRemoteControlEntitledForBrowserUser: () => Promise.resolve(true),
 }));
 
 let mockUser: Record<string, unknown> = {};
-jest.mock('@/lib/canopy-api-auth', () => ({
-  ...jest.requireActual<object>('@/lib/canopy-api-auth'),
-  getCurrentCanopyApiUser: () => Promise.resolve({ ok: true, user: mockUser }),
-}));
+// When set, the real key check runs: a request without a key gets its 401.
+let mockRealKeyCheck = false;
+jest.mock('@/lib/canopy-api-auth', () => {
+  const actual = jest.requireActual<{
+    getCurrentCanopyApiUser: (request: Request) => Promise<unknown>;
+  }>('@/lib/canopy-api-auth');
+  return {
+    ...actual,
+    getCurrentCanopyApiUser: (request: Request) =>
+      mockRealKeyCheck
+        ? actual.getCurrentCanopyApiUser(request)
+        : Promise.resolve({ ok: true, user: mockUser }),
+  };
+});
 
 const mockService = {
   listSharedBots: jest.fn(),
@@ -145,6 +192,19 @@ import {
   type SharedAgentDocument,
 } from '@canopy/protocol/agents';
 import { SHARED_AGENT_READER_VERSION_HEADER } from '@canopy/protocol/canopy-core';
+import * as botTemplatesRoute from '@/app/api/admin/bot-template-catalog/templates/route';
+import * as botTemplateRoute from '@/app/api/admin/bot-template-catalog/templates/[key]/route';
+import {
+  BOT_TEMPLATES,
+  type BotTemplate,
+} from '@canopy/protocol/bots/bot-templates';
+import { validateBotTemplateContent } from '@canopy/protocol/bots/bot-template-catalog';
+import * as curatedBotTemplatesRoute from '@/app/api/v1/curated-bot-templates/route';
+import * as accountBotTemplatesRoute from '@/app/api/account/bot-template-catalog/templates/route';
+import {
+  bundledBotTemplateContent,
+  seedCuratedBotTemplates,
+} from '@/lib/curated-bot-templates/seed-curated-bot-templates';
 
 const BOT_ID = 'bot_01m989c9m0zc6vwdz24r4730bx';
 const BASE = 'https://canopy.test/api/v1/bots';
@@ -1731,5 +1791,571 @@ describe('a shared Agent keeps its plugin pins and serves them by reader version
     // A stored ref this build can't read counts as no pin; nothing throws.
     link = published({ plugins: [{ type: 'unknown' }] });
     expect(await linkInfo()).toMatchObject({ upToDate: true });
+  });
+});
+
+describe('curated Bot templates are admin-only and revision-locked (CAN-10551)', () => {
+  const MARKER = 'zq7marker';
+  const URL_BASE =
+    'https://canopy.test/api/admin/bot-template-catalog/templates';
+  interface Row {
+    id: number;
+    key: string;
+    content: unknown;
+    contentHash: string;
+    contentVersion: number;
+    popular: boolean;
+    sortOrder: number;
+    revision: number;
+    active: boolean;
+    internalNotes: string | null;
+    brands: Array<{ brandId: number; active: boolean | null }>;
+    [field: string]: unknown;
+  }
+  const rows = new Map<string, Row>();
+  const BRANDS = [{ id: 1, key: 'canopy', name: 'Canopy' }];
+  const project = (row: Row) => ({
+    ...row,
+    createdAt: new Date(0),
+    updatedAt: new Date(0),
+    brands: row.brands.map((link) => ({
+      active: link.active,
+      brand: BRANDS.find((brand) => brand.id === link.brandId),
+    })),
+  });
+  const bump = (value: unknown, current: number) =>
+    typeof value === 'object' && value !== null && 'increment' in value
+      ? current + Number(value.increment)
+      : current;
+  const fakeDb = {
+    $queryRaw: () => Promise.resolve([]),
+    brand: {
+      findMany: ({ where }: { where: { key: { in: string[] } } }) =>
+        Promise.resolve(BRANDS.filter((b) => where.key.in.includes(b.key))),
+    },
+    curatedBotTemplate: {
+      create: ({ data }: { data: Record<string, unknown> }) => {
+        const key = String(data.key);
+        if (rows.has(key))
+          return Promise.reject(
+            Object.assign(new Error('dup'), { code: 'P2002' }),
+          );
+        const links = data.brands as { create: Row['brands'] };
+        const row: Row = {
+          popular: false,
+          sortOrder: 0,
+          internalNotes: null,
+          ...data,
+          id: rows.size + 1,
+          key,
+          content: data.content,
+          contentHash: String(data.contentHash),
+          contentVersion: 1,
+          revision: 1,
+          active: Boolean(data.active),
+          brands: links.create,
+        };
+        rows.set(key, row);
+        return Promise.resolve(project(row));
+      },
+      findUnique: ({ where }: { where: { key: string } }) => {
+        const row = rows.get(where.key);
+        return Promise.resolve(row ? project(row) : null);
+      },
+      update: ({
+        where,
+        data,
+      }: {
+        where: { id: number };
+        data: Record<string, unknown>;
+      }) => {
+        const row = [...rows.values()].find((r) => r.id === where.id);
+        if (!row) return Promise.reject(new Error('missing'));
+        const { revision, contentVersion, brands, ...fields } = data;
+        Object.assign(row, fields);
+        row.revision = bump(revision, row.revision);
+        row.contentVersion = bump(contentVersion, row.contentVersion);
+        const links = brands as
+          | {
+              create?: Row['brands'];
+              updateMany?: { data: { active: boolean } };
+            }
+          | undefined;
+        if (links?.create) row.brands = links.create;
+        if (links?.updateMany)
+          row.brands = row.brands.map((l) => ({ ...l, active: false }));
+        return Promise.resolve(project(row));
+      },
+    },
+  };
+  // A bundled template without its id and version: catalog content.
+  const contentOf = (bundled: BotTemplate) => ({
+    name: bundled.name,
+    description: bundled.description,
+    glyph: bundled.glyph,
+    job: bundled.job,
+    suggestedTriggers: bundled.suggestedTriggers,
+    routines: bundled.routines,
+  });
+  const template = (overrides: Record<string, unknown> = {}) => {
+    const bundled = BOT_TEMPLATES.find((entry) => entry.id === 'pr-reviewer');
+    if (bundled === undefined) throw new Error('pr-reviewer is bundled');
+    return { ...contentOf(bundled), ...overrides };
+  };
+  const send = (
+    method: 'POST' | 'PATCH' | 'DELETE' | 'GET',
+    body?: unknown,
+    headers: Record<string, string> = {},
+  ) => {
+    const request = new Request(
+      method === 'POST' ? URL_BASE : `${URL_BASE}/pr-reviewer`,
+      {
+        method,
+        headers,
+        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      },
+    );
+    const at = { params: Promise.resolve({ key: 'pr-reviewer' }) };
+    if (method === 'POST') return botTemplatesRoute.POST(request);
+    if (method === 'GET') return botTemplateRoute.GET(request, at);
+    return botTemplateRoute[method](request, at);
+  };
+  const create = (overrides: Record<string, unknown> = {}) =>
+    send('POST', {
+      key: 'pr-reviewer',
+      template: template(),
+      brands: [{ externalId: 'canopy' }],
+      ...overrides,
+    });
+  const admin = () => person({ role: 'ADMIN' });
+
+  beforeEach(() => {
+    rows.clear();
+    Object.assign(prisma, {
+      ...fakeDb,
+      $transaction: (run: (client: unknown) => Promise<unknown>) => run(prisma),
+    });
+    mockUser = admin();
+  });
+
+  it.each([
+    ['a signed-in person', person()],
+    ['a service-account key', person({ isServiceAccount: true })],
+  ])('refuses %s every route with 403 and writes nothing', async (_l, user) => {
+    mockUser = user;
+    for (const method of ['POST', 'PATCH', 'DELETE', 'GET'] as const) {
+      const response =
+        method === 'POST'
+          ? await create()
+          : await send(
+              method,
+              method === 'PATCH' ? { popular: true } : undefined,
+              {
+                'If-Match': '"1"',
+              },
+            );
+      expect({ method, status: response.status }).toEqual({
+        method,
+        status: 403,
+      });
+    }
+    expect(rows.size).toBe(0);
+  });
+
+  it('creates an inactive entry and refuses one asking to be visible', async () => {
+    const response = await create();
+    expect(response.status).toBe(201);
+    expect(response.headers.get('ETag')).toBe('"1"');
+    await expect(response.json()).resolves.toMatchObject({
+      key: 'pr-reviewer',
+      active: false,
+      revision: 1,
+      contentVersion: 1,
+      brands: [{ externalId: 'canopy', active: null }],
+    });
+    rows.clear();
+    for (const overrides of [
+      { active: true },
+      { brands: [{ externalId: 'canopy', active: true }] },
+    ]) {
+      const refused = await create(overrides);
+      expect(refused.status).toBe(400);
+    }
+    expect(rows.size).toBe(0);
+  });
+
+  it('needs the revision it read: 428 without, 400 malformed, 412 stale or overtaken', async () => {
+    await create();
+    expect((await send('PATCH', { popular: true })).status).toBe(428);
+    expect(
+      (await send('PATCH', { popular: true }, { 'If-Match': 'W/"1"' })).status,
+    ).toBe(400);
+    expect(
+      (await send('PATCH', { popular: true }, { 'If-Match': '"7"' })).status,
+    ).toBe(412);
+    expect(
+      (await send('DELETE', undefined, { 'If-Match': '"7"' })).status,
+    ).toBe(412);
+    // Two admins read revision 1; the second save is refused. The saves run
+    // one after the other: this pins the revision compare, not the row lock
+    // (the fake's $queryRaw takes no lock).
+    const first = await send('PATCH', { sortOrder: 3 }, { 'If-Match': '"1"' });
+    expect(first.headers.get('ETag')).toBe('"2"');
+    const second = await send('PATCH', { sortOrder: 9 }, { 'If-Match': '"1"' });
+    expect(second.status).toBe(412);
+    expect(rows.get('pr-reviewer')).toMatchObject({
+      revision: 2,
+      sortOrder: 3,
+    });
+  });
+
+  it('moves the content version only with the content, and DELETE turns everything off', async () => {
+    await create();
+    await send('PATCH', { popular: true, active: true }, { 'If-Match': '"1"' });
+    await send('PATCH', { template: template() }, { 'If-Match': '"2"' });
+    expect(rows.get('pr-reviewer')).toMatchObject({
+      revision: 3,
+      contentVersion: 1,
+    });
+    const edited = await send(
+      'PATCH',
+      { template: template({ description: 'Reviews pull requests.' }) },
+      { 'If-Match': '"3"' },
+    );
+    await expect(edited.json()).resolves.toMatchObject({
+      revision: 4,
+      contentVersion: 2,
+    });
+    const deleted = await send('DELETE', undefined, { 'If-Match': '"4"' });
+    await expect(deleted.json()).resolves.toMatchObject({
+      active: false,
+      brands: [{ externalId: 'canopy', active: false }],
+    });
+  });
+
+  it('refuses unknown fields and unsafe content without repeating them', async () => {
+    const refusals = [
+      { [`extra_${MARKER}`]: MARKER },
+      { template: template({ plugins: [MARKER] }) },
+      { template: template({ description: `Mail ${MARKER}@example.com` }) },
+      { template: template({ job: [`See https://${MARKER}.test`] }) },
+      {
+        template: template({ job: [`Token ${MARKER}0123456789abcdefABCDEF`] }),
+      },
+      { template: template({ glyph: { kind: 'image', url: MARKER } }) },
+    ];
+    for (const overrides of refusals) {
+      const response = await create(overrides);
+      const text = await response.text();
+      expect({
+        status: response.status,
+        echoed: text.includes(MARKER),
+      }).toEqual({
+        status: 400,
+        echoed: false,
+      });
+    }
+    expect(rows.size).toBe(0);
+  });
+
+  it('accepts each bundled template as catalog content', () => {
+    for (const bundled of BOT_TEMPLATES)
+      expect(validateBotTemplateContent(contentOf(bundled))).toMatchObject({
+        ok: true,
+      });
+  });
+});
+
+describe('curated Bot templates are read only by the brands they are linked to (CAN-10557)', () => {
+  const MARKER = 'zq7marker';
+  const BRANDS = [
+    { id: 1, key: 'canopy' },
+    { id: 2, key: 'other' },
+  ];
+  interface Row {
+    key: string;
+    name: string;
+    description: string;
+    content: unknown;
+    contentHash: string;
+    contentVersion: number;
+    popular: boolean;
+    sortOrder: number;
+    revision: number;
+    active: boolean;
+    brands: Array<{ brand: { key: string }; active: boolean | null }>;
+    createdAt: Date;
+    updatedAt: Date;
+  }
+  const rows: Row[] = [];
+  const findMany = jest.fn();
+
+  /** Evaluates the Prisma `where` the service builds, as Postgres would. */
+  const matches = (value: unknown, where: unknown): boolean => {
+    if (typeof where !== 'object' || where === null) return value === where;
+    return Object.entries(where).every(([op, cond]) => {
+      if (op === 'AND')
+        return Array.isArray(cond) && cond.every((c) => matches(value, c));
+      if (op === 'OR')
+        return Array.isArray(cond) && cond.some((c) => matches(value, c));
+      if (op === 'some')
+        return (
+          Array.isArray(value) && value.some((item) => matches(item, cond))
+        );
+      if (op === 'gt')
+        return (typeof value === 'number' && typeof cond === 'number') ||
+          (typeof value === 'string' && typeof cond === 'string')
+          ? value > cond
+          : false;
+      if (op === 'contains')
+        return (
+          typeof value === 'string' &&
+          typeof cond === 'string' &&
+          value.toLowerCase().includes(cond.toLowerCase())
+        );
+      if (op === 'mode') return true;
+      return (
+        typeof value === 'object' &&
+        value !== null &&
+        matches(Object.fromEntries(Object.entries(value))[op], cond)
+      );
+    });
+  };
+  /** Sorts by the service's `orderBy`; `false` sorts before `true`. */
+  const compare =
+    (orderBy: Array<Record<string, 'asc' | 'desc'>>) =>
+    (a: Row, b: Row): number => {
+      for (const term of orderBy) {
+        const [field, direction] = Object.entries(term)[0] ?? [];
+        if (field === undefined) continue;
+        const left: unknown = Object.fromEntries(Object.entries(a))[field];
+        const right: unknown = Object.fromEntries(Object.entries(b))[field];
+        const order =
+          typeof left === 'string' && typeof right === 'string'
+            ? left.localeCompare(right)
+            : Number(left) - Number(right);
+        if (order !== 0) return direction === 'desc' ? -order : order;
+      }
+      return 0;
+    };
+
+  const fakeDb = {
+    brand: {
+      findMany: ({ where }: { where: { key: { in: string[] } } }) =>
+        Promise.resolve(BRANDS.filter((b) => where.key.in.includes(b.key))),
+    },
+    curatedBotTemplate: {
+      findMany,
+      create: ({ data }: { data: Record<string, unknown> }) => {
+        if (rows.some((row) => row.key === data.key))
+          return Promise.reject(
+            Object.assign(new Error('dup'), { code: 'P2002' }),
+          );
+        const links = data.brands as {
+          create: Array<{ brandId: number; active: boolean | null }>;
+        };
+        rows.push({
+          ...(data as Omit<Row, 'brands'>),
+          contentVersion: 1,
+          revision: 1,
+          createdAt: new Date(0),
+          updatedAt: new Date(0),
+          brands: links.create.map((link) => ({
+            brand: {
+              key: BRANDS.find((b) => b.id === link.brandId)?.key ?? '',
+            },
+            active: link.active,
+          })),
+        });
+        return Promise.resolve({ key: data.key });
+      },
+    },
+  };
+
+  const v1 = (query = '', headers: Record<string, string> = {}) =>
+    curatedBotTemplatesRoute.GET(
+      new Request(`https://canopy.test/api/v1/curated-bot-templates${query}`, {
+        headers,
+      }),
+    );
+  const portal = (query = '') =>
+    accountBotTemplatesRoute.GET(
+      new Request(
+        `https://canopy.test/api/account/bot-template-catalog/templates${query}`,
+      ),
+    );
+  const keysOf = async (response: Response) => {
+    expect(response.status).toBe(200);
+    const body = (await response.json()) as {
+      data: Array<{ key: string }>;
+      nextCursor: string | null;
+    };
+    return body.data.map((entry) => entry.key);
+  };
+  const row = (key: string) => {
+    const found = rows.find((entry) => entry.key === key);
+    if (!found) throw new Error(`${key} was seeded`);
+    return found;
+  };
+
+  beforeEach(() => {
+    rows.length = 0;
+    findMany.mockReset();
+    findMany.mockImplementation(
+      ({
+        where,
+        orderBy,
+        take,
+      }: {
+        where: unknown;
+        orderBy: Array<Record<string, 'asc' | 'desc'>>;
+        take: number;
+      }) =>
+        Promise.resolve(
+          rows
+            .filter((entry) => matches(entry, where))
+            .sort(compare(orderBy))
+            .slice(0, take),
+        ),
+    );
+    Object.assign(prisma, fakeDb);
+    mockUser = person();
+    mockSessionUser = person();
+    mockBrandKey = 'canopy';
+    mockRealKeyCheck = false;
+  });
+
+  it('seeds the bundled templates under their ids at version 1, inactive until a brand is linked, and keeps them on a rerun', async () => {
+    await expect(seedCuratedBotTemplates()).resolves.toEqual({
+      created: [...BOT_TEMPLATES.map((template) => template.id)],
+      kept: [],
+    });
+    for (const template of BOT_TEMPLATES) {
+      const seeded = row(template.id);
+      const checked = validateBotTemplateContent(seeded.content);
+      if (!checked.ok) throw new Error(`${template.id} fails the validator`);
+      expect(seeded).toMatchObject({
+        active: false,
+        brands: [],
+        contentVersion: 1,
+        contentHash: createHash('sha256').update(checked.json).digest('hex'),
+      });
+      expect(checked.content).toEqual(bundledBotTemplateContent(template));
+    }
+    expect(await keysOf(await v1())).toEqual([]);
+    rows[0]!.contentHash = 'kept';
+    await expect(seedCuratedBotTemplates(['canopy'])).resolves.toMatchObject({
+      created: [],
+    });
+    expect(rows[0]!.contentHash).toBe('kept');
+  });
+
+  it('shows a template only to a brand linked to it, on both reads', async () => {
+    await seedCuratedBotTemplates(['canopy']);
+    const all = await keysOf(await v1());
+    expect(all).toHaveLength(BOT_TEMPLATES.length);
+    expect(await keysOf(await portal())).toEqual(all);
+    mockBrandKey = 'other';
+    expect(await keysOf(await v1())).toEqual([]);
+    expect(await keysOf(await portal())).toEqual([]);
+  });
+
+  it('hides inactive templates unless the link turns one on, and a false link hides an active one', async () => {
+    await seedCuratedBotTemplates(['canopy']);
+    row('pr-reviewer').active = false;
+    row('ci-failures').brands[0]!.active = false;
+    row('docs-keeper').active = false;
+    row('docs-keeper').brands[0]!.active = true;
+    const keys = await keysOf(await v1());
+    expect(keys).not.toContain('pr-reviewer');
+    expect(keys).not.toContain('ci-failures');
+    expect(keys).toContain('docs-keeper');
+    expect(keys).toHaveLength(BOT_TEMPLATES.length - 2);
+  });
+
+  it('orders popular first, then sortOrder, then key, across pages', async () => {
+    await seedCuratedBotTemplates(['canopy']);
+    // A tie on sortOrder falls back to the key.
+    row('release-notes').sortOrder = row('deploy-watch').sortOrder;
+    const expected = [
+      'ci-failures',
+      'pr-reviewer',
+      'daily-standup',
+      'project-triage',
+      ...BOT_TEMPLATES.map((template) => template.id)
+        .filter(
+          (id) =>
+            ![
+              'ci-failures',
+              'pr-reviewer',
+              'daily-standup',
+              'project-triage',
+              'release-notes',
+            ].includes(id),
+        )
+        .flatMap((id) =>
+          id === 'deploy-watch' ? ['deploy-watch', 'release-notes'] : [id],
+        ),
+    ];
+    expect(await keysOf(await v1())).toEqual(expected);
+    const paged: string[] = [];
+    let cursor: string | null = null;
+    do {
+      const query: string =
+        cursor === null ? '?limit=4' : `?limit=4&cursor=${cursor}`;
+      const body = (await (await portal(query)).json()) as {
+        data: Array<{ key: string }>;
+        nextCursor: string | null;
+      };
+      paged.push(...body.data.map((entry) => entry.key));
+      cursor = body.nextCursor;
+    } while (cursor !== null);
+    expect(paged).toEqual(expected);
+    expect(await keysOf(await v1('?q=STANDUP'))).toEqual(['daily-standup']);
+  });
+
+  it('answers 401 without a key or a session and reads nothing', async () => {
+    await seedCuratedBotTemplates(['canopy']);
+    findMany.mockClear();
+    mockRealKeyCheck = true;
+    mockSessionUser = null;
+    expect((await v1()).status).toBe(401);
+    expect((await v1('', { Authorization: 'Bearer nope' })).status).toBe(401);
+    expect((await portal()).status).toBe(401);
+    expect(findMany).not.toHaveBeenCalled();
+  });
+
+  it('refuses a bad query and leaves out a bad stored row without repeating either', async () => {
+    await seedCuratedBotTemplates(['canopy']);
+    for (const query of [
+      `?${MARKER}=1`,
+      `?limit=${MARKER}`,
+      `?cursor=${MARKER}`,
+      `?q=${MARKER.repeat(8)}`,
+      '?limit=1&limit=2',
+    ]) {
+      const response = await v1(query);
+      const text = await response.text();
+      expect({
+        query,
+        status: response.status,
+        echoed: text.includes(MARKER),
+      }).toEqual({ query, status: 400, echoed: false });
+    }
+    const tampered = row('pr-reviewer');
+    tampered.content = {
+      ...bundledBotTemplateContent(BOT_TEMPLATES[0]!),
+      job: [`See https://${MARKER}.test`],
+    };
+    row('ci-failures').contentHash = '0'.repeat(64);
+    const response = await v1();
+    const text = await response.text();
+    expect(text.includes(MARKER)).toBe(false);
+    const keys = (
+      JSON.parse(text) as { data: Array<{ key: string }> }
+    ).data.map((entry) => entry.key);
+    expect(keys).not.toContain('pr-reviewer');
+    expect(keys).not.toContain('ci-failures');
+    expect(keys).toHaveLength(BOT_TEMPLATES.length - 2);
   });
 });

@@ -9,7 +9,11 @@ import {
 } from '@canopy/protocol/worktree-branch-names';
 import type { WorktreeRowProps } from '@canopy/ui-shared/components';
 import { orderWorktreesForSidebar } from './sidebar-model';
-import type { SidebarSortMode } from './sidebar/sidebar-ordering';
+import {
+  orderSidebarRows,
+  toRecencyMs,
+  type SidebarSortMode,
+} from './sidebar/sidebar-ordering';
 import {
   compareWorkspaces,
   compareWorktrees,
@@ -214,6 +218,54 @@ export function partitionWorktrees(
   };
 }
 
+/**
+ * How the Projects list orders its rows (CAN-1074). The mode and recency come
+ * from the shared sidebar sections state; a host whose own records know more
+ * (desktop's cowork activity watermark, its pinned projects) supplies
+ * `recencyMs` and `isPinned`, and a missing answer falls back to the snapshot.
+ */
+export interface SidebarProjectOrdering {
+  readonly mode?: SidebarSortMode;
+  /** Epoch-ms activity watermark; `undefined` falls back to the snapshot's. */
+  readonly recencyMs?: (workspace: SnapshotWorkspace) => number | undefined;
+  readonly isPinned?: (workspace: SnapshotWorkspace) => boolean;
+}
+
+/**
+ * A project's newest activity on the snapshot: the latest of its worktrees'
+ * `lastActivityAt` (or `createdAt` for one with no activity yet).
+ */
+export function snapshotWorkspaceRecencyMs(
+  workspaceLocalId: string,
+  worktrees: readonly SnapshotWorktree[],
+): number | undefined {
+  let latest: number | undefined;
+  for (const worktree of worktrees) {
+    if (worktree.workspaceLocalId !== workspaceLocalId) continue;
+    const recency =
+      toRecencyMs(worktree.lastActivityAt) ?? toRecencyMs(worktree.createdAt);
+    if (recency !== undefined && (latest === undefined || recency > latest))
+      latest = recency;
+  }
+  return latest;
+}
+
+/** Orders projects already in manual order by pin, then the section's mode. */
+export function orderSidebarProjects<T extends SnapshotWorkspace>(
+  workspaces: readonly T[],
+  worktrees: readonly SnapshotWorktree[],
+  ordering: SidebarProjectOrdering | undefined,
+): T[] {
+  if (ordering === undefined) return [...workspaces];
+  return orderSidebarRows(workspaces, {
+    mode: ordering.mode,
+    isPinned: (workspace) => ordering.isPinned?.(workspace) === true,
+    recencyMs: (workspace) =>
+      ordering.recencyMs?.(workspace) ??
+      snapshotWorkspaceRecencyMs(workspace.localId, worktrees),
+  });
+}
+
 export function partitionWorkspaces(
   workspaces: readonly SnapshotWorkspace[],
   worktrees: readonly SnapshotWorktree[],
@@ -234,9 +286,11 @@ export function partitionWorkspaces(
      * them a flat project has no content the rule can see.
      */
     readonly standaloneChats?: readonly WorkspaceContentChat[];
+    /** Pin and sort-mode ordering; omitted keeps manual order. */
+    readonly ordering?: SidebarProjectOrdering;
   } = {},
 ): WorkspaceSectionsPartition {
-  const sorted = workspaces
+  const manual = workspaces
     .filter(
       (workspace) =>
         // Catalog placeholders (CAN-2955) are not workspaces: hosts that want
@@ -253,6 +307,7 @@ export function partitionWorkspaces(
     )
     .slice()
     .sort(compareWorkspaces);
+  const sorted = orderSidebarProjects(manual, worktrees, options.ordering);
   // A project that is not set to always show lists only while it has live
   // content. A tree project's content is its visible worktrees; a flat
   // (desktop Cowork) project has none, so its content is its unarchived chats,

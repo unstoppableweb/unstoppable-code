@@ -18,6 +18,7 @@ import {
 } from '@canopy/protocol/remote-control/bot-archive';
 import { RemoteSuggestedBotsReplySchema } from '@canopy/protocol/remote-control/suggested-bots';
 import { RemoteBotTriggersReadReplySchema } from '@canopy/protocol/remote-control/bot-triggers-read';
+import { RemoteBotSchedulesReadReplySchema } from '@canopy/protocol/remote-control/bot-schedules-read';
 import { REMOTE_IPC_CHANNELS as C } from '@canopy/protocol/remote-control/channels';
 import {
   RemoteIpcChannelUnauthorizedError,
@@ -46,6 +47,11 @@ export interface ChannelBotsClientDeps {
    * triggers, read only. Absent: `botTriggers` stays unset.
    */
   readonly botTriggersSupported?: () => boolean;
+  /**
+   * `features.botSchedules` (CAN-10512): the computer serves a custom Bot's
+   * schedules, read only. Absent: `botSchedules` stays unset.
+   */
+  readonly botSchedulesSupported?: () => boolean;
   readonly subscribeConnectionStatus?: (
     handler: (event: ConnectionStatusEvent) => void,
   ) => Unsubscribe;
@@ -218,9 +224,32 @@ export function createChannelBotsClient(
           },
         };
 
+  const botSchedulesSupported = deps.botSchedulesSupported;
+  const schedules: Pick<BotsClient, 'botSchedules'> =
+    botSchedulesSupported === undefined
+      ? {}
+      : {
+          botSchedules: async (botId) => {
+            const status = currentStatus();
+            if (status !== null && status !== 'active') return null;
+            if (!botSchedulesSupported()) return { status: 'unsupported' };
+            try {
+              const parsed = RemoteBotSchedulesReadReplySchema.safeParse(
+                await channels.invoke(C.botsSchedulesRead, anyReply(), {
+                  botId,
+                }),
+              );
+              return parsed.success ? parsed.data : null;
+            } catch {
+              return null;
+            }
+          },
+        };
+
   return {
     ...suggestions,
     ...triggers,
+    ...schedules,
     list: async (): Promise<BotsSnapshot> => {
       const status = currentStatus();
       if (status !== null && status !== 'active') return readOnly();

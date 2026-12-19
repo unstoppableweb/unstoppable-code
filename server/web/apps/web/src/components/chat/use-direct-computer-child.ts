@@ -11,7 +11,7 @@
 // pages only ship it to accounts that control a computer.
 // ---------------------------------------------------------------------------
 
-import { useEffect, useMemo, useState } from 'react';
+import { createContext, useContext, useEffect, useMemo, useState } from 'react';
 import type { CanopyClient, ConnectionStatusEvent } from '@canopy/app-core';
 import type { RemoteControlConnectionStatus } from '@canopy/protocol/remote-control/shell';
 import type * as DirectRemoteChildModule from '@/lib/canopy-client/direct-remote-child';
@@ -99,7 +99,45 @@ export interface DirectComputerChild {
   readonly epoch: number;
 }
 
+/** The app-wide child for one computer, shared by every page that needs it. */
+export interface SharedDirectComputerChild {
+  readonly client: DirectControlClient;
+  readonly deviceId: string;
+  readonly child: DirectComputerChild;
+}
+
+const SharedDirectComputerChildContext =
+  createContext<SharedDirectComputerChild | null>(null);
+
+/** Mounted once, app-wide, by `AppDirectComputerProvider`. */
+export const SharedDirectComputerChildProvider =
+  SharedDirectComputerChildContext.Provider;
+
+/**
+ * The computer's child. A page controlling the computer the app-wide
+ * provider already holds a child for reuses that one, so the rail's Bots,
+ * `/chat` and the Marketplace share one adapter, one session open and one
+ * registry read; another computer gets its own.
+ */
 export function useDirectComputerChild({
+  direct,
+  computer,
+}: UseDirectComputerChildInput): DirectComputerChild {
+  const shared = useContext(SharedDirectComputerChildContext);
+  const reusesShared =
+    shared !== null &&
+    computer !== null &&
+    shared.client === direct.client &&
+    shared.deviceId === computer.deviceId;
+  const own = useOwnDirectComputerChild({
+    direct,
+    computer: reusesShared ? null : computer,
+  });
+  return reusesShared ? shared.child : own;
+}
+
+/** A child this caller owns: built, opened and dropped with it. */
+export function useOwnDirectComputerChild({
   direct,
   computer,
 }: UseDirectComputerChildInput): DirectComputerChild {
@@ -190,6 +228,11 @@ export function useDirectComputerChild({
           .getState()
           ?.computers.find((listed) => listed.deviceId === deviceId)
           ?.botTriggers === true,
+      botSchedulesSupported: () =>
+        client
+          .getState()
+          ?.computers.find((listed) => listed.deviceId === deviceId)
+          ?.botSchedules === true,
       archiveScheduleImpactSupported: () =>
         client
           .getState()
@@ -269,5 +312,15 @@ export function useDirectComputerChild({
   if (epoch.open !== open)
     setEpoch({ open, value: open ? epoch.value + 1 : epoch.value });
 
-  return { child, childModule, status, open, epoch: epoch.value };
+  const epochValue = epoch.value;
+  return useMemo(
+    (): DirectComputerChild => ({
+      child,
+      childModule,
+      status,
+      open,
+      epoch: epochValue,
+    }),
+    [child, childModule, status, open, epochValue],
+  );
 }

@@ -2,11 +2,12 @@
 title: 'AI gateway limits, context windows, and caching'
 description: 'Gateway chats have a fixed 8 MiB request size limit, take their Codex context window from the gateway model, and pass caching markers to your gateway.'
 date: 2026-12-17
+updated: 2026-12-18
 author: drew-steadman
 category: agents-and-models
 keywords:
-  - AI Credits request exceeded the size limit
-  - 413 request too large
+  - request exceeded the size limit
+  - request too large
   - context length exceeded
   - compaction
   - model_context_window config.toml
@@ -37,7 +38,7 @@ The relay refuses any single request larger than 8 MiB. Each request carries the
 
 The limit is fixed. No setting, configuration file, or gateway option changes it. It is the same for Claude, Codex, and OpenCode chats on a gateway, and chats on AI credits go through the same relay. Chats on your Claude or ChatGPT sign-in, and chats on Cursor or other providers, don't pass through the relay. Chats on the [Multi-account proxy](/support/accounts-and-billing/use-several-subscription-accounts) have no size limit from the app.
 
-When a request is too large, the relay refuses it (HTTP 413) with the error "AI Credits request exceeded the size limit." The message names AI credits even when the chat runs on your gateway. It doesn't mean the chat used AI credits.
+When a request is too large, the relay refuses it. The chat shows "This chat is too large to send." and "Its history, including images and files, is over the size limit for one request. Continue in a new chat." The message is the same for chats on AI credits and on your gateway. The request isn't sent again, because a retry would send the same history and fail the same way.
 
 ### Why Codex chats reach it more often
 
@@ -48,9 +49,12 @@ Both harnesses shrink a long chat by compacting it: replacing earlier turns with
 
 ### What to do
 
-- **Start a new chat.** Sending again rebuilds the same oversized request, so a chat that hit the limit keeps failing. Tell the new chat what it needs to know from the old one.
-- **Lower the context window.** For a Codex model on your gateway, set a smaller **Context window** in **Edit model**, so Codex compacts earlier.
-- **Keep long chats light.** Attach large images and files in a fresh chat rather than late in a long one.
+- Sending again rebuilds the same oversized request, so a chat that hit the limit keeps failing. Instead, select **Start new chat** on the notice. The app opens a new chat tab. Its message box holds a summary of the old chat for you to review and send. The old chat stays as it is.
+- When the notice doesn't offer **Start new chat**, or it's unavailable, start a new chat yourself. The notice offers only **Copy details** for a chat that runs on another computer you control from this one, and for a cloud chat. There, tell the new chat what it needs to know from the old one. **Start new chat** is also unavailable while the chat is still running, and once it has moved on, for example after you sent another message. In that second case, its tooltip says "This chat has moved on since this failed."
+- For a Codex model on your gateway, lower the context window: set a smaller **Context window** in **Edit model**, so Codex compacts earlier.
+- Keep long chats light. Attach large images and files in a fresh chat rather than late in a long one.
+
+The summary is written from the chat's text alone, up to its most recent 24,000 characters, without images, file contents, or tool output. That keeps the summary's own request well under the limit. Writing it is one short extra request to a model, billed like the app's other [background jobs](/support/agents-and-models/what-the-app-adds-to-each-request#background-jobs-and-their-models). If the summary can't be written, the notice shows why under the button. Then start a new chat yourself.
 
 ## Context windows
 
@@ -86,11 +90,11 @@ The app adds no caching markers to Codex requests. Any caching of Codex requests
 
 ## Can I raise the 8 MiB limit?
 
-No. The limit is fixed in the app and applies to every gateway and AI credits chat. Start a new chat when a chat reaches it.
+No. The limit is fixed in the app and applies to every gateway and AI credits chat. Use Start new chat on the notice when a chat reaches it, or start a new chat yourself when the notice doesn't offer it.
 
-## Does the error mean I was charged AI credits?
+## Does starting a new chat from the summary cost anything?
 
-No. The message names AI credits because gateway and AI credits chats share the same relay on your computer. A gateway chat is billed only by your gateway.
+A little. Writing the summary is one short request to a model, billed like the app's other background jobs. After that, the new chat is billed like any other chat on its model.
 
 ## Related articles
 

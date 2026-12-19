@@ -1630,6 +1630,14 @@ export const SLACK_NO_REPLY_MARKER = '[[no-reply-needed]]';
 export const SLACK_FOLLOW_UP_NOTE_PREFIX = '[Slack follow-up:';
 
 /**
+ * How every note the web sends ahead of a Telegram message starts
+ * (`[Telegram group: …]`, `[Telegram attachment: …]`), each its own
+ * paragraph ending in `]`. The computer drops them before matching a Bot's
+ * name (CAN-10498). A contract between desktop and web: never edit it.
+ */
+export const TELEGRAM_NOTE_PREFIX = '[Telegram ';
+
+/**
  * The token an ambient Slack reply (CAN-9801) writes where it addresses the
  * computer's owner ("I can pick this up if [[owner]] gives the go-ahead").
  * The web's reply worker turns it into a mention of the owner, which the

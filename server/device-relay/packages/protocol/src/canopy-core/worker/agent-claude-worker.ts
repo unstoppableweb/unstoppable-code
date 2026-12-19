@@ -300,3 +300,46 @@ export const WORKER_AGENT_CLAUDE_WORKER_QUERY_DEFINITIONS =
       ),
     }),
   });
+
+/*
+ * The Claude Code hook callback (CAN-9909 B1): what a Claude terminal's hook
+ * script posts for each hook event, and what an unattended worker's posts to
+ * core-daemon's Canopy tool server. The script forwards Claude's hook JSON
+ * verbatim, so the payload stays opaque here; its size is the server's body
+ * limit. The answer is Claude's hook-output JSON, or no body.
+ */
+
+/** The Claude Code hook events the hook script forwards. */
+export const CLAUDE_HOOK_EVENT_NAMES = [
+  'SessionStart',
+  'UserPromptSubmit',
+  'PreToolUse',
+  'PostToolUse',
+  'Stop',
+  'StopFailure',
+  'SubagentStart',
+  'SubagentStop',
+  'Notification',
+  'SessionEnd',
+  'PostCompact',
+] as const;
+
+export type ClaudeHookEventName = (typeof CLAUDE_HOOK_EVENT_NAMES)[number];
+
+export const ClaudeHookCallbackBodySchema = z
+  .object({
+    hookEventName: z.enum(CLAUDE_HOOK_EVENT_NAMES),
+    /** Verbatim Claude hook JSON; the key must be present. */
+    hookPayload: z.unknown(),
+  })
+  .refine((body) => 'hookPayload' in body, {
+    message: 'hookPayload is required.',
+  });
+
+export interface ClaudeHookCallbackBody {
+  hookEventName: ClaudeHookEventName;
+  hookPayload: unknown;
+}
+
+/** Claude's hook-output JSON, as a hook route answers with it. */
+export type ClaudeHookReply = Record<string, unknown>;

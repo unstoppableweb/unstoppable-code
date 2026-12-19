@@ -50,6 +50,9 @@ export const REMOTE_IPC_CHANNELS = {
   // CAN-10466: a custom Bot's triggers, read only, for a browser whose host
   // announces `botTriggers`.
   botsTriggersRead: 'bots:triggers:read',
+  // CAN-10512: a custom Bot's schedules, read only, for a browser whose host
+  // announces `botSchedules`.
+  botsSchedulesRead: 'bots:schedules:read',
   // CAN-9877: the organization's suggested Bots not added on the computer,
   // and the cue to read them again, for a host that announces
   // `suggestedBots`.

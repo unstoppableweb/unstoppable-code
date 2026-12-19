@@ -1,15 +1,10 @@
 import 'server-only';
-import { STEER_BY_DEFAULT_EXPERIMENT } from '@canopy/protocol/experiments';
 import type { SendWhileRunning } from '@canopy/protocol/remote-control/shell';
 import {
   readStoredSendWhileRunning,
   type AccountSendWhileRunning,
   type AccountSendWhileRunningUpdate,
 } from '@canopy/protocol/settings/account-send-while-running';
-import {
-  isAccountLabsExperimentEnabled,
-  type AccountLabsUser,
-} from '@/lib/experiments/account-labs';
 import { prisma } from '@/lib/prisma';
 
 /**
@@ -21,26 +16,26 @@ import { prisma } from '@/lib/prisma';
 const SELECT = { sendWhileRunning: true } as const;
 
 /**
- * The saved choice and whether Labs "Steer by default" is on for the account,
- * which decides whether the row shows (a failed Labs read is off).
+ * The saved choice. `steerByDefault` is always `true` (CAN-10532): the Labs
+ * experiment it reported is retired, and older bundles require the field and
+ * hide the row while it is false.
  */
-export async function getAccountSendWhileRunning(
-  user: AccountLabsUser,
-): Promise<AccountSendWhileRunning> {
-  const [row, steerByDefault] = await Promise.all([
-    prisma.user.findUnique({ where: { id: user.id }, select: SELECT }),
-    isAccountLabsExperimentEnabled(user, STEER_BY_DEFAULT_EXPERIMENT.id),
-  ]);
+export async function getAccountSendWhileRunning(user: {
+  readonly id: number;
+}): Promise<AccountSendWhileRunning> {
+  const row = await prisma.user.findUnique({
+    where: { id: user.id },
+    select: SELECT,
+  });
   return {
     sendWhileRunning: readStoredSendWhileRunning(row?.sendWhileRunning),
-    steerByDefault,
+    steerByDefault: true,
   };
 }
 
 /**
  * Saves the choice, touching no other column, and answers with what the
- * account now holds. Not gated on Labs: a choice saved while the experiment
- * is off changes nothing until something reads it.
+ * account now holds.
  */
 export async function updateAccountSendWhileRunning(
   user: { readonly id: number },

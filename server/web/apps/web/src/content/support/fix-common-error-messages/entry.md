@@ -2,6 +2,7 @@
 title: 'Fix common error messages'
 description: 'What common messages in chats, workflows, connectors, and the command-line tool mean, and what to do about each one.'
 date: 2026-12-17
+updated: 2026-12-18
 author: drew-steadman
 category: troubleshooting
 keywords:
@@ -65,13 +66,13 @@ The chat bills to an organization you left, so its credits can't pay for it. Ask
 
 A sign-in that the action needed has ended. It may be your Unstoppable Code account, GitHub (for example, when a push fails), or a connector. Sign in again to the service you were using, then retry. For your Unstoppable Code account, see [Log in to your account](/support/accounts-and-billing/sign-in-to-your-account).
 
-### AI Credits request exceeded the size limit
+### This chat is too large to send
 
-One request from the chat was larger than 8 MiB. This limit counts the bytes the app sends, not tokens, so long chats with many screenshots or large tool results reach it sooner. It applies to chats that run on AI credits or on an AI gateway, even though the message names AI credits. It cannot be changed. Sending the same message again builds the same request, so start a new chat. To keep it from happening again, see [AI gateway limits, context windows, and caching](/support/agents-and-models/ai-gateway-limits-context-windows-and-caching).
+One request from the chat was larger than 8 MiB, the limit for chats that run on AI credits or on an AI gateway. The limit counts the bytes the app sends, not tokens, so long chats with many screenshots, files, or large tool results reach it sooner. It cannot be changed, and sending again builds the same request. Select **Start new chat** on the notice. The app opens a new chat with a summary of this one in the message box, for you to review and send. A chat on another computer you control from this one, and a cloud chat, offer only **Copy details**. Start a new chat there yourself. To keep it from happening again, see [AI gateway limits, context windows, and caching](/support/agents-and-models/ai-gateway-limits-context-windows-and-caching).
 
 ### invalid_encrypted_content in a Codex chat
 
-An error that mentions `invalid_encrypted_content` can happen after a Codex chat moves to another provider, for example from your ChatGPT sign-in to an AI gateway, once the chat has been compacted. The chat's saved history can carry content that only the first provider can read. Start a new chat on the provider you want. See [Move a chat to another provider](/support/agents-and-models/move-a-chat-to-another-provider).
+An error that mentions `invalid_encrypted_content` means a Codex chat's saved history holds content that the current provider or account can't read. It can follow a change of ChatGPT account. It can also follow a move of a compacted Codex chat between AI credits and a gateway that reach the same provider. When the provider refuses that content, the app rebuilds the chat's history once, in a form that provider can read, and sends your message again. You see this error only if that doesn't work. Then start a new chat on the provider you want. See [Move a chat to another provider](/support/agents-and-models/move-a-chat-to-another-provider).
 
 ### The reply came back empty
 

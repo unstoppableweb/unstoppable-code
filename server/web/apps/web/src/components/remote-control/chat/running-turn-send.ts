@@ -49,7 +49,6 @@ export function decideWebRunningTurnSend({
 }: WebRunningTurnSendInputs): RunningTurnSendDecision {
   const projectLocalId = chat?.projectLocalId;
   return decideRunningTurnSend({
-    steerByDefaultEnabled: choice.steerByDefaultEnabled,
     preference: choice.known ? choice.preference : undefined,
     hostAcceptsSteerIntent,
     steeringCapabilities: chat?.steeringCapabilities,

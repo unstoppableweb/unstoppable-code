@@ -77,6 +77,7 @@ import {
   WorkspaceDropIndicatorContext,
   WorkspaceSortableStateContext,
 } from './sortable-state-context';
+import { useSidebarDragFrame } from './sidebar-drag';
 import type {
   CanopyCapabilities,
   WorktreeCreateOptions,
@@ -134,6 +135,7 @@ import {
   workspaceWorktreeIds,
   workspaceWorktreeNames,
   worktreeRowKey,
+  type SidebarProjectOrdering,
 } from './workspace-sections-model';
 import {
   deriveWorkspaceBackend,
@@ -1480,11 +1482,8 @@ export interface WorkspacesSidebarSectionsProps {
     worktreeLocalIds: readonly string[],
   ) => readonly WorkspaceSectionHeaderContextAction[];
   readonly archivedCount?: (workspaceLocalId: string) => number | undefined;
-  /**
-   * The Projects menu's Show choice. `hidden` lists only the hidden projects,
-   * in place of the others; `all` (default) lists the rest.
-   */
-  readonly projectsView?: 'all' | 'hidden';
+  /** How the project list orders its rows; omitted keeps manual order. */
+  readonly projectOrdering?: SidebarProjectOrdering;
   readonly renderWorktreeDialogs?: (
     context: WorktreeDialogTriggerContext,
   ) => ReactNode;
@@ -1732,13 +1731,16 @@ function WorkspaceDropIndicator({
 }: {
   readonly workspaceLocalId: string;
 }): JSX.Element | null {
-  const indicator = useContext(WorkspaceDropIndicatorContext);
-  if (indicator?.workspaceLocalId !== workspaceLocalId) return null;
+  const frames = useContext(WorkspaceDropIndicatorContext);
+  const position = useSidebarDragFrame(frames, (frame) =>
+    frame.overId === workspaceLocalId ? frame.position : null,
+  );
+  if (position === null) return null;
   return (
     <SidebarDropLine
       variant="workspace"
-      position={indicator.position}
-      data-drop-position={indicator.position}
+      position={position}
+      data-drop-position={position}
       data-testid="workspace-drop-indicator"
     />
   );
@@ -1784,7 +1786,7 @@ export function WorkspacesSidebarSections({
   isWorktreeListed,
   renderCoworkWorkspace,
   archivedCount,
-  projectsView = 'all',
+  projectOrdering,
   renderArchivedSection,
   hiddenWorktreesPlacement,
   hiddenWorktreeActions,
@@ -2040,16 +2042,12 @@ export function WorkspacesSidebarSections({
     context,
     linkedPersonalWorkspaceIds,
     standaloneChats: state.standaloneChats,
+    ordering: projectOrdering,
   });
-  // The Projects menu's Show choice: the hidden projects replace the list
-  // rather than trailing it behind a row of their own.
-  const showingHidden = projectsView === 'hidden';
   const projects: readonly (SnapshotWorkspace | SidebarAdditionalProject)[] =
-    showingHidden
-      ? partitions.hidden
-      : additionalProjects?.length
-        ? [...partitions.visible, ...additionalProjects]
-        : partitions.visible;
+    additionalProjects?.length
+      ? [...partitions.visible, ...additionalProjects]
+      : partitions.visible;
   const projectPage = useProjectListPagination(
     projects,
     (workspace) => workspace.localId,
@@ -2058,9 +2056,9 @@ export function WorkspacesSidebarSections({
       ...retainedWorkspaceIds,
       pendingRevealTarget?.workspaceLocalId,
     ],
-    // Per view as well as per scope: All and Hidden page separately, so
-    // paging one (or a remembered drawer page) never changes the other.
-    `${context?.kind === 'organization' ? context.organizationId : 'personal'}:${projectsView}`,
+    // Per scope: each Personal or organization context keeps its own page.
+    // The `:all` suffix keeps pages remembered before the Show choice left.
+    `${context?.kind === 'organization' ? context.organizationId : 'personal'}:all`,
     paginateProjects,
     projectPaginationKey,
   );
@@ -2661,6 +2659,10 @@ export function WorkspacesSidebarSections({
     // they never join local branch stacks or local item-group drag targets.
     const localVisibleRows = rows.visible.filter(
       (worktree) => !isPairedComputerId(worktree.localId),
+    );
+    // Each rendered row finds its worktree by id once, not by a list scan.
+    const visibleRowById = new Map(
+      rows.visible.map((worktree) => [worktree.localId, worktree]),
     );
     const pairedVisibleRows = rows.visible.filter((worktree) =>
       isPairedComputerId(worktree.localId),
@@ -3588,7 +3590,7 @@ export function WorkspacesSidebarSections({
       const runtime = block.units
         .flatMap((unit) => unit.itemIds)
         .flatMap((id) => {
-          const row = rows.visible.find((row) => row.localId === id);
+          const row = visibleRowById.get(id);
           return row
             ? [
                 projectWorktreeRuntime(row, {
@@ -3621,7 +3623,7 @@ export function WorkspacesSidebarSections({
         ? { singular: 'task', plural: 'tasks' }
         : { singular: 'worktree', plural: 'worktrees' };
     const canDragItemRow = (id: string): boolean => {
-      const row = rows.visible.find((row) => row.localId === id);
+      const row = visibleRowById.get(id);
       return row !== undefined && canSortWorktree(row);
     };
     const isItemRowSelected =
@@ -3642,7 +3644,7 @@ export function WorkspacesSidebarSections({
       block.units
         .flatMap((unit) => unit.itemIds)
         .flatMap((id): WorktreeRowSlotContext[] => {
-          const worktree = pairedVisibleRows.find((row) => row.localId === id);
+          const worktree = visibleRowById.get(id);
           return worktree
             ? [
                 {
@@ -3861,6 +3863,10 @@ export function WorkspacesSidebarSections({
         rowGap={worktreeRowGap}
         itemGap={worktreeRowGap}
         unitLabel={itemGroupUnitLabel}
+        labelFor={(id): string | undefined => {
+          const worktree = visibleRowById.get(id);
+          return worktree && sidebarRowLabel(workspace, worktree);
+        }}
         commands={itemGroupCommands}
         editorHandle={editorHandle}
         canDragRow={canDragItemRow}
@@ -3880,7 +3886,7 @@ export function WorkspacesSidebarSections({
             : undefined
         }
         renderPreview={(id): ReactNode => {
-          const worktree = rows.visible.find((row) => row.localId === id);
+          const worktree = visibleRowById.get(id);
           if (!worktree) return null;
           const context: WorktreeRowSlotContext = {
             workspace,
@@ -3903,7 +3909,7 @@ export function WorkspacesSidebarSections({
           );
         }}
         renderRow={(id, menu, nested, position): ReactNode => {
-          const worktree = rows.visible.find((row) => row.localId === id);
+          const worktree = visibleRowById.get(id);
           return worktree
             ? renderRow(
                 worktree,
@@ -4558,12 +4564,7 @@ export function WorkspacesSidebarSections({
         'node' in workspace ? (
           <Fragment key={workspace.localId}>{workspace.node}</Fragment>
         ) : (
-          renderWorkspace(
-            workspace,
-            showingHidden,
-            index,
-            projectPage.projects.length,
-          )
+          renderWorkspace(workspace, false, index, projectPage.projects.length)
         ),
       )}
       {/* Above the pagination row: a project still being added sits with

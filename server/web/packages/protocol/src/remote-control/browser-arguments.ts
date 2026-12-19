@@ -9,6 +9,7 @@ import {
 } from './slack-interest-terms';
 import { RemoteSuggestedBotsRequestSchema } from './suggested-bots';
 import { RemoteBotTriggersReadRequestSchema } from './bot-triggers-read';
+import { RemoteBotSchedulesReadRequestSchema } from './bot-schedules-read';
 import {
   BROWSER_SIGN_IN_MAX_COLUMNS,
   BROWSER_SIGN_IN_MAX_ROWS,
@@ -513,6 +514,12 @@ export function browserInvocationAllowed(
       return (
         args.length === 1 &&
         RemoteBotTriggersReadRequestSchema.safeParse(args[0]).success
+      );
+    case REMOTE_IPC_CHANNELS.botsSchedulesRead:
+      // A custom Bot's schedules (CAN-10512): the Bot's id only.
+      return (
+        args.length === 1 &&
+        RemoteBotSchedulesReadRequestSchema.safeParse(args[0]).success
       );
     case REMOTE_IPC_CHANNELS.slackInterestListTerms:
       // An agent's Slack interest terms (CAN-9847): the agent only.

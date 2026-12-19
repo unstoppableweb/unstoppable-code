@@ -317,6 +317,7 @@ export const PIPELINE_EDITOR_WORKTREE_ID = 'pipeline-editor';
  * it and the manifest gate does ({@link chatScopeKindOfWorkspaceType}).
  * `code_review_alias` is any other letter case of `code-review-chat`, which
  * would also name one folder under a second key (CAN-9909 8a-H SC-5a).
+ * `plan_explore_alias` is the same for `plan-explore-chat` (CAN-9908 G7).
  */
 export type ChatScopeKind =
   | 'workspace'
@@ -325,6 +326,7 @@ export type ChatScopeKind =
   | 'bot_alias'
   | 'standalone'
   | 'plan_explore'
+  | 'plan_explore_alias'
   | 'code_review'
   | 'code_review_alias'
   | 'app';
@@ -338,6 +340,7 @@ export const DAEMON_SERVED_CHAT_SCOPE_KINDS = [
   'bot',
   'cowork',
   'code_review',
+  'plan_explore',
 ] as const satisfies readonly ChatScopeKind[];
 
 export type DaemonServedChatScopeKind =
@@ -350,21 +353,23 @@ export const CHAT_SCOPE_UNSERVED_CODES = {
   bot_alias: 'bot_scope_unserved',
   standalone: 'cowork_scope_unserved',
   plan_explore: 'plan_explore_scope_unserved',
+  plan_explore_alias: 'plan_explore_scope_unserved',
   code_review: 'code_review_scope_unserved',
   code_review_alias: 'code_review_scope_unserved',
   app: 'workspace_scope_unverified',
 } as const satisfies Record<Exclude<ChatScopeKind, 'workspace'>, string>;
 
 /**
- * The kind of a chat scope's project ID. Only the exact canonical Bot or code
- * review ID is `bot` or `code_review`; any other casing of a Bot or product ID
- * is its alias or sentinel.
+ * The kind of a chat scope's project ID. Only the exact canonical Bot, code
+ * review or plan explore ID is `bot`, `code_review` or `plan_explore`; any
+ * other casing of a Bot or product ID is its alias or sentinel.
  */
 export function classifyChatScopeProject(projectId: string): ChatScopeKind {
   const folded = projectId.toLowerCase();
   if (projectId === CODE_REVIEW_CHAT_PROJECT_ID) return 'code_review';
   if (folded === CODE_REVIEW_CHAT_PROJECT_ID) return 'code_review_alias';
-  if (folded === PLAN_EXPLORE_CHAT_PROJECT_ID) return 'plan_explore';
+  if (projectId === PLAN_EXPLORE_CHAT_PROJECT_ID) return 'plan_explore';
+  if (folded === PLAN_EXPLORE_CHAT_PROJECT_ID) return 'plan_explore_alias';
   if (folded === STANDALONE_CHAT_PROJECT_ID) return 'standalone';
   if (isBotProjectId(projectId)) return 'bot';
   if (isBotProjectId(folded) || folded.startsWith(BOT_PROJECT_ID_PREFIX))

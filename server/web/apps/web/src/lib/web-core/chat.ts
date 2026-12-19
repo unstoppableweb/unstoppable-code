@@ -1272,6 +1272,14 @@ export async function sendWebCoreChatMessage(
     readonly unattended?: boolean;
   } = {},
 ): Promise<WebCoreChatSent> {
+  // CAN-9909 SO-1: only the desktop's own core-daemon reads agent-sender
+  // facts, from its proven peer; refused here, never sent as the person's.
+  if (params.agentSend !== undefined)
+    throw refuse(
+      'capability_unavailable',
+      'An agent-sent message is accepted only from the desktop app that checks its sender.',
+      { details: { reason: 'agent_sender_unverifiable' } },
+    );
   // A send pressed under another account never reaches this session's chat,
   // even one both accounts can reach (CAN-6828).
   if (

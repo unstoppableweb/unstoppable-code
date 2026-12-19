@@ -274,6 +274,9 @@ export type CanopyErrorPayload = z.output<typeof CanopyErrorPayloadSchema>;
  */
 export const CANOPY_NOT_ADMITTED_CODE = 'core.runtime.notAdmitted';
 
+/** A dispatched keyed write may still commit. Only sent where declared. */
+export const CANOPY_OUTCOME_UNKNOWN_CODE = 'core.runtime.outcomeUnknown';
+
 const UNDECLARED_CODE_PROBE = 'core.runtime.undeclaredCodeProbe';
 
 /**

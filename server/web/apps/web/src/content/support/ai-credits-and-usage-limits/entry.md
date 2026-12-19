@@ -2,7 +2,7 @@
 title: 'AI credits and usage limits'
 description: 'Buy AI credits, bill a chat to credits, and choose what happens when you reach a Claude or Codex usage limit.'
 date: 2026-10-05
-updated: 2026-12-17
+updated: 2026-12-18
 author: aaron-quirk
 category: accounts-and-billing
 keywords:
@@ -78,4 +78,4 @@ This setting covers only your own Claude or Codex sign-in. Chats that run throug
 - To connect or change a provider account, see [Connect your AI models](/support/agents-and-models/connect-claude-codex-or-a-local-model).
 - To sign in or create an account, see [Log in to your account](/support/accounts-and-billing/sign-in-to-your-account).
 - To see your limits, credits, and costs in one place, see [Track usage and costs](/support/accounts-and-billing/track-usage-and-costs).
-- If a long chat stops with "AI Credits request exceeded the size limit.", see [AI gateway limits, context windows, and caching](/support/agents-and-models/ai-gateway-limits-context-windows-and-caching).
+- If a long chat stops with "This chat is too large to send.", see [AI gateway limits, context windows, and caching](/support/agents-and-models/ai-gateway-limits-context-windows-and-caching).

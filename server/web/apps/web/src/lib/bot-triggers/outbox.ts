@@ -13,7 +13,7 @@
 
 import 'server-only';
 import { randomUUID } from 'node:crypto';
-import type { BotTriggerSource } from '@canopy/protocol/bots';
+import type { BotTriggerCloudSource } from '@canopy/protocol/bots/bot-trigger-delivery';
 import { z } from 'zod';
 import type { Prisma } from '../../../generated/client';
 import {
@@ -35,7 +35,7 @@ export interface BotTriggerEnvelope {
 /** One event for one account, before it is recorded. */
 export interface BotTriggerOutboxEvent {
   readonly userId: number;
-  readonly source: BotTriggerSource;
+  readonly source: BotTriggerCloudSource;
   readonly realm: string;
   readonly externalUserId: string;
   readonly kind: string;
@@ -121,7 +121,7 @@ export function openBotTriggerEnvelope(
 export async function dropQueuedBotTriggerEventsInTx(
   tx: Prisma.TransactionClient,
   target: {
-    readonly source: BotTriggerSource;
+    readonly source: BotTriggerCloudSource;
     readonly realm: string;
     readonly reason: BotTriggerDropReason;
   },

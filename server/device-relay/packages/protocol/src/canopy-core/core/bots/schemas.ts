@@ -2,6 +2,7 @@ import { z } from 'zod';
 
 import { MAX_ARCHIVE_RETENTION_DAYS } from '../../../archive-retention';
 import { BotModeSchema } from '../../../bots/bot-mode';
+import { BotTemplateProvenanceSchema } from '../../../bots/bot-templates';
 import {
   BotTriggerChangeSchema,
   BotTriggerSettingsSchema,
@@ -880,6 +881,8 @@ export const BotSettingsGetResultSchema = z.strictObject({
   triggers: BotTriggerSettingsSchema,
   /** CAN-10495: whether the Bot answers Telegram messages that name it. */
   answersTelegram: z.boolean(),
+  /** CAN-10491: the template the Bot was created from, or `null`. */
+  createdFromTemplate: BotTemplateProvenanceSchema.nullable(),
 });
 
 /** Save one section of a custom Bot's settings or instructions (`core.bots.settings.save`). */
@@ -940,6 +943,16 @@ export const BotSettingsSaveParamsSchema = z.discriminatedUnion('kind', [
     kind: z.literal('triggers'),
     change: BotTriggerChangeSchema,
   }),
+  /**
+   * CAN-10491: records the template a new Bot was created from. CAN-10567:
+   * the snapshot main resolved, written as given once its shape checks; a
+   * Bot that already records one keeps it as stored.
+   */
+  z.strictObject({
+    botId: BotIdSchema,
+    kind: z.literal('templateProvenance'),
+    template: BotTemplateProvenanceSchema,
+  }),
 ]);
 
 export const BotSettingsSaveResultSchema = z.discriminatedUnion('kind', [
@@ -991,6 +1004,11 @@ export const BotSettingsSaveResultSchema = z.discriminatedUnion('kind', [
   z.strictObject({
     kind: z.literal('triggers'),
     triggers: BotTriggerSettingsSchema,
+  }),
+  /** The provenance stored after the save, whichever write recorded it. */
+  z.strictObject({
+    kind: z.literal('templateProvenance'),
+    createdFromTemplate: BotTemplateProvenanceSchema.nullable(),
   }),
   z.strictObject({
     kind: z.literal('refused'),

@@ -108,16 +108,16 @@ export const CLIENT_FEATURE_FLAGS = {
   },
   canopyDesktopLabsBots: {
     key: 'canopy-desktop-labs-bots',
-    // On without LaunchDarkly (CAN-8876), so development builds and tests
-    // list the Labs row switched on unless someone switched it off; a stored
-    // explicit off stays off. Hidden when LaunchDarkly is configured but
-    // unavailable, and in local-only builds, until LaunchDarkly serves it
-    // (BOTS-28); that remote rollout is unchanged.
+    // The only switch for Bots (CAN-10543): `offered` or `on` means Bots
+    // are available, `hidden` means off; there is no Labs row or per-user
+    // choice. On without LaunchDarkly (CAN-8876), so development builds and
+    // tests have Bots. Hidden when LaunchDarkly is configured but
+    // unavailable, and in local-only builds, until LaunchDarkly serves it.
     launchDarklyDisabledDefaultValue: 'on',
     launchDarklyEnabledUnavailableValue: 'hidden',
     localOnlyDefaultValue: 'hidden',
     ownership: 'core',
-    description: 'Availability of the Bots Labs experiment.',
+    description: 'Whether Bots are available (the only switch).',
   },
   canopyDesktopLabsStatisticsPage: {
     key: 'canopy-desktop-labs-statistics-page',
@@ -149,13 +149,15 @@ export const CLIENT_FEATURE_FLAGS = {
   },
   canopyDesktopLabsSteerByDefault: {
     key: 'canopy-desktop-labs-steer-by-default',
-    // Off until opted in (CAN-7349). `both`: desktop main gates steering a
-    // typed Cowork send on it (CAN-8967), and Settings → Labs reads it.
+    // No reader: Steer by default left Labs (CAN-10532); steering is always
+    // on. Kept registered so remote-control protocol 32 feature-flag
+    // snapshots stay readable; retire it with the next protocol bump.
     launchDarklyDisabledDefaultValue: 'offered',
     launchDarklyEnabledUnavailableValue: 'offered',
     localOnlyDefaultValue: 'offered',
     ownership: 'both',
-    description: 'Availability of the Steer by default Labs experiment.',
+    description:
+      'Retired Steer by default Labs experiment (always on); no longer read.',
   },
   canopyPostHogCaptureEnabled: {
     key: 'canopy-desktop-posthog-capture-enabled',

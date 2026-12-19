@@ -2,6 +2,7 @@
 title: 'What the app adds to each request'
 description: 'The tools, memory, suggestions, and background jobs Unstoppable Code adds around your chats, what each one uses, and the settings that keep requests lean.'
 date: 2026-12-17
+updated: 2026-12-18
 author: drew-steadman
 category: agents-and-models
 keywords:
@@ -58,7 +59,7 @@ Both bill the same way as the chat. To turn them off, open **Settings**, select 
 
 ## Workflow run monitor
 
-**Monitor workflow runs**, in **Settings** under **Advanced**, is on by default. An agent checks each new workflow run until it ends, on the **Workflow monitor** model, and a long run's checks grow. See [Monitor workflow runs](/support/workflows/monitor-workflow-runs) for how often it checks and how to stop it.
+**Monitor workflow runs**, in **Settings** under **Advanced**, is set to **All runs** by default. An agent checks each new workflow run until it ends, on the **Workflow monitor** model. Each check sends a size-capped summary of the run that the app builds, not the run's files, so checks don't grow as a run goes on. See [Monitor workflow runs](/support/workflows/monitor-workflow-runs) for how often it checks and how to limit it.
 
 ## Shorter command output
 
@@ -87,7 +88,7 @@ Each job runs on your sign-in for its model's provider when you have one, not on
 - Remove claude.ai connectors you don't use.
 - Set **Code Graph** to **Selected projects** or **Off** if you don't use it.
 - Leave **Use helper agents** and Codex **Subagents** off unless you want them.
-- Turn off **Monitor workflow runs** or choose a lighter **Workflow monitor** model, and cancel runs that wait a long time.
+- Set **Monitor workflow runs** to **Failed runs only** or **Off**, or choose a lighter **Workflow monitor** model, and cancel runs that wait a long time.
 - Turn off **Next prompt suggestions**, which saves the most in Codex chats.
 - Keep **Shorter command output** on unless a task needs full output.
 - Choose lighter models for **Small tasks model** and **Per-task models**.

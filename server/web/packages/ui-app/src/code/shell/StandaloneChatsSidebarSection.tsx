@@ -640,6 +640,10 @@ export function StandaloneChatsSidebarSection({
           isChatsSection,
         )
       : [];
+  // Each grouped row finds its Work Entry by id once, not by a list scan.
+  const workEntryRowById = new Map(
+    workEntryRows.map((row) => [row.workEntryId, row]),
+  );
   const listedCount =
     isChatsSection || groupPresentation
       ? workEntryRows.length
@@ -711,7 +715,7 @@ export function StandaloneChatsSidebarSection({
     id: string,
     menu: WorktreeMenuItem[] = [],
   ): ReactNode => {
-    const row = workEntryRows.find((row) => row.workEntryId === id);
+    const row = workEntryRowById.get(id);
     return row ? (
       <ChatsSectionWorkEntryRow
         row={row}
@@ -772,9 +776,7 @@ export function StandaloneChatsSidebarSection({
         ? expanded
           ? cappedBlocks.visible.flatMap((block) =>
               block.visibleItemIds.flatMap((id) => {
-                const row = workEntryRows.find(
-                  (candidate) => candidate.workEntryId === id,
-                );
+                const row = workEntryRowById.get(id);
                 return row ? [row] : [];
               }),
             )
@@ -1021,24 +1023,22 @@ export function StandaloneChatsSidebarSection({
                 renderPreview={(id) => renderGroupRow(id)}
                 onCreate={(groupId) => onCreateInGroup?.(groupId)}
                 onError={(error) => onGroupError?.(error)}
-                canDragRow={(id) =>
-                  workEntryRows.some(
-                    (row) =>
-                      row.workEntryId === id && row.hasWorkEntry && !row.pinned,
-                  )
-                }
+                labelFor={(id): string | undefined => {
+                  const row = workEntryRowById.get(id);
+                  if (!row) return undefined;
+                  return row.title.trim() ? row.title : row.targetChat.title;
+                }}
+                canDragRow={(id): boolean => {
+                  const row = workEntryRowById.get(id);
+                  return row !== undefined && row.hasWorkEntry && !row.pinned;
+                }}
                 renderStatus={(block) =>
                   block.units.some(
-                    (unit) =>
-                      workEntryRows.find(
-                        (row) => row.workEntryId === unit.rootId,
-                      )?.hasActiveChat,
+                    (unit) => workEntryRowById.get(unit.rootId)?.hasActiveChat,
                   ) ? (
                     <ThinkingSpinner tone="accent" />
                   ) : block.units.some((unit) => {
-                      const row = workEntryRows.find(
-                        (row) => row.workEntryId === unit.rootId,
-                      );
+                      const row = workEntryRowById.get(unit.rootId);
                       return (
                         row?.hasUnread === true &&
                         !isWorkEntrySpaceMuted(workEntryNotifications, row)

@@ -589,7 +589,7 @@ model User {
   /// Account → Appearance → "When a turn is running" (`steer` or `queue`,
   /// from `@canopy/protocol/remote-control/shell`, CAN-7352). Null until the
   /// user chooses; null or an unknown stored value reads as unset, and the
-  /// choice that applies then follows Labs "Steer by default".
+  /// choice that applies then is Steer (CAN-10532).
   sendWhileRunning              String?                        @map("send_while_running") @db.VarChar(16)
   /// Account → Delegation (CAN-7571): the most levels of delegates below a
   /// cloud chat (1 to 8) and the most delegates a chat's tree runs at once
@@ -5661,6 +5661,7 @@ model Brand {
   curatedPlugins      CuratedPluginBrand[]
   curatedPipelines    CuratedPipelineBrand[]
   curatedAutomations  CuratedAutomationBrand[]
+  curatedBotTemplates CuratedBotTemplateBrand[]
   pluginMarketplaces  PluginMarketplaceBrand[]
   curatedPluginEvents CuratedPluginEvent[]
   cloudChats          CloudChat[]
@@ -9584,6 +9585,49 @@ model CuratedAutomationBrand {
   @@unique([curatedAutomationId, brandId])
   @@index([brandId])
   @@map("curated_automation_brands")
+}
+
+/// Curated Bot templates (CAN-10551): operator-managed catalog configuration,
+/// written only through the admin API, which validates `content` and derives
+/// `name`, `description`, `contentHash` and `contentVersion` from it. A
+/// config-as-data catalog: `key` is the public id, so there is no externalId.
+/// Not part of datastream_publication.
+model CuratedBotTemplate {
+  id             Int                       @id @default(autoincrement())
+  key            String                    @unique @db.VarChar(64)
+  content        Json
+  name           String                    @db.VarChar(40)
+  description    String                    @db.VarChar(200)
+  contentHash    String                    @map("content_hash") @db.VarChar(64)
+  /// Goes up only when contentHash changes; Bot provenance records it.
+  contentVersion Int                       @default(1) @map("content_version")
+  popular        Boolean                   @default(false)
+  sortOrder      Int                       @default(0) @map("sort_order")
+  revision       Int                       @default(1)
+  active         Boolean                   @default(false)
+  internalNotes  String?                   @map("internal_notes")
+  brands         CuratedBotTemplateBrand[]
+  createdAt      DateTime                  @default(now()) @map("created_at")
+  updatedAt      DateTime                  @default(now()) @updatedAt @map("updated_at")
+
+  @@index([popular(sort: Desc), sortOrder, key])
+  @@map("curated_bot_templates")
+}
+
+model CuratedBotTemplateBrand {
+  id                   Int                @id @default(autoincrement())
+  curatedBotTemplateId Int                @map("curated_bot_template_id")
+  brandId              Int                @map("brand_id")
+  /// true shows the template to this brand, false hides it, null follows the template's active flag.
+  active               Boolean?
+  curatedBotTemplate   CuratedBotTemplate @relation(fields: [curatedBotTemplateId], references: [id], onDelete: Cascade)
+  brand                Brand              @relation(fields: [brandId], references: [id], onDelete: Cascade)
+  createdAt            DateTime           @default(now()) @map("created_at")
+  updatedAt            DateTime           @default(now()) @updatedAt @map("updated_at")
+
+  @@unique([curatedBotTemplateId, brandId])
+  @@index([brandId])
+  @@map("curated_bot_template_brands")
 }
 
 /// One task's chat change feed (CAN-5476): the worktree revision that

@@ -54,6 +54,14 @@ export interface CanopyClientOptions<
    */
   readonly desktopPeerProof?: (connectionId: string) => string;
   /**
+   * CAN-5865 L10: asks the daemon to prove it holds the spawn owner secret,
+   * sending `client.serverChallenge`. Only then is `serverProven` true, and
+   * only then does `sealForProvenServer` seal. A throw from `challenge` or
+   * `verify` leaves the connection ordinary and unproven, never failed.
+   * Trusted main composition only; never from renderer, Portal or remote input.
+   */
+  readonly serverIdentity?: CanopyServerIdentity;
+  /**
    * A renderer window's single-use ticket from its host (CAN-8039), sent as
    * `client.windowTicket`: the daemon serves this connection as that window,
    * or closes it when the ticket is refused. Never beside an owner proof.
@@ -68,6 +76,20 @@ export interface CanopyClientOptions<
    * decides what of it may be recorded. Default: dropped.
    */
   readonly onListenerError?: (error: unknown) => void;
+}
+
+/** A launcher's check of the daemon's spawn secret, and sealing to it (CAN-5865 L10). */
+export interface CanopyServerIdentity {
+  /** A fresh 43-character base64url challenge for one connection. */
+  challenge(): string;
+  /** Whether `proof` is the spawn secret's server proof for this connection and challenge. */
+  verify(connectionId: string, challenge: string, proof: string): boolean;
+  /** `material` sealed to the spawn secret for `family` at `generation`. */
+  seal(
+    family: string,
+    generation: string,
+    material: Uint8Array,
+  ): Promise<string>;
 }
 
 /** Authority, runtime, host, and epoch are independent; never derive one from another. */
@@ -196,6 +218,19 @@ export interface CanopyClient<
    * `core.runtime.initialize`'s `authentication.principal` (CAN-6828).
    */
   readonly principal?: { readonly userId: string };
+  /**
+   * CAN-5865 L10: the daemon proved the spawn secret to this connection's
+   * `serverIdentity`. A relay can pass the proof through, so it gates sending
+   * and never replaces sealing. Optional for other client implementations;
+   * read it as `=== true`.
+   */
+  readonly serverProven?: boolean;
+  /** Seals for the proven daemon's spawn secret; rejects unless `serverProven`. */
+  sealForProvenServer?(
+    family: string,
+    generation: string,
+    material: Uint8Array,
+  ): Promise<string>;
   /** Aborts when the client closes or its connection drops. */
   readonly signal: AbortSignal;
   /** Authenticated binding lifecycle notification; never a domain-event subscription. */

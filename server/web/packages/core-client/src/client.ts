@@ -66,6 +66,7 @@ import type {
   CanopyClientStreamFrame,
   CanopyClientStreamHandle,
   CanopyClientStreamOptions,
+  CanopyServerIdentity,
 } from './types';
 
 type Definition =
@@ -1212,6 +1213,34 @@ class ClientSession {
   }
 }
 
+const SERVER_CHALLENGE = /^[A-Za-z0-9_-]{43}$/;
+
+/** A challenge the daemon will answer, or null: a failing identity leaves the connection unproven. */
+function serverChallengeOf(
+  serverIdentity: CanopyServerIdentity | undefined,
+): string | null {
+  if (serverIdentity === undefined) return null;
+  try {
+    const challenge = serverIdentity.challenge();
+    return SERVER_CHALLENGE.test(challenge) ? challenge : null;
+  } catch {
+    return null;
+  }
+}
+
+function serverProofVerifies(
+  serverIdentity: CanopyServerIdentity,
+  connectionId: string,
+  challenge: string,
+  proof: string,
+): boolean {
+  try {
+    return serverIdentity.verify(connectionId, challenge, proof) === true;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Connects a typed facade over an authenticated framed connection: runs
  * `core.runtime.initialize`, then correlates queries, instructions, and
@@ -1238,6 +1267,7 @@ export async function createCanopyClient(
     options.definitions,
     options.onListenerError,
   );
+  let serverChallenge: string | null = null;
   try {
     if (signal?.aborted) throw cancelled();
     signal?.addEventListener('abort', () => void session.close(cancelled()), {
@@ -1247,6 +1277,7 @@ export async function createCanopyClient(
     session.errorReferences = (options.clientCapabilities ?? []).includes(
       CORE_ERROR_REFERENCE_CAPABILITY,
     );
+    serverChallenge = serverChallengeOf(options.serverIdentity);
     const params = buildCanopyInitializeParams({
       clientName: options.clientName,
       clientVersion: options.clientVersion,
@@ -1261,6 +1292,7 @@ export async function createCanopyClient(
       ...(options.desktopPeerProof && {
         desktopPeerProof: options.desktopPeerProof(connection.connectionId),
       }),
+      ...(serverChallenge !== null && { serverChallenge }),
       ...(options.windowTicket && { windowTicket: options.windowTicket }),
     });
     session.accepted = await session.request(INITIALIZE, params, {
@@ -1282,16 +1314,43 @@ export async function createCanopyClient(
     await session.close(failure);
     throw failure;
   }
-  const { runtime, identity, manifest, peerMaxMessageBytes, principal } =
-    session.accepted;
+  const {
+    runtime,
+    identity,
+    manifest,
+    peerMaxMessageBytes,
+    principal,
+    serverProof,
+  } = session.accepted;
   if (peerMaxMessageBytes !== null)
     connection.allowPeerMessageBytes?.(peerMaxMessageBytes);
+  const { serverIdentity } = options;
+  const serverProven =
+    serverIdentity !== undefined &&
+    serverChallenge !== null &&
+    serverProof !== null &&
+    serverProofVerifies(
+      serverIdentity,
+      connection.connectionId,
+      serverChallenge,
+      serverProof,
+    );
   return {
     connection,
     runtime,
     identity,
     manifest,
     ...(principal === null ? {} : { principal }),
+    serverProven,
+    sealForProvenServer: async (
+      family,
+      generation,
+      material,
+    ): Promise<string> => {
+      if (!serverProven || serverIdentity === undefined)
+        throw new Error('The daemon did not prove its spawn secret.');
+      return serverIdentity.seal(family, generation, material);
+    },
     signal: session.signal,
     onLeaseEvicted: (listener) => {
       session.leaseEvictions.add(listener);

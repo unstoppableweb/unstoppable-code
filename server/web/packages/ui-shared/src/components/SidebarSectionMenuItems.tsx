@@ -84,6 +84,11 @@ export interface SidebarChatsSectionMenuItemsProps {
   readonly onImport?: () => void;
 }
 
+/**
+ * The Chats header's menu on every host: the sort choice, then template
+ * sharing and session import where the host can run them. A host that cannot
+ * offers no entry rather than a dead one.
+ */
 export function SidebarChatsSectionMenuItems({
   mode,
   onSort,
@@ -91,6 +96,7 @@ export function SidebarChatsSectionMenuItems({
   onShare,
   onImport,
 }: SidebarChatsSectionMenuItemsProps): JSX.Element {
+  const hasActions = onShare !== undefined || onImport !== undefined;
   return (
     <>
       <SidebarSortMenuItems
@@ -99,83 +105,30 @@ export function SidebarChatsSectionMenuItems({
         label={sortLabel}
         onSelect={onSort}
         divider={false}
-        dividerAfter
+        dividerAfter={hasActions}
       />
-      <MenuItem
-        data-testid="workspace-share-template-menu-item"
-        onClick={onShare}
-        disabled={!onShare}
-      >
-        <MenuItemIcon>
-          <ShareIcon />
-        </MenuItemIcon>
-        <span className="truncate">Share template</span>
-      </MenuItem>
-      <MenuItem
-        data-testid="workspace-import-session-menu-item"
-        onClick={onImport}
-        disabled={!onImport}
-      >
-        <MenuItemIcon>
-          <DownloadIcon />
-        </MenuItemIcon>
-        <span className="truncate">Import session…</span>
-      </MenuItem>
-    </>
-  );
-}
-
-export type SidebarProjectsView = 'all' | 'hidden';
-
-export interface SidebarProjectsViewMenuItemsProps {
-  readonly view: SidebarProjectsView;
-  /** Projects hidden from the list, shown beside Hidden. */
-  readonly hiddenCount: number;
-  readonly onSelect: (view: SidebarProjectsView) => void;
-  readonly dividerAfter?: boolean;
-}
-
-/**
- * The Projects menu's Show choice: the list shows every project that is not
- * hidden, or only the hidden ones. Hidden projects live here instead of in a
- * row under the list.
- */
-export function SidebarProjectsViewMenuItems({
-  view,
-  hiddenCount,
-  onSelect,
-  dividerAfter = false,
-}: SidebarProjectsViewMenuItemsProps): JSX.Element {
-  const labelId = useId();
-  const options: { view: SidebarProjectsView; label: string }[] = [
-    { view: 'all', label: 'All' },
-    { view: 'hidden', label: 'Hidden' },
-  ];
-  return (
-    <>
-      <MenuLabel id={labelId}>Show</MenuLabel>
-      <div role="group" aria-labelledby={labelId} className="contents">
-        {options.map((option) => (
-          <MenuItem
-            key={option.view}
-            data-testid={`sidebar-projects-view-${option.view}`}
-            aria-checked={view === option.view}
-            role="menuitemradio"
-            onClick={(): void => onSelect(option.view)}
-          >
-            <MenuItemIcon>
-              {view === option.view ? <CheckIcon size="md" /> : null}
-            </MenuItemIcon>
-            <span className="min-w-0 flex-1 truncate">{option.label}</span>
-            {option.view === 'hidden' && (
-              <MenuItemTrailing tone="quaternary">
-                {hiddenCount}
-              </MenuItemTrailing>
-            )}
-          </MenuItem>
-        ))}
-      </div>
-      {dividerAfter && <MenuDivider />}
+      {onShare && (
+        <MenuItem
+          data-testid="workspace-share-template-menu-item"
+          onClick={onShare}
+        >
+          <MenuItemIcon>
+            <ShareIcon />
+          </MenuItemIcon>
+          <span className="truncate">Share template</span>
+        </MenuItem>
+      )}
+      {onImport && (
+        <MenuItem
+          data-testid="workspace-import-session-menu-item"
+          onClick={onImport}
+        >
+          <MenuItemIcon>
+            <DownloadIcon />
+          </MenuItemIcon>
+          <span className="truncate">Import session…</span>
+        </MenuItem>
+      )}
     </>
   );
 }

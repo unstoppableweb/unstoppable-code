@@ -20,6 +20,9 @@
  *   mention goes to the sender's private chat and never into the group, a
  *   429 is the core's rate limit with Telegram's wait, and sends to one chat
  *   are paced.
+ * - a named Bot's reply (CAN-10496): the first message of the post and
+ *   every edit of it start with the Bot's escaped name in bold, inside the 4,096 split; Orchestrator
+ *   posts and edits and every notice are unchanged.
  *
  * What it does not prove: the Prisma SQL (the stores are the channel core's,
  * pinned elsewhere), or the dispatch and reply policy, which the channel core
@@ -37,7 +40,12 @@ import {
   TELEGRAM_ERRORS,
   type TelegramBotApi,
 } from '@/lib/messaging-channels/adapters/telegram/bot-api';
-import { createTelegramCopy } from '@/lib/messaging-channels/adapters/telegram/copy';
+import {
+  createTelegramCopy,
+  TELEGRAM_ATTACHMENT_NOTE,
+  TELEGRAM_GROUP_NOTE,
+} from '@/lib/messaging-channels/adapters/telegram/copy';
+import { TELEGRAM_NOTE_PREFIX } from '@canopy/protocol/remote-control/channels';
 import {
   markdownToTelegramHtml,
   splitTelegramHtml,
@@ -431,6 +439,29 @@ describe('which updates reach the core', () => {
       prepareTelegramText('@UnstoppableBot  check @alice’s PR', BOT.username),
     ).toBe('check @alice’s PR');
   });
+
+  it('sends each note as its own leading paragraph the computer can drop (CAN-10498)', () => {
+    // The computer drops these before matching a Bot's name, keyed on the
+    // shared prefix and the closing bracket, never on their wording.
+    for (const note of [TELEGRAM_GROUP_NOTE, TELEGRAM_ATTACHMENT_NOTE]) {
+      expect(note.startsWith(TELEGRAM_NOTE_PREFIX)).toBe(true);
+      expect(note.endsWith(']')).toBe(true);
+      expect(note).not.toContain('\n\n');
+    }
+    const copy = createTelegramCopy({
+      product: 'Unstoppable Code',
+      origin: 'https://web.test',
+    });
+    expect(
+      copy
+        .compose('design, hi', {
+          kind: 'mention',
+          threadReply: false,
+          fileCount: 1,
+        })
+        .split('\n\n'),
+    ).toEqual([TELEGRAM_GROUP_NOTE, TELEGRAM_ATTACHMENT_NOTE, 'design, hi']);
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -764,6 +795,129 @@ function linkWorld(): LinkWorld {
 function tokenOf(url: string): string {
   return new URL(url).searchParams.get('start') ?? '';
 }
+
+describe('a reply from a named Bot (CAN-10496)', () => {
+  const dm = {
+    conversationId: String(PERSON),
+    threadId: 'main',
+    messageId: '77',
+    senderId: String(PERSON),
+  };
+  const inGroup = {
+    conversationId: String(GROUP),
+    threadId: '15',
+    messageId: '88',
+    senderId: String(PERSON),
+  };
+  const bot = (name: string): ChannelPostAuthor => ({
+    userId: 7,
+    agent: { kind: 'bot', name },
+  });
+
+  async function sentTexts(
+    author: ChannelPostAuthor,
+    html: string,
+    target = inGroup,
+  ): Promise<string[]> {
+    const telegram = fakeTelegram();
+    const result = await adapterWith(telegram.api).reply.postKeyed(
+      CREDENTIAL,
+      target,
+      html,
+      'key',
+      author,
+    );
+    expect(result.ok).toBe(true);
+    return telegram.calls.map((call) => String(call.body.text));
+  }
+
+  async function editedText(
+    author: ChannelPostAuthor,
+    html: string,
+  ): Promise<unknown> {
+    const telegram = fakeTelegram();
+    const result = await adapterWith(telegram.api).reply.editPosted(
+      CREDENTIAL,
+      dm,
+      '500',
+      html,
+      author,
+    );
+    expect(result.ok).toBe(true);
+    expect(telegram.calls).toHaveLength(1);
+    expect(telegram.calls[0]?.method).toBe('editMessageText');
+    return telegram.calls[0]?.body.text;
+  }
+
+  it('starts the post and every edit of it with the Bot’s name in bold', async () => {
+    expect(await sentTexts(bot('Design'), 'done', dm)).toEqual([
+      '<b>Design</b>\ndone',
+    ]);
+    expect(
+      await editedText(bot('Design'), 'done\n\n<b>Status:</b> Finished'),
+    ).toBe('<b>Design</b>\ndone\n\n<b>Status:</b> Finished');
+  });
+
+  it('escapes the name, keeps it on one line and cuts it by code points', async () => {
+    const [text] = await sentTexts(
+      bot('  <i>Fix</i> &\n<a href="x">Ops</a>  🎨 '),
+      'hi',
+    );
+    expect(text).toBe(
+      '<b>&lt;i&gt;Fix&lt;/i&gt; &amp; &lt;a href="x"&gt;Ops&lt;/a&gt; 🎨</b>\nhi',
+    );
+    expect(
+      await sentTexts(bot('De\u0000si\u0085gn\u202E\u2066 Ops\u0007'), 'hi'),
+    ).toEqual(['<b>De si gn Ops</b>\nhi']);
+    const long = await sentTexts(bot(`${'n'.repeat(79)}🎨🎨`), 'hi');
+    expect(long).toEqual([`<b>${'n'.repeat(79)}🎨</b>\nhi`]);
+  });
+
+  it('counts the name line inside the 4,096 split', async () => {
+    const body = 'x'.repeat(4_096 - 3);
+    expect(await sentTexts(AUTHOR, body)).toEqual([body]);
+    const parts = await sentTexts(bot('Design'), body);
+    expect(parts).toHaveLength(2);
+    expect(parts[0]?.startsWith('<b>Design</b>\n')).toBe(true);
+    for (const part of parts) expect(part.length).toBeLessThanOrEqual(4_096);
+    expect(parts.join('').replace('<b>Design</b>\n', '')).toBe(body);
+  });
+
+  it('leaves Orchestrator posts and edits byte for byte as they were', async () => {
+    const orchestrator: ChannelPostAuthor = {
+      userId: 7,
+      agent: { kind: 'orchestrator', imageUrl: 'https://img.test/o.png' },
+    };
+    const long = `<i>${'x'.repeat(5_000)}</i>`;
+    for (const author of [
+      AUTHOR,
+      orchestrator,
+      bot(' \n '),
+      bot('\u200B\u200F\uFEFF'),
+    ]) {
+      expect(await sentTexts(author, '<b>done</b>')).toEqual(['<b>done</b>']);
+      expect(await sentTexts(author, long)).toEqual(splitTelegramHtml(long));
+      expect(await editedText(author, 'done')).toBe('done');
+    }
+  });
+
+  it('never names the Bot on a setup or status notice', async () => {
+    const telegram = fakeTelegram();
+    const adapter = adapterWith(telegram.api);
+    await adapter.dispatch.postPrivate(CREDENTIAL, inGroup, 'notice', 'thread');
+    await adapter.dispatch.postKeyed(
+      CREDENTIAL,
+      dm,
+      'notice',
+      'key',
+      bot('Design'),
+    );
+    expect(telegram.calls.map((call) => call.body.text)).toEqual([
+      'notice',
+      'notice',
+    ]);
+  });
+});
 
 describe('linking', () => {
   const now = new Date('2026-12-03T12:00:00Z');

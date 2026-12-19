@@ -48,10 +48,10 @@ import 'server-only';
 import {
   BOT_TRIGGER_DELIVERY_BATCH_MAX,
   BotTriggerDeliveryEventSchema,
+  type BotTriggerCloudSource,
   type BotTriggerDeliverResult,
   type BotTriggerDeliveryEvent,
 } from '@canopy/protocol/bots/bot-trigger-delivery';
-import type { BotTriggerSource } from '@canopy/protocol/bots';
 import type { ChannelLinkRefusalReason } from '@/lib/messaging-channels/core/link-evaluation';
 import { openBotTriggerEnvelope } from './outbox';
 
@@ -71,7 +71,7 @@ export const BOT_TRIGGER_DELIVERY_LIMITS = {
 } as const;
 
 export interface BotTriggerIdentity {
-  readonly source: BotTriggerSource;
+  readonly source: BotTriggerCloudSource;
   readonly realm: string;
   readonly externalUserId: string;
 }
@@ -221,7 +221,7 @@ function countStops(
 }
 
 function eventOf(
-  source: BotTriggerSource,
+  source: BotTriggerCloudSource,
   row: ClaimedBotTriggerRow,
 ): BotTriggerDeliveryEvent | null {
   if (row.envelopeEnc === null || row.keyVersion === null) return null;

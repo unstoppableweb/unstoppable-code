@@ -2,6 +2,7 @@
 title: 'What are workflows?'
 description: 'Workflows run work for you on a schedule, when you start them, or when something happens, in the desktop app on your computer.'
 date: 2026-12-17
+updated: 2026-12-18
 author: drew-steadman
 category: workflows
 keywords:
@@ -64,7 +65,7 @@ When the cap is reached, a workflow you start is refused and the app asks you to
 - **Open.** Schedules start only while the app runs. A run missed while the app was closed or your computer slept is caught up once, not repeated for every missed time. See [Run a workflow on a schedule](/support/workflows/run-a-workflow-on-a-schedule).
 - **Open until steps that use agents finish.** When you quit the app, a run with agent or chat steps pauses within about 10 seconds. Open the app again and check the run on the **Runs** tab.
 
-By default, the app also watches each new run with an AI agent that reports on its health and time left. That check uses your models, so it has a cost. See [Monitor workflow runs](/support/workflows/monitor-workflow-runs).
+By default, the app also checks each new run with an AI agent that reports on its health and time left. That check uses your models, so it has a cost. You can limit it to failed runs or turn it off. See [Monitor workflow runs](/support/workflows/monitor-workflow-runs).
 
 ## Related articles
 

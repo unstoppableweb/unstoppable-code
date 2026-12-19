@@ -46,7 +46,15 @@ function key(scope: SidebarItemGroupScope): string {
 interface PlacementShell {
   readonly workspaces: readonly {
     localId: string;
+    type?: string;
     itemGroups?: readonly SidebarItemGroup[];
+  }[];
+  readonly worktrees: readonly {
+    localId: string;
+    workspaceLocalId: string;
+    order?: number;
+    pinned?: boolean;
+    hidden?: boolean;
   }[];
   readonly standaloneChats: readonly (SidebarPlacementChat & {
     archived?: boolean;
@@ -110,6 +118,28 @@ function remoteControlPlacementSnapshot(
   scope: SidebarItemGroupScope,
 ): SidebarPlacementSnapshot {
   const workspaceId = scope.workspaceLocalId;
+  const workspace = shell.workspaces.find(
+    (entry) => entry.localId === workspaceId,
+  );
+  if (workspace?.type !== 'cowork') {
+    // A code project's rows, in the order the desktop lists them.
+    const rows = shell.worktrees
+      .filter((row) => row.workspaceLocalId === workspaceId)
+      .sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
+    // No stack units: the projection carries each row's structural parent
+    // but not the desktop's grouping preference or a row's ungroup override,
+    // so every row stays placeable. The desktop pushes the order it wrote,
+    // which carries any stacked rows to their root.
+    return {
+      order: rows.map((row) => row.localId),
+      groups: projected(shell, scope),
+      movableItemIds: new Set(
+        rows
+          .filter((row) => row.pinned !== true && row.hidden !== true)
+          .map((row) => row.localId),
+      ),
+    };
+  }
   const chats = shell.standaloneChats.filter(
     (chat) =>
       chat.projectLocalId === workspaceId && !chat.archived && chat.workEntryId,
@@ -239,9 +269,10 @@ export function useRemoteControlSidebarItemGroups(
     const workspace = snapshot.workspaces.find(
       (entry) => entry.localId === scope.workspaceLocalId,
     );
+    // Every project the connected desktop writes, code and Cowork alike.
     return (
       canMutate(scope) &&
-      workspace?.type === 'cowork' &&
+      workspace !== undefined &&
       workspace.backend !== 'cloud'
     );
   };
@@ -283,8 +314,7 @@ export function useRemoteControlSidebarItemGroups(
     const workspace = snapshot.workspaces.find(
       (entry) => entry.localId === workspaceId,
     );
-    if (workspace?.type !== 'cowork' || workspace.backend === 'cloud')
-      return undefined;
+    if (!workspace || workspace.backend === 'cloud') return undefined;
     const current = placements.current.get(key(scope));
     if (current?.generation === generation) return current.store;
     const owner = client;
@@ -296,6 +326,14 @@ export function useRemoteControlSidebarItemGroups(
             executeRemoteControlSidebarItemGroupCommand(
               owner,
               'sidebar.itemGroups.moveItem',
+              request,
+            ),
+          ),
+        saveGroupMove: (request) =>
+          saveInScope(scope, () =>
+            executeRemoteControlSidebarItemGroupCommand(
+              owner,
+              'sidebar.itemGroups.moveGroup',
               request,
             ),
           ),
@@ -332,11 +370,11 @@ export function useRemoteControlSidebarItemGroups(
   useLayoutEffect(() => {
     for (const placement of Array.from(placements.current.values())) {
       if (placement.generation !== generation) continue;
+      // A pushed projection is trusted; the store reads the desktop again
+      // only for a write a failure left uncertain.
       placement.store.updateInventory(
         remoteControlPlacementSnapshot(snapshot, placement.scope),
       );
-      if (placement.store.getState().pendingCount > 0)
-        placement.store.reconcile();
     }
   }, [snapshot, generation]);
   const sequence = useRef(0);
@@ -630,7 +668,12 @@ export function useRemoteControlSidebarItemGroups(
           ),
         );
       },
-      moveGroup: (groupId, drop) =>
+      moveGroup: (groupId, drop) => {
+        const placement = placementFor(scope);
+        if (placement) {
+          report(placement.moveGroup({ scope, groupId, ...position(drop) }));
+          return;
+        }
         report(
           mutate(
             scope,
@@ -646,7 +689,8 @@ export function useRemoteControlSidebarItemGroups(
                 },
               ),
           ),
-        ),
+        );
+      },
     };
   };
   const readForRender = (

@@ -22,6 +22,19 @@
  *   says where to change them, as read-only Bot settings do; toggles are
  *   disabled and nothing offers an action. The webhook shows only whether
  *   its URL is set.
+ * - A Bot made from a template (CAN-10493): a source not set up names what
+ *   the template suggests on its own line above the usual one; Turn on sets
+ *   it up with exactly those events once the source's prerequisite holds.
+ *   A read-only host passes no template, so the web shows no suggestion.
+ * - Telegram (CAN-10499), after Slack: one line saying where the person's
+ *   Telegram link sends messages, with at most one button (Open
+ *   Connections, or Turn on for this computer), then the Answer Telegram
+ *   messages toggle. Links are managed only in Settings → Connections.
+ * - Gmail (CAN-10507), last, where the host passes `gmail`: Turn on, then
+ *   the computer's Gmail status, the New email toggle and the filter
+ *   (`GmailTriggerSection`). A computer that doesn't say whether Gmail is
+ *   set up (web, older or newer than this browser) shows that, never "not
+ *   set up".
  */
 import {
   Fragment,
@@ -40,9 +53,12 @@ import {
   defaultBotTriggerLabel,
   type BotTriggerChange,
   type BotTriggerEventKind,
-  type BotTriggerSettings,
-  type BotTriggerSource,
+  type BotTriggersShown,
 } from '@canopy/protocol/bots/bot-triggers';
+import {
+  botTemplateTriggerSuggestion,
+  type BotTemplateProvenance,
+} from '@canopy/protocol/bots/bot-templates';
 import {
   ActionMenuRowStyle,
   Button,
@@ -61,12 +77,10 @@ import {
   Notice,
   NoticeButton,
   SegmentedControl,
-  SettingsRowsRow,
   SettingsRowsSection,
   Skeleton,
   Stack,
   Surface,
-  ToggleSwitch,
   Tooltip,
   useAnnouncedCopy,
 } from '@canopy/ui-shared/components';
@@ -76,12 +90,17 @@ import {
   HookIcon,
   LabelIcon,
   LinearIcon,
+  MailIcon,
   MoreHorizontalIcon,
   RefreshIcon,
   SlackIcon,
+  TelegramIcon,
   TrashIcon,
 } from '@canopy/ui-shared/icons/AppIcons';
-import { REPLAY_MASK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
+import {
+  REPLAY_BLOCK_CLASS,
+  REPLAY_MASK_CLASS,
+} from '@canopy/ui-shared/lib/replay-privacy';
 import { BOT_TRIGGERS_COPY as COPY } from '../bots-copy';
 import {
   useEnsureDefaultLinearLabel,
@@ -89,6 +108,21 @@ import {
   type LinearTriggerConnection,
 } from './linear-connection';
 import { SLACK_INTEREST_COPY } from '../../orchestrator/SlackInterestTermsPanel';
+import {
+  MESSAGING_PAUSED_TEXT,
+  messagingChannelUnavailableText,
+  messagingListenSaveFailedText,
+  messagingNotListeningHereText,
+} from '../../settings/messaging/messaging-apps-copy';
+import {
+  TELEGRAM_UNNAMED_ACCOUNT_PHRASE,
+  telegramAttentionText,
+  telegramOfflineText,
+} from '../../settings/telegram/telegram-link-copy';
+import type { BotTelegramTrigger } from './telegram-link';
+import { EventToggleRow } from './EventToggleRow';
+import type { BotGmailTrigger } from './gmail-trigger';
+import { GmailTriggerSection } from './GmailTriggerSection';
 import {
   thisComputerSetupFailedText,
   useThisComputerSetup,
@@ -101,6 +135,7 @@ import {
   rememberTriggersTab,
   TRIGGERS_SUB_TABS,
   type TriggersSubTab,
+  type TriggersTabSource,
 } from './triggers-tab-memory';
 
 const MENU_GAP = 4;
@@ -109,7 +144,7 @@ export interface BotTriggersPanelProps {
   readonly botId: string;
   readonly botName: string;
   /** The stored triggers; `null` while they are read or after a failed read. */
-  readonly triggers: BotTriggerSettings | null;
+  readonly triggers: BotTriggersShown | null;
   readonly loadFailed: boolean;
   /** Why the last change wasn't saved; the host reads the stored value again. */
   readonly failure: BotsWriteFailureReason | null;
@@ -148,10 +183,25 @@ export interface BotTriggersPanelProps {
    */
   readonly slack?: ReactNode;
   /**
+   * The Telegram tab (CAN-10499); absent where the host doesn't show it, so
+   * there is no Telegram tab.
+   */
+  readonly telegram?: BotTelegramTrigger;
+  /**
+   * The Gmail tab (CAN-10507): the computer's Gmail status and what the host
+   * can do about it. Absent where the host doesn't show Gmail.
+   */
+  readonly gmail?: BotGmailTrigger;
+  /**
    * Shown but not changed here (CAN-10466): nothing calls `onChange`, and the
    * host passes no `linear`, `webhook` or `thisComputer`.
    */
   readonly readOnly?: BotTriggersReadOnly;
+  /**
+   * The template the Bot was created from, as it recorded it (CAN-10493):
+   * a source not set up shows what it suggests. Absent or `null` shows none.
+   */
+  readonly createdFromTemplate?: BotTemplateProvenance | null;
   readonly testIdPrefix: string;
 }
 
@@ -180,9 +230,11 @@ export interface BotWebhookHost {
 
 const SOURCE_GLYPHS = {
   slack: SlackIcon,
+  telegram: TelegramIcon,
   linear: LinearIcon,
   github: GitHubIcon,
   webhook: HookIcon,
+  gmail: MailIcon,
 } as const;
 
 function sourceGlyph(source: TriggersSubTab): JSX.Element {
@@ -202,14 +254,24 @@ export function BotTriggersPanel(props: BotTriggersPanelProps): JSX.Element {
     setShownBot(botId);
     setTab(readLastTriggersTab(botId));
   }
-  // Slack chosen but not shown (Slack off here): Linear, without forgetting
-  // the choice.
-  const tab: TriggersSubTab =
-    chosen === 'slack' && slack === null ? 'linear' : chosen;
+  // Telegram shows once its read says it is offered here, or while that
+  // read runs when it was the tab left open, so it neither flashes nor
+  // jumps.
+  const telegram = props.telegram;
+  const telegramShown =
+    telegram !== undefined &&
+    telegram.link.kind !== 'unavailable' &&
+    (telegram.link.kind !== 'loading' || chosen === 'telegram');
   const tabs = TRIGGERS_SUB_TABS.filter(
-    (option) => option !== 'slack' || slack !== null,
+    (option) =>
+      (option !== 'slack' || slack !== null) &&
+      (option !== 'telegram' || telegramShown) &&
+      (option !== 'gmail' || props.gmail !== undefined),
   );
-  const [removing, setRemoving] = useState<BotTriggerSource | null>(null);
+  // A tab chosen but not shown (Slack, Telegram or Gmail off here): Linear, without
+  // forgetting the choice.
+  const tab: TriggersSubTab = tabs.includes(chosen) ? chosen : 'linear';
+  const [removing, setRemoving] = useState<TriggersTabSource | null>(null);
   // Once this computer is set up, Linear reads its computers again (both
   // tabs use that read), and the webhook does what was asked: Create URL, or
   // the Regenerate that was refused.
@@ -224,7 +286,12 @@ export function BotTriggersPanel(props: BotTriggersPanelProps): JSX.Element {
   const computerSetup = useThisComputerSetup(props.thisComputer, onSetUp);
   const readOnly = props.readOnly !== undefined;
   const setUp =
-    !readOnly && tab !== 'slack' && triggers !== null && triggers[tab] !== null;
+    !readOnly &&
+    tab !== 'slack' &&
+    tab !== 'telegram' &&
+    triggers !== null &&
+    triggers[tab] !== null &&
+    triggers[tab] !== undefined;
   useEnsureDefaultLinearLabel(
     props.linear,
     triggers?.linear ?? null,
@@ -234,6 +301,18 @@ export function BotTriggersPanel(props: BotTriggersPanelProps): JSX.Element {
   let body: ReactNode;
   if (tab === 'slack') {
     body = slack;
+  } else if (tab === 'telegram') {
+    body =
+      telegram === undefined ? null : (
+        <TelegramSection
+          telegram={telegram}
+          botName={props.botName}
+          readOnly={readOnly}
+          loadFailed={loadFailed}
+          onRetry={onRetry}
+          id={`${prefix}-telegram`}
+        />
+      );
   } else if (loadFailed) {
     body = (
       <ErrorState
@@ -252,6 +331,8 @@ export function BotTriggersPanel(props: BotTriggersPanelProps): JSX.Element {
         </Skeleton>
       </DelayedLoadingPlaceholder>
     );
+  } else if (tab === 'gmail') {
+    body = <GmailTab {...props} settings={triggers.gmail} prefix={prefix} />;
   } else if (triggers[tab] === null) {
     body =
       !readOnly &&
@@ -260,6 +341,7 @@ export function BotTriggersPanel(props: BotTriggersPanelProps): JSX.Element {
       needsComputerSetup(props, tab, computerSetup.succeeded) ? (
         <ComputerSetupState
           source={tab}
+          suggestion={suggestionLine(props, tab, prefix)}
           setup={computerSetup}
           appName={props.thisComputer.appName}
           sourceFailure={
@@ -300,7 +382,9 @@ export function BotTriggersPanel(props: BotTriggersPanelProps): JSX.Element {
               label:
                 option === 'slack'
                   ? SLACK_INTEREST_COPY.tab
-                  : COPY.sources[option],
+                  : option === 'telegram'
+                    ? COPY.telegram.tab
+                    : COPY.sources[option],
               leading: sourceGlyph(option),
               dataTestId: `${prefix}-tab-${option}`,
             }))}
@@ -389,7 +473,7 @@ export function BotTriggersPanel(props: BotTriggersPanelProps): JSX.Element {
  */
 function needsComputerSetup(
   { thisComputer, linear, webhook }: BotTriggersPanelProps,
-  source: BotTriggerSource,
+  source: TriggersTabSource,
   /** Set up here since: Linear's earlier read no longer counts. */
   succeeded: boolean,
 ): boolean {
@@ -445,12 +529,15 @@ function ComputerSetupNotice({
 /** A tab that waits for this computer: one line and one button. */
 function ComputerSetupState({
   source,
+  suggestion,
   setup,
   appName,
   sourceFailure,
   prefix,
 }: {
   readonly source: ThisComputerSetupSource;
+  /** What the Bot's template suggests here, if anything. */
+  readonly suggestion: ReactNode;
   readonly setup: ThisComputerSetup;
   readonly appName: string;
   /** Why the source's own step (the webhook's Create) last failed. */
@@ -468,7 +555,7 @@ function ComputerSetupState({
         testId={`${prefix}-${source}-computer-setup`}
         art={SOURCE_GLYPHS[source]}
         title={COPY.notSetUp[source]}
-        subtitle={COPY.thisComputer.line}
+        subtitle={withSuggestion(suggestion, COPY.thisComputer.line)}
         inset="none"
         action={
           <Button
@@ -527,19 +614,88 @@ interface LabelChoice {
   readonly onPick: (label: string) => void;
 }
 
+/**
+ * The line naming what the Bot's template suggests for `source` ("Suggested
+ * by PR reviewer: Review requested"), or `null`. Never on a read-only host.
+ */
+function suggestionLine(
+  props: BotTriggersPanelProps,
+  source: TriggersTabSource,
+  prefix: string,
+): ReactNode {
+  if (props.readOnly !== undefined) return null;
+  const suggestion = botTemplateTriggerSuggestion(
+    props.createdFromTemplate ?? null,
+    source,
+  );
+  return suggestion === null ? null : (
+    <span className="block" data-testid={`${prefix}-${source}-suggestion`}>
+      {COPY.suggestedBy(
+        suggestion.templateName,
+        suggestion.events.map((kind) => COPY.events[kind]),
+      )}
+    </span>
+  );
+}
+
+/** A not-set-up state's subtitle: the template's suggestion, then `line`. */
+function withSuggestion(suggestion: ReactNode, line: ReactNode): ReactNode {
+  return suggestion === null ? (
+    line
+  ) : (
+    <>
+      {suggestion}
+      <span className="block">{line}</span>
+    </>
+  );
+}
+
+/**
+ * Turn on for a source the Bot's template suggests: exactly its events
+ * (Linear with the Bot's default label). `null` when it suggests nothing
+ * here, and for the webhook, whose Create URL turns on its one event.
+ */
+function suggestedSetUp(
+  { createdFromTemplate, botName }: BotTriggersPanelProps,
+  source: TriggersTabSource,
+): BotTriggerChange | null {
+  const provenance = createdFromTemplate ?? null;
+  if (source === 'linear') {
+    const suggestion = botTemplateTriggerSuggestion(provenance, source);
+    return suggestion === null
+      ? null
+      : {
+          op: 'setUpWith',
+          source,
+          events: [...suggestion.events],
+          label: defaultBotTriggerLabel(botName),
+        };
+  }
+  if (source === 'github') {
+    const suggestion = botTemplateTriggerSuggestion(provenance, source);
+    return suggestion === null
+      ? null
+      : { op: 'setUpWith', source, events: [...suggestion.events] };
+  }
+  return null;
+}
+
 /** A tab whose source isn't set up: one line and one button. */
-function SetUpSource({
-  source,
-  botName,
-  hasPinnedProjects,
-  onChange,
-  webhook,
-  prefix,
-  ...rest
-}: BotTriggersPanelProps & {
-  readonly source: BotTriggerSource;
-  readonly prefix: string;
-}): JSX.Element {
+function SetUpSource(
+  props: BotTriggersPanelProps & {
+    readonly source: TriggersTabSource;
+    readonly prefix: string;
+  },
+): JSX.Element {
+  const {
+    source,
+    botName,
+    hasPinnedProjects,
+    onChange,
+    webhook,
+    prefix,
+    ...rest
+  } = props;
   if (rest.readOnly !== undefined)
     return (
       <div className="flex min-h-64 flex-col items-center justify-center">
@@ -560,7 +716,10 @@ function SetUpSource({
           testId={`${prefix}-${source}-empty`}
           art={SOURCE_GLYPHS[source]}
           title={COPY.notSetUp[source]}
-          subtitle={linearStateLine(linear.state, false)}
+          subtitle={withSuggestion(
+            suggestionLine(props, source, prefix),
+            linearStateLine(linear.state, false),
+          )}
           inset="none"
           action={
             <LinearConnectAction
@@ -586,7 +745,8 @@ function SetUpSource({
     ? COPY.setUpLine.githubNoPins
     : COPY.setUpLine[source];
   // Linear is connected here: say to which workspace (CAN-10234).
-  const line =
+  const line = withSuggestion(
+    suggestionLine(props, source, prefix),
     linear?.state.kind === 'ready' ? (
       <>
         <LinearConnectedLine workspaceName={linear.state.workspaceName} />{' '}
@@ -594,7 +754,9 @@ function SetUpSource({
       </>
     ) : (
       setUpLine
-    );
+    ),
+  );
+  const suggested = suggestedSetUp(props, source);
   // Create URL asks the host for the URL; the host saves the webhook with it.
   const createUrl = source === 'webhook' ? webhook : undefined;
   return (
@@ -612,6 +774,7 @@ function SetUpSource({
             disabled={noPins}
             onClick={(): void => {
               if (createUrl !== undefined) createUrl.rotate();
+              else if (suggested !== null) onChange(suggested);
               else
                 onChange(
                   source === 'linear'
@@ -641,6 +804,43 @@ function SetUpSource({
         </Notice>
       ) : null}
     </div>
+  );
+}
+
+/**
+ * The Gmail tab: unknown when the computer doesn't say, Turn on when Gmail
+ * isn't set up, or its section.
+ */
+function GmailTab(
+  props: BotTriggersPanelProps & {
+    readonly settings: BotTriggersShown['gmail'];
+    readonly prefix: string;
+  },
+): JSX.Element | null {
+  const { settings, gmail, prefix } = props;
+  if (gmail === undefined) return null;
+  if (settings === undefined)
+    return (
+      <div className="flex min-h-64 flex-col items-center justify-center">
+        <EmptyState
+          testId={`${prefix}-gmail-unknown`}
+          art={MailIcon}
+          title={COPY.sources.gmail}
+          subtitle={COPY.readOnly.gmailUnknown}
+          inset="none"
+        />
+      </div>
+    );
+  if (settings === null)
+    return <SetUpSource {...props} source="gmail" prefix={prefix} />;
+  return (
+    <GmailTriggerSection
+      settings={settings}
+      gmail={gmail}
+      readOnly={props.readOnly !== undefined}
+      onChange={props.onChange}
+      id={`${prefix}-gmail`}
+    />
   );
 }
 
@@ -694,8 +894,11 @@ function RepositoryNames({
   );
 }
 
+/** A source whose tab is a toggle row per event: all but Gmail. */
+type EventsTabSource = Exclude<TriggersTabSource, 'gmail'>;
+
 function eventLine(
-  kind: BotTriggerEventKind,
+  kind: BotTriggerEventKind<EventsTabSource>,
   { botName, repositories }: BotTriggersPanelProps,
   label: string,
   id: string,
@@ -771,8 +974,8 @@ function eventLine(
 /** One set-up source: a toggle row per event. */
 function SourceSection(
   props: BotTriggersPanelProps & {
-    readonly source: BotTriggerSource;
-    readonly triggers: BotTriggerSettings;
+    readonly source: EventsTabSource;
+    readonly triggers: BotTriggersShown;
     readonly prefix: string;
     readonly computerSetup: ThisComputerSetup;
   },
@@ -782,7 +985,8 @@ function SourceSection(
   const label = triggers.linear?.label ?? defaultBotTriggerLabel(botName);
   const events: Readonly<Record<string, boolean>> =
     triggers[source]?.events ?? {};
-  const kinds: readonly BotTriggerEventKind[] = BOT_TRIGGER_EVENT_KINDS[source];
+  const kinds: readonly BotTriggerEventKind<EventsTabSource>[] =
+    BOT_TRIGGER_EVENT_KINDS[source];
   const linear = source === 'linear' ? props.linear : undefined;
   const section = (
     <SettingsRowsSection dataTestId={`${id}-section`}>
@@ -1223,46 +1427,6 @@ function WebhookUrl({
   );
 }
 
-/** A toggle row for one event, as "Always allow Bot changes" draws it. */
-function EventToggleRow({
-  name,
-  line,
-  checked,
-  disabled,
-  onChange,
-  testId,
-  children,
-}: {
-  readonly name: string;
-  readonly line: ReactNode;
-  readonly checked: boolean;
-  readonly disabled: boolean;
-  readonly onChange: (on: boolean) => void;
-  readonly testId: string;
-  readonly children?: ReactNode;
-}): JSX.Element {
-  const lineId = useId();
-  return (
-    <SettingsRowsRow
-      label={name}
-      description={<span id={lineId}>{line}</span>}
-      control={
-        <ToggleSwitch
-          label={name}
-          describedBy={lineId}
-          checked={checked}
-          disabled={disabled}
-          onChange={onChange}
-          dataTestId={testId}
-        />
-      }
-      dataTestId={`${testId}-row`}
-    >
-      {children}
-    </SettingsRowsRow>
-  );
-}
-
 /**
  * The source's ⋯ on the tab row: Remove, and for Linear Change label, which
  * opens a label picker at the same place.
@@ -1388,5 +1552,230 @@ function SourceMoreMenu({
         </Menu>
       )}
     </>
+  );
+}
+
+/** The Telegram tab: where messages go, then Answer Telegram messages. */
+function TelegramSection({
+  telegram,
+  botName,
+  readOnly,
+  loadFailed,
+  onRetry,
+  id,
+}: {
+  readonly telegram: BotTelegramTrigger;
+  readonly botName: string;
+  readonly readOnly: boolean;
+  /** The Bot's settings couldn't be read, so the switch isn't known. */
+  readonly loadFailed: boolean;
+  readonly onRetry: () => void;
+  readonly id: string;
+}): JSX.Element {
+  const { onAnswersChange, answers } = telegram;
+  const bot = telegram.botUsername.trim();
+  const name = <CopyText text={botName} testId={`${id}-chip-name`} />;
+  const line =
+    bot === '' ? (
+      <>
+        {COPY.telegram.addressNoBot[0]}
+        {name}
+        {COPY.telegram.addressNoBot[1]}
+      </>
+    ) : (
+      <>
+        {COPY.telegram.address[0]}
+        <CopyText text={`@${bot}`} testId={`${id}-chip-bot`} />
+        {COPY.telegram.address[1]}
+        {name}
+        {COPY.telegram.address[2]}
+      </>
+    );
+  return (
+    <Stack gap="section">
+      <TelegramStatus telegram={telegram} botName={botName} id={id} />
+      {loadFailed && answers === null ? (
+        <ErrorState
+          space="panel"
+          message={COPY.loadFailed}
+          onRetry={onRetry}
+          testId={`${id}-load-error`}
+          retryTestId={`${id}-load-retry`}
+        />
+      ) : null}
+      <SettingsRowsSection dataTestId={`${id}-section`}>
+        <EventToggleRow
+          name={COPY.telegram.answer}
+          line={line}
+          checked={answers === true}
+          disabled={
+            readOnly ||
+            onAnswersChange === undefined ||
+            typeof answers !== 'boolean'
+          }
+          onChange={(on): void => onAnswersChange?.(on)}
+          testId={`${id}-answers`}
+        >
+          {answers === 'unknown' ? (
+            <p
+              className="pt-1 text-xs fg-tertiary"
+              data-testid={`${id}-answers-unknown`}
+            >
+              {COPY.telegram.answersUnknown}
+            </p>
+          ) : null}
+        </EventToggleRow>
+      </SettingsRowsSection>
+    </Stack>
+  );
+}
+
+/** The Telegram account's name, kept out of session replay. */
+function TelegramAccount({ name }: { readonly name: string }): JSX.Element {
+  return (
+    <span className={REPLAY_BLOCK_CLASS}>
+      {name === '' ? TELEGRAM_UNNAMED_ACCOUNT_PHRASE : name}
+    </span>
+  );
+}
+
+/** One line on where Telegram messages go, with at most one button. */
+function TelegramStatus({
+  telegram,
+  botName,
+  id,
+}: {
+  readonly telegram: BotTelegramTrigger;
+  readonly botName: string;
+  readonly id: string;
+}): JSX.Element | null {
+  const { link, onOpenConnections, turnOn } = telegram;
+  const openConnections =
+    onOpenConnections === undefined ? null : (
+      <NoticeButton
+        onClick={onOpenConnections}
+        data-testid={`${id}-open-connections`}
+      >
+        {COPY.telegram.openConnections}
+      </NoticeButton>
+    );
+  let line: ReactNode;
+  let action: ReactNode = null;
+  let attention = true;
+  let detail: string | undefined;
+  switch (link.kind) {
+    case 'loading':
+    case 'unavailable':
+      return null;
+    case 'load_failed':
+      line = COPY.telegram.loadFailed;
+      action = (
+        <NoticeButton onClick={telegram.onRetry} data-testid={`${id}-retry`}>
+          {COPY.telegram.retry}
+        </NoticeButton>
+      );
+      break;
+    case 'not_connected':
+      line = COPY.telegram.notConnected;
+      action = openConnections;
+      break;
+    case 'channel_unavailable':
+      line = messagingChannelUnavailableText('telegram');
+      break;
+    case 'needs_attention':
+      line = (
+        <span className={REPLAY_MASK_CLASS}>
+          {telegramAttentionText(
+            link.link.attentionReason,
+            link.link.computer.name,
+          )}
+        </span>
+      );
+      action = openConnections;
+      break;
+    case 'paused':
+      line = MESSAGING_PAUSED_TEXT;
+      action = openConnections;
+      break;
+    case 'offline':
+      line = (
+        <span className={REPLAY_MASK_CLASS}>
+          {telegramOfflineText(link.computerName)}
+        </span>
+      );
+      action = openConnections;
+      break;
+    case 'elsewhere':
+      line = (
+        <>
+          {COPY.telegram.elsewhere[0]}
+          <span className={REPLAY_MASK_CLASS}>{link.computerName}</span>
+          {COPY.telegram.elsewhere[1]}
+          <span className={REPLAY_MASK_CLASS}>{botName}</span>
+          {COPY.telegram.elsewhere[2]}
+          {link.hereName === null ? (
+            COPY.telegram.thisOne
+          ) : (
+            <span className={REPLAY_MASK_CLASS}>{link.hereName}</span>
+          )}
+          .
+        </>
+      );
+      action = openConnections;
+      break;
+    case 'not_listening':
+      line = messagingNotListeningHereText('telegram');
+      if (turnOn === undefined) action = openConnections;
+      else {
+        action = (
+          <NoticeButton
+            busy={turnOn.busy}
+            busyLabel={COPY.telegram.turningOn}
+            onClick={turnOn.run}
+            data-testid={`${id}-turn-on`}
+          >
+            {COPY.telegram.turnOn}
+          </NoticeButton>
+        );
+        if (turnOn.failed) detail = messagingListenSaveFailedText('telegram');
+      }
+      break;
+    case 'unknown_computer':
+      attention = false;
+      line = (
+        <>
+          {COPY.telegram.unknownComputer[0]}
+          <TelegramAccount name={link.accountName} />
+          {COPY.telegram.unknownComputer[1]}
+        </>
+      );
+      break;
+    case 'ready':
+      attention = false;
+      line = (
+        <>
+          {COPY.telegram.ready[0]}
+          <TelegramAccount name={link.accountName} />
+          {COPY.telegram.ready[1]}
+          {link.hereName === null ? (
+            COPY.telegram.thisComputer
+          ) : (
+            <span className={REPLAY_MASK_CLASS}>{link.hereName}</span>
+          )}
+          .
+        </>
+      );
+      break;
+  }
+  return (
+    <Notice
+      intent={attention ? 'attention' : 'neutral'}
+      data-testid={`${id}-status`}
+      actions={action ?? undefined}
+      detail={detail}
+      announceDetail
+    >
+      {line}
+    </Notice>
   );
 }

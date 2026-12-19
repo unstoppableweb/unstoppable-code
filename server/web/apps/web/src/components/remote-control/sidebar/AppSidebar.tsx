@@ -22,7 +22,14 @@
 
 import { usePathname } from 'next/navigation';
 import { isChatRoutePathname } from '@/lib/chat-route';
-import { useCallback, useMemo, type JSX, type ReactNode } from 'react';
+import {
+  useCallback,
+  useMemo,
+  useState,
+  type JSX,
+  type ReactNode,
+} from 'react';
+import { DEFAULT_SIDEBAR_NAV_LAYOUT } from '@canopy/protocol/sidebar';
 // The one sanctioned import of the component symbol in `apps/web`. The
 // `no-restricted-imports` exemption for this path lives in
 // `apps/web/eslint.config.mjs`, next to the rule it exempts, so the two are
@@ -53,6 +60,13 @@ import {
   useSidebarValue,
 } from './use-sidebar-live-source';
 import { useSidebarSearchInventory } from './use-sidebar-search-inventory';
+import {
+  useSidebarNavLayoutStore,
+  useSidebarSectionsStore,
+} from './sidebar-context';
+import { useWebSidebarNavLayout } from './web-sidebar-nav-layout';
+import { WebCustomizeSidebarModal } from './web-customize-sidebar-modal';
+import { useBaselineBotsSection } from './baseline-bots-section';
 
 /**
  * Props the POLICY owns. A host cannot pass these directly — that is the
@@ -80,7 +94,11 @@ const CANONICAL_TEST_IDS: NonNullable<SidebarSurfaceProps['testIds']> = {
 };
 
 export function AppSidebar({ variant }: AppSidebarProps): JSX.Element {
-  const showsDepartureNotices = isChatRoutePathname(usePathname());
+  // `/chat` polls the account's departure notices (`SidebarFrame`); every
+  // other route reads them once here. Either way the notices show on every
+  // route, so the Projects header keeps its place across a navigation.
+  const pollsDepartureNotices = isChatRoutePathname(usePathname());
+  const sections = useSidebarSectionsStore();
   const value = useSidebarValue();
   const chrome = useSidebarChromeValue();
   const navigateHref = useSidebarNavigateHref();
@@ -120,7 +138,9 @@ export function AppSidebar({ variant }: AppSidebarProps): JSX.Element {
     workspaceContext,
     organizations,
   } = useWorkspaceContextOrganizations();
-  const ownerDepartures = useSharedContainerOwnerDepartures();
+  const ownerDepartures = useSharedContainerOwnerDepartures(
+    pollsDepartureNotices ? undefined : 'rail',
+  );
   const organizationName =
     context === null
       ? undefined
@@ -193,6 +213,25 @@ export function AppSidebar({ variant }: AppSidebarProps): JSX.Element {
   const projectListRetainedWorkspaceIds =
     value.surfaceProps.projectListRetainedWorkspaceIds;
 
+  // Off `/chat` the rail lists the app-wide Bots read in the Bots section's
+  // place, as `/chat` does, instead of the Orchestrator row.
+  const baselineBotsSection = useBaselineBotsSection(
+    value.botsHandOff,
+    sections,
+    variant === 'drawer',
+  );
+
+  // Customize sidebar: the account's nav rows and sections, opened from the
+  // More menu.
+  const navLayoutStore = useSidebarNavLayoutStore();
+  const navLayout = useWebSidebarNavLayout(navLayoutStore);
+  const [customizeOpen, setCustomizeOpen] = useState(false);
+  const customizeOffered =
+    navLayoutStore !== undefined && sections !== undefined;
+  const botsSectionShown =
+    baselineBotsSection !== null ||
+    value.surfaceProps.botsSection !== undefined;
+
   const testIds = value.surfaceProps.testIds;
   const navItemActions = value.surfaceProps.navItemActions;
   const routedNavItemActions = routeSidebarNavItemActions(
@@ -210,10 +249,21 @@ export function AppSidebar({ variant }: AppSidebarProps): JSX.Element {
     // search disclosure, the create and workspaces menus, and the pending
     // delete, worktree, and settings dialogs — so anything the user had open
     // inside the baseline window silently vanished when the live source
-    // claimed. The one value that legitimately differs across the handoff,
-    // `workspacesSectionInitiallyCollapsed`, reconciles inside the surface.
+    // claimed. Collapse, sort and paging live in the account's sections
+    // store, above this mount, so they are the same on every tier and route.
     <SidebarSurface
       {...value.surfaceProps}
+      {...(baselineBotsSection === null
+        ? {}
+        : {
+            botsSection: baselineBotsSection,
+            onOpenAppAdvisor: undefined,
+          })}
+      sections={sections}
+      {...(navLayout === undefined ? {} : { navLayout })}
+      {...(customizeOffered
+        ? { onCustomizeSidebar: (): void => setCustomizeOpen(true) }
+        : {})}
       // The server paints the flat worktree list and the rail switches to the
       // item-group list once it can edit groups: one 1px rhythm in both, so no
       // row moves at hydration (CAN-3751).
@@ -281,9 +331,7 @@ export function AppSidebar({ variant }: AppSidebarProps): JSX.Element {
       {...sidebarPolicyProps(value.policy)}
       {...notificationProps}
       sharedWithMeNotices={
-        showsDepartureNotices &&
-        (ownerDepartures.notices.length > 0 ||
-          ownerDepartures.error !== null) ? (
+        ownerDepartures.notices.length > 0 || ownerDepartures.error !== null ? (
           <div className="flex flex-col gap-2">
             <SharedContainerOwnerDepartureNotices
               presentation="row"
@@ -300,9 +348,29 @@ export function AppSidebar({ variant }: AppSidebarProps): JSX.Element {
       testIds={{ ...CANONICAL_TEST_IDS, ...testIds }}
     />
   );
+  const customizeModal =
+    customizeOpen && navLayoutStore !== undefined && sections !== undefined ? (
+      <WebCustomizeSidebarModal
+        navLayout={navLayout ?? DEFAULT_SIDEBAR_NAV_LAYOUT}
+        navItemActions={routedNavItemActions}
+        appAdvisorShown={
+          value.surfaceProps.onOpenAppAdvisor !== undefined &&
+          baselineBotsSection === null
+        }
+        botsSectionShown={botsSectionShown}
+        sections={sections}
+        navLayoutStore={navLayoutStore}
+        onClose={(): void => setCustomizeOpen(false)}
+      />
+    ) : null;
   if (catalogUnavailable) {
     // The list's own empty state says the catalog could not be read.
-    return renderSurface();
+    return (
+      <>
+        {renderSurface()}
+        {customizeModal}
+      </>
+    );
   }
   // The paired desktop's Personal projects are already listed, so the web
   // list's emptiness says nothing is missing (desktop shows no such hint).
@@ -321,15 +389,18 @@ export function AppSidebar({ variant }: AppSidebarProps): JSX.Element {
   // context resolves changed the element above the surface and remounted the
   // whole rail, dropping its menus and search.
   return (
-    <PersonalCatalogRows
-      enabled={personalCatalogVisible}
-      listsOtherProjects={listsPersonalProjects || railRowsPending}
-    >
-      {(projects, footer): JSX.Element =>
-        personalCatalogVisible
-          ? renderSurface(projects, footer)
-          : renderSurface()
-      }
-    </PersonalCatalogRows>
+    <>
+      <PersonalCatalogRows
+        enabled={personalCatalogVisible}
+        listsOtherProjects={listsPersonalProjects || railRowsPending}
+      >
+        {(projects, footer): JSX.Element =>
+          personalCatalogVisible
+            ? renderSurface(projects, footer)
+            : renderSurface()
+        }
+      </PersonalCatalogRows>
+      {customizeModal}
+    </>
   );
 }

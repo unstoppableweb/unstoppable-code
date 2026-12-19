@@ -161,6 +161,8 @@ import {
   CORE_CHAT_SCOPE_GRANTS,
   CORE_CHAT_SCOPE_INSTRUCTION_DEFINITIONS,
   CORE_CHAT_SCOPE_MAX_ENTRIES,
+  CORE_CHAT_SCOPE_IMPORT_TABS_MAX_BYTES,
+  CORE_CHAT_SCOPE_IMPORT_TABS_MAX_TABS,
 } from '../core/chat/scope';
 import {
   CORE_APPROVAL_INSTRUCTION_DEFINITIONS,
@@ -353,6 +355,7 @@ type _QueryNamesAreExact = Expect<
     | 'core.pullRequest.referencePreview.origin'
     | 'core.pullRequest.referencePreview.read'
     | 'core.terminal.settings.get'
+    | 'core.config.usageDataPolicy.get'
   >
 >;
 type _WorkerNamesAreExact = Expect<
@@ -470,6 +473,7 @@ type _CoreNamesAreExact = Expect<
     | 'core.pullRequest.referencePreview.origin'
     | 'core.pullRequest.referencePreview.read'
     | 'core.terminal.settings.get'
+    | 'core.config.usageDataPolicy.get'
     | 'core.workspace.instructions.get'
     | 'core.workspace.item.get'
     | 'core.workspace.item.list'
@@ -1528,11 +1532,16 @@ describe('chat scope lifecycle contract (CAN-9176)', () => {
     },
     'core.chat.scope.deletion.complete': { fenceId: 'f1', wipe: true, ...key },
     'core.chat.scope.deletion.abort': { fenceId: 'f1', ...key },
+    'core.chat.scope.importTabs': {
+      scope,
+      tabs: [{ id: 't1', title: 'T', createdAt: 'c', messages: [] }],
+      ...key,
+    },
   };
 
   const definitions = CORE_CHAT_SCOPE_INSTRUCTION_DEFINITIONS;
 
-  it('defines the seven scope operations with their grants and idempotency', () => {
+  it('defines the eight scope operations with their grants and idempotency', () => {
     expect(Object.keys(definitions).sort()).toEqual(
       Object.keys(VALID_PARAMS).sort(),
     );
@@ -1625,6 +1634,54 @@ describe('chat scope lifecycle contract (CAN-9176)', () => {
       { ...stagedSource, path: '/tmp/x' },
     ])
       expect(params.safeParse({ scope, source, ...key }).success).toBe(false);
+  });
+
+  it('imports prepared tabs under a tab count and byte cap, with unique ids and a written active tab (CAN-9908)', () => {
+    const { params, result } = definitions['core.chat.scope.importTabs'];
+    const tab = (
+      tabId: string,
+      extra: Record<string, unknown> = {},
+    ): Record<string, unknown> => ({
+      id: tabId,
+      title: tabId,
+      createdAt: '2026-12-18T00:00:00.000Z',
+      messages: [{ id: `${tabId}-m1`, role: 'user', blocks: [] }],
+      ...extra,
+    });
+    const tabs = (count: number): Record<string, unknown>[] =>
+      Array.from({ length: count }, (_, index) => tab(`t${index}`));
+    const parse = (fields: Record<string, unknown>): boolean =>
+      params.safeParse({ scope, tabs: [tab('t1')], ...key, ...fields }).success;
+    // The rest of a tab is the host reducer's; only its identity is typed.
+    expect(parse({ tabs: [tab('t1', { providerType: 'codex' })] })).toBe(true);
+    expect(parse({ activeTabId: 't1' })).toBe(true);
+    expect(parse({ tabs: tabs(CORE_CHAT_SCOPE_IMPORT_TABS_MAX_TABS) })).toBe(
+      true,
+    );
+    for (const fields of [
+      { tabs: [] },
+      { tabs: tabs(CORE_CHAT_SCOPE_IMPORT_TABS_MAX_TABS + 1) },
+      { tabs: [tab('t1'), tab('t1')] },
+      { activeTabId: 't2' },
+      { tabs: [{ title: 'T', createdAt: 'c', messages: [] }] },
+      { tabs: [tab('t1', { messages: [{ role: 'user' }] })] },
+      { _meta: {} },
+    ])
+      expect(parse(fields)).toBe(false);
+    // Two-byte characters: under the cap by string length, over it in UTF-8.
+    const half = 'é'.repeat(CORE_CHAT_SCOPE_IMPORT_TABS_MAX_BYTES / 2);
+    expect(parse({ tabs: [tab('t1', { title: half })] })).toBe(false);
+    expect(
+      result.safeParse({ outcome: 'applied', importedChatIds: ['t1'] }).success,
+    ).toBe(true);
+    expect(
+      result.safeParse({
+        outcome: 'applied',
+        importedChatIds: tabs(CORE_CHAT_SCOPE_IMPORT_TABS_MAX_TABS + 1).map(
+          ({ id }) => id,
+        ),
+      }).success,
+    ).toBe(false);
   });
 
   it('bounds the deletion fence lifetime', () => {
@@ -2018,6 +2075,7 @@ describe('universal Canopy query registry', () => {
       'core.pullRequest.referencePreview.origin',
       'core.pullRequest.referencePreview.read',
       'core.terminal.settings.get',
+      'core.config.usageDataPolicy.get',
     ]);
     expect(
       CORE_QUERY_DEFINITIONS['core.pullRequest.mergeQueue.get'],
@@ -3352,6 +3410,7 @@ describe('common request and error contracts', () => {
       'core.chat.transfer.list',
       'core.chat.transientRetry.snapshot.get',
       'core.chat.visual.read',
+      'core.config.usageDataPolicy.get',
       'core.cost.chat.get',
       'core.cost.pipelineRun.get',
       'core.cost.scope.get',
@@ -7844,5 +7903,46 @@ describe('execution budget table (CAN-9910 drain D1)', () => {
       repositories: ['ext-repo'],
     });
     expect(def.result.safeParse(mixed).success).toBe(true);
+  });
+
+  it('pins core.config.usageDataPolicy.get strict params and additive result fields (CAN-9905)', () => {
+    const def =
+      canopyCore.CORE_QUERY_DEFINITIONS['core.config.usageDataPolicy.get'];
+    expect(def.params.safeParse({}).success).toBe(true);
+    expect(
+      def.params.safeParse({ custodySignedOutConfirmed: true }).success,
+    ).toBe(true);
+    expect(def.params.safeParse({ unknownParam: true }).success).toBe(false);
+
+    const additiveResult = {
+      preferences: {
+        productAnalytics: true,
+        sessionReplay: true,
+        errorReports: true,
+        activeUseSignal: true,
+        featureFlagIdentity: true,
+        skillSafetyCheck: true,
+        futurePreference: true,
+      },
+      effective: {
+        productAnalytics: true,
+        sessionReplay: false,
+        errorReports: true,
+        activeUseSignal: true,
+        featureFlagIdentity: true,
+        skillSafetyCheck: true,
+        futurePreference: false,
+      },
+      prohibitedBy: {
+        sessionReplay: {
+          organizationName: 'Acme Corp',
+          futureReason: 'org-policy-v2',
+        },
+        futureFlow: { organizationName: 'Acme Corp' },
+      },
+      futureMetadata: { revision: 2 },
+    };
+    const parsed = def.result.safeParse(additiveResult);
+    expect(parsed.success).toBe(true);
   });
 });

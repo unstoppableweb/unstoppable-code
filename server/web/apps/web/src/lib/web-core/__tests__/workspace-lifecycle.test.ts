@@ -670,9 +670,30 @@ describe('core.workspace.create revision 2: the project id claim (CAN-6093)', ()
   it('takes the claim at revision 2 only', () => {
     expect(definition.params.safeParse(claimed).success).toBe(true);
     expect(
-      definition.params.safeParse({ ...claimed, revision: 3 }).success,
+      definition.params.safeParse({ ...claimed, revision: 4 }).success,
     ).toBe(false);
   });
+
+  // Revision 3 (CAN-9912) is the desktop daemon's creation token: this core
+  // advertises 2, so it refuses revision 3 and a token before any key.
+  it.each([
+    ['revision 3', { ...claimed, revision: 3 }],
+    [
+      'a creation token',
+      { ...cowork, creationToken: '0c000000-0000-4000-8000-0000000000dd' },
+    ],
+  ] as const)(
+    'refuses %s unserved before anything is read',
+    async (_case, params) => {
+      const { deps, typed } = setup();
+      expect(definition.params.safeParse(params).success).toBe(true);
+      expect(
+        await outcome(createWebCoreWorkspace(SESSION, params, typed)),
+      ).toMatchObject({ ok: false, error: { kind: 'capability_unavailable' } });
+      expect(deps.withIdempotency).not.toHaveBeenCalled();
+      expect(deps.createCoworkWorkspace).not.toHaveBeenCalled();
+    },
+  );
 
   it('creates the project under the claim, and a retry under another key answers the same project', async () => {
     const { deps, typed } = setup();

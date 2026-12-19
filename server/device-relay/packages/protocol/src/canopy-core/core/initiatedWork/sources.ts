@@ -14,8 +14,21 @@ export const CORE_INITIATED_WORK_SOURCE_GRANTS = {
   read: 'core.initiatedWork.read',
 } as const;
 
+export const CORE_INITIATED_WORK_SOURCE_BINDING_PENDING =
+  'core.initiatedWork.source.bindingPending' as const;
+
+export const CORE_INITIATED_WORK_SOURCE_UNSAFE_CONFIG =
+  'core.initiatedWork.source.unsafeConfig' as const;
+
+export const CORE_INITIATED_WORK_SOURCE_GET_ERROR_CODES = [
+  'core.initiatedWork.source.invalidTarget',
+  CORE_INITIATED_WORK_SOURCE_UNSAFE_CONFIG,
+] as const;
+
 export const CORE_INITIATED_WORK_SOURCE_ERROR_CODES = [
   'core.initiatedWork.source.invalidTarget',
+  CORE_INITIATED_WORK_SOURCE_BINDING_PENDING,
+  CORE_INITIATED_WORK_SOURCE_UNSAFE_CONFIG,
 ] as const;
 
 // Identifier rules stay with the host validators so a rejected ID keeps its
@@ -80,6 +93,7 @@ export const CoreHookSourceLayerSchema = z.strictObject({
 export const CoreInitiatedWorkSourceListParamsSchema = z.strictObject({
   sourceKind: z.literal('hook'),
   target: CoreHookSourceTargetSchema,
+  bindOrganizationHooks: z.boolean().optional(),
 });
 
 export const CoreInitiatedWorkSourceGetParamsSchema = z.strictObject({
@@ -98,6 +112,14 @@ export const CoreInitiatedWorkSourceGetResultSchema = z.strictObject({
   effectiveActions: z.array(CoreHookActionSchema).nullable(),
   layers: z.array(CoreHookSourceLayerSchema),
 });
+
+// The v1 error schemas keep `details` for wire compatibility; the daemon
+// host redacts it before a refusal crosses the wire (CAN-9910).
+export const CoreInitiatedWorkSourceGetErrorSchema =
+  CanopyErrorPayloadSchema.extend({
+    code: z.enum(CORE_INITIATED_WORK_SOURCE_GET_ERROR_CODES).optional(),
+    retry: CanopyQueryRetryDirectiveSchema,
+  });
 
 export const CoreInitiatedWorkSourceErrorSchema =
   CanopyErrorPayloadSchema.extend({
@@ -148,7 +170,7 @@ export const CORE_INITIATED_WORK_SOURCE_QUERIES = defineCanopyQueryRegistry(
       requiredGrants: [CORE_INITIATED_WORK_SOURCE_GRANTS.read],
       params: CoreInitiatedWorkSourceGetParamsSchema,
       result: CoreInitiatedWorkSourceGetResultSchema,
-      error: CoreInitiatedWorkSourceErrorSchema,
+      error: CoreInitiatedWorkSourceGetErrorSchema,
     }),
   },
 );

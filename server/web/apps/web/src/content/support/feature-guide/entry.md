@@ -2,6 +2,7 @@
 title: 'Feature guide'
 description: 'Every Unstoppable Code feature in one list: where to find each setting, what it starts as, and which support article explains it.'
 date: 2026-12-17
+updated: 2026-12-18
 author: drew-steadman
 category: getting-started
 keywords:
@@ -217,7 +218,7 @@ The **Files**, **Terminal**, and **Browser** pages hold settings for every proje
 | Turn a schedule off               | A scheduled workflow's **More actions** > **Turn off**, or a saved workflow's **Trigger** > **Schedules** switch                              | On                           | [Turn off schedules, cancel runs, and delete workflows](/support/workflows/pause-cancel-and-delete-workflow-runs) |
 | Cancel a run or delete a workflow | **Runs** > **Cancel** on the run, or **Library** > **More actions** > **Delete**                                                              | Not a setting                | [Turn off schedules, cancel runs, and delete workflows](/support/workflows/pause-cancel-and-delete-workflow-runs) |
 | Time limit for one step           | The workflow's own definition                                                                                                                 | 360 minutes                  | [What are workflows?](/support/workflows/what-are-workflows)                                                      |
-| Check on running workflows        | **Settings** > **Advanced** > **Agents** > **Monitor workflow runs**                                                                          | On                           | [Monitor workflow runs](/support/workflows/monitor-workflow-runs)                                                 |
+| Check on workflow runs            | **Settings** > **Advanced** > **Agents** > **Monitor workflow runs**                                                                          | **All runs**                 | [Monitor workflow runs](/support/workflows/monitor-workflow-runs)                                                 |
 | Model that checks runs            | **Settings** > **Models** > **Per-task models** > **Workflow monitor**                                                                        | A Codex model                | [Monitor workflow runs](/support/workflows/monitor-workflow-runs)                                                 |
 | React to pull request events      | Project menu > **Project settings** > **Scripts and hooks** (**Hooks** in a project with more than one repository) > **Hooks** > **Add hook** | None                         | [React to code events with hooks](/support/workflows/react-to-code-events-with-hooks)                             |
 | Where a hook is saved             | **Scripts and hooks** > **Local override** or **Source controlled**                                                                           | **Local override**           | [React to code events with hooks](/support/workflows/react-to-code-events-with-hooks)                             |

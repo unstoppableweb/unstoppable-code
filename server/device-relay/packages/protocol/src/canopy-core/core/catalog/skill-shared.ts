@@ -19,8 +19,9 @@ import {
 } from '../../errors';
 import { inherentOperationErrorSchema } from '../shared';
 
-// Hosted shared-skill reads and public links (CAN-9911 S2) under the core's
-// cloud account; both grants go only to the launching desktop's proven peer.
+// Hosted shared-skill reads, public links (CAN-9911 S2) and deletes
+// (CAN-10540) under the core's cloud account; both grants go only to the
+// launching desktop's proven peer.
 // Main keeps every authorization decision. Nothing writes the `skills` store.
 export const CORE_CATALOG_SKILL_SHARED_READ_GRANT =
   'core.catalog.skill.shared.read' as const;
@@ -181,6 +182,11 @@ export const CORE_CATALOG_SKILL_SHARED_INSTRUCTION_DEFINITIONS =
       CatalogSkillSharedPublishResultSchema,
     ),
     'core.catalog.skill.shared.revokePublic': instruction(
+      CatalogSkillSharedActionParamsSchema,
+      z.null(),
+    ),
+    // CAN-10540: the hosted delete; main clears its installed copies' links.
+    'core.catalog.skill.shared.delete': instruction(
       CatalogSkillSharedActionParamsSchema,
       z.null(),
     ),

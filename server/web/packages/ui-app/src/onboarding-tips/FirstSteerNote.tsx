@@ -107,13 +107,10 @@ const ignoreSteeredSend = (): void => {};
 
 /**
  * The composer's call for a send Enter steered, with its message id. It
- * arms only while Labs "Steer by default" is on, the host keeps tips, they
- * have been read and the person has not seen the note (or dismissed the
- * banner it replaces).
+ * arms only while the host keeps tips, they have been read and the person
+ * has not seen the note (or dismissed the banner it replaces).
  */
-export function useFirstSteerNoteArming(
-  steerByDefaultEnabled: boolean,
-): (messageId: string) => void {
+export function useFirstSteerNoteArming(): (messageId: string) => void {
   const keepsTips = useCapabilities().onboardingTips === true;
   const ready = useOnboardingTipsStore((state) => state.status === 'ready');
   const dismissed = useOnboardingTipsStore(
@@ -121,9 +118,9 @@ export function useFirstSteerNoteArming(
   );
   const load = useOnboardingTipsStore((state) => state.load);
   useEffect(() => {
-    if (keepsTips && steerByDefaultEnabled) load();
-  }, [keepsTips, steerByDefaultEnabled, load]);
-  const eligible = keepsTips && steerByDefaultEnabled && ready && !dismissed;
+    if (keepsTips) load();
+  }, [keepsTips, load]);
+  const eligible = keepsTips && ready && !dismissed;
   return useMemo(() => {
     if (!eligible) return ignoreSteeredSend;
     const { apply } = useFirstSteerNoteStore.getState();

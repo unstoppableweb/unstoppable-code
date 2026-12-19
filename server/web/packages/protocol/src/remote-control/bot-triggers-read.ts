@@ -3,7 +3,9 @@ import { z } from 'zod';
 import {
   BotTriggerSettingsSchema,
   type BotTriggerSettings,
+  type BotTriggersShown,
 } from '../bots/bot-triggers';
+import { GmailTriggerStatusSchema } from '../bots/gmail-trigger-status';
 import { BotIdSchema } from '../canopy-core/core/bots/record';
 
 /**
@@ -13,7 +15,15 @@ import { BotIdSchema } from '../canopy-core/core/bots/record';
  *
  * The webhook is only whether its URL is set: its URL, token and id stay on
  * the computer. `off` while Bots or Bot triggers are off there; `unreadable`
- * for anything else, with no error text.
+ * for anything else, with no error text. `answersTelegram` (CAN-10499) is the
+ * Bot's Answer Telegram messages switch; an older computer leaves it out,
+ * which the web shows as unknown, never as off.
+ *
+ * CAN-10506: `triggers.gmail` is the Bot's Gmail events and filter (its
+ * From addresses, Subject words and Label, never `since`), and
+ * `gmailStatus` the computer's Gmail poller status, sent only while this
+ * Bot listens for new mail. An older computer leaves both out: unknown,
+ * never "not set up". Nothing here checks Gmail; the browser only reads.
  */
 export const RemoteBotTriggersReadRequestSchema = z.strictObject({
   botId: BotIdSchema,
@@ -22,7 +32,8 @@ export type RemoteBotTriggersReadRequest = z.output<
   typeof RemoteBotTriggersReadRequestSchema
 >;
 
-const { linear } = BotTriggerSettingsSchema.shape;
+const { linear, gmail } = BotTriggerSettingsSchema.shape;
+const gmailShape = gmail.unwrap().shape;
 
 /**
  * Only what the tab shows, at every level: unknown keys (a newer computer's
@@ -54,6 +65,18 @@ export const RemoteBotTriggerSettingsSchema = z.object({
       urlSet: z.boolean(),
     })
     .nullable(),
+  gmail: z
+    .object({
+      events: z.object({ new_mail: z.boolean() }),
+      from: gmailShape.from,
+      subject: gmailShape.subject,
+      label: gmailShape.label,
+    })
+    .nullable()
+    .optional()
+    // A newer computer's Gmail entry this browser can't read is unknown,
+    // never a failed read of every other source.
+    .catch(undefined),
 });
 export type RemoteBotTriggerSettings = z.output<
   typeof RemoteBotTriggerSettingsSchema
@@ -63,6 +86,10 @@ export const RemoteBotTriggersReadReplySchema = z.discriminatedUnion('status', [
   z.object({
     status: z.literal('ok'),
     triggers: RemoteBotTriggerSettingsSchema,
+    answersTelegram: z.boolean().optional(),
+    // Closed and strict, so a newer computer's kind or field reads as
+    // unknown here instead of failing the whole reply.
+    gmailStatus: GmailTriggerStatusSchema.optional().catch(undefined),
   }),
   z.object({ status: z.literal('off') }),
   z.object({ status: z.literal('unreadable') }),
@@ -78,7 +105,7 @@ export type RemoteBotTriggersReadReply = z.output<
 export function remoteBotTriggerSettings(
   triggers: BotTriggerSettings,
 ): RemoteBotTriggerSettings {
-  const { linear: l, github: g, webhook: w } = triggers;
+  const { linear: l, github: g, webhook: w, gmail: m } = triggers;
   return {
     linear: l === null ? null : { events: { ...l.events }, label: l.label },
     github: g === null ? null : { events: { ...g.events } },
@@ -86,17 +113,31 @@ export function remoteBotTriggerSettings(
       w === null
         ? null
         : { events: { ...w.events }, urlSet: w.webhookId !== null },
+    gmail:
+      m === null
+        ? null
+        : {
+            events: { ...m.events },
+            from: [...m.from],
+            subject: [...m.subject],
+            label: m.label,
+          },
   };
 }
 
-/** The browser's read as the shared Triggers tab takes it: no webhook id. */
+/**
+ * The browser's read as the shared Triggers tab takes it: no webhook id and
+ * no Gmail `since`. A computer that sends no Gmail entry (older, or one this
+ * browser can't read) leaves Gmail unknown, never "not set up" (CAN-10507).
+ */
 export function botTriggerSettingsFromRemote(
   triggers: RemoteBotTriggerSettings,
-): BotTriggerSettings {
-  const { linear: l, github: g, webhook: w } = triggers;
+): BotTriggersShown {
+  const { linear: l, github: g, webhook: w, gmail: m } = triggers;
   return {
     linear: l,
     github: g,
     webhook: w === null ? null : { events: w.events, webhookId: null },
+    gmail: m,
   };
 }

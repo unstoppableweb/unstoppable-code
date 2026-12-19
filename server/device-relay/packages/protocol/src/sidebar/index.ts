@@ -284,3 +284,93 @@ export function splitSidebarNavLayout(layout: SidebarNavLayout): {
 }
 
 export * from './sidebar-item-groups';
+
+/**
+ * A rail section, in the shared surface's one ordered list (desktop and web).
+ * Item groups live inside a project's rows, so they are not a section here.
+ */
+export type SidebarSectionId = 'bots' | 'chats' | 'shared' | 'projects';
+
+const SIDEBAR_SECTION_ID_TUPLE = [
+  'bots',
+  'chats',
+  'shared',
+  'projects',
+] as const satisfies readonly SidebarSectionId[];
+
+/** Every section, in the default order. */
+export const SIDEBAR_SECTION_IDS: readonly SidebarSectionId[] =
+  SIDEBAR_SECTION_ID_TUPLE;
+
+export function isSidebarSectionId(value: unknown): value is SidebarSectionId {
+  return (
+    typeof value === 'string' &&
+    SIDEBAR_SECTION_ID_TUPLE.some((section) => section === value)
+  );
+}
+
+/**
+ * Sections a user may hide. Projects is the rail's main list and the anchor
+ * its sticky band and Projects pin seat on, so it can move but not hide.
+ */
+export function canHideSidebarSection(section: SidebarSectionId): boolean {
+  return section !== 'projects';
+}
+
+/** The order of the rail's sections and the ones the user hid. */
+export interface SidebarSectionLayout {
+  readonly order: readonly SidebarSectionId[];
+  readonly hidden: readonly SidebarSectionId[];
+}
+
+export const DEFAULT_SIDEBAR_SECTION_LAYOUT: SidebarSectionLayout = {
+  order: SIDEBAR_SECTION_IDS,
+  hidden: [],
+};
+
+function sectionIdList(value: unknown): SidebarSectionId[] {
+  if (!Array.isArray(value)) return [];
+  const seen = new Set<SidebarSectionId>();
+  for (const entry of value) {
+    if (isSidebarSectionId(entry)) seen.add(entry);
+  }
+  return [...seen];
+}
+
+/**
+ * A stored layout of unknown provenance, made whole: unknown and repeated ids
+ * dropped, every missing section placed where the default order puts it
+ * relative to the sections listed before it, and Projects never hidden.
+ * `null` when the value is no layout at all.
+ */
+export function normalizeSidebarSectionLayout(
+  value: unknown,
+): SidebarSectionLayout | null {
+  if (typeof value !== 'object' || value === null) return null;
+  const order = sectionIdList(Reflect.get(value, 'order'));
+  for (const [index, section] of SIDEBAR_SECTION_IDS.entries()) {
+    if (order.includes(section)) continue;
+    const before = SIDEBAR_SECTION_IDS.slice(0, index);
+    let insertAt = 0;
+    for (const [position, listed] of order.entries()) {
+      if (before.includes(listed)) insertAt = position + 1;
+    }
+    order.splice(insertAt, 0, section);
+  }
+  const hidden = sectionIdList(Reflect.get(value, 'hidden')).filter(
+    canHideSidebarSection,
+  );
+  return { order, hidden };
+}
+
+export function sameSidebarSectionLayout(
+  a: SidebarSectionLayout,
+  b: SidebarSectionLayout,
+): boolean {
+  return (
+    a.order.length === b.order.length &&
+    a.order.every((section, index) => b.order[index] === section) &&
+    a.hidden.length === b.hidden.length &&
+    a.hidden.every((section) => b.hidden.includes(section))
+  );
+}

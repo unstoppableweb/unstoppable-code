@@ -2849,7 +2849,7 @@ export interface RemoteControlAppAdvisorSettings {
   modelFallback?: RemoteControlAppAdvisorModelFallback;
   /**
    * `default-bot` while `model` and `thinkingLevel` are the Default Bot
-   * model's (Labs › Bots on, CAN-7405), so the row names Bot chats. Absent
+   * model's (Bots on, CAN-7405), so the row names Bot chats. Absent
    * when they are the Orchestrator's own, and from a desktop that predates it.
    */
   modelScope?: 'default-bot';

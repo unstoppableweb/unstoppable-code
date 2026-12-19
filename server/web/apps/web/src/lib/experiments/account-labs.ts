@@ -1,4 +1,5 @@
 import {
+  BOTS_EXPERIMENT_ID,
   parseLabsExperimentAvailability,
   resolveLabsExperiment,
   WEB_FOLLOWED_LABS_EXPERIMENTS,
@@ -67,6 +68,7 @@ function resolve(
   return {
     experiments: experiments.flatMap((experiment) => {
       const state = resolveLabsExperiment({
+        experimentId: experiment.id,
         availability: available.get(experiment.id) ?? 'hidden',
         choice: Object.prototype.hasOwnProperty.call(choices, experiment.id)
           ? (choices[experiment.id] ?? null)
@@ -133,7 +135,9 @@ export async function setAccountLabsChoice(
 /**
  * Whether one web Labs experiment, listed or followed
  * (`WEB_FOLLOWED_LABS_EXPERIMENTS`), is on for this account. Runs on page
- * renders, so it reads the one stored choice without the owner lock.
+ * renders, so it reads the one stored choice without the owner lock. Bots
+ * follow the flag alone (CAN-10543): their choice is not read, and they are
+ * never listed, so this reads `enabled` without the listed filter.
  */
 export async function isAccountLabsExperimentEnabled(
   user: AccountLabsUser,
@@ -147,13 +151,18 @@ export async function isAccountLabsExperimentEnabled(
   try {
     const [available, choice] = await Promise.all([
       availabilities(user, [experiment]),
-      readExperimentChoice(user.id, experimentId),
+      experimentId === BOTS_EXPERIMENT_ID
+        ? null
+        : readExperimentChoice(user.id, experimentId),
     ]);
-    return resolve(
-      [experiment],
-      available,
-      choice === null ? {} : { [experimentId]: choice },
-    ).experiments.some((entry) => entry.enabled);
+    return resolveLabsExperiment({
+      experimentId,
+      availability: available.get(experimentId) ?? 'hidden',
+      choice,
+      // Web lists only experiments that stand on their own.
+      earlyAccessEnabled: false,
+      requiresEarlyAccess: false,
+    }).enabled;
   } catch (error) {
     loggerFor('experiments').warn('Web Labs state failed', { error });
     return false;

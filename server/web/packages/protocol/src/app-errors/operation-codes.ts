@@ -115,7 +115,10 @@ const DAEMON_OUTAGE_PRESENTATIONS: Readonly<
     | 'core.pullRequest.write.daemonUnavailable'
     | 'core.pullRequest.lifecycleWrite.daemonUnavailable'
     | 'worker.script.read.daemonUnavailable'
-    | 'core.script.definition.daemonUnavailable',
+    | 'core.script.definition.daemonUnavailable'
+    | 'worker.agent.providerUsage.daemonUnavailable'
+    | 'worker.agent.providerUsageUnavailable'
+    | 'worker.agent.providerUsageStale',
     OperationCodePresentation
   >
 > = Object.freeze({
@@ -149,6 +152,15 @@ const DAEMON_OUTAGE_PRESENTATIONS: Readonly<
     'same_request',
     'unknown',
   ),
+  // provider-usage:load (CAN-9909): main's refusal while the daemon is latched
+  // or unreachable, and the daemon's answer that it holds no current snapshot
+  // of this run even after main sent its facts again. A read changes nothing.
+  'worker.agent.providerUsage.daemonUnavailable': daemonOutage(
+    'same_request',
+    'unknown',
+  ),
+  'worker.agent.providerUsageUnavailable': daemonOutage('never', 'unknown'),
+  'worker.agent.providerUsageStale': daemonOutage('never', 'unknown'),
 });
 
 export const OPERATION_CODE_PRESENTATIONS: ReadonlyMap<
@@ -165,6 +177,18 @@ export const OPERATION_CODE_PRESENTATIONS: ReadonlyMap<
     'core.workspace.metadata.outcomeUnknown',
     {
       status: 'unavailable',
+      effects: 'unknown',
+      retry: 'after_refresh',
+      appErrorCode: 'external.project_change_maybe_saved',
+    },
+  ],
+  // A project creation whose unresolved attempt aged past its local TTL
+  // (CAN-9912 L6 S2): refresh before deciding again so a committed project
+  // is never duplicated.
+  [
+    'core.workspace.outcomeExpired',
+    {
+      status: 'failed_precondition',
       effects: 'unknown',
       retry: 'after_refresh',
       appErrorCode: 'external.project_change_maybe_saved',

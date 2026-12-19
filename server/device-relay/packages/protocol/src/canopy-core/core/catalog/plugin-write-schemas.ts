@@ -363,12 +363,39 @@ export type CatalogPluginInstallBuiltInResult = z.output<
 
 // --- 7. core.catalog.plugin.installForHarnesses ----------------------------
 
+/**
+ * The harnesses a verified native copy serves instead of the item (CAN-9832
+ * fix 2), read by Electron main from the companion rule over its served
+ * catalog (CAN-9911). The core records each one `skipped` and never stages
+ * it. Absent: every harness is staged. Optional within revision 2: only a
+ * daemon that hosts these writes reads it, and main never runs them in
+ * process, so a daemon without the host refuses either way.
+ */
+/** When a caller's harness write began, as an ISO timestamp (CAN-9911). */
+const HarnessStartedAtSchema = z
+  .string()
+  .min(1)
+  .max(64)
+  .refine((value) => Number.isFinite(Date.parse(value)), 'Invalid timestamp.');
+
+const CompanionServedSchema = PluginHarnessesSchema.refine(
+  unique,
+  'Duplicate harness',
+).meta({ uniqueItems: true });
+
 export const CatalogPluginInstallForHarnessesParamsSchema = z.strictObject({
   item: PluginWriteHarnessItemRefSchema,
   harnesses: PluginHarnessesSchema,
   pendingHarnesses: PluginHarnessesSchema.optional(),
   mode: z.enum(['add', 'catch-up']).optional(),
   standIn: PluginWriteStandInCandidateSchema.optional(),
+  companionServed: CompanionServedSchema.optional(),
+  /**
+   * When the caller's Add began, before its own set-up checks (CAN-9911): an
+   * uninstall of the item the core saw at or after it wins, and the Add
+   * writes nothing. Absent: when the core starts it.
+   */
+  startedAt: HarnessStartedAtSchema.optional(),
   remote: z.boolean(),
   /** Must agree with `remote`: a `remoteDevice` origin iff `remote: true`. */
   origin: PluginWriteOriginSchema,
@@ -390,6 +417,9 @@ export type CatalogPluginInstallForHarnessesResult = z.output<
 export const CatalogPluginRetryHarnessInstallParamsSchema = z.strictObject({
   item: PluginWriteHarnessItemRefSchema,
   harness: PluginHarnessSchema,
+  companionServed: CompanionServedSchema.optional(),
+  /** When the caller's Try again began, before its repair: a later uninstall wins. */
+  startedAt: HarnessStartedAtSchema.optional(),
   /** Remote callers re-check installs but never trigger fetching a plugin source. */
   remote: z.boolean(),
   /** Must agree with `remote`: a `remoteDevice` origin iff `remote: true`. */
@@ -405,6 +435,89 @@ export const CatalogPluginRetryHarnessInstallResultSchema = z.strictObject({
 });
 export type CatalogPluginRetryHarnessInstallResult = z.output<
   typeof CatalogPluginRetryHarnessInstallResultSchema
+>;
+
+// --- 8b. core.catalog.plugin.harnessRecords.update -------------------------
+
+/** At most this many items one resync names (CAN-9911). */
+export const PLUGIN_HARNESS_RESYNC_ITEMS_MAX = 512;
+
+const PluginItemRefSchema = z.strictObject({
+  kind: z.literal('plugin'),
+  marketplaceId: IdSchema,
+  pluginName: NameSchema,
+});
+
+/** A record key, as `harnessInstallItemKey` spells it. */
+const HarnessRecordKeySchema = z.string().min(1).max(1024);
+
+const HarnessRecordCompanionSchema = z.strictObject({
+  item: PluginItemRefSchema,
+  harnesses: PluginHarnessesSchema.min(1),
+});
+
+/**
+ * One change to the per-harness install records (CAN-9911): the core daemon
+ * is their one writer, so every record write main used to make in process is
+ * one of these. `resync` checks each named item against the copy now
+ * installed (after an update), `releaseLinks` lets every other item go of a
+ * plugin added on its own, `linkCompanions` links the native copies one Add
+ * installed, and `forget` ends an uninstall (keeping only the links named in
+ * `keep`, or every link).
+ */
+export const PluginHarnessRecordChangeSchema = z.discriminatedUnion('kind', [
+  z.strictObject({
+    kind: z.literal('resync'),
+    items: z
+      .array(
+        z.strictObject({
+          item: PluginWriteHarnessItemRefSchema,
+          companionServed: CompanionServedSchema.optional(),
+        }),
+      )
+      .max(PLUGIN_HARNESS_RESYNC_ITEMS_MAX),
+  }),
+  z.strictObject({
+    kind: z.literal('releaseLinks'),
+    item: PluginItemRefSchema,
+  }),
+  z.strictObject({
+    kind: z.literal('linkCompanions'),
+    item: PluginItemRefSchema,
+    companions: z.array(HarnessRecordCompanionSchema).min(1).max(4),
+    /** When the Add that installed the copies began: a later uninstall wins. */
+    startedAt: HarnessStartedAtSchema.optional(),
+  }),
+  z.strictObject({
+    kind: z.literal('forget'),
+    item: PluginWriteHarnessItemRefSchema,
+    keep: z.union([z.literal('all'), z.array(HarnessRecordKeySchema).max(64)]),
+  }),
+]);
+export type PluginHarnessRecordChange = z.output<
+  typeof PluginHarnessRecordChangeSchema
+>;
+
+export const CatalogPluginHarnessRecordsUpdateParamsSchema = z.strictObject({
+  change: PluginHarnessRecordChangeSchema,
+  _meta: KeyedMetaSchema,
+});
+export type CatalogPluginHarnessRecordsUpdateParams = z.output<
+  typeof CatalogPluginHarnessRecordsUpdateParamsSchema
+>;
+
+/**
+ * `record`: the item's record after `linkCompanions` (`null` when the item
+ * has none). `removed`: whether `forget` took the record off the disk.
+ * `synced`: how many items `resync` rewrote.
+ */
+export const CatalogPluginHarnessRecordsUpdateResultSchema = z.strictObject({
+  record: PluginWriteHarnessInstallsRecordSchema.nullable().optional(),
+  removed: z.boolean().optional(),
+  synced: z.number().int().min(0).optional(),
+});
+export type CatalogPluginHarnessRecordsUpdateResult = z.output<
+  typeof CatalogPluginHarnessRecordsUpdateResultSchema
 >;
 
 // --- 9. core.catalog.plugin.codexCompat.setDisabled ------------------------

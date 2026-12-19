@@ -25,6 +25,7 @@ import type {
 import type { CodexSpeed } from '@canopy/protocol/automations';
 import type {
   CardStateV2,
+  CoreChatTurnLaunchReceipt,
   OperationOrigin,
   TranscriptContentField,
   TranscriptTarget,
@@ -1663,6 +1664,16 @@ export interface PersistedCommandReceipt {
    * already-applied command returns the same receipt. Never portable.
    */
   agentSendAcceptance?: AgentSendAcceptanceFacts;
+  /** Host-only evidence retained for the command's entire replay window. */
+  agentSend?: {
+    readonly hiddenContext: {
+      readonly kind: 'agent-sender-context';
+      readonly text: string;
+    };
+    readonly provenance: Readonly<Record<string, unknown>>;
+  };
+  /** An agent send's original receipt. Its attempt may since have been spent. */
+  launchReceipt?: CoreChatTurnLaunchReceipt;
   /**
    * Host-only: the agent that steered a queued input. The input keeps its
    * own sender provenance; this records only who steered it.

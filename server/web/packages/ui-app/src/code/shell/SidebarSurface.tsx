@@ -3,8 +3,10 @@
 import {
   SearchEmptyState,
   TextLink,
-  SidebarProjectsViewMenuItems,
-  type SidebarProjectsView,
+  SidebarChatsSectionMenuItems,
+  SidebarProjectVisibilityMenuItems,
+  SidebarSortMenuItems,
+  type SidebarProjectVisibilityOption,
 } from '@canopy/ui-shared/components';
 import {
   ControlButton,
@@ -38,16 +40,27 @@ import {
   useSidebarHeaderRest,
 } from '@canopy/ui-shared/lib';
 import {
+  createSidebarSectionsStore,
+  isSidebarProjectHidden,
   offerLifecycleJournalQuarantine,
   offerProjectDeletionDiscard,
+  sidebarProjectCollapseKey,
+  sidebarSectionCollapseKey,
   useOptionalCanopyClient,
+  useSidebarSections,
+  visibleSidebarSections,
+  type SidebarSectionId,
+  type SidebarSectionsHost,
+  type SidebarSectionsStore,
 } from '@canopy/app-state';
 
 import {
+  CHAT_UNIT_LABEL_PLURAL,
   WORKSPACE_LABEL_PLURAL,
   defaultCoworkWorkspaceIdForContext,
 } from '@canopy/protocol/ui-labels';
 import {
+  Fragment,
   useCallback,
   useEffect,
   useId,
@@ -121,11 +134,13 @@ import {
 import {
   ArchiveBoxIcon,
   ArchiveIcon,
+  DownloadIcon,
   ListChecks,
   EditBigIcon,
   PinFilledIcon,
   PinIcon,
   SearchIcon,
+  SettingsIcon,
   TrashIcon,
 } from '@canopy/ui-shared/icons/AppIcons';
 import {
@@ -170,6 +185,10 @@ import {
   STICKY_WORKSPACE_SLOT_SELECTOR,
   SHARED_WITH_YOU_SECTION_LABEL,
   useBotFirstSectionLines,
+  SidebarListMemoryContext,
+  canDragSidebarRow,
+  resolveSidebarSortMode,
+  sidebarSectionsListMemory,
 } from './sidebar';
 import { createPortal } from 'react-dom';
 import {
@@ -244,7 +263,11 @@ import {
   type SidebarHiddenWorktreeRequest,
   type SidebarMoreWorkspace,
 } from './sidebar-more-bridge';
-import { sidebarRowLabel, workspaceLayout } from './worktree-status';
+import {
+  compareWorkspaces,
+  sidebarRowLabel,
+  workspaceLayout,
+} from './worktree-status';
 import {
   derivePrBadgeStatus,
   hasAllKnownPrsMerged,
@@ -253,9 +276,9 @@ import {
 } from './sidebar-model';
 import {
   isWorktreeDone,
-  partitionWorkspaces,
   snapshotWorkspaceMatchesContext,
   worktreeRowKey,
+  type SidebarProjectOrdering,
   type WorkspaceSectionsSnapshot,
 } from './workspace-sections-model';
 import {
@@ -1043,13 +1066,28 @@ export interface SidebarSurfaceProps {
     workspaceLocalId: string,
   ) => ReactNode;
   /**
-   * Initial collapse of the whole "Workspaces" section (only meaningful with
-   * `workspacesSectionCollapsible`). The surface owns the live state; a host
-   * that wants the choice to survive a reload seeds it here and persists the
-   * value reported by {@link onWorkspacesSectionCollapsedChange}.
+   * The rail's section state: collapse (sections and projects), the
+   * Projects and Chats sort modes, hidden projects and project paging. The
+   * host owns the store and how it persists (desktop preferences, the web
+   * account's browser storage); the surface reads and writes it here and
+   * nowhere else. Omitted, the surface keeps an in-memory store of its own.
    */
-  readonly workspacesSectionInitiallyCollapsed?: boolean;
-  readonly onWorkspacesSectionCollapsedChange?: (collapsed: boolean) => void;
+  readonly sections?: SidebarSectionsStore;
+  /**
+   * A project's activity watermark for the Projects `Last updated` sort,
+   * when the host knows more than the snapshot (desktop's cowork activity).
+   * `undefined` falls back to the newest of the project's rows.
+   */
+  readonly projectRecencyMs?: (workspaceLocalId: string) => number | undefined;
+  /** Whether a project is pinned to the top of Projects. */
+  readonly isProjectPinned?: (workspaceLocalId: string) => boolean;
+  /**
+   * Imports a session into a project, offered from the Chats menu and, while
+   * Projects lists one project, from the Projects menu. Omitted: no entry.
+   */
+  readonly onImportSession?: (workspaceLocalId: string) => void;
+  /** Opens the Chats project's template sharing. Omitted: no entry. */
+  readonly onShareChatsTemplate?: (workspaceLocalId: string) => void;
   /**
    * Desktop's project headers. Tree workspace names toggle collapse on every
    * host; this also makes flat (chat) workspace names toggle instead of
@@ -1064,6 +1102,11 @@ export interface SidebarSurfaceProps {
    * selected-row pins, and header slot relative to that band.
    */
   readonly renderProjectsBand?: (header: ReactNode) => ReactNode;
+  /**
+   * Told after a project's collapse changes in {@link sections}, for a host
+   * that mirrors the choice elsewhere (the web tells the paired computer).
+   * Persisting it is the sections store's job, not this callback's.
+   */
   readonly onWorkspaceCollapsedChange?: (
     workspaceLocalId: string,
     collapsed: boolean,
@@ -1116,13 +1159,13 @@ export interface SidebarSurfaceProps {
    */
   readonly listFooter?: ReactNode;
   /**
-   * Host-owned sections that follow the Projects section (and its Hidden
-   * disclosure) in the rail's flow: desktop's "Shared with me". Rendered in
-   * every content state and while Projects is collapsed, because a section of
-   * its own does not depend on the project list; ahead of {@link listFooter}.
+   * A host-owned "Shared with you" section (desktop's live share), rendered
+   * in the `shared` section's place in the user's order, after any shared
+   * projects the snapshot lists. Rendered in every content state and while
+   * Projects is collapsed, because it does not depend on the project list.
    * The section owns its header, collapse, and rows.
    */
-  readonly trailingSections?: ReactNode;
+  readonly sharedWithYouSection?: ReactNode;
   /**
    * Pinned to the bottom of the sidebar: rendered OUTSIDE the scroll region,
    * directly above {@link footer}, so it stays on screen no matter how long the
@@ -1206,46 +1249,9 @@ export interface SidebarSurfaceProps {
    * stays on screen as the only way in rather than waiting for a hover.
    */
   readonly chatsSectionEmpty?: boolean;
-  /**
-   * Entries for the Chats header's overflow menu. The control and its menu
-   * shell stay shared; only the actions differ, because desktop offers
-   * template sharing, session import and a sort mode the portal has no
-   * equivalent for.
-   */
-  readonly renderChatsSectionMenuItems?: () => ReactNode;
   /** First-use placeholder: disable settings/overflow, but keep "+" active. */
   readonly chatsSectionPending?: boolean;
 
-  /**
-   * Entries for the Projects header's overflow menu, on the same seam the
-   * Chats header uses: the control and its menu shell stay shared, the actions
-   * are the host's. They have to be, because every one of them reads state
-   * this package cannot see — the sort mode, the hidden-project ids, and the
-   * cloud-connect gate behind session import.
-   *
-   * Receives `closeMenu`, because the menu mixes two kinds of entry: the
-   * visibility rows are multi-select and must leave it open, while a command
-   * like picking a sort mode should dismiss it the way the Chats header's
-   * menu does. `closeOnSelect` is a single switch for the whole menu and
-   * cannot express both, so the entries that want it close it themselves.
-   */
-  readonly renderWorkspacesSectionMenuItems?: (
-    closeMenu: () => void,
-  ) => ReactNode;
-
-  /**
-   * Whether a project filter is currently hiding rows.
-   *
-   * Hidden projects are the one piece of sidebar state the list itself cannot
-   * show, so the control that reverses it must not wait for a hover — a user
-   * who hides a project and forgets would otherwise have nothing to aim at.
-   * The legacy rail pins the control open and marks it for the same reason.
-   */
-  readonly workspacesSectionFiltered?: boolean;
-  /**
-   * Host-owned Chats collapse: desktop keeps it as a preference rather than
-   * the catch-all workspace's own collapsed flag. Omitted hosts use the flag.
-   */
   /** Shows the Chats rows' last-activity age (`5m`, `3h`, `2d`). */
   readonly showChatActivityAge?: boolean;
   /** Where the Chats rows show their status (`WorkEntryRow`). */
@@ -1263,8 +1269,6 @@ export interface SidebarSurfaceProps {
   readonly worktreeHoverPreview?: boolean;
   /** Worktree menu rows read in sentence case ("Dispatch pipeline"). */
   readonly sentenceCaseMenuLabels?: boolean;
-  readonly chatsSectionCollapsed?: boolean;
-  readonly onChatsSectionCollapsedChange?: (collapsed: boolean) => void;
   /**
    * Reports the `worktreeRowKey` values of task rows currently rendered in the
    * Projects section (empty when the section is collapsed or empty, and
@@ -1340,12 +1344,16 @@ export interface SidebarSurfaceProps {
    */
   readonly projectsUnavailable?: boolean;
   /**
-   * Rendered at the top of the scrolling list, above Chats and Projects (or
-   * Activity), where desktop places its Bots section. Omitted ⇒ nothing
-   * renders. The web `/chat` rail puts the shared Bots section here
-   * (CAN-8318); desktop renders its own outside this surface.
+   * The shared Bots section (CAN-8318), rendered where the user's section
+   * order puts it (first by default; above Activity while Activity shows).
+   * Omitted while Bots are unavailable, so the slot renders nothing.
    */
-  readonly beforeProjectsSlot?: ReactNode;
+  readonly botsSection?: ReactNode;
+  /**
+   * Opens Customize sidebar from the More menu's last item. Omitted: the
+   * menu offers none (desktop's rail draws its own More menu).
+   */
+  readonly onCustomizeSidebar?: () => void;
   /** Omitted → no search affordance renders (host opts in). */
   readonly chatSearch?: SidebarChatSearchHost;
   /**
@@ -1541,13 +1549,14 @@ function sidebarNavRegions(
   layout: SidebarNavLayout | undefined,
   actions: SidebarSurfaceProps['navItemActions'],
   slots?: number,
+  moreAlwaysShown = false,
 ): { mainNav: string[]; more: string[] } {
   const regions = splitSidebarNavLayout(layout ?? DEFAULT_SIDEBAR_NAV_LAYOUT);
   const mainNav = regions.mainNav.filter((key) => isServed(actions, key));
   const more = regions.more.filter((key) => isServed(actions, key));
   if (
     slots === undefined ||
-    mainNav.length + (more.length > 0 ? 1 : 0) <= slots
+    mainNav.length + (more.length > 0 || moreAlwaysShown ? 1 : 0) <= slots
   ) {
     return { mainNav, more };
   }
@@ -2022,6 +2031,7 @@ function MoreMenu({
   itemKeys,
   itemActions,
   onNavigateHref,
+  onCustomize,
 }: {
   readonly touch: boolean;
   /** Icon only, as the last item of the narrow-width strip. */
@@ -2029,6 +2039,8 @@ function MoreMenu({
   readonly itemKeys: readonly string[];
   readonly itemActions?: SidebarSurfaceProps['navItemActions'];
   readonly onNavigateHref?: (href: string) => void;
+  /** Customize sidebar, below the items, as desktop's More menu ends. */
+  readonly onCustomize?: () => void;
 }): JSX.Element {
   const [open, setOpen] = useState(false);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
@@ -2098,6 +2110,25 @@ function MoreMenu({
           </MenuItem>
         );
       })}
+      {onCustomize !== undefined && (
+        <>
+          {itemKeys.length > 0 && (
+            <MenuDivider data-testid="remote-control-more-customize-divider" />
+          )}
+          <MenuItem
+            role="menuitem"
+            data-testid="remote-control-more-item-customize"
+            aria-haspopup="dialog"
+            onClick={onCustomize}
+            touchTarget={touch}
+          >
+            <MenuItemIcon>
+              <SettingsIcon />
+            </MenuItemIcon>
+            Customize sidebar
+          </MenuItem>
+        </>
+      )}
     </SidebarMoreControl>
   );
 }
@@ -2146,17 +2177,51 @@ function withWorkEntrySelectability(
   };
 }
 
+/** A store for a host that keeps the section state for this mount only. */
+const IN_MEMORY_SECTIONS_HOST: SidebarSectionsHost = {
+  save: () => Promise.resolve(),
+};
+
 export function SidebarSurface(props: SidebarSurfaceProps): JSX.Element {
+  const [ownSections] = useState(() =>
+    createSidebarSectionsStore(IN_MEMORY_SECTIONS_HOST),
+  );
+  const sections = props.sections ?? ownSections;
+  // A host's store keeps how far each list was opened ("Show more"), so it
+  // outlives this mount (the web drawer unmounts on every navigation).
+  // Without one, an enclosing list memory, if any, still applies.
+  const listMemory = useMemo(
+    () =>
+      props.sections === undefined
+        ? null
+        : sidebarSectionsListMemory(props.sections),
+    [props.sections],
+  );
+  const content = <SidebarSurfaceContent {...props} sections={sections} />;
   return (
     <SidebarAutoDeleteProvider
       retentionDaysFor={props.worktreeRetentionDaysFor}
     >
-      <SidebarSurfaceContent {...props} />
+      {listMemory === null ? (
+        content
+      ) : (
+        <SidebarListMemoryContext.Provider value={listMemory}>
+          {content}
+        </SidebarListMemoryContext.Provider>
+      )}
     </SidebarAutoDeleteProvider>
   );
 }
 
-function SidebarSurfaceContent(props: SidebarSurfaceProps): JSX.Element {
+function SidebarSurfaceContent(
+  props: SidebarSurfaceProps & { readonly sections: SidebarSectionsStore },
+): JSX.Element {
+  const sectionsStore = props.sections;
+  const sectionPrefs = useSidebarSections(
+    sectionsStore,
+    (state) => state.rendered,
+  );
+  const shownSections = visibleSidebarSections(sectionPrefs.layout);
   const autoDelete = useSidebarAutoDeleteMenu();
   const isAutoDeleteArmed = useSidebarAutoDeleteArmed();
   const {
@@ -2174,7 +2239,32 @@ function SidebarSurfaceContent(props: SidebarSurfaceProps): JSX.Element {
   const chatsSectionEmptyLabel =
     props.chatsSectionEmptyLabel ?? botFirstLines?.chats;
   const projectsEmptyLabel = botFirstLines?.projects ?? NO_PROJECTS_YET_LABEL;
+  // Project collapse and visibility read the sections store first: the
+  // user's choice, saving or saved, over the snapshot's own flags.
+  const collapsedChoices = sectionPrefs.collapsed;
+  const visibilityChoices = sectionPrefs.projectVisibility;
+  const collapsedSnapshot = useMemo((): SidebarSurfaceSnapshot => {
+    let changed = false;
+    const workspaces = snapshot.workspaces.map((workspace) => {
+      const collapsed =
+        collapsedChoices[sidebarProjectCollapseKey(workspace.localId)] ??
+        workspace.collapsed === true;
+      const hidden = isSidebarProjectHidden(
+        { projectVisibility: visibilityChoices },
+        workspace,
+      );
+      if (
+        (workspace.collapsed === true) === collapsed &&
+        (workspace.hidden === true) === hidden
+      )
+        return workspace;
+      changed = true;
+      return { ...workspace, collapsed, hidden };
+    });
+    return changed ? { ...snapshot, workspaces } : snapshot;
+  }, [snapshot, collapsedChoices, visibilityChoices]);
   const scopedSnapshot = useMemo((): SidebarSurfaceSnapshot => {
+    const snapshot = collapsedSnapshot;
     if (props.context === undefined) return snapshot;
     const workspaces = snapshot.workspaces.filter((workspace): boolean =>
       snapshotWorkspaceMatchesContext(
@@ -2195,7 +2285,7 @@ function SidebarSurfaceContent(props: SidebarSurfaceProps): JSX.Element {
           : workspaceIds.has(chat.projectLocalId),
       ),
     };
-  }, [snapshot, props.context, props.linkedPersonalWorkspaceIds]);
+  }, [collapsedSnapshot, props.context, props.linkedPersonalWorkspaceIds]);
   // Shape and pointer are separate questions; `variant` only answers the first.
   const fillsParent = variant === 'drawer';
   const touch =
@@ -2376,6 +2466,7 @@ function SidebarSurfaceContent(props: SidebarSurfaceProps): JSX.Element {
           (chatSearchInNav ? 1 : 0) -
           (props.currentDestination ? 1 : 0)
       : undefined,
+    props.onCustomizeSidebar !== undefined,
   );
   const navBlockRef = useRef<HTMLDivElement | null>(null);
   const focusedNavRef = useRef<HTMLElement | null>(null);
@@ -2394,38 +2485,6 @@ function SidebarSurfaceContent(props: SidebarSurfaceProps): JSX.Element {
   };
   const [createOpen, setCreateOpen] = useState(false);
   const [workspacesMenuOpen, setWorkspacesMenuOpen] = useState(false);
-  // The Projects menu's Show choice (All / Hidden). It offers Hidden only
-  // while a project is hidden, and falls back to All once none is.
-  const [projectsViewChoice, setProjectsView] =
-    useState<SidebarProjectsView>('all');
-  const [hiddenProjectCount, setHiddenProjectCount] = useState(0);
-  const projectsView: SidebarProjectsView =
-    hiddenProjectCount > 0 ? projectsViewChoice : 'all';
-  // Once nothing is hidden the choice really falls back to All, so hiding a
-  // project later never reopens the Hidden view on its own.
-  useEffect(() => {
-    if (hiddenProjectCount === 0) setProjectsView('all');
-  }, [hiddenProjectCount]);
-  const hostProjectsMenuItems = props.renderWorkspacesSectionMenuItems;
-  const renderProjectsMenuItems =
-    hiddenProjectCount > 0 || hostProjectsMenuItems !== undefined
-      ? (close: () => void): ReactNode => (
-          <>
-            {hiddenProjectCount > 0 && (
-              <SidebarProjectsViewMenuItems
-                view={projectsView}
-                hiddenCount={hiddenProjectCount}
-                onSelect={(view): void => {
-                  setProjectsView(view);
-                  close();
-                }}
-                dividerAfter={hostProjectsMenuItems !== undefined}
-              />
-            )}
-            {hostProjectsMenuItems?.(close)}
-          </>
-        )
-      : undefined;
   const [chatSearchQuery, setChatSearchQuery] = useState('');
   const chatSearchInHeader =
     props.chatSearch !== undefined &&
@@ -2477,9 +2536,54 @@ function SidebarSurfaceContent(props: SidebarSurfaceProps): JSX.Element {
     props.onRenderedWorktreeKeysChange,
   );
   onRenderedWorktreeKeysChangeRef.current = props.onRenderedWorktreeKeysChange;
-  const [workspacesSectionCollapsed, setWorkspacesSectionCollapsed] = useState(
-    props.workspacesSectionInitiallyCollapsed === true,
+  const workspacesSectionCollapsed =
+    sectionPrefs.collapsed[sidebarSectionCollapseKey('projects')] === true;
+  const setWorkspacesSectionCollapsed = (collapsed: boolean): void => {
+    void sectionsStore.setSectionCollapsed('projects', collapsed);
+  };
+  const setProjectCollapsed = (
+    workspaceLocalId: string,
+    collapsed: boolean,
+  ): void => {
+    void sectionsStore.setProjectCollapsed(workspaceLocalId, collapsed);
+    props.onWorkspaceCollapsedChange?.(workspaceLocalId, collapsed);
+  };
+  // The Projects order: pins first, then the section's sort mode. In
+  // `Last updated` an unpinned project has no manual slot to drag to.
+  const projectSortMode = resolveSidebarSortMode(sectionPrefs.sort.projects);
+  const isProjectPinned = props.isProjectPinned;
+  const projectRecencyMs = props.projectRecencyMs;
+  const projectOrdering = useMemo(
+    (): SidebarProjectOrdering => ({
+      mode: projectSortMode,
+      ...(isProjectPinned === undefined
+        ? {}
+        : { isPinned: (workspace) => isProjectPinned(workspace.localId) }),
+      ...(projectRecencyMs === undefined
+        ? {}
+        : { recencyMs: (workspace) => projectRecencyMs(workspace.localId) }),
+    }),
+    [projectSortMode, isProjectPinned, projectRecencyMs],
   );
+  const projectCapabilitiesFor =
+    projectSortMode === 'manual'
+      ? props.capabilitiesFor
+      : (localId: string): CanopyCapabilities => {
+          // The sortable list raises reorder on its own when no per-row
+          // resolver is given; this resolver keeps that default for the rows
+          // it does not withhold.
+          const base = props.capabilitiesFor?.(localId) ?? {
+            ...capabilities,
+            workspaceReordering: true,
+            worktreeReordering: true,
+          };
+          return canDragSidebarRow(
+            projectSortMode,
+            isProjectPinned?.(localId) === true,
+          )
+            ? base
+            : { ...base, workspaceReordering: false };
+        };
   const workspacesListHidden =
     (props.workspacesSectionCollapsible === true &&
       workspacesSectionCollapsed) ||
@@ -2494,28 +2598,6 @@ function SidebarSurfaceContent(props: SidebarSurfaceProps): JSX.Element {
     workspacesSectionCollapsed,
     workspacesMenuOpen,
   );
-  // The host can hand down a DIFFERENT initial value after mount: the web
-  // rail's baseline data leg does not know the persisted collapse and the live
-  // leg does, so the value arrives at the tier handoff rather than at mount.
-  // That used to be carried by a `key` remount in the host, which reset every
-  // other piece of state in this component too — an open chat search, an open
-  // menu, a pending confirmation dialog. Reconciling here is what let that key
-  // go.
-  //
-  // Adjusted during render against the previous prop rather than in an effect:
-  // an effect would paint the stale side first, and the section is large
-  // enough that the correction reads as a flash. Still the INITIAL value, not
-  // a controlled one — re-rendering for any other reason must not yank the
-  // section back from wherever the user just put it.
-  const [lastInitialCollapsed, setLastInitialCollapsed] = useState(
-    props.workspacesSectionInitiallyCollapsed,
-  );
-  if (props.workspacesSectionInitiallyCollapsed !== lastInitialCollapsed) {
-    setLastInitialCollapsed(props.workspacesSectionInitiallyCollapsed);
-    setWorkspacesSectionCollapsed(
-      props.workspacesSectionInitiallyCollapsed === true,
-    );
-  }
   const chatSearchActive =
     props.chatSearch !== undefined && chatSearchQuery.trim().length > 0;
   // Desktop's nav rows are never covered by search results (its search opens
@@ -3011,14 +3093,25 @@ function SidebarSurfaceContent(props: SidebarSurfaceProps): JSX.Element {
   // an awaitable batch removal.
   // Normalize both classification axes once, so the list below and the
   // placement branches inside it read concrete values (REG-2819).
-  const sections = scopedSnapshot.workspaces.map((workspace) => ({
-    ...workspace,
-    type: workspace.type ?? workspaceKind(workspace),
-    layout: workspaceLayout(workspace),
-  }));
   const defaultChatsWorkspaceId = defaultCoworkWorkspaceIdForContext(
     props.context,
   );
+  // The Chats sort choice lives in the sections store; the catch-all's own
+  // mode is the fallback until the user picks one.
+  const chatsSortMode = sectionPrefs.sort.chats;
+  const sections = scopedSnapshot.workspaces.map((workspace) => {
+    const layout = workspaceLayout(workspace);
+    return {
+      ...workspace,
+      type: workspace.type ?? workspaceKind(workspace),
+      layout,
+      ...(chatsSortMode !== undefined &&
+      layout === 'flat' &&
+      workspace.localId === defaultChatsWorkspaceId
+        ? { itemSortMode: chatsSortMode }
+        : {}),
+    };
+  });
   const defaultChatsWorkspace = sections.find(
     (workspace) =>
       workspace.layout === 'flat' &&
@@ -4365,7 +4458,7 @@ function SidebarSurfaceContent(props: SidebarSurfaceProps): JSX.Element {
         // The Show choice belongs to the owned Projects list only: Chats is
         // headerless, and the read-only Shared with you list must not filter
         // to its own hidden rows.
-        projectsView={headerless || readOnly ? 'all' : projectsView}
+        projectOrdering={headerless ? undefined : projectOrdering}
         headerless={headerless}
         hideWorkspaceCounts={props.hideWorkspaceCounts}
         // Early access (compact rows): project menus open by right-click
@@ -4393,7 +4486,11 @@ function SidebarSurfaceContent(props: SidebarSurfaceProps): JSX.Element {
         rowPresentation={props.rowPresentation}
         worktreeDiffStatsStyle={props.worktreeDiffStatsStyle}
         capabilities={capabilities}
-        capabilitiesFor={props.capabilitiesFor}
+        capabilitiesFor={
+          headerless || readOnly
+            ? props.capabilitiesFor
+            : projectCapabilitiesFor
+        }
         onRemoveWorkspace={
           !readOnly && props.onDeleteWorkspace
             ? (workspaceLocalId): void =>
@@ -4449,7 +4546,7 @@ function SidebarSurfaceContent(props: SidebarSurfaceProps): JSX.Element {
         onCreationError={props.onGroupError}
         branchGroupingEnabled={props.branchGroupingEnabled}
         getBranchGrouping={props.getBranchGrouping}
-        onWorkspaceCollapsedChange={props.onWorkspaceCollapsedChange}
+        onWorkspaceCollapsedChange={setProjectCollapsed}
         workspaceNameTogglesCollapse={props.workspaceNameTogglesCollapse}
         visibleWorkspaceIds={props.visibleWorkspaceIds}
         onRenderedWorktreeKeysChange={
@@ -4757,102 +4854,68 @@ function SidebarSurfaceContent(props: SidebarSurfaceProps): JSX.Element {
         (workspace) => !props.sharedWorkspaceIds?.has(workspace.localId),
       )
     : listedSections;
-  // The Projects menu's Show choice counts the hidden owned projects. It is
-  // derived here, from the same partition the list body draws, rather than
-  // reported by the body: a collapsed Projects section unmounts the body,
-  // which left the count at 0 (or stale after a scope switch) and dropped
-  // the only way back to a hidden project.
-  // Keyed on the snapshot and id sets, not on the per-render section and
-  // worktree arrays, so a render that changes neither does not rescan every
-  // project's worktrees.
+  // The Projects menu's one hidden-projects control lists every owned
+  // project in scope, hidden or not, from the snapshot itself: a collapsed
+  // Projects section unmounts the list, and the control must not depend on
+  // it. Keyed on the snapshot and id sets, not on the per-render arrays.
   const chatsOwnerId = chatsOwner?.localId;
-  const { ownedHiddenProjectIds, ownedProjectIds } = useMemo(() => {
-    const owned = scopedSnapshot.workspaces
-      .filter(
-        (workspace) =>
-          workspace.localId !== chatsOwnerId &&
-          props.sharedWorkspaceIds?.has(workspace.localId) !== true,
-      )
-      .map((workspace) => ({
-        ...workspace,
-        type: workspace.type ?? workspaceKind(workspace),
-        layout: workspaceLayout(workspace),
-      }));
-    const worktrees = props.hiddenWorktreeIds
-      ? scopedSnapshot.worktrees.filter(
-          (worktree) => !props.hiddenWorktreeIds?.has(worktree.localId),
+  const projectVisibilityOptions = useMemo(
+    (): readonly SidebarProjectVisibilityOption[] =>
+      scopedSnapshot.workspaces
+        .filter(
+          (workspace) =>
+            workspace.placeholder === undefined &&
+            workspace.localId !== chatsOwnerId &&
+            props.sharedWorkspaceIds?.has(workspace.localId) !== true &&
+            (props.visibleWorkspaceIds === undefined ||
+              props.visibleWorkspaceIds.has(workspace.localId)),
         )
-      : scopedSnapshot.worktrees;
-    const hiddenIds: ReadonlySet<string> = new Set(
-      partitionWorkspaces(owned, worktrees, {
-        includeFlat: true,
-        visibleWorkspaceIds: props.visibleWorkspaceIds,
-        context: props.context,
-        linkedPersonalWorkspaceIds: props.linkedPersonalWorkspaceIds,
-        standaloneChats: scopedSnapshot.standaloneChats,
-      }).hidden.map((workspace) => workspace.localId),
-    );
-    const ownedIds: ReadonlySet<string> = new Set(
-      owned.map((workspace) => workspace.localId),
-    );
-    return { ownedHiddenProjectIds: hiddenIds, ownedProjectIds: ownedIds };
-  }, [
-    scopedSnapshot,
-    chatsOwnerId,
-    props.sharedWorkspaceIds,
-    props.hiddenWorktreeIds,
-    props.visibleWorkspaceIds,
-    props.context,
-    props.linkedPersonalWorkspaceIds,
-  ]);
-  const ownedHiddenProjectCount = ownedHiddenProjectIds.size;
-  useEffect(() => {
-    setHiddenProjectCount(ownedHiddenProjectCount);
-  }, [ownedHiddenProjectCount]);
-  // A row waiting to be revealed (a worktree just created, say) in a project
-  // the Hidden view leaves out would never mount, and its reveal would never
-  // finish. Show All then; All keeps its own saved page. Each reveal request
-  // is acted on once: a host may keep passing a target it already revealed
-  // (web keeps the open worktree), and that must not undo a later explicit
-  // Show: Hidden. A request is settled once All shows it or once All is
-  // chosen for it; one inside the Hidden view stays open, so it still
-  // switches if its project then leaves Hidden.
-  const revealWorkspaceId = props.pendingRevealTarget?.workspaceLocalId;
-  const revealKey =
-    props.pendingRevealTarget === undefined ||
-    props.pendingRevealTarget === null
-      ? null
-      : `${props.pendingRevealTarget.workspaceLocalId}:${props.pendingRevealTarget.worktreeLocalId}`;
-  const settledRevealKey = useRef<string | null>(null);
-  useEffect(() => {
-    // A cleared target ends its request: the next one, even for the same
-    // worktree, is new.
-    if (revealKey === null) {
-      settledRevealKey.current = null;
-      return;
-    }
-    if (revealKey === settledRevealKey.current) return;
-    if (projectsView === 'all') {
-      settledRevealKey.current = revealKey;
-      return;
-    }
-    // Only an owned project the Hidden view leaves out needs All; a chat
-    // from Chats or Shared with you shows whatever Projects is set to.
-    if (
-      revealWorkspaceId !== undefined &&
-      ownedProjectIds.has(revealWorkspaceId) &&
-      !ownedHiddenProjectIds.has(revealWorkspaceId)
-    ) {
-      settledRevealKey.current = revealKey;
-      setProjectsView('all');
-    }
-  }, [
-    revealKey,
-    projectsView,
-    revealWorkspaceId,
-    ownedProjectIds,
-    ownedHiddenProjectIds,
-  ]);
+        .slice()
+        .sort(compareWorkspaces)
+        .map((workspace) => ({
+          id: workspace.localId,
+          name: workspace.name,
+          worktreeCount:
+            workspaceLayout(workspace) === 'flat'
+              ? scopedSnapshot.standaloneChats.filter(
+                  (chat) =>
+                    chat.projectLocalId === workspace.localId &&
+                    chat.archived !== true,
+                ).length
+              : scopedSnapshot.worktrees.filter(
+                  (worktree) =>
+                    worktree.workspaceLocalId === workspace.localId &&
+                    worktree.hidden !== true,
+                ).length,
+          icon: (
+            // The same badge as the project's row, so a project without a
+            // stored colour (a cloud one) shows its rail colour here too.
+            <ProjectAvatarBadge
+              kind={workspaceKind(workspace)}
+              color={workspaceColor(workspace)}
+              temporary={workspace.temporary}
+              avatarUrl={workspace.avatarUrl}
+              testIdSuffix="-visibility"
+            />
+          ),
+        })),
+    [
+      scopedSnapshot,
+      chatsOwnerId,
+      props.sharedWorkspaceIds,
+      props.visibleWorkspaceIds,
+    ],
+  );
+  const hiddenProjectIds = useMemo(
+    (): readonly string[] =>
+      scopedSnapshot.workspaces
+        .filter((workspace) => workspace.hidden === true)
+        .map((workspace) => workspace.localId),
+    [scopedSnapshot],
+  );
+  const projectsFiltered = projectVisibilityOptions.some((option) =>
+    hiddenProjectIds.includes(option.id),
+  );
   // A collapsed body unmounts its empty-state reporter. The canonical
   // partition still proves there is no owned project, so keep creation visible
   // even before the body first mounts; pending project rows make it nonempty.
@@ -4961,10 +5024,9 @@ function SidebarSurfaceContent(props: SidebarSurfaceProps): JSX.Element {
   const startSelection = (section: 'projects' | 'chats'): void => {
     if (section === 'projects') {
       setWorkspacesSectionCollapsed(false);
-      props.onWorkspacesSectionCollapsedChange?.(false);
     } else if (chatsOwner) {
-      props.onChatsSectionCollapsedChange?.(false);
-      props.onWorkspaceCollapsedChange?.(chatsOwner.localId, false);
+      if (cloudChatsWorkspace) setProjectCollapsed(chatsOwner.localId, false);
+      else void sectionsStore.setSectionCollapsed('chats', false);
     }
     bulk.enterSection(section);
   };
@@ -5048,22 +5110,20 @@ function SidebarSurfaceContent(props: SidebarSurfaceProps): JSX.Element {
               ? (): void => openSettings(chatsOwner.localId)
               : undefined
           }
-          // A tree owner persists collapse as its project header did; the
-          // host's Chats overrides stay keyed to the flat catch-all. Without a
-          // persistence handler it collapses locally.
+          // A tree owner collapses as its project header did; the flat
+          // catch-all is the Chats section's own key in the sections store.
           collapsed={
             cloudChatsWorkspace
-              ? props.onWorkspaceCollapsedChange
-                ? cloudChatsWorkspace.collapsed === true
-                : undefined
-              : (props.chatsSectionCollapsed ?? chatsOwner.collapsed === true)
+              ? cloudChatsWorkspace.collapsed === true
+              : (sectionPrefs.collapsed[sidebarSectionCollapseKey('chats')] ??
+                chatsOwner.collapsed === true)
           }
           onCollapsedChange={(collapsed): void => {
-            if (!cloudChatsWorkspace && props.onChatsSectionCollapsedChange) {
-              props.onChatsSectionCollapsedChange(collapsed);
+            if (cloudChatsWorkspace) {
+              setProjectCollapsed(chatsOwner.localId, collapsed);
               return;
             }
-            props.onWorkspaceCollapsedChange?.(chatsOwner.localId, collapsed);
+            void sectionsStore.setSectionCollapsed('chats', collapsed);
           }}
           onStuckChange={setChatsStuck}
           selectedStandaloneChatId={
@@ -5169,7 +5229,29 @@ function SidebarSurfaceContent(props: SidebarSurfaceProps): JSX.Element {
           // No overflow actions for a tree owner (CAN-3108 owns those); the
           // host's menu and pending flag belong to the flat catch-all.
           renderHeaderMenuItems={
-            cloudChatsWorkspace ? undefined : props.renderChatsSectionMenuItems
+            cloudChatsWorkspace
+              ? undefined
+              : (): ReactNode => (
+                  <SidebarChatsSectionMenuItems
+                    mode={chatsOwner.itemSortMode}
+                    sortLabel={`Sort ${CHAT_UNIT_LABEL_PLURAL.toLowerCase()} by`}
+                    onSort={(mode): void => {
+                      void sectionsStore.setSortMode('chats', mode);
+                    }}
+                    onShare={
+                      props.onShareChatsTemplate === undefined
+                        ? undefined
+                        : (): void =>
+                            props.onShareChatsTemplate?.(chatsOwner.localId)
+                    }
+                    onImport={
+                      props.onImportSession === undefined
+                        ? undefined
+                        : (): void =>
+                            props.onImportSession?.(chatsOwner.localId)
+                    }
+                  />
+                )
           }
           headerActionsDisabled={
             cloudChatsWorkspace
@@ -5215,6 +5297,64 @@ function SidebarSurfaceContent(props: SidebarSurfaceProps): JSX.Element {
   // A header below a sticky Chats header seats under it, as Projects does.
   const belowChatsHeader =
     props.scrollOwner !== 'host' && chatsSection !== null;
+  // Only a section after Chats in the user's order seats under its header.
+  const sectionFollowsChats = (section: SidebarSectionId): boolean =>
+    shownSections.indexOf('chats') !== -1 &&
+    shownSections.indexOf('chats') < shownSections.indexOf(section);
+  // Import session belongs to the Projects header only while one project is
+  // listed; with more, each project's own menu carries it.
+  const listedProjectIds = projectVisibilityOptions
+    .map((option) => option.id)
+    .filter((id) => !hiddenProjectIds.includes(id));
+  const onImportSession = props.onImportSession;
+  const projectsImportTarget =
+    onImportSession !== undefined && listedProjectIds.length === 1
+      ? listedProjectIds[0]
+      : undefined;
+  // Every host's Projects menu: the sort choice, then session import, then
+  // the one hidden-projects control. Picking a sort mode is a command and
+  // closes the menu; the visibility rows are multi-select and leave it open.
+  const renderProjectsMenuItems = (close: () => void): ReactNode => (
+    <>
+      <SidebarSortMenuItems
+        mode={projectSortMode}
+        testIdPrefix="sidebar-projects-sort"
+        label="Sort projects by"
+        onSelect={(mode): void => {
+          void sectionsStore.setSortMode('projects', mode);
+          close();
+        }}
+        divider={false}
+        dividerAfter={projectsImportTarget !== undefined}
+      />
+      {projectsImportTarget !== undefined && (
+        <MenuItem
+          data-testid="workspace-import-session-menu-item"
+          onClick={(): void => {
+            close();
+            onImportSession?.(projectsImportTarget);
+          }}
+        >
+          <MenuItemIcon>
+            <DownloadIcon />
+          </MenuItemIcon>
+          <span className="truncate">Import session…</span>
+        </MenuItem>
+      )}
+      <SidebarProjectVisibilityMenuItems
+        options={projectVisibilityOptions}
+        hiddenWorkspaceIds={hiddenProjectIds}
+        onChange={(next): void => {
+          const nextHidden = new Set(next);
+          for (const option of projectVisibilityOptions) {
+            const hidden = nextHidden.has(option.id);
+            if (hidden === hiddenProjectIds.includes(option.id)) continue;
+            void sectionsStore.setProjectVisible(option.id, !hidden);
+          }
+        }}
+      />
+    </>
+  );
   const workspacesHeader = (
     <RailSectionHeader
       kind="projects"
@@ -5236,7 +5376,6 @@ function SidebarSurfaceContent(props: SidebarSurfaceProps): JSX.Element {
               onClick: (event): void => {
                 const next = !workspacesSectionCollapsed;
                 setWorkspacesSectionCollapsed(next);
-                props.onWorkspacesSectionCollapsedChange?.(next);
                 if (event.detail > 0) event.currentTarget.blur();
               },
             }
@@ -5251,7 +5390,7 @@ function SidebarSurfaceContent(props: SidebarSurfaceProps): JSX.Element {
       onKeyDownCapture={workspacesHeaderRest.onKeyDownCapture}
       resting={workspacesHeaderRest.resting}
       sticky={!props.renderProjectsBand}
-      belowChats={belowChatsHeader}
+      belowChats={belowChatsHeader && sectionFollowsChats('projects')}
       style={
         props.scrollOwner === 'host'
           ? { paddingRight: RAIL_SECTION_HEADER_PADDING_RIGHT }
@@ -5266,17 +5405,15 @@ function SidebarSurfaceContent(props: SidebarSurfaceProps): JSX.Element {
         testIds?.workspacesSectionMenuContent ??
         'remote-control-workspaces-menu-content'
       }
-      menuFiltered={
-        props.workspacesSectionFiltered === true || projectsView === 'hidden'
-      }
+      menuFiltered={projectsFiltered}
       actions={selectionActionsFor('projects')}
       renderMenuItems={
         !worktreeBulk.binding.enabled && !workEntryBulk.binding.enabled
           ? renderProjectsMenuItems
           : (close): ReactNode => (
               <>
-                {renderProjectsMenuItems?.(close)}
-                {renderProjectsMenuItems && <MenuDivider />}
+                {renderProjectsMenuItems(close)}
+                <MenuDivider />
                 <MenuItem
                   onClick={() => {
                     close();
@@ -5372,27 +5509,35 @@ function SidebarSurfaceContent(props: SidebarSurfaceProps): JSX.Element {
           onNavigateHref={props.onNavigateHref}
         />
       )}
-      {commandChrome && navRegions.more.length > 0 && (
-        <MoreMenu
-          touch={touch}
-          compact={navStrip}
-          itemKeys={navRegions.more}
-          itemActions={navItemActions}
-          onNavigateHref={props.onNavigateHref}
-        />
-      )}
+      {commandChrome &&
+        (navRegions.more.length > 0 ||
+          props.onCustomizeSidebar !== undefined) && (
+          <MoreMenu
+            touch={touch}
+            compact={navStrip}
+            itemKeys={navRegions.more}
+            itemActions={navItemActions}
+            onNavigateHref={props.onNavigateHref}
+            {...(props.onCustomizeSidebar === undefined
+              ? {}
+              : { onCustomize: props.onCustomizeSidebar })}
+          />
+        )}
     </>
   );
   const navStripHasItems =
     chatSearchInNav ||
     navRegions.mainNav.length > 0 ||
     props.currentDestination !== undefined ||
-    navRegions.more.length > 0;
+    navRegions.more.length > 0 ||
+    props.onCustomizeSidebar !== undefined;
 
   // Everything Activity replaces: the Chats section, shared and owned
   // projects, standalone chats, and host trailing rows. Fixed navigation and
   // the search overlay sit outside it.
-  const workspaceTree = (
+  // Each section's rows, rendered in the user's order (the sections store's
+  // layout). A section the host cannot show renders nothing.
+  const chatsNode = (
     <>
       {chatsSectionLoading && (
         // Reserve the section before the snapshot supplies its rows and actions.
@@ -5424,6 +5569,10 @@ function SidebarSurfaceContent(props: SidebarSurfaceProps): JSX.Element {
           // own gap.
           <div aria-hidden="true" className="h-3" />
         )}
+    </>
+  );
+  const sharedNode = (
+    <>
       {((contentState === 'ready' && sharedSections.length > 0) ||
         props.sharedWithMeNotices) && (
         // Boxless, as the Chats and Bots sections are (CAN-10105): its header
@@ -5442,7 +5591,11 @@ function SidebarSurfaceContent(props: SidebarSurfaceProps): JSX.Element {
             kind="projects"
             label={SHARED_WITH_YOU_SECTION_LABEL}
             touchTargets={touch}
-            belowChats={belowChatsHeader && contentState === 'ready'}
+            belowChats={
+              belowChatsHeader &&
+              sectionFollowsChats('shared') &&
+              contentState === 'ready'
+            }
             id="portal-shared-with-me-heading"
             data-testid="remote-control-shared-with-me-header"
           />
@@ -5463,6 +5616,11 @@ function SidebarSurfaceContent(props: SidebarSurfaceProps): JSX.Element {
           <div aria-hidden="true" className="h-3" />
         </section>
       )}
+      {props.sharedWithYouSection}
+    </>
+  );
+  const projectsNode = (
+    <>
       {/* A host rail seats the header inside its own sticky band, HERE
           in the flow after the Chats section — the legacy section's
           shape, which the rail's seat geometry (the band's height, the
@@ -5568,7 +5726,23 @@ function SidebarSurfaceContent(props: SidebarSurfaceProps): JSX.Element {
           !railLoading &&
           props.additionalRows}
       </div>
-      {props.trailingSections}
+    </>
+  );
+  const sectionNodes: Readonly<Record<SidebarSectionId, ReactNode>> = {
+    bots: props.botsSection,
+    chats: chatsNode,
+    shared: sharedNode,
+    projects: projectsNode,
+  };
+  // Activity replaces every section but Bots, which stays above it.
+  const treeSections = activityAttached
+    ? shownSections.filter((section) => section !== 'bots')
+    : shownSections;
+  const workspaceTree = (
+    <>
+      {treeSections.map((section) => (
+        <Fragment key={section}>{sectionNodes[section]}</Fragment>
+      ))}
       {props.listFooter}
     </>
   );
@@ -5853,7 +6027,7 @@ function SidebarSurfaceContent(props: SidebarSurfaceProps): JSX.Element {
           {navItems}
         </div>
       )}
-      {props.beforeProjectsSlot}
+      {activityAttached && shownSections.includes('bots') && props.botsSection}
       {activityAttached ? (
         <SidebarActivityModeSwitch
           host={activityHost}

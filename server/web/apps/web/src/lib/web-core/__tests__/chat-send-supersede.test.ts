@@ -503,6 +503,34 @@ describe('core.chat.message.send revision 4 (CAN-6924)', () => {
     });
   });
 
+  it('refuses agent-sender facts before any cloud send, never sending them as the person (CAN-9909 SO-1)', async () => {
+    const sender = { kind: 'bot', botId: 'b', taskId: 't', chatId: 'c' };
+    const agent = {
+      ...params,
+      agentSend: {
+        version: 1,
+        agentSent: { sender, chatTitle: 'Bot chat', projectLabel: '' },
+        provenance: {
+          version: 1,
+          capturedAt: '2026-12-17T00:00:00.000Z',
+          acceptedInputId: params.messageId,
+          sender,
+          owner: { kind: 'none' },
+        },
+        hiddenContext: { kind: 'agent-sender-context', text: 'ctx' },
+      },
+    };
+    expect(sendSchema.safeParse(agent).success).toBe(true);
+    expect(await send(agent)).toMatchObject({
+      ok: false,
+      error: {
+        kind: 'capability_unavailable',
+        details: { reason: 'agent_sender_unverifiable' },
+      },
+    });
+    expect(mockSendTurn).not.toHaveBeenCalled();
+  });
+
   it('refuses a thinking reset on a conversation v1 chat', async () => {
     mockAccess.mockResolvedValue({
       actor: { isOwner: true, capabilities: ['VIEW', 'PROMPT'] },

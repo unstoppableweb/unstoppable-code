@@ -5,12 +5,25 @@
  * (CAN-10466): the shared `BotTriggersPanel`, read-only, over the paired
  * computer's stored triggers. It reads when it opens, when the window gets
  * focus again and on Retry; nothing is kept between openings. The webhook
- * says only whether its URL is set.
+ * says only whether its URL is set. Telegram (CAN-10499) shows where the
+ * person's Telegram link sends messages, compared with the controlled
+ * computer, and the Bot's Answer Telegram messages switch, read only.
+ * Gmail (CAN-10507) shows the Bot's filter and the computer's Gmail status
+ * as the computer sends them, with no Check again or Connect: both act on
+ * the computer.
  */
 import { useEffect, useState, type JSX, type ReactNode } from 'react';
+import type { AccountOrganizationSettingsClient } from '@canopy/app-core/settings';
 import type { BotTriggersRead } from '@canopy/app-core';
 import { botTriggerSettingsFromRemote } from '@canopy/protocol/remote-control/bot-triggers-read';
-import { BOT_TRIGGERS_COPY, BotTriggersPanel } from '@canopy/ui-app/bots';
+import { settingsRouteToPath } from '@canopy/protocol/settings';
+import {
+  BOT_TRIGGERS_COPY,
+  BotTriggersPanel,
+  useBotTelegramTrigger,
+  type BotTelegramTrigger,
+} from '@canopy/ui-app/bots';
+import { useOptionalSettingsHost } from '@canopy/ui-app/settings/host';
 import { Notice, Stack } from '@canopy/ui-shared/components';
 
 /** `undefined` while the first read is pending. */
@@ -58,6 +71,41 @@ export interface WebBotTriggersTabProps {
   readonly repositories: readonly string[];
   /** The Bot's Slack settings, the first sub-tab; null while not shown. */
   readonly slack: ReactNode | null;
+  /** The controlled computer's relay device id, or null with none. */
+  readonly deviceId: string | null;
+  /** Opens a web path in this app (Settings → Connections). */
+  readonly onOpenPath: (path: string) => void;
+}
+
+/** Settings → Connections, where Telegram is connected, moved and paused. */
+const CONNECTIONS_PATH = settingsRouteToPath({
+  scope: 'account',
+  page: 'integrations',
+});
+
+/** The Telegram tab for the controlled computer, read only. */
+function WebTelegramTrigger({
+  client,
+  deviceId,
+  answers,
+  onOpenPath,
+  render,
+}: {
+  readonly client: AccountOrganizationSettingsClient;
+  readonly deviceId: string | null;
+  readonly onOpenPath: (path: string) => void;
+  readonly answers: BotTelegramTrigger['answers'];
+  readonly render: (telegram: BotTelegramTrigger) => JSX.Element;
+}): JSX.Element {
+  const telegram = useBotTelegramTrigger({
+    readLinks: () => client.read('account.telegram.link.read', {}),
+    deviceId,
+    here: 'controlled',
+    listening: null,
+    answers,
+    onOpenConnections: (): void => onOpenPath(CONNECTIONS_PATH),
+  });
+  return render(telegram);
 }
 
 export function WebBotTriggersTab({
@@ -67,8 +115,11 @@ export function WebBotTriggersTab({
   hasPinnedProjects,
   repositories,
   slack,
+  deviceId,
+  onOpenPath,
 }: WebBotTriggersTabProps): JSX.Element {
   const { reply, retry } = useWebBotTriggers(read, botId);
+  const settings = useOptionalSettingsHost();
   // Off or older there: Slack alone, as on a computer with triggers off.
   if (reply?.status === 'off' || reply?.status === 'unsupported')
     return (
@@ -85,7 +136,10 @@ export function WebBotTriggersTab({
     reply?.status === 'ok'
       ? botTriggerSettingsFromRemote(reply.triggers)
       : null;
-  return (
+  // An older computer doesn't say; that isn't off.
+  const answers =
+    reply?.status === 'ok' ? (reply.answersTelegram ?? 'unknown') : null;
+  const panel = (telegram?: BotTelegramTrigger): JSX.Element => (
     <BotTriggersPanel
       botId={botId}
       botName={botName}
@@ -101,7 +155,21 @@ export function WebBotTriggersTab({
           reply?.status === 'ok' && reply.triggers.webhook?.urlSet === true,
       }}
       slack={slack}
+      {...(telegram === undefined ? {} : { telegram })}
+      gmail={{
+        status: reply?.status === 'ok' ? reply.gmailStatus : undefined,
+      }}
       testIdPrefix="bot-settings"
+    />
+  );
+  if (settings === null) return panel();
+  return (
+    <WebTelegramTrigger
+      client={settings.client}
+      deviceId={deviceId}
+      answers={answers}
+      onOpenPath={onOpenPath}
+      render={panel}
     />
   );
 }

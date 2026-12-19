@@ -8,6 +8,7 @@
 import { act, type JSX } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import type {
+  BotSchedulesRead,
   BotsClient,
   BotTriggersRead,
   CanopyClient,
@@ -26,7 +27,27 @@ import {
   type BotsSidebarSuggestions,
   ReadOnlyBotSettingsDialog,
 } from '@canopy/ui-app/bots';
+import {
+  SettingsHostProvider,
+  type SettingsUiHost,
+} from '@canopy/ui-app/settings/host';
+import {
+  SETTINGS_UNCERTAIN_ERROR_COPY,
+  settingsActionErrorCopy,
+} from '@canopy/ui-app/settings/errors';
+import { OrchestratorRemoteSettingsModal } from '@canopy/ui-app/orchestrator/OrchestratorRemoteSettingsModal';
+import {
+  formatIpcLegacyError,
+  IpcAppErrorRejection,
+  restoreIpcRejection,
+} from '@canopy/protocol/app-errors/ipc-rejection';
+import { CANOPY_OUTCOME_UNKNOWN_CODE } from '@canopy/protocol/canopy-core';
+import { RemoteTransportDisconnectedError } from '@canopy/protocol/remote-control';
+import { DirectControlError } from '@/lib/remote-control-direct/client';
+import { settingsRouteToPath } from '@canopy/protocol/settings';
+import type { AccountTelegramLinks } from '@canopy/protocol/settings/account-telegram-link';
 import { WebBotTriggersTab } from '@/components/bots/web-bot-triggers-tab';
+import { WebBotSchedulesTab } from '@/components/bots/web-bot-schedules-tab';
 import {
   useWebSuggestedBots,
   type WebSuggestedBotsInput,
@@ -705,6 +726,8 @@ it("shows a custom Bot's triggers read-only, without its webhook URL (CAN-10466)
             hasPinnedProjects={false}
             repositories={[]}
             slack={slack}
+            deviceId={null}
+            onOpenPath={() => undefined}
           />
         )}
         onClose={() => undefined}
@@ -726,6 +749,7 @@ it("shows a custom Bot's triggers read-only, without its webhook URL (CAN-10466)
     'bot-settings-triggers-tab-linear',
     'bot-settings-triggers-tab-github',
     'bot-settings-triggers-tab-webhook',
+    'bot-settings-triggers-tab-gmail',
   ]);
   click('bot-settings-triggers-tab-linear');
   expect(find('bot-settings-triggers-read-only')?.textContent).toContain(
@@ -751,10 +775,61 @@ it("shows a custom Bot's triggers read-only, without its webhook URL (CAN-10466)
   );
   expect(find('bot-settings-triggers-webhook-url')).toBeNull();
   expect(find('bot-settings-triggers-webhook-available-soon')).toBeNull();
-  // Focus reads again; a computer with triggers off says so.
+  // CAN-10507: a computer that sends no Gmail entry leaves Gmail unknown,
+  // never "not set up".
+  click('bot-settings-triggers-tab-gmail');
+  expect(find('bot-settings-triggers-gmail-unknown')?.textContent).toContain(
+    'Gmail settings can’t be shown for this computer.',
+  );
+  expect(find('bot-settings-triggers-gmail-setup')).toBeNull();
+  // Gmail set up there: its filter and the computer's status, read only;
+  // From addresses stay out of session replay; nothing checks or connects.
   act(() => window.dispatchEvent(new Event('focus')));
   expect(asked).toHaveLength(2);
-  await act(async () => replies[1]?.({ status: 'off' }));
+  await act(async () =>
+    replies[1]?.({
+      ...okReply,
+      triggers: {
+        ...okReply.triggers,
+        gmail: {
+          events: { new_mail: true },
+          from: ['billing@example.com', '@example.org'],
+          subject: ['invoice'],
+          label: null,
+        },
+      },
+      gmailStatus: {
+        state: 'checked',
+        outcome: { kind: 'not_connected', reason: 'gmail_not_linked' },
+        checkedAt: new Date().toISOString(),
+        stale: false,
+        failing: false,
+        skipped: false,
+        labelsOverLimit: false,
+        searchFailed: false,
+      },
+    }),
+  );
+  const from = find('bot-settings-triggers-gmail-from');
+  expect(from?.textContent).toBe('billing@example.com, @example.org');
+  expect(from?.classList.contains('ph-no-capture')).toBe(true);
+  expect(find('bot-settings-triggers-gmail-label')?.textContent).toBe(
+    'Not set',
+  );
+  expect(find('bot-settings-triggers-gmail-event-new_mail')).toHaveProperty(
+    'disabled',
+    true,
+  );
+  expect(find('bot-settings-triggers-gmail-status')?.textContent).toContain(
+    'Gmail isn’t connected in Claude, or you aren’t logged in to Claude.',
+  );
+  expect(find('bot-settings-triggers-gmail-check')).toBeNull();
+  expect(find('bot-settings-triggers-gmail-connect')).toBeNull();
+  expect(find('bot-settings-triggers-gmail-more')).toBeNull();
+  // Focus reads again; a computer with triggers off says so.
+  act(() => window.dispatchEvent(new Event('focus')));
+  expect(asked).toHaveLength(3);
+  await act(async () => replies[2]?.({ status: 'off' }));
   expect(find('bot-settings-triggers-off')?.textContent).toBe(
     'Bot triggers are off on your computer.',
   );
@@ -772,6 +847,8 @@ it("drops a Bot's triggers read that answers after another Bot shows (CAN-10466)
       hasPinnedProjects={false}
       repositories={[]}
       slack={null}
+      deviceId={null}
+      onOpenPath={() => undefined}
     />
   );
   act(() => root.render(tab('bot_a')));
@@ -788,4 +865,477 @@ it("drops a Bot's triggers read that answers after another Bot shows (CAN-10466)
   expect(
     container.querySelector('[data-testid="bot-settings-triggers-load-error"]'),
   ).not.toBeNull();
+});
+
+// CAN-10513: a custom Bot's settings on the web show its schedules read
+// only, after Triggers, from the paired computer's read, with times in the
+// computer's zone and no way to change them.
+it("shows a custom Bot's schedules read-only after Triggers (CAN-10513)", async () => {
+  const replies = new Map<string, (reply: BotSchedulesRead | null) => void>();
+  const asked: string[] = [];
+  const read = (botId: string): Promise<BotSchedulesRead | null> => {
+    asked.push(botId);
+    return new Promise((resolve) => replies.set(botId, resolve));
+  };
+  const find = (id: string): HTMLElement | null =>
+    document.querySelector(`[data-testid="${id}"]`);
+  const tabs = (): (string | null)[] =>
+    [
+      ...document.querySelectorAll(
+        '[data-testid^="bot-settings-settings-tab-"]',
+      ),
+    ].map((tab) => tab.getAttribute('data-testid'));
+  const dialog = (withSchedules: boolean): JSX.Element => (
+    <ReadOnlyBotSettingsDialog
+      snapshot={{ status: 'ready', bots: [bot], writable: false }}
+      botId={BOT_ID}
+      projects={[]}
+      triggers={() => null}
+      {...(withSchedules
+        ? {
+            schedules: () => <WebBotSchedulesTab read={read} botId={BOT_ID} />,
+          }
+        : {})}
+      onClose={() => undefined}
+    />
+  );
+  // A host that doesn't read schedules shows no tab.
+  act(() => root.render(dialog(false)));
+  expect(tabs()).toEqual([
+    'bot-settings-settings-tab-defaults',
+    'bot-settings-settings-tab-triggers',
+  ]);
+  act(() => root.render(dialog(true)));
+  expect(tabs()).toEqual([
+    'bot-settings-settings-tab-defaults',
+    'bot-settings-settings-tab-triggers',
+    'bot-settings-settings-tab-schedules',
+  ]);
+  expect(asked).toEqual([]);
+  act(() => find('bot-settings-settings-tab-schedules')?.click());
+  expect(asked).toEqual([BOT_ID]);
+  await act(async () =>
+    replies.get(BOT_ID)?.({
+      status: 'ok',
+      timeZone: 'Asia/Tokyo',
+      rows: [
+        {
+          id: 'routine-1',
+          name: 'Morning summary',
+          kind: 'chat',
+          schedule: { kind: 'cron', expression: '0 9 * * 1-5' },
+          status: { kind: 'on' },
+          nextRunAt: '2099-01-05T00:00:00.000Z',
+          local: true,
+          switchable: true,
+        },
+        {
+          id: 'routine-2',
+          name: 'Shared digest',
+          kind: 'chat',
+          schedule: { kind: 'cron', expression: '0 8 * * *' },
+          status: { kind: 'held', hold: 'shared-bot' },
+          local: true,
+          switchable: false,
+        },
+      ],
+    }),
+  );
+  expect(find('bot-settings-schedules-read-only')?.textContent).toContain(
+    'Change this Bot’s schedules in the app on your computer.',
+  );
+  expect(find('bot-settings-schedules-row-routine-1-when')?.textContent).toBe(
+    'Every weekday at 09:00',
+  );
+  // The computer's zone names the time, not this browser's.
+  expect(
+    find('bot-settings-schedules-row-routine-1-status')?.textContent,
+  ).toContain('9:00');
+  expect(find('bot-settings-schedules-time-zone')?.textContent).toBe(
+    'Times are in Asia/Tokyo.',
+  );
+  expect(
+    find('bot-settings-schedules-row-routine-2-status')?.textContent,
+  ).toContain('Came with a shared Bot');
+  // Nothing here changes a schedule.
+  for (const id of ['routine-1', 'routine-2']) {
+    expect(find(`bot-settings-schedules-row-${id}-switch`)).toBeNull();
+    expect(find(`bot-settings-schedules-row-${id}-more`)).toBeNull();
+    expect(find(`bot-settings-schedules-row-${id}-review`)).toBeNull();
+  }
+  expect(find('bot-settings-schedules-new')).toBeNull();
+  // An older computer says to update; a lost read offers Retry.
+  act(() => window.dispatchEvent(new Event('focus')));
+  await act(async () => replies.get(BOT_ID)?.({ status: 'unsupported' }));
+  expect(find('bot-settings-schedules-unsupported')?.textContent).toBe(
+    'Update the app on your computer to see this Bot’s schedules here.',
+  );
+  act(() => window.dispatchEvent(new Event('focus')));
+  await act(async () => replies.get(BOT_ID)?.(null));
+  expect(find('bot-settings-schedules-load-error')).not.toBeNull();
+  act(() => find('bot-settings-schedules-retry')?.click());
+  await act(async () => replies.get(BOT_ID)?.({ status: 'off' }));
+  expect(find('bot-settings-schedules-off')?.textContent).toBe(
+    'Bots are off on your computer.',
+  );
+});
+
+it("drops a Bot's schedules read that answers after another Bot shows (CAN-10513)", async () => {
+  const replies = new Map<string, (reply: BotSchedulesRead | null) => void>();
+  const read = (botId: string): Promise<BotSchedulesRead | null> =>
+    new Promise((resolve) => replies.set(botId, resolve));
+  act(() => root.render(<WebBotSchedulesTab read={read} botId="bot_a" />));
+  act(() => root.render(<WebBotSchedulesTab read={read} botId="bot_b" />));
+  await act(async () => replies.get('bot_a')?.({ status: 'off' }));
+  expect(
+    container.querySelector('[data-testid="bot-settings-schedules-off"]'),
+  ).toBeNull();
+  await act(async () =>
+    replies.get('bot_b')?.({ status: 'ok', timeZone: 'UTC', rows: [] }),
+  );
+  expect(
+    container.querySelector('[data-testid="bot-settings-schedules-empty"]')
+      ?.textContent,
+  ).toContain('No schedules yet');
+});
+
+// CAN-10499: the Telegram tab on the web shows the controlled computer's
+// Telegram status and the Bot's Answer Telegram messages switch, read only;
+// an older computer that doesn't send the switch reads as unknown, not off.
+it("shows a Bot's Telegram tab read-only against the controlled computer (CAN-10499)", async () => {
+  const telegramBot = 'bot_telegram_tab';
+  const studio = {
+    remoteId: 'remote-studio',
+    name: 'Studio Mac',
+    online: true,
+    deviceId: 'device-studio',
+  };
+  const laptop = {
+    remoteId: 'remote-laptop',
+    name: 'Work laptop',
+    online: true,
+    deviceId: 'device-laptop',
+  };
+  let linked = studio;
+  const links = (): AccountTelegramLinks => ({
+    available: true,
+    unavailableReason: null,
+    botUsername: 'UnstoppableCodeBot',
+    links: [
+      {
+        linkId: 'link-1',
+        accountName: '@helper_person',
+        computer: linked,
+        status: 'active',
+        attentionReason: null,
+        linkedAt: '2026-12-18T00:00:00.000Z',
+      },
+    ],
+    computers: [studio, laptop],
+  });
+  const settingsReads: string[] = [];
+  const host = {
+    client: {
+      read: (operation: string) => {
+        settingsReads.push(operation);
+        return Promise.resolve(links());
+      },
+    },
+  } as unknown as SettingsUiHost;
+  let answersTelegram: boolean | undefined = true;
+  const read = (): Promise<BotTriggersRead | null> =>
+    Promise.resolve({
+      status: 'ok',
+      triggers: { linear: null, github: null, webhook: null },
+      ...(answersTelegram === undefined ? {} : { answersTelegram }),
+    });
+  const opened: string[] = [];
+  const tab = (): JSX.Element => (
+    <SettingsHostProvider host={host}>
+      <WebBotTriggersTab
+        read={read}
+        botId={telegramBot}
+        botName="Helper"
+        hasPinnedProjects={false}
+        repositories={[]}
+        slack={null}
+        deviceId="device-studio"
+        onOpenPath={(path) => opened.push(path)}
+      />
+    </SettingsHostProvider>
+  );
+  const find = (id: string): HTMLElement | null =>
+    container.querySelector(`[data-testid="${id}"]`);
+  await act(async () => root.render(tab()));
+  expect(settingsReads).toEqual(['account.telegram.link.read']);
+  // Telegram follows Slack, before every saved source.
+  expect(
+    [
+      ...container.querySelectorAll(
+        '[data-testid^="bot-settings-triggers-tab-"]',
+      ),
+    ].map((option) => option.getAttribute('data-testid')),
+  ).toEqual([
+    'bot-settings-triggers-tab-telegram',
+    'bot-settings-triggers-tab-linear',
+    'bot-settings-triggers-tab-github',
+    'bot-settings-triggers-tab-webhook',
+    'bot-settings-triggers-tab-gmail',
+  ]);
+  act(() => find('bot-settings-triggers-tab-telegram')?.click());
+  expect(find('bot-settings-triggers-telegram-status')?.textContent).toBe(
+    'Connected as @helper_person on Studio Mac.',
+  );
+  expect(find('bot-settings-triggers-read-only')).not.toBeNull();
+  const answers = find('bot-settings-triggers-telegram-answers');
+  expect(answers?.getAttribute('aria-checked')).toBe('true');
+  expect(answers).toHaveProperty('disabled', true);
+  expect(find('bot-settings-triggers-telegram-open-connections')).toBeNull();
+  // Linked to another computer: one line naming both, and Open Connections.
+  linked = laptop;
+  answersTelegram = undefined;
+  await act(async () => window.dispatchEvent(new Event('focus')));
+  expect(find('bot-settings-triggers-telegram-status')?.textContent).toContain(
+    'Telegram messages go to Work laptop. Helper runs on Studio Mac.',
+  );
+  act(() => find('bot-settings-triggers-telegram-open-connections')?.click());
+  expect(opened).toEqual([
+    settingsRouteToPath({ scope: 'account', page: 'integrations' }),
+  ]);
+  // The older computer said nothing about the switch.
+  expect(
+    find('bot-settings-triggers-telegram-answers')?.getAttribute(
+      'aria-checked',
+    ),
+  ).toBe('false');
+  expect(
+    find('bot-settings-triggers-telegram-answers-unknown')?.textContent,
+  ).toBe('Update the app on your computer to see this here.');
+});
+
+test('OrchestratorRemoteSettingsModal shows refresh-first copy instead of retry after an unconfirmed daemon save (CAN-9910)', async () => {
+  // Host-relayed `core.runtime.outcomeUnknown` arrives as a DirectControlError
+  // carrying curated `operationFailure: { status: 'unavailable', retry: { kind: 'never' } }`.
+  const hostUncertain = new DirectControlError({
+    name: 'RpcRemoteError',
+    message:
+      'The change may have completed. Reload to check before you save again.',
+    code: 'app.unexpected',
+    operationFailure: { status: 'unavailable', retry: { kind: 'never' } },
+  });
+  const droppedTransport = new DirectControlError({
+    name: 'RemoteTransportDisconnectedError',
+    message: 'Connection lost.',
+    code: 'remote_transport_disconnected',
+    outcome: 'unknown',
+  });
+  const rpcTimeout = new DirectControlError({
+    name: 'RpcRemoteError',
+    message: 'The other computer took too long to answer.',
+    code: 'timeout',
+  });
+  const deadlineAfterRefresh = new DirectControlError({
+    name: 'RpcRemoteError',
+    message: 'The operation timed out.',
+    code: 'app.unexpected',
+    operationFailure: {
+      status: 'deadline_exceeded',
+      retry: { kind: 'after_refresh' },
+    },
+  });
+  const capabilityUnavailable = new DirectControlError({
+    name: 'RpcRemoteError',
+    message: 'Capability unavailable.',
+    code: 'app.unexpected',
+    operationFailure: {
+      status: 'capability_unavailable',
+      retry: { kind: 'never' },
+    },
+  });
+  const retryableOutage = new DirectControlError({
+    name: 'RpcRemoteError',
+    message: 'Service temporarily unavailable.',
+    code: 'app.unexpected',
+    operationFailure: {
+      status: 'unavailable',
+      retry: { kind: 'same_request', delayMs: 1_000 },
+    },
+  });
+
+  expect(
+    settingsActionErrorCopy(hostUncertain, { action: 'save settings' }),
+  ).toBe(SETTINGS_UNCERTAIN_ERROR_COPY);
+  expect(
+    settingsActionErrorCopy(droppedTransport, { action: 'save settings' }),
+  ).toBe(SETTINGS_UNCERTAIN_ERROR_COPY);
+  expect(
+    settingsActionErrorCopy(
+      new RemoteTransportDisconnectedError('app-advisor:settings-patch'),
+      { action: 'save settings' },
+    ),
+  ).toBe(SETTINGS_UNCERTAIN_ERROR_COPY);
+  expect(settingsActionErrorCopy(rpcTimeout, { action: 'save settings' })).toBe(
+    SETTINGS_UNCERTAIN_ERROR_COPY,
+  );
+  expect(
+    settingsActionErrorCopy(deadlineAfterRefresh, { action: 'save settings' }),
+  ).toBe(SETTINGS_UNCERTAIN_ERROR_COPY);
+  expect(
+    settingsActionErrorCopy(capabilityUnavailable, { action: 'save settings' }),
+  ).toBe("Couldn't save settings. Try again.");
+  expect(
+    settingsActionErrorCopy(retryableOutage, { action: 'save settings' }),
+  ).toBe("Couldn't save settings. Try again.");
+
+  // A stable-restored local IPC carrier keeps curated operationFailure so
+  // settingsActionErrorCopy still returns refresh-first copy.
+  const localIpcCarrier = new IpcAppErrorRejection(
+    'Error: The change may have completed. Reload to check before you save again.',
+    undefined,
+    new Error('raw /Users/secret/path'),
+    {
+      status: 'unavailable',
+      code: CANOPY_OUTCOME_UNKNOWN_CODE,
+      retry: { kind: 'never' },
+    },
+  );
+  let restoredLocalIpc: unknown;
+  try {
+    restoreIpcRejection(
+      new Error(
+        formatIpcLegacyError(
+          'app-advisor:settings-save',
+          `${localIpcCarrier.name}: ${localIpcCarrier.message}`,
+        ),
+      ),
+    );
+  } catch (caught) {
+    restoredLocalIpc = caught;
+  }
+  expect(
+    settingsActionErrorCopy(restoredLocalIpc, { action: 'save settings' }),
+  ).toBe(SETTINGS_UNCERTAIN_ERROR_COPY);
+
+  // Untrusted errors with throwing name/status accessors do not crash copy
+  // classification.
+  const hostileError = new Error('boom');
+  Object.defineProperty(hostileError, 'name', {
+    get(): string {
+      throw new Error('throwing name getter');
+    },
+  });
+  expect(
+    settingsActionErrorCopy(hostileError, { action: 'save settings' }),
+  ).toBe("Couldn't save settings. Try again.");
+
+  // Uncertain outcome still wins over a stale browser offline guess.
+  const onlineDesc = Object.getOwnPropertyDescriptor(
+    window.navigator,
+    'onLine',
+  );
+  Object.defineProperty(window.navigator, 'onLine', {
+    configurable: true,
+    get: () => false,
+  });
+  try {
+    expect(
+      settingsActionErrorCopy(hostUncertain, { action: 'save settings' }),
+    ).toBe(SETTINGS_UNCERTAIN_ERROR_COPY);
+  } finally {
+    if (onlineDesc) {
+      Object.defineProperty(window.navigator, 'onLine', onlineDesc);
+    } else {
+      Reflect.deleteProperty(window.navigator, 'onLine');
+    }
+  }
+
+  // Exercise the real rendered OrchestratorRemoteSettingsModal save flow.
+  const abort = new AbortController();
+  const save = jest.fn().mockRejectedValue(hostUncertain);
+  await act(async () => {
+    root.render(
+      <OrchestratorRemoteSettingsModal
+        onClose={jest.fn()}
+        brandDisplayName="Canopy"
+        onLoad={() =>
+          Promise.resolve({
+            signal: abort.signal,
+            save,
+            settings: {
+              model: 'claude-sonnet',
+              thinkingLevel: 'medium',
+              pluginSelections: {
+                collectionIds: [],
+                skillRefs: [],
+                pluginRefs: [],
+                mcpServerRefs: [],
+              },
+              instructions: '# Initial',
+              instructionsRevision: 'rev-1',
+              archiveRetentionDays: 7,
+              autoArchiveDays: null,
+              availableModels: [
+                {
+                  id: 'claude-sonnet',
+                  label: 'Claude Sonnet',
+                  provider: 'claude',
+                  available: true,
+                  kind: 'model',
+                  supportedThinkingLevels: ['off', 'medium', 'high'],
+                },
+              ],
+              providerAvailability: { claude: true },
+              pluginCatalog: {
+                collections: [],
+                skills: [],
+                plugins: [],
+                mcpServers: [],
+              },
+            },
+          })
+        }
+      />,
+    );
+  });
+
+  const instructionsTab = document.body.querySelector(
+    '[data-testid="remote-control-app-advisor-settings-tab-instructions"]',
+  );
+  if (!(instructionsTab instanceof HTMLElement)) {
+    throw new Error('Instructions tab button not found');
+  }
+  act(() => {
+    instructionsTab.click();
+  });
+
+  const editor = document.body.querySelector(
+    '[data-testid="remote-control-app-advisor-settings-claude-md"]',
+  );
+  if (!(editor instanceof HTMLTextAreaElement)) {
+    throw new Error('Instructions textarea not found');
+  }
+  const valueSetter = Object.getOwnPropertyDescriptor(
+    HTMLTextAreaElement.prototype,
+    'value',
+  )?.set;
+  act(() => {
+    valueSetter?.call(editor, '# Updated instructions');
+    editor.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+
+  const saveButton = document.body.querySelector(
+    '[data-testid="remote-control-app-advisor-settings-save"]',
+  );
+  if (!(saveButton instanceof HTMLButtonElement)) {
+    throw new Error('Save button not found');
+  }
+  await act(async () => {
+    saveButton.click();
+  });
+
+  expect(save).toHaveBeenCalledTimes(1);
+  expect(document.body.textContent).toContain(SETTINGS_UNCERTAIN_ERROR_COPY);
+  expect(document.body.textContent).not.toContain(
+    "Couldn't save settings. Try again.",
+  );
 });

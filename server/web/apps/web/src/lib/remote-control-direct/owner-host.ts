@@ -651,6 +651,9 @@ export function createDirectOwnerHost(
       botTriggers:
         account.computers.get(deviceId)?.connection?.hostInfo?.features
           ?.botTriggers === true,
+      botSchedules:
+        account.computers.get(deviceId)?.connection?.hostInfo?.features
+          ?.botSchedules === true,
       archiveScheduleImpact:
         account.computers.get(deviceId)?.connection?.hostInfo?.features
           ?.archiveScheduleImpact === true,

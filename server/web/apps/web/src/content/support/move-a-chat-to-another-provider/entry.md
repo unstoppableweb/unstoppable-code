@@ -1,7 +1,8 @@
 ---
 title: 'Move a chat to another provider'
-description: 'Switch a started chat to another model, subscription, AI credits, or an AI gateway, and know when a new chat is safer for Codex chats.'
+description: 'Switch a started chat to another model, subscription, AI credits, or an AI gateway, and see what a long Codex chat keeps when it moves.'
 date: 2026-12-17
+updated: 2026-12-18
 author: drew-steadman
 category: agents-and-models
 keywords:
@@ -15,7 +16,7 @@ heroImage: /support/agents-and-models/move-a-chat-to-another-provider/hero.png
 draft: false
 ---
 
-You can move a chat that has already started to another model, or to another way of paying for it: your Claude or ChatGPT subscription, AI credits, or an AI gateway. Most moves keep the chat and its conversation. Codex chats that have run for a long time are the exception, and a new chat is the safer choice for them.
+You can move a chat that has already started to another model, or to another way of paying for it: your Claude or ChatGPT subscription, AI credits, or an AI gateway. Most moves keep the chat and its conversation. A long Codex chat that moves to another provider brings its older turns along as a plain-text record. The record leaves some details out.
 
 ## Before you start
 
@@ -45,17 +46,22 @@ A chat that moves to a gateway is billed by the gateway, not by AI credits. For 
 
 ## Codex chats that have compacted
 
-When a long Codex chat runs low on room, Codex compacts it: it replaces earlier turns with a condensed version that only the provider that wrote it can read. The app keeps that condensed version when the chat moves.
+When a long Codex chat runs low on room, Codex compacts it: it replaces earlier turns with a condensed version that only the provider that wrote it can read.
 
-If a compacted Codex chat moves between your ChatGPT sign-in, AI credits, and an AI gateway, or between gateways that reach different providers, the new provider can't read it. The chat can then fail on every message. This can happen in either direction, such as from a gateway back to your ChatGPT sign-in. The app doesn't warn you before this kind of switch.
+Some moves replace the condensed version with a plain-text record of the turns it stood for. That happens when a compacted Codex chat moves between your ChatGPT sign-in and AI credits or an AI gateway. It also happens on a move to a gateway model that reaches a different provider. The chat keeps working on the new provider. This works in either direction, such as from a gateway back to your ChatGPT sign-in.
 
-If this happens, start a new chat. Tell the agent what it needs to know, or describe where the old chat left off.
+The record keeps:
 
-To avoid it:
+- What you and the agent wrote, with very long messages cut short.
+- The names of the tools the agent used.
 
-- Start a new chat when you move a long Codex chat to a different way of paying for it.
-- Between Claude and Codex, choose **Start new chat**. It hands over a written summary only, so nothing provider-specific comes along.
-- Short Codex chats that haven't compacted usually switch in place, but a new chat is the safe choice whenever you change how a Codex chat is paid for.
+The record holds up to about 48,000 characters. When there is more, the oldest parts are left out. It leaves out the agent's reasoning, tool output such as command results and file contents, and attachments. After a move, the agent may read a file again or ask you about details from early in the chat. If the app can't find any record of the earlier turns, it tells the agent so and asks it to check with you for earlier details.
+
+Other moves usually keep the condensed version as it is. Examples are a move between two ChatGPT models, or between AI credits and a gateway model that reach the same provider. If the new route can't read it, the app rebuilds the history once with the record and sends your message again. You see `invalid_encrypted_content` only if that doesn't work. Then start a new chat.
+
+### When a new chat is better
+
+When details from tool output or attachments matter, start a new chat and attach or describe them again, because the record doesn't carry them. For a fresh start between Claude and Codex, use **Start new chat** from step 3 of [Switch from the model picker](#switch-from-the-model-picker).
 
 ## Next steps
 

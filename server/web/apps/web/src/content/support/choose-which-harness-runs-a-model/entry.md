@@ -2,7 +2,7 @@
 title: 'Choose which harness runs a model'
 description: 'Pick whether Claude, Codex, or another harness runs a model from the model picker or your AI gateway settings, and switch a chat that has started.'
 date: 2026-11-03
-updated: 2026-12-17
+updated: 2026-12-18
 author: drew-steadman
 category: agents-and-models
 keywords:
@@ -53,7 +53,7 @@ Before a chat's first message, you can pick any model. After that, picking a mod
 
 Wait for the agent to finish its turn and for any queued messages to send before you switch. If the agent is still working, the picker explains what to finish first.
 
-A model on the same harness, such as a Codex model on your AI gateway in a Codex chat, switches without asking. For long Codex chats, a new chat can be safer. See [Move a chat to another provider](/support/agents-and-models/move-a-chat-to-another-provider).
+A model on the same harness, such as a Codex model on your AI gateway in a Codex chat, switches without asking. To see what a long Codex chat keeps when it moves to another provider, see [Move a chat to another provider](/support/agents-and-models/move-a-chat-to-another-provider).
 
 ## Next steps
 

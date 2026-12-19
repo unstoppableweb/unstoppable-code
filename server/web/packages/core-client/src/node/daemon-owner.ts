@@ -1,9 +1,17 @@
 import type { Buffer } from 'node:buffer';
 import { randomBytes } from 'node:crypto';
 import {
+  canopyOwnerProofMatches,
+  createCanopyDaemonServerProof,
   createCanopyDesktopPeerProof,
   createCanopyOwnerProof,
+  deriveVaultSeedKey,
+  sealVaultFamilySeed,
 } from '@canopy/core-transport';
+import type { CanopyServerIdentity } from '../types';
+
+/** Where the current secret came from: a spawn's handoff or a CAN-6986 takeover. */
+export type DaemonOwnerOrigin = 'spawn' | 'handover';
 
 /**
  * The daemon owner credential a launcher holds (CAN-5771): one fresh secret
@@ -28,6 +36,12 @@ export interface DaemonOwnerCredential {
   discardCandidate(): void;
   /** The pid of the last recorded spawn, or null. */
   spawnedPid(): number | null;
+  /**
+   * CAN-5865 L10: `spawn` after `rotate`, `handover` after `adoptCandidate`,
+   * null before either. `spawnedPid` can't tell them apart: an adopted
+   * daemon's pid is recorded too.
+   */
+  origin(): DaemonOwnerOrigin | null;
   /** `createCanopyOwnerProof` with the current secret; throws when there is none. */
   prove(connectionId: string, dataRootHash: string): string;
   /** `createCanopyDesktopPeerProof` with the current secret; throws when there is none. */
@@ -39,14 +53,25 @@ export interface DaemonOwnerCredential {
   peerProof(
     dataRootHash: string,
   ): ((connectionId: string) => string) | undefined;
+  /**
+   * CAN-5865 L10: the spawn secret's server identity for this launch's
+   * ordinary connections, only while the secret is a recorded spawn's: none
+   * after a takeover, so a reopened desktop never seals. Its members throw
+   * once the secret rotates, is replaced or is gone.
+   */
+  spawnServerIdentity(dataRootHash: string): CanopyServerIdentity | undefined;
 }
 
 const OWNER_SECRET_BYTES = 32;
+const SERVER_CHALLENGE_BYTES = 32;
 
 export function createDaemonOwnerCredential(): DaemonOwnerCredential {
   let secret: Buffer | null = null;
   let pid: number | null = null;
   let pending: Buffer | null = null;
+  let origin: DaemonOwnerOrigin | null = null;
+  // Moves whenever the current secret is replaced, retiring captured identities.
+  let token = 0;
   const credential = {
     rotate(): string {
       pending?.fill(0);
@@ -54,6 +79,8 @@ export function createDaemonOwnerCredential(): DaemonOwnerCredential {
       secret?.fill(0);
       secret = randomBytes(OWNER_SECRET_BYTES);
       pid = null;
+      origin = 'spawn';
+      token += 1;
       return secret.toString('hex');
     },
     recordSpawn(daemon: { readonly pid: number }): void {
@@ -61,6 +88,9 @@ export function createDaemonOwnerCredential(): DaemonOwnerCredential {
     },
     spawnedPid(): number | null {
       return pid;
+    },
+    origin(): DaemonOwnerOrigin | null {
+      return origin;
     },
     candidate(): string {
       pending ??= randomBytes(OWNER_SECRET_BYTES);
@@ -72,6 +102,8 @@ export function createDaemonOwnerCredential(): DaemonOwnerCredential {
       secret = pending;
       pending = null;
       pid = daemon.pid;
+      origin = 'handover';
+      token += 1;
     },
     discardCandidate(): void {
       pending?.fill(0);
@@ -98,6 +130,56 @@ export function createDaemonOwnerCredential(): DaemonOwnerCredential {
               dataRootHash,
             );
           };
+    },
+    spawnServerIdentity(
+      dataRootHash: string,
+    ): CanopyServerIdentity | undefined {
+      if (origin !== 'spawn' || pid === null) return undefined;
+      const issued = token;
+      const spawnSecret = (): Buffer => {
+        if (token !== issued || !secret)
+          throw new Error('The daemon spawn secret is no longer current.');
+        return secret;
+      };
+      return {
+        challenge(): string {
+          spawnSecret();
+          return randomBytes(SERVER_CHALLENGE_BYTES).toString('base64url');
+        },
+        verify(
+          connectionId: string,
+          challenge: string,
+          proof: string,
+        ): boolean {
+          return canopyOwnerProofMatches(
+            createCanopyDaemonServerProof(
+              spawnSecret(),
+              connectionId,
+              dataRootHash,
+              challenge,
+            ),
+            proof,
+          );
+        },
+        async seal(
+          family: string,
+          generation: string,
+          material: Uint8Array,
+        ): Promise<string> {
+          const key = await deriveVaultSeedKey(
+            spawnSecret(),
+            dataRootHash,
+            family,
+          );
+          try {
+            // A rotation or takeover during the derivation retires this seal too.
+            spawnSecret();
+            return sealVaultFamilySeed({ key, family, generation, material });
+          } finally {
+            key.fill(0);
+          }
+        },
+      };
     },
     toJSON(): never {
       throw new Error('A daemon owner credential is not serializable.');

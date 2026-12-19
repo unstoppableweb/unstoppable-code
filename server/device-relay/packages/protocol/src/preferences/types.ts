@@ -33,7 +33,7 @@ import type { SendWhileRunning } from '../remote-control/shell/input-delivery';
 import type { ProfileRoleId } from '../plugin-catalog';
 import type { ChatTabPluginSelections } from '../plugins/selections';
 import type { ReferenceEnrichmentMode } from '../reference-previews';
-import type { SidebarNavLayout } from '../sidebar';
+import type { SidebarNavLayout, SidebarSectionLayout } from '../sidebar';
 import type { SuggestionsState } from '../suggestions';
 import type { TelemetryShareScope } from '../telemetry';
 import type { TerminalPreset, TerminalShellProfileId } from '../terminal';
@@ -767,6 +767,12 @@ export interface PreferencesData extends TerminalDrawerPreferences {
   sidebarOrchestratorCollapsed: boolean;
   /** Left-nav ordering and main-nav/More split. Normalized on read. */
   sidebarNavLayout: SidebarNavLayout;
+  /**
+   * The rail's section order and the sections the user hid (Customize
+   * sidebar). Client-local; absent until the user changes it, which reads as
+   * `DEFAULT_SIDEBAR_SECTION_LAYOUT`. Normalized on read.
+   */
+  sidebarSectionLayout?: SidebarSectionLayout;
   branchNamePrefixMode: BranchNamePrefixMode;
   branchNameCustomPrefix: string;
   deleteBranchOnArchive: boolean;
@@ -1021,6 +1027,8 @@ export interface PreferencesData extends TerminalDrawerPreferences {
     refs: InstalledItemRef[];
     /** Scope that authorized this removal. Missing only on legacy recovery. */
     context?: WorkspaceContext;
+    /** Outgoing companion keys preserved by a partially completed plugin forget. */
+    harnessKeep?: 'all' | string[];
     /** Device-only custody retry. Absent on legacy intents; stages live in the receipt. */
     mcpRemoval?: McpRemovalRecovery;
   }>;
@@ -1364,9 +1372,8 @@ export interface PreferencesData extends TerminalDrawerPreferences {
    * Settings → Chat → "When a turn is running" (CAN-7351): whether a message
    * sent while a turn runs steers it or waits in the queue, for every chat on
    * this computer. Unset until the person picks one; read it through
-   * `resolveSendWhileRunningPreference`, which then follows the Labs "Steer
-   * by default" experiment. Normalization drops anything but `steer` or
-   * `queue`.
+   * `resolveSendWhileRunningPreference`, which then means Steer
+   * (CAN-10532). Normalization drops anything but `steer` or `queue`.
    */
   sendWhileRunning?: SendWhileRunning;
   windowBounds: WindowBounds | null;

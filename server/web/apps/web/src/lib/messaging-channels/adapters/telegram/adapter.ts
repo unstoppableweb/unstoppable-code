@@ -15,6 +15,10 @@
 // - typing lasts five seconds: the 👀 reaction is the mark that stays while
 //   the computer works, as on Slack, and it's cleared after the reply.
 //
+// A reply from a named Bot (CAN-10496) starts with the Bot's name in bold:
+// the first message of the post, and every edit of it, since the one hosted bot can't post
+// as another identity. An Orchestrator reply carries no line.
+//
 // A long reply is several messages. Once its first part is delivered it is
 // never sent again: a short rate limit on a later part is waited out, and
 // any other failure ends the post as delivered, cut short (the rest stays in
@@ -25,6 +29,7 @@ import {
   CHANNEL_RATE_LIMITED,
   type ChannelAdapter,
   type ChannelCallResult,
+  type ChannelPostAuthor,
   type ChannelReplyTarget,
 } from '@/lib/messaging-channels/core/contract';
 import {
@@ -42,7 +47,7 @@ import {
   TELEGRAM_MESSAGE_MAX,
 } from './capabilities';
 import { createTelegramCopy, type TelegramCopyContext } from './copy';
-import { splitTelegramHtml } from './format';
+import { escapeTelegramHtml, splitTelegramHtml } from './format';
 import {
   TELEGRAM_MAIN_THREAD,
   createTelegramIngress,
@@ -59,6 +64,9 @@ export const TELEGRAM_STOPPED_REACTION = '👌';
 export const TELEGRAM_LATER_PART_WAIT_MAX_MS = 30_000;
 /** How many times a later part is tried again after a rate limit. */
 const LATER_PART_RETRIES = 3;
+
+/** The longest Bot name a reply's name line shows, in code points. */
+const TELEGRAM_AUTHOR_NAME_MAX = 80;
 
 export interface TelegramAdapterConfig {
   readonly bot: TelegramBotIdentity;
@@ -90,6 +98,38 @@ function destinationOf(target: ChannelReplyTarget): TelegramDestination {
     group: isTelegramGroupChat(target.conversationId),
     ...(topic === null ? {} : { topicId: topic }),
   };
+}
+
+/** Bidi marks, embeddings, overrides and isolates: never reorder a reply. */
+const BIDI_CONTROLS = /[\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/gu;
+/** A name shows only with a visible character, not just zero-width ones. */
+const VISIBLE = /[\p{L}\p{N}\p{P}\p{S}]/u;
+
+/**
+ * A named Bot's name as one escaped line of Telegram HTML; null for the
+ * Orchestrator or a Bot whose name shows nothing. Bidi controls are dropped and
+ * whitespace and control characters become one space, so a name can't add
+ * lines or reorder the reply, and it's cut by code points so a surrogate
+ * pair is never cut in half.
+ */
+function telegramAuthorName(author: ChannelPostAuthor): string | null {
+  if (author.agent.kind !== 'bot') return null;
+  const name = Array.from(
+    author.agent.name
+      .replace(BIDI_CONTROLS, '')
+      .replace(/[\s\p{Cc}]+/gu, ' ')
+      .trim(),
+  )
+    .slice(0, TELEGRAM_AUTHOR_NAME_MAX)
+    .join('')
+    .trim();
+  return VISIBLE.test(name) ? escapeTelegramHtml(name) : null;
+}
+
+/** A reply's HTML with a named Bot's bold name line first; else unchanged. */
+function withAuthorLine(html: string, author: ChannelPostAuthor): string {
+  const name = telegramAuthorName(author);
+  return name === null ? html : `<b>${name}</b>\n${html}`;
 }
 
 export function createTelegramAdapter(
@@ -202,10 +242,10 @@ export function createTelegramAdapter(
       isWorkingUnavailable: () => false,
     },
     reply: {
-      postKeyed: (credential, target, text) =>
-        postInConversation(credential, target, text),
+      postKeyed: (credential, target, text, _key, author) =>
+        postInConversation(credential, target, withAuthorLine(text, author)),
       findPosted: () => Promise.resolve({ found: false }),
-      editPosted: (credential, target, ref, text) => {
+      editPosted: (credential, target, ref, text, author) => {
         const messageId = messageNumber(ref);
         if (messageId === null)
           return Promise.resolve({
@@ -216,7 +256,7 @@ export function createTelegramAdapter(
           credential,
           target.conversationId,
           messageId,
-          text,
+          withAuthorLine(text, author),
         );
       },
       clearPending: async (credential, target) => {

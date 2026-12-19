@@ -201,6 +201,86 @@ export const CoreChatScopeCopyResultSchema = z.strictObject({
   copiedArchiveIds: chatIds,
 });
 
+/**
+ * The most tabs, and serialized bytes of them, one `core.chat.scope.importTabs`
+ * call carries. A larger import is sent as several calls, each its own
+ * transaction; a single tab over the byte cap cannot be imported.
+ */
+export const CORE_CHAT_SCOPE_IMPORT_TABS_MAX_TABS = 200;
+export const CORE_CHAT_SCOPE_IMPORT_TABS_MAX_BYTES = 64 * 1024 * 1024;
+/** The most messages one imported tab carries. */
+export const CORE_CHAT_SCOPE_IMPORT_TABS_MAX_MESSAGES = 100_000;
+
+const encoder = new TextEncoder();
+/** UTF-8 bytes of a value's JSON, as the import tabs byte cap counts them. */
+export function coreChatScopeImportTabsBytes(value: unknown): number {
+  return encoder.encode(JSON.stringify(value) ?? '').byteLength;
+}
+
+/**
+ * One prepared chat tab, as a compatibility tabs file stores it. Only its
+ * identity is typed here; the host's chat state reducer owns the rest of the
+ * shape. A Primary role is never imported: the host drops `role`.
+ */
+const importedTab = z.looseObject({
+  id,
+  title: z.string(),
+  createdAt: z.string(),
+  messages: z
+    .array(z.looseObject({ id }))
+    .max(CORE_CHAT_SCOPE_IMPORT_TABS_MAX_MESSAGES),
+});
+
+/**
+ * CAN-9908: write tabs a caller already prepared (an external project
+ * import) into a chat scope the host serves, in one transaction. It never
+ * overwrites: a tab id the scope already holds, live or archived, refuses
+ * with `already_exists` and nothing is written.
+ */
+export const CoreChatScopeImportTabsParamsSchema = z
+  .strictObject({
+    scope: CoreChatScopeSchema,
+    tabs: z.array(importedTab).min(1).max(CORE_CHAT_SCOPE_IMPORT_TABS_MAX_TABS),
+    /**
+     * Defaults to the scope's active chat, or the first imported tab when the
+     * scope has none.
+     */
+    activeTabId: id.optional(),
+    _meta: keyedMetadata,
+  })
+  .superRefine((params, context) => {
+    const seen = new Set<string>();
+    for (const [index, tab] of params.tabs.entries()) {
+      if (seen.has(tab.id))
+        context.addIssue({
+          code: 'custom',
+          path: ['tabs', index, 'id'],
+          message: `Duplicate tab id ${tab.id}.`,
+        });
+      seen.add(tab.id);
+    }
+    if (params.activeTabId !== undefined && !seen.has(params.activeTabId))
+      context.addIssue({
+        code: 'custom',
+        path: ['activeTabId'],
+        message: 'The active tab must be one of the imported tabs.',
+      });
+    if (
+      coreChatScopeImportTabsBytes(params.tabs) >
+      CORE_CHAT_SCOPE_IMPORT_TABS_MAX_BYTES
+    )
+      context.addIssue({
+        code: 'custom',
+        path: ['tabs'],
+        message: `The tabs are larger than ${CORE_CHAT_SCOPE_IMPORT_TABS_MAX_BYTES} bytes.`,
+      });
+  });
+export const CoreChatScopeImportTabsResultSchema = z.strictObject({
+  outcome,
+  refusal,
+  importedChatIds: z.array(id).max(CORE_CHAT_SCOPE_IMPORT_TABS_MAX_TABS),
+});
+
 export const CoreChatScopeDeletionBeginParamsSchema = z.strictObject({
   scope: CoreChatScopeSchema,
   /**
@@ -319,6 +399,17 @@ export const CORE_CHAT_SCOPE_INSTRUCTION_DEFINITIONS =
       requiredGrants: [CORE_CHAT_SCOPE_GRANTS.host],
       params: CoreChatScopeCopyParamsSchema,
       result: CoreChatScopeCopyResultSchema,
+      error: keyedOperationErrorSchema(SCOPE_CODES),
+    }),
+    'core.chat.scope.importTabs': defineCanopyInstruction({
+      plane: 'core',
+      domain: 'chat',
+      version: 1,
+      placement: 'core-only',
+      idempotency: 'keyed',
+      requiredGrants: [CORE_CHAT_SCOPE_GRANTS.host],
+      params: CoreChatScopeImportTabsParamsSchema,
+      result: CoreChatScopeImportTabsResultSchema,
       error: keyedOperationErrorSchema(SCOPE_CODES),
     }),
     'core.chat.scope.deletion.begin': defineCanopyInstruction({

@@ -16,7 +16,7 @@ import {
 export const dynamic = 'force-dynamic';
 
 // Account → Appearance → "When a turn is running" (CAN-7352): the account's
-// Steer or Queue choice, and whether Labs "Steer by default" shows the row.
+// Steer or Queue choice.
 // The read names the account it is for, and a save for any other account is
 // refused before it writes (CAN-9860).
 

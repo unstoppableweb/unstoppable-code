@@ -6,9 +6,8 @@ import {
   type SendWhileRunning,
 } from '@canopy/protocol/remote-control/shell';
 
-/** The person's "When a turn is running" choice and the Labs gate over it. */
+/** The person's "When a turn is running" choice. */
 export interface RunningTurnSendChoice {
-  readonly steerByDefaultEnabled: boolean;
   readonly preference: SendWhileRunning;
   /**
    * A read of the host's store confirmed the choice and nothing is saving:
@@ -29,33 +28,26 @@ export interface SendWhileRunningReadState {
 
 /**
  * The choice a send while a turn runs follows: Queue until a read has
- * confirmed a value, then the confirmed choice, else Steer while Labs "Steer
- * by default" is on. A pending or failed read, or a choice still being saved,
- * is an unknown, and every unknown queues (CAN-7353): a Send pressed while a
- * switch to Queue saves must not steer (CAN-7355). The placeholder and the
+ * confirmed a value, then the confirmed choice, else Steer. A pending or
+ * failed read, or a choice still being saved, is an unknown, and every
+ * unknown queues (CAN-7353): a Send pressed while a switch to Queue saves
+ * must not steer (CAN-7355). The placeholder and the
  * send both resolve through here.
  */
 export function runningTurnSendChoice(
   store: SendWhileRunningReadState,
-  steerByDefaultEnabled: boolean,
 ): RunningTurnSendChoice {
   const known = store.loaded && !store.saving;
   return {
-    steerByDefaultEnabled,
     known,
     preference: known
-      ? resolveSendWhileRunningPreference(
-          store.confirmed,
-          steerByDefaultEnabled,
-        )
+      ? resolveSendWhileRunningPreference(store.confirmed)
       : 'queue',
   };
 }
 
 /** What a composer knows when a person sends while a turn runs. */
 export interface RunningTurnSendInput {
-  /** Labs "Steer by default" is on for this person. */
-  readonly steerByDefaultEnabled: boolean;
   /** The choice that applies ("When a turn is running"), if the host has one. */
   readonly preference: SendWhileRunning | undefined;
   /** The chat's host accepts `sendWhileRunning` and `steerTurnId` on a send. */
@@ -97,7 +89,6 @@ export function decideRunningTurnSend(
 ): RunningTurnSendDecision {
   const caps = input.steeringCapabilities;
   if (
-    !input.steerByDefaultEnabled ||
     input.preference !== 'steer' ||
     !input.hostAcceptsSteerIntent ||
     !input.typedSteerChat ||

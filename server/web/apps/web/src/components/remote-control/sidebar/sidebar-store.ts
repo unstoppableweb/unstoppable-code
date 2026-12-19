@@ -1,4 +1,5 @@
 import type { ReactNode } from 'react';
+import type { SidebarBotsHandOff } from './baseline-bots-section';
 import type {
   ContextActivitySource,
   SidebarChatSearchResult,
@@ -51,6 +52,11 @@ export interface SidebarValueInput {
    * until the baseline answers. See `getReleaseSeed`.
    */
   readonly releaseSeed?: RemoteControlSessionShellState | null;
+  /**
+   * Baseline only: hand a Bots row to `/chat`. The rail lists the app-wide
+   * Bots read with these; `/chat` passes its own Bots section instead.
+   */
+  readonly botsHandOff?: SidebarBotsHandOff;
 }
 
 export interface SidebarValue extends SidebarValueInput {

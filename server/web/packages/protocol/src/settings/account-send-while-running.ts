@@ -19,13 +19,17 @@ const sendWhileRunningSchema = z.enum(SEND_WHILE_RUNNING_CHOICES);
 
 /**
  * The load: the saved choice (`null` while none is saved, or when the stored
- * value is not a known choice) and whether Labs "Steer by default" is on for
- * the account. The row shows only while it is on, and the choice that applies
- * while none is saved follows it (`resolveSendWhileRunningPreference`).
+ * value is not a known choice; Steer applies then, through
+ * `resolveSendWhileRunningPreference`).
+ *
+ * `steerByDefault` is unread compatibility (CAN-10532): it was the retired
+ * Labs "Steer by default" state. The server still answers `true` so older
+ * bundles, which require it and hide the row while it is false, show the row
+ * with Steer as the default; an older server's value is accepted and ignored.
  */
 export const accountSendWhileRunningSchema = z.strictObject({
   sendWhileRunning: sendWhileRunningSchema.nullable(),
-  steerByDefault: z.boolean(),
+  steerByDefault: z.boolean().optional(),
 });
 
 export type AccountSendWhileRunning = z.infer<

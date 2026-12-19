@@ -23,8 +23,6 @@ type CoworkChat = WebRunningTurnSendInputs['chat'];
 export interface CoworkRunningTurnSend {
   /** What a send now does to the running turn, for the placeholder and tip. */
   readonly mode: SendWhileRunning;
-  /** Labs "Steer by default" is on for the account. */
-  readonly steerByDefaultEnabled: boolean;
   /** The tip's "When a turn is running" picker, bound to the account. */
   readonly toggle: ReactNode;
   /**
@@ -39,7 +37,7 @@ export interface CoworkRunningTurnSend {
 }
 
 /**
- * The web Cowork composer's steer-by-default wiring (CAN-10289): the
+ * The web Cowork composer's running-turn send wiring (CAN-10289): the
  * account's "When a turn is running" choice, read again when the window
  * regains focus, and whether the selected computer's session takes a steer
  * request. Every unknown queues; the computer still decides.
@@ -91,7 +89,6 @@ export function useCoworkRunningTurnSend(
   );
   return {
     mode,
-    steerByDefaultEnabled: choice.steerByDefaultEnabled,
     toggle: (
       <SendWhileRunningAccountTipToggle
         state={accountState}

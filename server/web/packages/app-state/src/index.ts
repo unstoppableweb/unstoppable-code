@@ -315,3 +315,5 @@ export * from './orchestrator/use-orchestrator-settings-draft';
 export * from './orchestrator/use-orchestrator-remote-settings';
 export * from './orchestrator/use-slack-interest-terms';
 export * from './model-fallbacks';
+export * from './sidebar-sections/sidebar-sections-model';
+export * from './sidebar-sections/create-sidebar-sections-store';

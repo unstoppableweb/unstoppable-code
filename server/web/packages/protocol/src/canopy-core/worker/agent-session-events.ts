@@ -112,7 +112,9 @@ export const WORKER_AGENT_SESSION_EVENT_STREAM_DEFINITIONS =
       placement: 'target-selectable',
       idempotency: 'inherent',
       requiredGrants: [SESSION_EVENTS_OWNER],
-      params: WorkerAgentHostRequestsParamsSchema.extend({
+      params: WorkerAgentHostRequestsParamsSchema.omit({
+        claudeWorkerToolApprovals: true,
+      }).extend({
         ack: integer.optional(),
       }),
       openResult: WorkerAgentHostRequestsOpenResultSchema,

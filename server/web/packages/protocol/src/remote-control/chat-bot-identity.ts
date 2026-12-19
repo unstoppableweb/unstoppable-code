@@ -80,3 +80,22 @@ export const PhoneOrchestratorIdentitySchema = z.object({
 export type PhoneOrchestratorIdentity = z.infer<
   typeof PhoneOrchestratorIdentitySchema
 >;
+
+/**
+ * A custom Bot as a phone's `bots:list` lists it, after the Orchestrator's
+ * entry: the custom rows of the desktop's Bots section in its order
+ * (`botsSectionRows`: none hidden from the sidebar, deleted or archived),
+ * leaving out a Bot still archiving. Each has its Primary chat ID (null
+ * while it has none), name, and the glyph and picture URL its chats'
+ * identity carries. The phone lists them under Agents and opens a Bot's
+ * Primary chat in its Primary scope. Hosts that predate it send the
+ * Orchestrator's entry alone.
+ */
+export const PhoneCustomBotSchema = z.object({
+  botId: BotIdSchema,
+  primaryChatId: z.string().min(1).nullable(),
+  name: BotNameSchema,
+  glyph: BotAgentGlyphSchema.optional(),
+  imageUrl: RemoteBotImageUrlSchema.optional(),
+});
+export type PhoneCustomBot = z.infer<typeof PhoneCustomBotSchema>;

@@ -4,20 +4,25 @@
  * access is wrapped (private mode and sandboxed frames throw), and anything
  * unreadable reads as Slack, the first tab (CAN-10305).
  */
-import {
-  BOT_TRIGGER_SOURCES,
-  type BotTriggerSource,
-} from '@canopy/protocol/bots/bot-triggers';
+import type { BotTriggerSource } from '@canopy/protocol/bots/bot-triggers';
 
 /**
- * A Triggers tab: Slack, shown only in this tab (CAN-10305), then each saved
- * trigger source. Slack is never a saved source.
+ * A Triggers tab: Slack and Telegram, shown only in this tab (CAN-10305,
+ * CAN-10499), then each saved trigger source, Gmail last (CAN-10507).
+ * Neither messaging app is a saved source.
  */
-export type TriggersSubTab = 'slack' | BotTriggerSource;
+export type TriggersSubTab = 'slack' | 'telegram' | BotTriggerSource;
+
+/** A saved source that has a Triggers tab. */
+export type TriggersTabSource = Exclude<TriggersSubTab, 'slack' | 'telegram'>;
 
 export const TRIGGERS_SUB_TABS: readonly TriggersSubTab[] = [
   'slack',
-  ...BOT_TRIGGER_SOURCES,
+  'telegram',
+  'linear',
+  'github',
+  'webhook',
+  'gmail',
 ];
 
 const STORAGE_PREFIX = 'canopy.botTriggers.lastTab.';

@@ -3,10 +3,6 @@
 import { useEffect, useId, useMemo, useRef, useState, type JSX } from 'react';
 import type { BotsSnapshot } from '@canopy/app-core';
 import {
-  BOT_STARTER_TEMPLATES,
-  type BotStarterTemplateId,
-} from '@canopy/app-core/bots';
-import {
   canArchiveBot,
   deriveBotsList,
   type BotArchiveControls,
@@ -76,10 +72,10 @@ export interface BotsListPageProps {
   readonly onOpenBotWorkflows?: (botId: string) => void;
   /**
    * New Bot (BOTS-26): the header's primary action, and in the first-run
-   * state New Bot plus the two starter templates (D8), which prefill the
-   * form. Omitted where the host offers no New Bot.
+   * state "Choose a template" (CAN-10494). Both open the dialog's template
+   * gallery. Omitted where the host offers no New Bot.
    */
-  readonly onNewBot?: (templateId: BotStarterTemplateId | null) => void;
+  readonly onNewBot?: () => void;
 }
 
 /** Pin chips shown before "+N". */
@@ -341,7 +337,7 @@ export function BotsListPage({
           <Button
             variant="primary"
             size="compact"
-            onClick={(): void => onNewBot(null)}
+            onClick={(): void => onNewBot()}
             data-testid="bots-list-new"
           >
             {NEW_BOT_COPY.newBot}
@@ -409,19 +405,14 @@ export function BotsListPage({
           subtitle={BOTS_COPY.firstRunBody}
           action={
             onNewBot === undefined ? undefined : (
-              <div className="flex flex-wrap items-center justify-center gap-2">
-                {BOT_STARTER_TEMPLATES.map((template) => (
-                  <Button
-                    key={template.id}
-                    variant="secondary"
-                    size="compact"
-                    onClick={(): void => onNewBot(template.id)}
-                    data-testid={`bots-list-first-run-${template.id}`}
-                  >
-                    {template.name}
-                  </Button>
-                ))}
-              </div>
+              <Button
+                variant="secondary"
+                size="compact"
+                onClick={(): void => onNewBot()}
+                data-testid="bots-list-first-run-choose-template"
+              >
+                {BOTS_COPY.firstRunChooseTemplate}
+              </Button>
             )
           }
         />

@@ -1,3 +1,4 @@
+import type { ProjectOwnerContext } from '../../preferences/types';
 import { isUuid } from '../../uuid';
 
 /**
@@ -80,6 +81,32 @@ export interface ChatAgentSentInfo {
   botName?: string;
 }
 
+/** The longest organization id an agent sender's owner may name. */
+export const AGENT_SENDER_OWNER_ID_MAX_LENGTH = 256;
+
+/**
+ * The owner an agent sender's provenance names for a project or workflow
+ * sender: Personal, or one organization whose id is non-blank, at most
+ * {@link AGENT_SENDER_OWNER_ID_MAX_LENGTH} characters and free of control
+ * characters. Electron main's provenance and the core-daemon's agent send
+ * (CAN-9909 SO-1) both accept exactly these owners.
+ */
+export function isAgentSenderProjectOwner(
+  value: unknown,
+): value is ProjectOwnerContext {
+  if (!isRecord(value)) return false;
+  if (value.kind === 'personal') return true;
+  return (
+    value.kind === 'organization' &&
+    typeof value.organizationId === 'string' &&
+    value.organizationId.trim().length > 0 &&
+    value.organizationId.length <= AGENT_SENDER_OWNER_ID_MAX_LENGTH &&
+    // Control characters in an owner ID must be refused, so the regex names them.
+    // eslint-disable-next-line no-control-regex
+    !/[\u0000-\u001f\u007f-\u009f]/.test(value.organizationId)
+  );
+}
+
 /** The longest captured Bot name a reader keeps (CAN-10391). */
 export const AGENT_SENT_BOT_NAME_MAX_LENGTH = 256;
 
@@ -124,17 +151,14 @@ export function resolveSendWhileRunning(
 
 /**
  * What a send made while a turn runs does by default: the person's saved
- * "When a turn is running" choice when there is one, else Steer while the
- * Labs "Steer by default" experiment is on and Queue while it is off
- * (CAN-7351). `saved` is the stored preference as read, so a value from a
- * newer or damaged file reads as unset.
+ * "When a turn is running" choice when there is one, else Steer (CAN-7351;
+ * Steer by default left Labs in CAN-10532). `saved` is the stored preference
+ * as read, so a value from a newer or damaged file reads as unset.
  */
 export function resolveSendWhileRunningPreference(
   saved: unknown,
-  steerByDefaultEnabled: boolean,
 ): SendWhileRunning {
-  if (isSendWhileRunning(saved)) return saved;
-  return steerByDefaultEnabled ? 'steer' : 'queue';
+  return isSendWhileRunning(saved) ? saved : 'steer';
 }
 
 /** Why a running turn cannot take a steer right now, when the host can say. */

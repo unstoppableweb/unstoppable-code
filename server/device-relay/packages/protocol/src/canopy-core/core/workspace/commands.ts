@@ -182,6 +182,14 @@ const nullableText = (max: number): z.ZodNullable<z.ZodString> =>
  */
 export const CORE_WORKSPACE_CREATE_SCHEMA_REVISION = 2;
 
+/**
+ * Revision 3 (CAN-9912) adds the `creationToken`: the caller's immutable
+ * identity for one creation, echoed in the result, so a retry can tell the
+ * project it created from one re-created later under the same id. It
+ * includes revision 2; a runtime may still refuse a field it does not serve.
+ */
+export const CORE_WORKSPACE_CREATE_CREATION_TOKEN_REVISION = 3;
+
 export const CoreWorkspaceCreateParamsSchema = z.strictObject({
   name: z.string().min(1).max(512),
   source: z.discriminatedUnion('kind', [
@@ -230,7 +238,15 @@ export const CoreWorkspaceCreateParamsSchema = z.strictObject({
   // `externalId`. A retry under any key with the same claim answers the same
   // project; a claim another request holds is refused, never a second one.
   workspaceId: id.optional(),
-  revision: z.literal(CORE_WORKSPACE_CREATE_SCHEMA_REVISION).optional(),
+  // Revision 3 (CAN-9912): the caller's creation token, sent with
+  // `revision: 3` only. The project keeps it, and the result echoes it.
+  creationToken: z.uuid().optional(),
+  revision: z
+    .literal([
+      CORE_WORKSPACE_CREATE_SCHEMA_REVISION,
+      CORE_WORKSPACE_CREATE_CREATION_TOKEN_REVISION,
+    ])
+    .optional(),
   _meta: keyedMeta,
 });
 export type CoreWorkspaceCreateParams = z.output<
@@ -264,6 +280,9 @@ export const CoreWorkspaceCreateResultSchema = z.strictObject({
       revision: revision.optional(),
       createdAt: timestamp.optional(),
       updatedAt: timestamp.optional(),
+      // Revision 3 (CAN-9912): the request's `creationToken`, unchanged,
+      // only to a caller that sent revision 3 and a token.
+      creationToken: z.uuid().optional(),
     })
     .nullable(),
   operation: z
@@ -440,6 +459,64 @@ export const CoreWorktreeCreateParamsSchema = z
   });
 export type CoreWorktreeCreateParams = z.output<
   typeof CoreWorktreeCreateParamsSchema
+>;
+
+/**
+ * Why a host refused a create it does not serve yet, before any effect; the
+ * key is freed (CAN-10304 C1a). It is `capability_unavailable`
+ * `details.reason`, closed and path-free, so a caller can send the same
+ * request to a host that serves it.
+ */
+export const CORE_WORKTREE_CREATE_UNSERVED_REASONS = [
+  // A multi-repository workspace (until C1b), or a Cowork project.
+  'workspace-kind-unserved',
+  // `baseWorktreeId` (until C1a.2).
+  'base-worktree-unserved',
+  // A base the host can't resolve: a qualified, `refs/` or 40-hex base, or
+  // a base resolveBase answers unsupported (found nowhere, D9).
+  'base-ref-unserved',
+  // An option named by `details.field`.
+  'field-unserved',
+] as const;
+export type CoreWorktreeCreateUnservedReason =
+  (typeof CORE_WORKTREE_CREATE_UNSERVED_REASONS)[number];
+
+/**
+ * What `field-unserved` names: a request field, or `localSandbox`, the
+ * app's sandbox choice, which the host can't apply to a new worktree yet.
+ */
+export const CORE_WORKTREE_CREATE_UNSERVED_FIELDS = [
+  'suggestedBranch',
+  'sidebarItemGroupId',
+  'includedRepositoryIds',
+  'baseHeadSha',
+  'targetId',
+  'firstChat',
+  'firstMessage',
+  'localSandbox',
+] as const;
+export type CoreWorktreeCreateUnservedField =
+  (typeof CORE_WORKTREE_CREATE_UNSERVED_FIELDS)[number];
+
+/**
+ * A create refusal's `details` for one of the reasons above. Create's error
+ * schema keeps `details` open, because the web core's refusals carry the
+ * cloud route's details; a host that sends an unserved reason builds its
+ * details through this schema, and a caller parses them with it.
+ */
+export const CoreWorktreeCreateUnservedDetailsSchema = z.union([
+  z.strictObject({
+    reason: z
+      .enum(CORE_WORKTREE_CREATE_UNSERVED_REASONS)
+      .exclude(['field-unserved']),
+  }),
+  z.strictObject({
+    reason: z.literal('field-unserved'),
+    field: z.enum(CORE_WORKTREE_CREATE_UNSERVED_FIELDS),
+  }),
+]);
+export type CoreWorktreeCreateUnservedDetails = z.output<
+  typeof CoreWorktreeCreateUnservedDetailsSchema
 >;
 
 export const CoreWorktreeCreateResultSchema = operationReference.extend({

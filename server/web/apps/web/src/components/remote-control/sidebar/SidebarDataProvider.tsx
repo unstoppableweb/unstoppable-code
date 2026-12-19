@@ -63,9 +63,14 @@ import {
   writePersistedRemoteControlTarget,
 } from '@/components/remote-control/remote-control-selection-persistence';
 import {
+  botOpenIntent,
+  landsOnChosenTarget,
   peekRemoteControlOpenIntent,
   writeRemoteControlOpenIntent,
+  type RemoteControlOpenIntent,
 } from '@/components/remote-control/remote-control-open-intent';
+import type { SidebarBotsHandOff } from './baseline-bots-section';
+import { createWebSidebarNavLayoutStore } from './web-sidebar-nav-layout';
 import { resolveRailTreatment } from '@/components/remote-control/shell-rail';
 import {
   remoteControlPairingOffered,
@@ -89,13 +94,20 @@ import { firstScreenSelectionTarget } from '@/lib/first-screen/first-screen-sele
 import { WEB_CAPABILITIES } from '@/lib/canopy-client/web-capabilities';
 import { OrgProjectCatalogProvider } from '../org-project-catalog-context';
 import { Button } from '@canopy/ui-shared/components';
+import { AppDirectComputerProvider } from '@/components/chat/app-direct-computer-provider';
 import { DirectRemoteControlProvider } from '@/components/chat/direct-remote-control-provider';
 import { navigateToChatRoute } from './chat-shell-navigation';
 import { guestSignInHref } from './guest-sign-in';
 import {
   SidebarNavigateHrefContext,
+  SidebarNavLayoutContext,
+  SidebarSectionsContext,
   SidebarStoreContext,
 } from './sidebar-context';
+import {
+  createWebSidebarSectionsStore,
+  restoreWebSidebarSections,
+} from './web-sidebar-sections';
 import { SidebarFrame } from './SidebarFrame';
 import {
   handOffSidebarSelection,
@@ -290,6 +302,12 @@ export function GuestSidebarProvider({
   const [store] = useState<SidebarStore>(() =>
     createSidebarStore(INITIAL_VALUE),
   );
+  const [sections] = useState(() =>
+    createWebSidebarSectionsStore(GUEST_ACCOUNT_KEY),
+  );
+  useLayoutEffect(() => {
+    restoreWebSidebarSections(sections, GUEST_ACCOUNT_KEY);
+  }, [sections]);
   const { closeDrawer } = store;
 
   const handleCreateTask = useCallback((): void => {
@@ -365,9 +383,11 @@ export function GuestSidebarProvider({
 
   return (
     <SidebarStoreContext.Provider value={store}>
-      <RemoteControlBrowserSessionProvider value={NO_REMOTE_CONTROL_SESSION}>
-        <SidebarFrame>{children}</SidebarFrame>
-      </RemoteControlBrowserSessionProvider>
+      <SidebarSectionsContext.Provider value={sections}>
+        <RemoteControlBrowserSessionProvider value={NO_REMOTE_CONTROL_SESSION}>
+          <SidebarFrame>{children}</SidebarFrame>
+        </RemoteControlBrowserSessionProvider>
+      </SidebarSectionsContext.Provider>
     </SidebarStoreContext.Provider>
   );
 }
@@ -485,7 +505,7 @@ function chatRouteOpensNewTask(
   if (parseChatRoutePathname(pathname)?.kind !== 'new-task') return false;
   return (
     hydrating ||
-    peekRemoteControlOpenIntent(CHAT_SHELL_SESSION_ID) !== 'open-selection'
+    !landsOnChosenTarget(peekRemoteControlOpenIntent(CHAT_SHELL_SESSION_ID))
   );
 }
 
@@ -543,6 +563,26 @@ export function SidebarDataProvider({
   const [store] = useState<SidebarStore>(() =>
     createSidebarStore(INITIAL_VALUE, defaultChromeFor(pathname)),
   );
+  // The account's own sidebar layout in this browser; a different account
+  // gets its own.
+  const sectionsAccountKey =
+    account?.accountKey ?? account?.email ?? GUEST_ACCOUNT_KEY;
+  const sections = useMemo(
+    () => createWebSidebarSectionsStore(sectionsAccountKey),
+    [sectionsAccountKey],
+  );
+  // After hydration, before paint: the server rendered the defaults.
+  useLayoutEffect(() => {
+    restoreWebSidebarSections(sections, sectionsAccountKey);
+  }, [sections, sectionsAccountKey]);
+  // The account's nav row layout (Customize sidebar), restored the same way.
+  const navLayout = useMemo(
+    () => createWebSidebarNavLayoutStore(sectionsAccountKey),
+    [sectionsAccountKey],
+  );
+  useLayoutEffect(() => {
+    navLayout.restore();
+  }, [navLayout]);
   const tier = useSyncExternalStore(
     store.subscribeClaim,
     store.getTier,
@@ -649,13 +689,21 @@ export function SidebarDataProvider({
   );
 
   const handOff = useCallback(
-    (intent: 'new-task' | 'app-advisor'): void => {
+    (intent: RemoteControlOpenIntent): void => {
       store.closeDrawer();
       preloadRemoteControlSlateEditor();
       writeRemoteControlOpenIntent(CHAT_SHELL_SESSION_ID, intent);
       router.push(CHAT_PAGE);
     },
     [router, store],
+  );
+  const botsHandOff = useMemo(
+    (): SidebarBotsHandOff => ({
+      openAppAdvisor: (): void => handOff('app-advisor'),
+      openBot: (botId: string): void => handOff(botOpenIntent(botId)),
+      openBotsList: (): void => handOff('bots-list'),
+    }),
+    [handOff],
   );
   // A cloud chat has its own URL (REG-3030); other rows hand off through the
   // persisted selection and `/chat`. See `sidebar-search-handoff.ts`.
@@ -733,6 +781,7 @@ export function SidebarDataProvider({
         affordances: { onCreateWorktree: startChatInWorkspace },
       },
       chatSearchHydrating: false,
+      botsHandOff,
       worktreeChats: searchWorktreeChats,
       onChatSearchSelect: handleSearchSelect,
       surfaceProps: {
@@ -782,6 +831,7 @@ export function SidebarDataProvider({
       billing,
       cloud.retry,
       cloudOffline,
+      botsHandOff,
       brand,
       connectDevice,
       contextOrganizations,
@@ -828,30 +878,38 @@ export function SidebarDataProvider({
 
   return (
     <SidebarStoreContext.Provider value={store}>
-      <SidebarNavigateHrefContext.Provider value={navigateHref}>
-        <RemoteControlBrowserSessionProvider value={session}>
-          <OrgProjectCatalogProvider
-            accountIdentity={
-              account?.accountKey === undefined
-                ? null
-                : JSON.stringify([
-                    account.accountKey,
-                    account.authGeneration ?? null,
-                  ])
-            }
-          >
-            {/* The tab's one direct Remote Control attach, for every
+      <SidebarSectionsContext.Provider value={sections}>
+        <SidebarNavLayoutContext.Provider value={navLayout}>
+          <SidebarNavigateHrefContext.Provider value={navigateHref}>
+            <RemoteControlBrowserSessionProvider value={session}>
+              <OrgProjectCatalogProvider
+                accountIdentity={
+                  account?.accountKey === undefined
+                    ? null
+                    : JSON.stringify([
+                        account.accountKey,
+                        account.authGeneration ?? null,
+                      ])
+                }
+              >
+                {/* The tab's one direct Remote Control attach, for every
                 signed-in page (CAN-5986); `/chat` reads it. */}
-            <DirectRemoteControlProvider
-              enabled={directRemoteControlAvailable}
-              accountKey={directRemoteControlAccountKey}
-              authGeneration={account?.authGeneration}
-            >
-              <SidebarFrame>{children}</SidebarFrame>
-            </DirectRemoteControlProvider>
-          </OrgProjectCatalogProvider>
-        </RemoteControlBrowserSessionProvider>
-      </SidebarNavigateHrefContext.Provider>
+                <DirectRemoteControlProvider
+                  enabled={directRemoteControlAvailable}
+                  accountKey={directRemoteControlAccountKey}
+                  authGeneration={account?.authGeneration}
+                >
+                  {/* The selected computer's child, for the rail's Bots on
+                  every route; `/chat` and the Marketplace reuse it. */}
+                  <AppDirectComputerProvider billingOn={billing !== null}>
+                    <SidebarFrame>{children}</SidebarFrame>
+                  </AppDirectComputerProvider>
+                </DirectRemoteControlProvider>
+              </OrgProjectCatalogProvider>
+            </RemoteControlBrowserSessionProvider>
+          </SidebarNavigateHrefContext.Provider>
+        </SidebarNavLayoutContext.Provider>
+      </SidebarSectionsContext.Provider>
     </SidebarStoreContext.Provider>
   );
 }

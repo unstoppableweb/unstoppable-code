@@ -21,6 +21,7 @@ import { createHash } from 'node:crypto';
 import { WORKSPACE_ROOT_REPO_ID } from '@canopy/protocol/ui-labels';
 import {
   CORE_WORKSPACE_COMMAND_INSTRUCTION_DEFINITIONS,
+  CORE_WORKSPACE_CREATE_CREATION_TOKEN_REVISION,
   CORE_WORKSPACE_CREATE_SCHEMA_REVISION,
   type CoreWorkspaceCreateParams,
   type CoreWorkspaceCreateResult,
@@ -736,6 +737,15 @@ export async function createWebCoreWorkspace(
   deps: WebCoreWorkspaceLifecycleDeps = DEFAULT_LIFECYCLE_DEPS,
 ): Promise<CoreWorkspaceCreateResult> {
   if (params.temporary) throw notServed(['temporary workspaces']);
+  // This core advertises revision 2: revision 3's creation token (CAN-9912)
+  // is the desktop's, refused here before any key or effect.
+  const tokenFields = [
+    ...(params.revision === CORE_WORKSPACE_CREATE_CREATION_TOKEN_REVISION
+      ? ['revision 3']
+      : []),
+    ...(params.creationToken !== undefined ? ['creationToken'] : []),
+  ];
+  if (tokenFields.length > 0) throw notServed(tokenFields);
   const name = params.name.trim();
   if (name.length === 0 || name.length > CLOUD_WORKSPACE_NAME_MAX_LENGTH)
     throw refuse(

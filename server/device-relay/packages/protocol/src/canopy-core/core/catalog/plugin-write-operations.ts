@@ -16,6 +16,8 @@ import {
   CatalogPluginCodexCompatPrepareParamsSchema,
   CatalogPluginCodexCompatResultSchema,
   CatalogPluginCodexCompatSetDisabledParamsSchema,
+  CatalogPluginHarnessRecordsUpdateParamsSchema,
+  CatalogPluginHarnessRecordsUpdateResultSchema,
   CatalogPluginInstallBuiltInParamsSchema,
   CatalogPluginInstallBuiltInResultSchema,
   CatalogPluginInstallExternalParamsSchema,
@@ -298,6 +300,20 @@ export const CORE_CATALOG_PLUGIN_WRITE_INSTRUCTION_DEFINITIONS =
         CORE_CATALOG_PLUGIN_WRITE_CODES.originRejected,
       ]),
     }),
+    // CAN-9911: the record writes behind One Add for every harness, of which
+    // the core daemon is the one writer. Main sends only these; it never
+    // writes a record in process.
+    'core.catalog.plugin.harnessRecords.update': defineCanopyInstruction({
+      plane: 'core',
+      domain: 'catalog',
+      version: 1,
+      placement: 'core-only',
+      idempotency: 'keyed',
+      requiredGrants: [CORE_CATALOG_PLUGIN_WRITE_GRANTS.local],
+      params: CatalogPluginHarnessRecordsUpdateParamsSchema,
+      result: CatalogPluginHarnessRecordsUpdateResultSchema,
+      error: keyedOperationErrorSchema(COMMON_WRITE_CODES),
+    }),
     'core.catalog.plugin.codexCompat.setDisabled': defineCanopyInstruction({
       plane: 'core',
       domain: 'catalog',
@@ -354,6 +370,7 @@ export const CORE_CATALOG_PLUGIN_WRITE_OPERATIONS: readonly (keyof typeof CORE_C
     'core.catalog.plugin.installBuiltIn',
     'core.catalog.plugin.installForHarnesses',
     'core.catalog.plugin.retryHarnessInstall',
+    'core.catalog.plugin.harnessRecords.update',
     'core.catalog.plugin.codexCompat.setDisabled',
     'core.catalog.plugin.codexCompat.prepare',
     'core.catalog.recommendedPlugins.apply',

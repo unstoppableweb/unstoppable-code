@@ -367,19 +367,19 @@ export function parseHarnessInstallItemRef(
   return undefined;
 }
 
+/** Each harness's display name, for the reasons an install record states. */
+export const ITEM_HARNESS_LABELS: Readonly<
+  Record<HarnessCompatibilityHarness, string>
+> = {
+  claude: 'Claude Code',
+  codex: 'Codex',
+  cursor: 'Cursor',
+  copilot: 'Copilot',
+  opencode: 'OpenCode',
+};
+
 function harnessLabel(harness: HarnessCompatibilityHarness): string {
-  switch (harness) {
-    case 'claude':
-      return 'Claude Code';
-    case 'codex':
-      return 'Codex';
-    case 'cursor':
-      return 'Cursor';
-    case 'copilot':
-      return 'Copilot';
-    case 'opencode':
-      return 'OpenCode';
-  }
+  return ITEM_HARNESS_LABELS[harness];
 }
 
 /** Why a harness was skipped, from its compatibility reason. */

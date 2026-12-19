@@ -36,6 +36,7 @@ export const WORKER_AGENT_HELPER_KINDS = [
   'code_review_diagram',
   'commit_message_generation',
   'cron_generation',
+  'gmail_trigger_poll',
   'local_memory_chat_profile',
   'local_memory_consolidation',
   'pipeline_advisor',
@@ -146,8 +147,10 @@ export const WORKER_AGENT_HELPER_INSTRUCTION_DEFINITIONS =
       // reader rejects. 3 (CAN-9803): the `slack_relevance` kind, which a
       // version 2 reader rejects. 4 (CAN-9946): the `bot_avatar_generation`
       // kind, which a version 3 reader rejects. 5 (CAN-10030): the
-      // `bot_share_fix` kind, which a version 4 reader rejects.
-      version: 5,
+      // `bot_share_fix` kind, which a version 4 reader rejects. 6
+      // (CAN-10503): the `gmail_trigger_poll` kind, which a version 5 reader
+      // rejects.
+      version: 6,
       placement: 'target-selectable',
       idempotency: 'keyed',
       requiredGrants: [WORKER_AGENT_GRANTS.execute],

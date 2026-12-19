@@ -1,10 +1,14 @@
 'use client';
 
-import { SidebarListMemoryContext } from '@canopy/ui-app/sidebar';
+import {
+  SidebarListMemoryContext,
+  sidebarSectionsListMemory,
+} from '@canopy/ui-app/sidebar';
 import { RemoteControlMobileTopBar } from '../remote-control-mobile-top-bar';
 
 import {
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   type CSSProperties,
@@ -35,7 +39,7 @@ import { resolveRailTreatment } from '@/components/remote-control/shell-rail';
 import { useSharedContainerOwnerDepartures } from '../use-shared-container-owner-departures';
 import { AppSidebar } from './AppSidebar';
 import { RemoteControlSearchPaletteHost } from './remote-control-search-palette';
-import { useSidebarStore } from './sidebar-context';
+import { useSidebarSectionsStore, useSidebarStore } from './sidebar-context';
 import {
   useSidebarChromeValue,
   useSidebarDrawerOpen,
@@ -113,12 +117,20 @@ export function SidebarFrame({
 }): JSX.Element {
   const pathname = usePathname();
   const store = useSidebarStore();
+  const sections = useSidebarSectionsStore();
+  const [ownListMemory] = useState(() => new Map<string, number>());
+  const listMemory = useMemo(
+    () =>
+      sections === undefined
+        ? ownListMemory
+        : sidebarSectionsListMemory(sections),
+    [sections, ownListMemory],
+  );
   const chrome = useSidebarChromeValue();
   const drawerOpen = useSidebarDrawerOpen();
   const isMobile = useIsMobile();
   const rowRef = useRef<HTMLDivElement | null>(null);
   const drawerContentRef = useRef<HTMLDivElement | null>(null);
-  const [listMemory] = useState(() => new Map<string, number>());
   const [contentElement, setContentElement] = useState<HTMLElement | null>(
     null,
   );

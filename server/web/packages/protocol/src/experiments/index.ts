@@ -133,6 +133,17 @@ export function parseLabsExperimentAvailability(
 ): LabsExperimentAvailability {
   return isLabsExperimentAvailability(value) ? value : fallback;
 }
+/**
+ * Whether Bots are available (CAN-10543): the only switch is the
+ * `canopy-desktop-labs-bots` flag. `offered` and `on` both mean available;
+ * `hidden` means off. There is no Labs row and no per-user choice: a stored
+ * `bots` choice, on or off, is never read.
+ */
+export function isBotsAvailable(
+  availability: LabsExperimentAvailability,
+): boolean {
+  return availability !== 'hidden';
+}
 export function resolveLabsExperiment(input: {
   experimentId?: string;
   availability: LabsExperimentAvailability;
@@ -141,6 +152,10 @@ export function resolveLabsExperiment(input: {
   requiresEarlyAccess: boolean;
   prerequisiteEnabled?: boolean;
 }): { listed: boolean; enabled: boolean } {
+  // Bots keep a registry entry so the flag is evaluated and readers find
+  // `enabled`, but Labs never lists them.
+  if (input.experimentId === BOTS_EXPERIMENT_ID)
+    return { listed: false, enabled: isBotsAvailable(input.availability) };
   if (
     input.availability === 'hidden' ||
     (input.requiresEarlyAccess && !input.earlyAccessEnabled)
@@ -166,23 +181,10 @@ export interface SharedLabsExperiment {
 }
 
 /**
- * Steer by default (CAN-7349): nothing reads it yet; later changes gate their
- * behavior on it. Desktop lists it in Settings → Labs; web follows the
- * account's choice without listing it (see {@link WEB_FOLLOWED_LABS_EXPERIMENTS}).
- */
-export const STEER_BY_DEFAULT_EXPERIMENT: SharedLabsExperiment = {
-  id: 'steer-by-default',
-  name: 'Steer by default',
-  description:
-    'Messages you send while Claude or Codex works can steer the current turn, and other agents get them when they finish.',
-  // `CLIENT_FEATURE_FLAGS.canopyDesktopLabsSteerByDefault.key`.
-  flagKey: 'canopy-desktop-labs-steer-by-default',
-};
-
-/**
- * Bots (BOTS-08): desktop lists it in Settings → Labs. The web Portal
- * follows the account's choice for its Bots section and Bots list
- * (CAN-8318); the paired computer still applies its own.
+ * Bots (BOTS-08). No longer a Labs toggle (CAN-10543): `isBotsAvailable`
+ * decides from the flag alone, on desktop and for the web Portal's Bots
+ * section and Bots list (CAN-8318); the paired computer still applies its
+ * own. The row text stays for the registry entry, which Labs never lists.
  */
 export const BOTS_EXPERIMENT: SharedLabsExperiment = {
   id: BOTS_EXPERIMENT_ID,
@@ -194,12 +196,11 @@ export const BOTS_EXPERIMENT: SharedLabsExperiment = {
 };
 
 /**
- * Experiments web reads but does not list under account Labs: the account
- * switches them on from desktop Settings → Labs, and web follows that choice.
- * They never make web's Labs navigation visible.
+ * Experiments web reads but does not list under account Labs. They never make
+ * web's Labs navigation visible. Bots, the only one, follows the flag alone
+ * (`isBotsAvailable`).
  */
 export const WEB_FOLLOWED_LABS_EXPERIMENTS: readonly SharedLabsExperiment[] = [
-  STEER_BY_DEFAULT_EXPERIMENT,
   BOTS_EXPERIMENT,
 ];
 

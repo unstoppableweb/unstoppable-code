@@ -22,7 +22,42 @@ import type { RemoteControlSelectionStorage } from './remote-control-selection-p
 export type RemoteControlOpenIntent =
   | 'new-task'
   | 'app-advisor'
-  | 'open-selection';
+  | 'open-selection'
+  /** The Bots list, from a Bots section's All Bots on another route. */
+  | 'bots-list'
+  /** A custom Bot's page, from its Bots row on another route. */
+  | BotOpenIntent;
+
+/** Opens one Bot's page; the id rides in the intent, not in a second key. */
+export type BotOpenIntent = `bot:${string}`;
+
+const BOT_INTENT_PREFIX = 'bot:';
+
+export function botOpenIntent(botId: string): BotOpenIntent {
+  return `${BOT_INTENT_PREFIX}${botId}`;
+}
+
+/** The Bot a `bot:` intent opens, or null for any other intent. */
+export function botIdOfOpenIntent(
+  intent: RemoteControlOpenIntent | null,
+): string | null {
+  return intent !== null &&
+    intent.startsWith(BOT_INTENT_PREFIX) &&
+    intent.length > BOT_INTENT_PREFIX.length
+    ? intent.slice(BOT_INTENT_PREFIX.length)
+    : null;
+}
+
+/** Whether `/chat` lands on something chosen, rather than New Task. */
+export function landsOnChosenTarget(
+  intent: RemoteControlOpenIntent | null,
+): boolean {
+  return (
+    intent === 'open-selection' ||
+    intent === 'bots-list' ||
+    botIdOfOpenIntent(intent) !== null
+  );
+}
 
 const KEY_PREFIX = 'canopy:portal:open-intent:v1:';
 
@@ -43,7 +78,11 @@ function isIntent(value: unknown): value is RemoteControlOpenIntent {
   return (
     value === 'new-task' ||
     value === 'app-advisor' ||
-    value === 'open-selection'
+    value === 'open-selection' ||
+    value === 'bots-list' ||
+    (typeof value === 'string' &&
+      value.startsWith(BOT_INTENT_PREFIX) &&
+      value.length > BOT_INTENT_PREFIX.length)
   );
 }
 

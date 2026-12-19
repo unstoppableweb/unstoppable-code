@@ -436,10 +436,19 @@ function withHostExecution(name: string, params: ZodType): ZodType {
   if (!canopyOperationAcceptsHostExecution(name)) return params;
   if (!(params instanceof z.ZodObject))
     throw new Error(`${name} needs object params to accept host execution`);
-  return params.extend({
+  const extended = params.extend({
     [CANOPY_HOST_EXECUTION_MEMBER]:
       canopyHostExecutionSchemaForOperation(name).optional(),
   });
+  // `extend` keeps the refinements but not the JSON Schema metadata that
+  // publishes them (`core.worktree.create`'s exclusive-field `allOf`).
+  const meta = params.meta();
+  if (meta === undefined) return extended;
+  // JSON Schema conversion refuses two different schemas with one `id`, and
+  // the extended schema is another schema, so the id stays with the params.
+  const { id, ...published } = meta;
+  void id;
+  return extended.meta(published);
 }
 
 /** One error kind's payload variants and every message they may carry. */
