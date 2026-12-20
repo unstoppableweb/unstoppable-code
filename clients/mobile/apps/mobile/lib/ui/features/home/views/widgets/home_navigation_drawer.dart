@@ -1,5 +1,3 @@
-import 'package:computer_connect_core/computer_connect_core.dart'
-    show BotGlyphView;
 import 'package:mobile/core/design-system/icon/canopy_glyph.dart';
 import 'package:mobile/core/design-system/icon/canopy_icon.dart';
 import 'package:flutter/material.dart';
@@ -12,10 +10,7 @@ import 'package:mobile/brand/brand.g.dart';
 import 'package:mobile/ui/features/home/home_tab.dart';
 import 'package:mobile/ui/core/navigation/home_computers.dart';
 import 'package:mobile/ui/core/widgets/computer_status_dot.dart';
-import 'package:mobile/ui/core/orchestrator_glyph.dart';
 import 'package:mobile/ui/core/orchestrator_name.dart';
-import 'package:mobile/ui/core/navigation/home_orchestrator_destination.dart';
-import 'package:mobile/ui/core/navigation/home_recent_chats.dart';
 
 /// Chat-style side navigation panel for the authenticated mobile app.
 ///
@@ -37,13 +32,13 @@ import 'package:mobile/ui/core/navigation/home_recent_chats.dart';
 /// one of the [settingsHomeTabs], gets no row either; Settings lists it
 /// (CAN-3558).
 ///
-/// The menu switches computers, agents and organizations (CAN-10067): the
+/// The menu switches computers and organizations (CAN-10067): the
 /// [contextHomeTabs] (Timeline and Statistics) sit directly under the context
 /// row they are scoped to; then a Computers section lists [computers] with
-/// their connection, and a tap shows that computer on Home; the remaining
-/// destination rows (the Orchestrator) follow under Agents, then the selected
-/// computer's custom Bots, as the desktop's Agents list shows them; a Bot's
-/// row opens its Primary chat through [onOpenBot]. Recent chats live on Home.
+/// their connection, and a tap shows that computer on Home. Everything about
+/// one computer lives on its Home: its Orchestrator is Home's composer and
+/// its custom Bots are Home's Bot strip, so the menu has no row for either.
+/// Recent chats live on Home.
 class HomeNavigationDrawer extends StatelessWidget {
   const HomeNavigationDrawer({
     required this.tabs,
@@ -55,7 +50,6 @@ class HomeNavigationDrawer extends StatelessWidget {
     this.onConnectComputer,
     this.onNewChat,
     this.onOpenSettings,
-    this.onOpenBot,
     super.key,
   });
 
@@ -84,9 +78,6 @@ class HomeNavigationDrawer extends StatelessWidget {
   /// Opens Settings from the pinned Settings button; null hides the button.
   final VoidCallback? onOpenSettings;
 
-  /// Opens a custom Bot's Primary chat; null leaves the Bots out.
-  final ValueChanged<HomeRecentChat>? onOpenBot;
-
   /// Gap between the pinned buttons and the drawer's side and bottom safe
   /// edges.
   static const double _pinnedInset = 32;
@@ -96,18 +87,6 @@ class HomeNavigationDrawer extends StatelessWidget {
   static const double _pinnedHeight = 48;
 
   bool get _hasPinnedRow => onNewChat != null || onOpenSettings != null;
-
-  /// Destinations reached from the pinned row, or from Settings, instead of a
-  /// list row.
-  static bool _hasNoRow(HomeTab tab) =>
-      tab == HomeTab.chat ||
-      tab == HomeTab.account ||
-      settingsHomeTabs.contains(tab);
-
-  /// Destinations listed under Agents: every row but the [contextHomeTabs],
-  /// which follow the context row instead.
-  static bool _isAgentRow(HomeTab tab) =>
-      !_hasNoRow(tab) && !contextHomeTabs.contains(tab);
 
   /// Shared with the shell behind the rounded content card, so its exposed
   /// corners blend into the menu even beyond the panel's bounds.
@@ -278,28 +257,6 @@ class HomeNavigationDrawer extends StatelessWidget {
               onTap: onConnectComputer!,
             ),
         ],
-        if (tabs.any(_isAgentRow) && computers != null)
-          const _SectionHeader(
-            key: ValueKey('home-agents-header'),
-            label: 'Agents',
-          ),
-        for (final tab in tabs)
-          if (_isAgentRow(tab)) _tabRow(context, tab),
-        if (onOpenBot case final onOpenBot? when tabs.contains(HomeTab.advisor))
-          for (final bot
-              in HomeOrchestratorDestination.maybeOf(context)?.bots ??
-                  const <HomeBotDestination>[])
-            Padding(
-              padding: const EdgeInsets.only(bottom: 4),
-              child: HomeNavigationDrawerRow(
-                key: ValueKey('home-nav-bot-${bot.chat.key}'),
-                glyph: CanopyGlyph.orbit,
-                avatar: bot.glyph ?? const BotGlyphView.default_(),
-                label: bot.name,
-                selected: selectedTab == null && bot.chat.isCurrent(),
-                onTap: () => onOpenBot(bot.chat),
-              ),
-            ),
       ],
     );
   }
@@ -309,13 +266,7 @@ class HomeNavigationDrawer extends StatelessWidget {
     child: HomeNavigationDrawerRow(
       key: ValueKey('home-nav-${tab.name}'),
       glyph: glyphFor(tab),
-      avatar: tab == HomeTab.advisor
-          ? HomeOrchestratorDestination.maybeOf(context)?.glyph
-          : null,
-      label: labelFor(
-        tab,
-        orchestratorName: HomeOrchestratorDestination.maybeOf(context)?.name,
-      ),
+      label: labelFor(tab),
       selected: tab == selectedTab,
       onTap: () => onSelected(tab),
     ),
@@ -355,15 +306,10 @@ class HomeNavigationDrawerRow extends StatelessWidget {
     required this.label,
     required this.selected,
     required this.onTap,
-    this.avatar,
     super.key,
   });
 
   final CanopyGlyph glyph;
-
-  /// A Bot avatar drawn in place of [glyph] and its tile, as a circle the
-  /// tile's size: the Orchestrator's picked avatar (CAN-10020).
-  final BotGlyphView? avatar;
   final String label;
   final bool selected;
   final VoidCallback onTap;
@@ -373,13 +319,10 @@ class HomeNavigationDrawerRow extends StatelessWidget {
     final colors = AppColors.of(context);
     final ink = selected ? colors['fg-accent'] : colors.foregroundSecondary;
     final icon = CanopyIcon(glyph: glyph, size: 20, tint: ink);
-    final avatar = this.avatar;
     return _DrawerRowSurface(
       selected: selected,
       onTap: onTap,
-      leading: avatar == null
-          ? _DrawerGlyphTile(selected: selected, child: icon)
-          : OrchestratorAvatar(avatar: avatar, size: _DrawerGlyphTile.side),
+      leading: _DrawerGlyphTile(selected: selected, child: icon),
       title: label,
     );
   }

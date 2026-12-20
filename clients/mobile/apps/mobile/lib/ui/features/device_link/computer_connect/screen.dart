@@ -19,6 +19,7 @@ import 'overview_model.dart';
 import 'project_open_queue.dart';
 import 'new_task_screen.dart';
 import 'search_screen.dart';
+import 'home_bot_strip.dart';
 import 'home_composer.dart';
 import 'home_openers.dart';
 import 'home_recent.dart';
@@ -335,6 +336,13 @@ class _ComputerHomeScreenState extends State<ComputerHomeScreen> {
           context.watch<WorkspaceContextLabel?>()?.value ??
           WorkspaceContextLabel.fallback(_workspace),
       onOpen: _openRecent,
+      bots: switch (HomeOrchestratorDestination.maybeOf(context)?.bots) {
+        final bots? when bots.isNotEmpty => HomeBotStrip(
+          bots: bots,
+          onOpen: _openRecent,
+        ),
+        _ => null,
+      },
       onSeeAll: recents.connected
           ? () => unawaited(_searchChats(autofocus: false))
           : null,

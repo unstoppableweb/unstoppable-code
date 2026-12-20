@@ -1,12 +1,18 @@
 import 'dart:async';
 
+import 'package:computer_connect_core/computer_connect_core.dart'
+    show BotGlyphView;
 import 'package:flutter/material.dart';
 import 'package:mobile/core/design-system/card/canopy_card.dart';
+import 'package:mobile/core/design-system/composer/canopy_composer_action.dart';
+import 'package:mobile/core/design-system/pressable/canopy_pressable.dart';
 import 'package:mobile/core/design-system/icon/canopy_glyph.dart';
 import 'package:mobile/data/models/workspace_context.dart';
 import 'package:mobile/services/speech_recognizer.dart';
 import 'package:mobile/ui/core/chat/widgets/chat_input.dart';
 import 'package:mobile/ui/core/chat/widgets/voice_composer_binding.dart';
+import 'package:mobile/ui/core/navigation/home_navigation_scope.dart';
+import 'package:mobile/ui/core/orchestrator_glyph.dart';
 import 'package:mobile/ui/core/orchestrator_name.dart';
 import 'package:mobile/ui/core/widgets/inline_notice.dart';
 
@@ -23,8 +29,9 @@ enum _Busy { sending, startingVoice }
 /// computer's Home.
 /// It always sends to the computer's Orchestrator: Send opens its Primary
 /// chat (a new chat when it has none) with the draft, and voice mode opens
-/// it already listening. Home shows it only where the Orchestrator is
-/// available.
+/// it already listening. Its face leads the pill and opens the Orchestrator,
+/// which the menu no longer lists beside a computer. Home shows it only where
+/// the Orchestrator is available.
 class ComputerHomeComposer extends StatefulWidget {
   const ComputerHomeComposer({
     super.key,
@@ -169,6 +176,11 @@ class _ComputerHomeComposerState extends State<ComputerHomeComposer> {
         recognizer: widget.speechRecognizer,
         builder: (context, voice) => PillChatInput(
           key: const ValueKey('home-composer'),
+          leading: _OrchestratorFace(
+            avatar: controller.chats.connection.orchestratorGlyph,
+            name: _orchestratorName,
+            onTap: HomeNavigationScope.maybeOf(context)?.openOrchestrator,
+          ),
           controller: _draft,
           sending: busy,
           enabled: online && !busy && !controller.scopePending,
@@ -214,6 +226,47 @@ class _ComputerHomeComposerState extends State<ComputerHomeComposer> {
       );
     },
   );
+}
+
+/// The Orchestrator's face at the start of Home's composer, in a composer
+/// button's touch target. A tap opens the Orchestrator; without a way to
+/// open it the face only names who the composer asks.
+class _OrchestratorFace extends StatelessWidget {
+  const _OrchestratorFace({
+    required this.avatar,
+    required this.name,
+    required this.onTap,
+  });
+
+  static const double _size = 32;
+
+  final BotGlyphView? avatar;
+  final String name;
+  final VoidCallback? onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    const side = CanopyComposerAction.touchTarget;
+    final face = SizedBox.square(
+      dimension: side,
+      child: Center(
+        child: OrchestratorAvatar(avatar: avatar, size: _size),
+      ),
+    );
+    final onTap = this.onTap;
+    if (onTap == null) return ExcludeSemantics(child: face);
+    return Semantics(
+      button: true,
+      label: 'Open $name',
+      excludeSemantics: true,
+      child: CanopyPressable(
+        key: const ValueKey('home-composer-orchestrator'),
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(side / 2),
+        child: face,
+      ),
+    );
+  }
 }
 
 /// Lifts the composer's pill off the lists scrolling under it: the dock's

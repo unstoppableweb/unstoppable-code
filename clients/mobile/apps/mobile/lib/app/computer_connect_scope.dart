@@ -12,6 +12,7 @@ import 'package:mobile/ui/core/provider_usage_source.dart';
 import 'package:mobile/ui/core/widgets/computer_picker_builder.dart';
 import 'package:mobile/ui/features/device_link/computer_connect/details_picker.dart';
 import 'package:mobile/ui/features/device_link/computer_connect/screen.dart';
+import 'package:mobile/ui/features/device_link/computer_connect/home_bot_strip.dart';
 import 'package:mobile/ui/core/navigation/home_orchestrator_destination.dart';
 import 'package:mobile/ui/features/device_link/computer_connect/orchestrator/screen.dart';
 import 'package:mobile/ui/features/device_link/computer_connect/computer_chat_row.dart';
@@ -143,7 +144,8 @@ class _ComputerConnectScopeState extends State<ComputerConnectScope>
   }
 
   /// The selected computer's custom Bots that have a Primary chat to open,
-  /// while it is online to open them.
+  /// while it is online to open them, led by its Orchestrator; none without
+  /// a custom Bot.
   static List<HomeBotDestination> _botDestinations(
     ComputerAccountModel account,
     ComputerChatRows rows,
@@ -153,11 +155,20 @@ class _ComputerConnectScopeState extends State<ComputerConnectScope>
     if (id == null || controller == null || !controller.chats.online) {
       return const [];
     }
-    return [
-      for (final bot in controller.chats.connection.customBots)
-        if (rows.bot(id, account.selectedName ?? '', bot) case final chat?)
-          HomeBotDestination(name: bot.name, glyph: bot.glyph, chat: chat),
-    ];
+    final computerName = account.selectedName ?? '';
+    final connection = controller.chats.connection;
+    return homeBotStripBots(
+      HomeBotDestination(
+        name: orchestratorDisplayName(connection.orchestratorName),
+        glyph: connection.orchestratorGlyph,
+        chat: rows.orchestratorPrimary(id, computerName),
+      ),
+      [
+        for (final bot in connection.customBots)
+          if (rows.bot(id, computerName, bot) case final chat?)
+            HomeBotDestination(name: bot.name, glyph: bot.glyph, chat: chat),
+      ],
+    );
   }
 
   Widget _buildDestinations(BuildContext context) {

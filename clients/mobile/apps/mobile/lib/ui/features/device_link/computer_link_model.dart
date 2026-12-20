@@ -23,8 +23,8 @@ abstract interface class ComputerLinkModel implements Listenable {
   /// hello (CAN-10020); null means its own mark.
   BotGlyphView? get orchestratorGlyph;
 
-  /// The computer's active custom Bots, which the menu lists under Agents
-  /// beside the Orchestrator; empty from a computer that predates them.
+  /// The computer's active custom Bots, which Home shows as its Bot strip;
+  /// empty from a computer that predates them.
   List<CustomBotView> get customBots;
   bool get reconnecting;
   Future<void> reconnect();

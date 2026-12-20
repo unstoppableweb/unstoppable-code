@@ -10,11 +10,12 @@ import 'home_needs_you.dart';
 import 'home_recent_summary.dart';
 import 'home_title.dart';
 
-/// Home's top: its title with what waits on the person, the chats that need
-/// them as cards, then Recent, the selected computer's latest other chats,
-/// with See all for the rest. Recent's rows hold their space from the first
-/// frame, whether they are loading or fewer than [homeRecentChatsShown], so
-/// Projects below don't move when they arrive.
+/// Home's top: its title with what waits on the person, the computer's
+/// [bots], the chats that need them as cards, then Recent, the selected
+/// computer's latest other chats, with See all for the rest. Recent's rows
+/// hold their space from the first frame, whether they are loading or fewer
+/// than [homeRecentChatsShown], so Projects below don't move when they
+/// arrive.
 class HomeRecentSection extends StatelessWidget {
   const HomeRecentSection({
     super.key,
@@ -23,6 +24,7 @@ class HomeRecentSection extends StatelessWidget {
     required this.onOpen,
     required this.onSeeAll,
     required this.entrance,
+    this.bots,
   });
 
   final HomeRecentChatsSnapshot recents;
@@ -37,6 +39,10 @@ class HomeRecentSection extends StatelessWidget {
   /// Lets the first loaded chats enter; Home keeps it across rebuilds.
   final HomeEntranceGate entrance;
 
+  /// The computer's Bot strip, between the title and the chats that need
+  /// the person, where it stays put as those come and go; null for none.
+  final Widget? bots;
+
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
@@ -44,6 +50,8 @@ class HomeRecentSection extends StatelessWidget {
     final summary = summarizeHomeRecents(recents.chats);
     if (recents.chats.isNotEmpty) entrance.closeAfterFrame();
     final rowHeight = HomeRecentCardRow.heightOf(context);
+    // The cards enter after the Bot strip, when it shows.
+    final firstCardIndex = bots == null ? 0 : 1;
     return Column(
       key: const ValueKey('home-recent'),
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -53,13 +61,22 @@ class HomeRecentSection extends StatelessWidget {
           unreadCount: summary.unreadCount,
         ),
         const SizedBox(height: 20),
+        if (bots case final bots?) ...[
+          HomeEntrance(
+            key: const ValueKey('home-bots-entrance'),
+            gate: entrance,
+            index: 0,
+            child: bots,
+          ),
+          const SizedBox(height: 16),
+        ],
         for (final (index, chat) in summary.needsYou.indexed)
           Padding(
             padding: const EdgeInsets.only(bottom: 12),
             child: HomeEntrance(
               key: ValueKey('home-needs-you-entrance-${chat.key}'),
               gate: entrance,
-              index: index,
+              index: firstCardIndex + index,
               child: HomeNeedsYouCard(chat: chat, onOpen: () => onOpen(chat)),
             ),
           ),
@@ -98,7 +115,7 @@ class HomeRecentSection extends StatelessWidget {
                 ? HomeEntrance(
                     key: const ValueKey('home-recent-card'),
                     gate: entrance,
-                    index: summary.needsYou.length,
+                    index: firstCardIndex + summary.needsYou.length,
                     child: _RecentCard(
                       rows: [
                         for (final chat in summary.recent)

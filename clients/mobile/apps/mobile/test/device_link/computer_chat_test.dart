@@ -15,17 +15,18 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mobile/core/design-system/bot/bot_glyph.dart';
 import 'package:mobile/core/design-system/bot/bot_picture.dart';
-import 'package:mobile/core/design-system/icon/canopy_glyph.dart';
 import 'package:mobile/device_link/desktop/ipc.dart';
+import 'package:mobile/ui/core/navigation/home_orchestrator_destination.dart';
+import 'package:mobile/ui/core/navigation/home_recent_chats.dart';
 import 'package:mobile/ui/core/orchestrator_glyph.dart';
 import 'package:mobile/ui/core/theme.dart';
 import 'package:mobile/ui/features/device_link/chats_view_model.dart';
+import 'package:mobile/ui/features/device_link/computer_connect/home_bot_strip.dart';
 import 'package:mobile/ui/features/device_link/computer_connect/voice_call/voice_greetings.dart';
 import 'package:mobile/ui/features/device_link/computer_connect/voice_call/voice_mode_bar.dart';
 import 'package:mobile/ui/features/device_link/computer_connect/voice_call/voice_mode_focal.dart';
 import 'package:mobile/ui/features/device_link/computer_connect/voice_call/voice_mode_state.dart';
 import 'package:mobile/ui/features/device_link/computer_connect/voice_call/voice_mode_view.dart';
-import 'package:mobile/ui/features/home/views/widgets/home_navigation_drawer.dart';
 
 import '../support/device_chat_harness.dart';
 import '../support/fake_desktop_computer.dart';
@@ -54,8 +55,8 @@ import '../support/rust_test_computer.dart';
 // a `bots:changed` push (a picture stored, Reset) reads it again without a
 // reconnect, as it does the open Bot chat's identity. Drawn where the
 // picture can't load, the Orchestrator's own mark shows. The custom Bots it
-// lists after the Orchestrator reach the connection, which the menu lists
-// under Agents, and follow the same push. Every kind of Bot
+// lists after the Orchestrator reach the connection, which Home shows as
+// its Bot strip, and follow the same push. Every kind of Bot
 // glyph, and voice mode's product mark, is a circle, so it sits evenly
 // inside voice mode's round rings.
 //
@@ -531,21 +532,32 @@ void main() {
         findsOneWidget,
       );
       expect(tester.getSize(find.byType(ClipOval)), const Size.square(40));
-      // A drawer row's picture that hasn't loaded keeps the avatar's circle
-      // and size, so nothing moves or changes shape when it arrives.
+      // A Bot strip face whose picture hasn't loaded keeps the avatar's
+      // circle and size, so nothing moves or changes shape when it arrives.
       await pump(
         Material(
-          child: HomeNavigationDrawerRow(
-            glyph: CanopyGlyph.orbit,
-            label: 'Juniper',
-            selected: false,
-            onTap: () {},
-            avatar: const BotGlyphView.imageUrl(url: url),
+          child: HomeBotStrip(
+            bots: [
+              HomeBotDestination(
+                name: 'Juniper',
+                glyph: const BotGlyphView.imageUrl(url: url),
+                chat: HomeRecentChat(
+                  key: 'juniper',
+                  title: 'Juniper',
+                  computerName: 'Studio',
+                  attention: RecentChatAttention.none,
+                  activityAt: null,
+                  open: (_, _) async {},
+                  isCurrent: () => false,
+                ),
+              ),
+            ],
+            onOpen: (_) {},
           ),
         ),
       );
       expect(round, findsOneWidget);
-      expect(tester.getSize(round), const Size.square(32));
+      expect(tester.getSize(round), const Size.square(48));
       expect(tester.takeException(), isNull);
     });
   });

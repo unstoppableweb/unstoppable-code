@@ -13,6 +13,7 @@ class HomeNavigationScope extends InheritedWidget {
     this.goBack,
     this.backHandlers,
     this.contentVisible = true,
+    this.openOrchestrator,
     super.key,
   });
 
@@ -27,6 +28,10 @@ class HomeNavigationScope extends InheritedWidget {
   /// of opening the drawer.
   final VoidCallback? goBack;
 
+  /// Shows the Orchestrator destination, which Home's composer offers from
+  /// its face; null where the shell has none.
+  final VoidCallback? openOrchestrator;
+
   static HomeNavigationScope? maybeOf(BuildContext context) =>
       context.dependOnInheritedWidgetOfExactType<HomeNavigationScope>();
 
@@ -34,6 +39,7 @@ class HomeNavigationScope extends InheritedWidget {
   bool updateShouldNotify(HomeNavigationScope oldWidget) =>
       openDrawer != oldWidget.openDrawer ||
       goBack != oldWidget.goBack ||
+      openOrchestrator != oldWidget.openOrchestrator ||
       contentVisible != oldWidget.contentVisible ||
       backHandlers != oldWidget.backHandlers;
 }

@@ -20,6 +20,7 @@ import 'package:mobile/ui/core/workspaces/workspace_section_header.dart'
 import '../chats_screen.dart';
 import 'account_model.dart';
 import 'controller.dart';
+import 'orchestrator/model.dart';
 
 /// Builds the shell's row for one computer chat. Recents and notification
 /// taps share it, so a chat opens the same way from either.
@@ -131,6 +132,47 @@ final class ComputerChatRows {
       attention: RecentChatAttention.none,
       open: (context, showChat) =>
           _openBot(context, computerId, ref, bot.name, showChat),
+    );
+  }
+
+  /// The Bot strip's row for the Orchestrator: its Primary chat, the one
+  /// its page pins above its Tasks.
+  HomeRecentChat orchestratorPrimary(String computerId, String computerName) {
+    final name = _orchestratorName(computerId);
+    return HomeRecentChat(
+      key: 'computer-$computerId-orchestrator-primary',
+      isCurrent: () {
+        final orchestrator = account.sessions.selectedId == computerId
+            ? account.sessions.orchestrator
+            : null;
+        final primary = orchestrator?.primary;
+        return primary != null &&
+            orchestrator?.chats.state?.ref.id == primary.chatId;
+      },
+      title: name,
+      computerName: computerName,
+      kind: RecentChatKind.orchestrator,
+      avatar: account
+          .sessions
+          .sessions[computerId]
+          ?.chats
+          .connection
+          .orchestratorGlyph,
+      locationLabel: name,
+      activityAt: null,
+      attention: RecentChatAttention.none,
+      open: (context, showChat) => _showOrchestrator(
+        context,
+        computerId,
+        showChat,
+        // Read the list first, as Home's composer does: the catalog read
+        // that showing the Orchestrator may start would otherwise race the
+        // open, which gives up while the catalog loads.
+        (orchestrator) async {
+          await orchestrator.refresh();
+          return orchestrator.openPrimary();
+        },
+      ),
     );
   }
 
@@ -255,6 +297,22 @@ final class ComputerChatRows {
     String computerId,
     DeviceChatRef ref,
     Future<void> Function(Widget page) showChat,
+  ) => _showOrchestrator(context, computerId, showChat, (orchestrator) async {
+    await orchestrator.refresh();
+    final entry = orchestrator.entries
+        .where((entry) => entry.id == ref.worktreeId)
+        .firstOrNull;
+    if (entry == null || !context.mounted) return false;
+    return orchestrator.open(entry);
+  });
+
+  /// Switches to [computerId], then opens its Orchestrator chat with [open]
+  /// and shows it while [open] reports a chat open.
+  Future<void> _showOrchestrator(
+    BuildContext context,
+    String computerId,
+    Future<void> Function(Widget page) showChat,
+    Future<bool> Function(ComputerOrchestrator orchestrator) open,
   ) async {
     final controller = account.sessions.sessions[computerId];
     if (_opening || controller == null || !controller.chats.online) return;
@@ -271,12 +329,7 @@ final class ComputerChatRows {
       var opened = false;
       orchestrator.setVisible(true);
       try {
-        await orchestrator.refresh();
-        final entry = orchestrator.entries
-            .where((entry) => entry.id == ref.worktreeId)
-            .firstOrNull;
-        if (entry == null || !context.mounted) return;
-        opened = await orchestrator.open(entry);
+        opened = await open(orchestrator);
         if (!opened || !context.mounted) return;
         await showChat(
           DeviceChatScreen(

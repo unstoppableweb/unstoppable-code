@@ -551,9 +551,10 @@ class ChatInput extends StatelessWidget {
   }
 }
 
-/// A composer with no toolbar, such as Home's: the draft, dictation, voice
-/// mode and Send on one row in a 56px pill. The draft starts at one line and
-/// grows to six; past one line the pill's ends become 20px corners.
+/// A composer with no toolbar, such as Home's: an optional [leading]
+/// control, the draft, dictation, voice mode and Send on one row in a 56px
+/// pill. The draft starts at one line and grows to six; past one line the
+/// pill's ends become 20px corners.
 class PillChatInput extends StatelessWidget {
   const PillChatInput({
     super.key,
@@ -565,6 +566,7 @@ class PillChatInput extends StatelessWidget {
     this.voice,
     this.voiceModeButton,
     this.hintText,
+    this.leading,
   });
 
   static const double _inset = 3;
@@ -591,9 +593,14 @@ class PillChatInput extends StatelessWidget {
   final Widget? voiceModeButton;
   final String? hintText;
 
+  /// Sits before the draft, on its last line, as the trailing buttons do;
+  /// Home's is the Orchestrator's face.
+  final Widget? leading;
+
   @override
   Widget build(BuildContext context) {
     final colors = AppColors.of(context);
+    final leading = this.leading;
     final lineHeight = MediaQuery.textScalerOf(
       context,
     ).scale(AppTypography.bodyLarge.fontSize!);
@@ -621,6 +628,7 @@ class PillChatInput extends StatelessWidget {
           crossAxisAlignment: CrossAxisAlignment.end,
           spacing: 4,
           children: [
+            ?leading,
             Expanded(
               child: TextField(
                 key: const ValueKey('composer-draft'),
@@ -642,8 +650,8 @@ class PillChatInput extends StatelessWidget {
                   focusedBorder: InputBorder.none,
                   filled: false,
                   isDense: true,
-                  contentPadding: const EdgeInsetsDirectional.fromSTEB(
-                    16,
+                  contentPadding: EdgeInsetsDirectional.fromSTEB(
+                    leading == null ? 16 : 0,
                     _draftPadding,
                     0,
                     _draftPadding,

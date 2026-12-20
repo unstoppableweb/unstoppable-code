@@ -24,8 +24,9 @@ class HomeOrchestratorDestination extends InheritedWidget {
   /// place of its mark; null for the mark.
   final BotGlyphView? glyph;
 
-  /// The selected computer's custom Bots, which the menu lists under Agents
-  /// after the Orchestrator, as the desktop's Agents list does.
+  /// The selected computer's Bots, which Home shows as its Bot strip: the
+  /// Orchestrator, then its custom Bots as the desktop's Bots section lists
+  /// them; empty without a custom Bot.
   final List<HomeBotDestination> bots;
   static HomeOrchestratorDestination? maybeOf(BuildContext context) =>
       context.dependOnInheritedWidgetOfExactType<HomeOrchestratorDestination>();

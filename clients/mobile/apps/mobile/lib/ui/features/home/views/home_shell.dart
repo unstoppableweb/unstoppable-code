@@ -258,7 +258,8 @@ class _HomeShellState extends State<HomeShell>
     } else if (_recentChat.page != null) {
       _recentChat.close();
     } else if (_tabController case final controller?) {
-      final parent = _parentTabOf(controller.value);
+      final parent =
+          _parentTabOf(controller.value) ?? _backTargetOf(controller.value);
       if (parent != null) controller.select(parent);
     }
   }
@@ -300,6 +301,7 @@ class _HomeShellState extends State<HomeShell>
       child: HomeNavigationScope(
         openDrawer: _openMenu,
         backHandlers: _backHandlers,
+        openOrchestrator: hasOrchestrator ? _openOrchestrator : null,
         child: HomeAdaptiveLayout(
           key: _adaptiveKey,
           initiallyShowChats: _visibleTab == HomeTab.chat,
@@ -422,9 +424,6 @@ class _HomeShellState extends State<HomeShell>
                                               HomeTab.account,
                                             )
                                           : null,
-                                      // Opens as a Recent row's chat does,
-                                      // which closes the menu.
-                                      onOpenBot: _openRecentChat,
                                     );
                                   },
                                 ),
@@ -498,6 +497,9 @@ class _HomeShellState extends State<HomeShell>
                                               openDrawer: _openMenu,
                                               backHandlers: _backHandlers,
                                               contentVisible: !menuVisible,
+                                              openOrchestrator: hasOrchestrator
+                                                  ? _openOrchestrator
+                                                  : null,
                                               child: detail,
                                             ),
                                           ),
@@ -579,6 +581,17 @@ class _HomeShellState extends State<HomeShell>
       settingsHomeTabs.contains(tab) &&
           (_tabController?.tabs.contains(HomeTab.account) ?? false)
       ? HomeTab.account
+      : null;
+
+  /// Home's composer face opens the Orchestrator, which has no menu row. A
+  /// tear-off, as [_backToAccount] is.
+  void _openOrchestrator() => _selectRailTab(HomeTab.advisor);
+
+  /// Back from the Orchestrator returns to Home, where its face opened it.
+  HomeTab? _backTargetOf(HomeTab tab) =>
+      tab == HomeTab.advisor &&
+          (_tabController?.tabs.contains(HomeTab.chat) ?? false)
+      ? HomeTab.chat
       : null;
 
   /// A tear-off, not a closure, so the scope stays equal across the rebuilds
