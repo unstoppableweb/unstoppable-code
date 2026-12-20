@@ -40,8 +40,6 @@ const SELECTED_ROW_CLASS = 'bg-fg-primary/[0.04]';
 const UNSELECTED_ROW_CLASS = 'hover:bg-fg-primary/[0.04]';
 const CAPSULE_TOUCH_FLOOR_CLASS =
   'pointer-coarse:min-h-11 pointer-coarse:min-w-11 pointer-coarse:justify-center';
-const TRANSCRIPT_LINK_CLASS =
-  'fg-accent underline decoration-accent/30 decoration-1 underline-offset-4 hover:decoration-current focus-visible:decoration-current';
 const INLINE_CHIP_CLASS =
   'inline-block max-w-full rounded-sm canopy-inline-chip-geometry no-underline focus-ring bg-accent-subtle fg-accent-strong transition-colors hover:bg-accent-subtle/80';
 const OPTION_CARD_SELECTED_CLASS_NAME =
@@ -166,7 +164,6 @@ export const DESKTOP_CONTROL_RECIPES = {
       unread ? 'fg-warning' : 'fg-secondary'
     }`,
   'attachment-remove': `${BUBBLE_BADGE_CHROME} absolute -right-1.5 -top-1.5 z-10 h-5 w-5 opacity-0 transition-opacity hover:fg-primary focus-visible:opacity-100 group-focus-within:opacity-100 group-hover:opacity-100 pointer-coarse:opacity-100`,
-  'transcript-file-link': `focus-ring ${TRANSCRIPT_LINK_CLASS}`,
   'directory-compact-picker': (disabled: boolean) =>
     disabled
       ? 'flex items-center gap-1 rounded-md px-1.5 py-0.5 text-2xs fg-secondary/70 cursor-not-allowed'
@@ -293,7 +290,10 @@ export const DESKTOP_CONTROL_RECIPES = {
   'terminal-pane-row':
     'flex min-w-0 flex-1 items-center gap-1.5 text-left font-mono text-3xs',
   'workflow-rename': `focus-ring min-w-0 max-w-full truncate rounded-sm align-top text-left transition-colors hover:fg-accent ${REPLAY_MASK_CLASS}`,
-  'worktree-open-app': `canopy-shed focus-ring flex items-center gap-1.5 px-1.5 text-xs font-medium fg-primary transition-colors ${SECONDARY_SURFACE_HOVER_CLASS} @[560px]/prbar:px-2.5`,
+  // Wide padding follows the container that holds it: the Cowork bar's
+  // `prbar` at 560px, or the worktree top bar's `topbar` at 640px, where its
+  // label unfolds (CAN-10561). Each bar matches only its own query.
+  'worktree-open-app': `canopy-shed focus-ring flex items-center gap-1.5 px-1.5 text-xs font-medium fg-primary transition-colors ${SECONDARY_SURFACE_HOVER_CLASS} @[560px]/prbar:px-2.5 @[640px]/topbar:px-2.5`,
   // A Customize row's split action (CAN-6813): the state segment and its
   // caret, each lighting up alone on the Add button's secondary surface.
   'customize-row-action': `focus-ring flex min-w-0 flex-1 items-center gap-1.5 pl-2.5 pr-2 text-xs font-medium fg-primary transition-colors ${SECONDARY_SURFACE_HOVER_CLASS} ${SECONDARY_SURFACE_OPEN_CLASS} aria-disabled:cursor-default disabled:cursor-default disabled:opacity-70`,

@@ -99,6 +99,7 @@ export function cloudDefinitionLibraryRow(
     // No `runsIn` (CAN-8107): the definition summary carries no steps, so
     // the Library has no target to derive; the cell shows a dash.
     summary: summary.description,
+    ...(summary.description ? { description: summary.description } : {}),
     source:
       summary.source === 'curated'
         ? 'built-in'

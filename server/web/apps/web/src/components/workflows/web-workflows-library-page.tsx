@@ -16,11 +16,9 @@ import {
   countLibraryFacets,
   EMPTY_WORKFLOW_LIBRARY_FILTERS,
   filterLibraryRows,
-  pageLibraryRows,
   sortLibraryRows,
   useShownLibraryFilters,
   WorkflowsLibraryEmptyState,
-  WorkflowsLibraryPagination,
   WorkflowsLibraryTable,
   WorkflowsLibraryTableSkeleton,
   WorkflowsLibraryToolbar,
@@ -159,20 +157,11 @@ export function WebWorkflowsLibraryPage(): JSX.Element {
   // A Bot filter that cannot show is not applied (BOTS-15).
   const filters = useShownLibraryFilters(storedFilters);
   const [sort, setSort] = useState<WorkflowLibrarySort>('name');
-  const [pageNumber, setPageNumber] = useState(1);
   const counts = useMemo(() => countLibraryFacets(rows), [rows]);
   const sorted = useMemo(
     () => sortLibraryRows(filterLibraryRows(rows, filters), sort),
     [filters, rows, sort],
   );
-  const page = useMemo(
-    () => pageLibraryRows(sorted, pageNumber),
-    [pageNumber, sorted],
-  );
-  const changeFilters = (next: WorkflowLibraryFilters): void => {
-    setFilters(next);
-    setPageNumber(1);
-  };
 
   const brand = useBrandOptional();
   // Who may own a run: Personal and the account's organizations.
@@ -211,7 +200,7 @@ export function WebWorkflowsLibraryPage(): JSX.Element {
 
   return (
     <main className="w-full pb-8 pt-8" data-testid="web-workflows-library-page">
-      <PageColumn width="wide">
+      <PageColumn width="xwide">
         <WebWorkflowsHeader tab="workflows-library" />
         <div
           className="flex flex-col gap-4 pt-4"
@@ -230,7 +219,7 @@ export function WebWorkflowsLibraryPage(): JSX.Element {
             <>
               <WorkflowsLibraryToolbar
                 filters={filters}
-                onFiltersChange={changeFilters}
+                onFiltersChange={setFilters}
                 sort={sort}
                 onSortChange={setSort}
                 counts={counts}
@@ -251,11 +240,11 @@ export function WebWorkflowsLibraryPage(): JSX.Element {
                 />
               ) : listed.status === 'loading' ? (
                 <WorkflowsLibraryTableSkeleton compact />
-              ) : page.rows.length === 0 ? (
+              ) : sorted.length === 0 ? (
                 <WorkflowsLibraryEmptyState
                   filters={filters}
                   onClearFilters={(): void =>
-                    changeFilters(EMPTY_WORKFLOW_LIBRARY_FILTERS)
+                    setFilters(EMPTY_WORKFLOW_LIBRARY_FILTERS)
                   }
                 />
               ) : (
@@ -263,18 +252,13 @@ export function WebWorkflowsLibraryPage(): JSX.Element {
                   // No Next run: web has no schedules of its own yet. No Runs
                   // in either: cloud rows carry no step metadata.
                   compact
-                  rows={page.rows}
+                  rows={sorted}
                   now={now}
                   onOpen={(row): void => handleAction(row, 'run')}
                   onAction={handleAction}
+                  showAll={filters.query.trim() !== ''}
                 />
               )}
-              {listed.status === 'ready' ? (
-                <WorkflowsLibraryPagination
-                  page={page}
-                  onPageChange={setPageNumber}
-                />
-              ) : null}
             </>
           )}
         </div>

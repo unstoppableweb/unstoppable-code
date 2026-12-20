@@ -1532,3 +1532,66 @@ export const WORKER_TERMINAL_KEEPALIVE_INSTRUCTION_DEFINITIONS =
       requiredGrants: [WORKER_TERMINAL_GRANTS.write],
     }),
   });
+
+// ---------------------------------------------------------------------------
+
+export const WORKER_TERMINAL_PROFILE_SHELL_KINDS = [
+  'bash',
+  'zsh',
+  'fish',
+  'powershell',
+  'cmd',
+  'custom',
+] as const;
+
+export type WorkerTerminalProfileId =
+  (typeof WORKER_TERMINAL_PROFILE_IDS)[number];
+
+export type WorkerTerminalProfileShellKind =
+  (typeof WORKER_TERMINAL_PROFILE_SHELL_KINDS)[number];
+
+export const WorkerTerminalProfileListParamsSchema = z.strictObject({
+  scope: CanopyWorkspaceScopeSchema,
+  _meta: CanopyQueryRequestMetadataSchema.optional(),
+});
+
+export type WorkerTerminalProfileListParams = z.output<
+  typeof WorkerTerminalProfileListParamsSchema
+>;
+
+export const WorkerTerminalProfileSchema = z.strictObject({
+  profileId: z.enum(WORKER_TERMINAL_PROFILE_IDS),
+  label: z.string().max(256),
+  shellKind: z.enum(WORKER_TERMINAL_PROFILE_SHELL_KINDS),
+  isDefault: z.boolean(),
+  supportsLogin: z.boolean(),
+  supportsRestore: z.boolean(),
+});
+
+export type WorkerTerminalProfile = z.output<
+  typeof WorkerTerminalProfileSchema
+>;
+
+export const WorkerTerminalProfileListResultSchema = z.strictObject({
+  profiles: z.array(WorkerTerminalProfileSchema),
+});
+
+export type WorkerTerminalProfileListResult = z.output<
+  typeof WorkerTerminalProfileListResultSchema
+>;
+
+// Served by core-daemon on macOS, Linux, and Windows (CAN-9905): lists
+// supported shell profiles and the worker-selected default without exposing
+// host executable paths. Kept separate from `WORKER_TERMINAL_QUERY_DEFINITIONS`
+// so profile discovery works independently of daemon PTY hosting.
+export const WORKER_TERMINAL_PROFILE_QUERY_DEFINITIONS =
+  defineCanopyQueryRegistry('worker', {
+    'worker.terminal.profile.list': defineCanopyQuery({
+      ...BASE,
+      params: WorkerTerminalProfileListParamsSchema,
+      result: WorkerTerminalProfileListResultSchema,
+      error: WorkerTerminalErrorSchema,
+      idempotency: 'inherent',
+      requiredGrants: [WORKER_TERMINAL_GRANTS.read],
+    }),
+  });

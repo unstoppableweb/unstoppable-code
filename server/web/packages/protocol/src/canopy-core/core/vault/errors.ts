@@ -83,6 +83,7 @@ export const VAULT_ERROR_CODES = [
   'core.vault.family.staleGeneration',
   'core.vault.family.storageUnavailable',
   'core.vault.family.seedRefused',
+  'core.vault.family.conflict',
 ] as const;
 export type VaultErrorCode = (typeof VAULT_ERROR_CODES)[number];
 
@@ -232,7 +233,7 @@ export const VAULT_ERROR_SPECS = {
     retry: NEVER,
     message: 'This core does not serve a seed for this family.',
     meaning:
-      "The family has no active, labeled row written by the family operation, or its seed mode isn't served under its custody (`newest-wins` until CAN-10239). `user-environment-secrets` is served, and on Windows `remote-control-device-key.mirror` (CAN-5865); every other family answers this code. The caller keeps its legacy store.",
+      "The family has no active, labeled row written by the family operation, or its seed mode isn't served under its custody (`newest-wins` until CAN-10239). `user-environment-secrets` and `workflow-vault-keys` (CAN-10549) are served, and on Windows `remote-control-device-key.mirror` (CAN-5865); every other family answers this code. The caller keeps its legacy store.",
     required: [],
     optional: [],
   },
@@ -268,7 +269,16 @@ export const VAULT_ERROR_SPECS = {
     retry: NEVER,
     message: 'The vault refused this seed.',
     meaning:
-      "The family's seed mode or fence refused the write, or its outcome could not be confirmed: a cleared `create-only` family stays cleared until a save, committed bytes are never overwritten, the family can't decode the material as its document, the vault's copy changed while the seed ran, or, for the Windows device key, the spawn owner epoch is closed, the seal doesn't open or the key doesn't match its public record. A legacy copy that changed while the seed ran is `core.vault.family.staleGeneration` instead. The caller keeps its legacy store.",
+      "The family's seed mode or fence refused the write, or its outcome could not be confirmed: a cleared `create-only` family stays cleared until a save (a never-cleared `install-once` family whose entry was deleted out of band takes the seed), committed bytes are never overwritten, the family can't decode the material as its document, the vault's copy changed while the seed ran, for the Windows device key, the spawn owner epoch is closed, the seal doesn't open or the key doesn't match its public record, or, for the workflow data keys, the epoch is closed or the seal doesn't open. A differing `install-once` copy is `core.vault.family.conflict` instead. A legacy copy that changed while the seed ran is `core.vault.family.staleGeneration` instead. The caller keeps its legacy store.",
+    required: [],
+    optional: [],
+  },
+  'core.vault.family.conflict': {
+    kind: 'conflict',
+    retry: NEVER,
+    message: 'The vault already holds a different copy of this family.',
+    meaning:
+      "An `install-once` family (`workflow-vault-keys`, CAN-10549) already holds material that differs from the seed. The vault's copy is never replaced and nothing was written. The caller keeps its legacy store; recovering the copy needs it removed out of band.",
     required: [],
     optional: [],
   },

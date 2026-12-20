@@ -9,8 +9,20 @@ export const McpRefRewriteResultSchema = z.strictObject({
 });
 export type McpRefRewriteResult = z.output<typeof McpRefRewriteResultSchema>;
 
+/**
+ * A device MCP server delete in which every step completed, counting pieces
+ * that were already gone (CAN-8607). Anything else is a failure payload.
+ */
+export const McpServerDeleteResultSchema = z.strictObject({
+  deleted: z.literal(true),
+});
+export type McpServerDeleteResult = z.output<
+  typeof McpServerDeleteResultSchema
+>;
+
 export type McpRefRewritePhase =
   | 'rewrite'
+  | 'delete'
   | 'validation'
   | 'retirementGuard'
   | 'globalDefaults'
@@ -35,4 +47,6 @@ export type McpRefRewriteCode =
   | 'rewriteIncomplete'
   | 'rewriteFailed'
   | 'retirementFailed'
-  | 'removalRefused';
+  | 'removalRefused'
+  | 'deleteIncomplete'
+  | 'signInNotCleared';

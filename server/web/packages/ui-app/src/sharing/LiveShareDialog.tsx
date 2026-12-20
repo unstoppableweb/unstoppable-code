@@ -22,6 +22,10 @@ import {
   type LiveShareOwnerState,
 } from '@canopy/protocol/live-share';
 import { type JSX, useCallback, useEffect, useRef, useState } from 'react';
+import {
+  LiveSharePersonName,
+  liveSharePersonIdentity,
+} from './live-share-people';
 
 /**
  * The owner's Share dialog for a worktree or Cowork entry (CAN-10120, D20,
@@ -241,39 +245,52 @@ export function LiveShareDialog({
           {state !== null && people.length === 0 && (
             <EmptyStateRow title="No one has access yet." />
           )}
-          {people.map((person) => (
-            <div
-              key={person.viewerId}
-              className="flex items-center gap-3 px-3 py-2 text-s"
-              data-testid={`live-share-person-${person.viewerId}`}
-            >
-              <span className={REPLAY_BLOCK_CLASS}>
-                <DisplayAvatar name={person.email} />
-              </span>
-              <span
-                className={`min-w-0 flex-1 truncate fg-primary ${REPLAY_BLOCK_CLASS}`}
+          {people.map((person) => {
+            // Their registered name and avatar once they've opened the
+            // share; a pending invite is the email alone (CAN-10562).
+            const identity = liveSharePersonIdentity(person);
+            return (
+              <div
+                key={person.viewerId}
+                className="flex items-center gap-3 px-3 py-2 text-s"
+                data-testid={`live-share-person-${person.viewerId}`}
               >
-                {person.email}
-              </span>
-              {person.viewing && (
-                <Dot
-                  tone="success"
-                  label="Viewing now"
-                  data-testid={`live-share-viewing-${person.viewerId}`}
-                />
-              )}
-              {person.invited && <Badge>Invited</Badge>}
-              <Button
-                variant="ghost-destructive"
-                size="compact"
-                data-testid={`live-share-remove-${person.viewerId}`}
-                disabled={submitting}
-                onClick={(): void => void removePerson(person.viewerId)}
-              >
-                Remove
-              </Button>
-            </div>
-          ))}
+                <span className={REPLAY_BLOCK_CLASS}>
+                  <DisplayAvatar
+                    name={identity.displayName}
+                    image={identity.image}
+                  />
+                </span>
+                <span className="flex min-w-0 flex-1">
+                  <LiveSharePersonName identity={identity} stacked />
+                </span>
+                {person.viewing && (
+                  <Dot
+                    tone="success"
+                    label="Here now"
+                    data-testid={`live-share-viewing-${person.viewerId}`}
+                  />
+                )}
+                {person.following && (
+                  <Badge
+                    data-testid={`live-share-following-${person.viewerId}`}
+                  >
+                    Following
+                  </Badge>
+                )}
+                {person.invited && <Badge>Invited</Badge>}
+                <Button
+                  variant="ghost-destructive"
+                  size="compact"
+                  data-testid={`live-share-remove-${person.viewerId}`}
+                  disabled={submitting}
+                  onClick={(): void => void removePerson(person.viewerId)}
+                >
+                  Remove
+                </Button>
+              </div>
+            );
+          })}
         </div>
 
         <ErrorBanner

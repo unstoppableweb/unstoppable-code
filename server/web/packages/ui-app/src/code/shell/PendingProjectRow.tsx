@@ -1,8 +1,11 @@
-import { useId, useState, type JSX } from 'react';
-import { Button, LoadingSpinner } from '@canopy/ui-shared/components';
-import { FolderIcon } from '@canopy/ui-shared/icons/AppIcons';
-import { Surface } from '@canopy/ui-shared/components';
-import { REPLAY_MASK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
+import { useState, type JSX } from 'react';
+import {
+  Button,
+  LoadingSpinner,
+  WorkspaceKindBadge,
+  type ProjectAppearance,
+} from '@canopy/ui-shared/components';
+import { FailedProjectRow, ProjectStatusRow } from './FailedProjectRow';
 
 /**
  * A project the host is still adding: a clone that has not produced a
@@ -12,6 +15,8 @@ import { REPLAY_MASK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
 export interface SidebarPendingProject {
   readonly id: string;
   readonly name: string;
+  readonly appearance?: ProjectAppearance;
+  readonly multiRepo?: boolean;
   readonly status: 'cloning' | 'cancelling' | 'failed';
   /** Replaces the default status line while the row is not failed. */
   readonly statusText?: string;
@@ -35,12 +40,6 @@ export interface SidebarPendingProject {
   readonly onDismiss?: () => void;
 }
 
-function defaultStatusText(project: SidebarPendingProject): string {
-  if (project.status === 'failed') return `Couldn't clone ${project.name}`;
-  if (project.status === 'cancelling') return 'Cancelling…';
-  return 'Cloning…';
-}
-
 export function PendingProjectRow({
   project,
 }: {
@@ -48,30 +47,46 @@ export function PendingProjectRow({
 }): JSX.Element {
   const [cancelSent, setCancelSent] = useState(false);
   const [cancelFailed, setCancelFailed] = useState(false);
-  const failed = project.status === 'failed';
+  const icon = project.appearance ? (
+    <WorkspaceKindBadge
+      size="sm"
+      kind={project.multiRepo ? 'multi-repo' : 'single-repo'}
+      {...project.appearance}
+    />
+  ) : undefined;
+  if (project.status === 'failed') {
+    return (
+      <div
+        data-pending-project-row=""
+        data-status={project.status}
+        data-testid={`sidebar-pending-project-${project.id}`}
+      >
+        <FailedProjectRow
+          icon={icon}
+          project={project}
+          message={project.message ?? `Couldn't clone ${project.name}`}
+          onRetry={project.onRetry}
+          retrying={project.retrying}
+          onDismiss={project.onDismiss}
+        />
+      </div>
+    );
+  }
   const cloning = project.status === 'cloning';
   const onCancel = cloning ? project.onCancel : undefined;
   // From the click until the host answers, the row reads as cancelling. A
   // job that stopped being cancellable first (the host ignored the Cancel)
   // drops `onCancel`, and the row reads as cloning again.
   const cancelPending = cancelSent && onCancel !== undefined;
-  // The name is the row's title, so a failure with a reason shows the reason
-  // alone instead of naming the project a second time.
-  const statusLine = failed
-    ? (project.message ?? defaultStatusText(project))
-    : [
-        cancelPending
-          ? 'Cancelling…'
-          : (project.statusText ?? defaultStatusText(project)),
-        project.message,
-        cloning && !cancelPending && cancelFailed ? "Couldn't cancel." : null,
-      ]
-        .filter(Boolean)
-        .join(' ');
-  const hasActions =
-    (failed && project.onRetry !== undefined) ||
-    onCancel !== undefined ||
-    project.onDismiss !== undefined;
+  const statusLine = [
+    cancelPending
+      ? 'Cancelling…'
+      : (project.statusText ?? (cloning ? 'Cloning…' : 'Cancelling…')),
+    project.message,
+    cloning && !cancelPending && cancelFailed ? "Couldn't cancel." : null,
+  ]
+    .filter(Boolean)
+    .join(' ');
   const cancel = (): void => {
     if (onCancel === undefined || cancelSent) return;
     setCancelSent(true);
@@ -84,103 +99,42 @@ export function PendingProjectRow({
       setCancelFailed(true);
     });
   };
-  const showsSpinner = !failed && project.active !== false;
-  // The buttons take the project's name from its masked title, so session
-  // replay records no name in their labels either.
-  const titleId = useId();
-  const retryId = useId();
-  const dismissId = useId();
   return (
     <div
-      className="flex items-start gap-2 py-1.5 pl-2 pr-3"
       data-pending-project-row=""
       data-status={project.status}
       data-testid={`sidebar-pending-project-${project.id}`}
     >
-      {/* Dashed like the organization project placeholder: "not here yet". */}
-      <Surface
-        as="span"
-        variant="dashed"
-        corner="8"
-        className="mt-0.5 shrink-0"
+      <ProjectStatusRow
+        icon={icon}
+        project={project}
+        message={statusLine}
+        onDismiss={project.onDismiss}
+        indicator={
+          project.active !== false && (
+            <span
+              className="flex shrink-0 fg-tertiary"
+              data-testid={`sidebar-pending-project-spinner-${project.id}`}
+            >
+              <LoadingSpinner sizePx={14} />
+            </span>
+          )
+        }
       >
-        <span
-          aria-hidden="true"
-          className="flex size-4 items-center justify-center fg-quaternary"
-        >
-          <FolderIcon size="sm" aria-hidden="true" />
-        </span>
-      </Surface>
-      <div className="min-w-0 flex-1 flex flex-col gap-1">
-        <div>
-          {/* The project's own name, and a status line that can repeat it:
-              masked in session replay. */}
-          <div
-            id={titleId}
-            className={`truncate-fade text-s fg-primary ${REPLAY_MASK_CLASS}`}
-            title={project.name}
+        {onCancel && (
+          <Button
+            variant="secondary"
+            size="xs"
+            className="self-end"
+            disabled={cancelPending}
+            aria-label="Cancel cloning"
+            data-testid={`sidebar-pending-project-cancel-${project.id}`}
+            onClick={cancel}
           >
-            {project.name}
-          </div>
-          <div
-            role="status"
-            className={`break-words text-xs fg-secondary ${REPLAY_MASK_CLASS}`}
-            data-testid={`sidebar-pending-project-status-${project.id}`}
-          >
-            {statusLine}
-          </div>
-        </div>
-        {hasActions && (
-          // The link actions take the size of the copy around them.
-          <div className="flex items-center gap-3 text-xs">
-            {failed && project.onRetry && (
-              <Button
-                variant="link"
-                disabled={project.retrying === true}
-                id={retryId}
-                aria-labelledby={`${retryId} ${titleId}`}
-                data-testid={`sidebar-pending-project-retry-${project.id}`}
-                className="shrink-0"
-                onClick={project.onRetry}
-              >
-                Try again
-              </Button>
-            )}
-            {onCancel && (
-              <Button
-                variant="link"
-                disabled={cancelPending}
-                aria-label={`Cancel cloning ${project.name}`}
-                data-testid={`sidebar-pending-project-cancel-${project.id}`}
-                className="shrink-0"
-                onClick={cancel}
-              >
-                Cancel
-              </Button>
-            )}
-            {project.onDismiss && (
-              <Button
-                variant="link"
-                id={dismissId}
-                aria-labelledby={`${dismissId} ${titleId}`}
-                data-testid={`sidebar-pending-project-dismiss-${project.id}`}
-                className="shrink-0"
-                onClick={project.onDismiss}
-              >
-                Dismiss
-              </Button>
-            )}
-          </div>
+            Cancel
+          </Button>
         )}
-      </div>
-      {showsSpinner && (
-        <span
-          className="mt-0.5 flex shrink-0 items-center"
-          data-testid={`sidebar-pending-project-spinner-${project.id}`}
-        >
-          <LoadingSpinner tone="accent" />
-        </span>
-      )}
+      </ProjectStatusRow>
     </div>
   );
 }

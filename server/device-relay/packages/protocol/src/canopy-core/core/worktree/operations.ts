@@ -1,7 +1,12 @@
 import { z } from 'zod';
 import { boundedRecord } from '../../bounded-record';
-import { CanopyQueryRequestMetadataSchema } from '../../common';
 import {
+  CanopyQueryRequestMetadataSchema,
+  CanopyRequestMetadataSchema,
+} from '../../common';
+import {
+  defineCanopyInstruction,
+  defineCanopyInstructionRegistry,
   defineCanopyQuery,
   defineCanopyQueryRegistry,
 } from '../../definitions';
@@ -10,7 +15,11 @@ import {
   CanopyQueryRetryDirectiveSchema,
   canopyJsonValueSchemaWithin,
 } from '../../errors';
-import { CORE_SUMMARY_GRANTS } from '../summary/operations';
+import {
+  CORE_SUMMARY_GRANTS,
+  CoreSummaryInstructionErrorSchema,
+  CoreSummaryOperationRefSchema,
+} from '../summary/operations';
 
 const id = z.string().min(1).max(512);
 const branchName = z.string().min(1).max(512);
@@ -389,3 +398,100 @@ export const CORE_WORKTREE_READ_QUERY_DEFINITIONS = defineCanopyQueryRegistry(
     }),
   },
 );
+
+/**
+ * Connection-local cancel notifications (`{ requestId }`) for in-flight
+ * `core.summary.regenerate` and `core.worktree.summary.refresh` calls
+ * (CAN-9910), so an aborted caller stops pre-commit admission while keeping
+ * its lease and connection alive.
+ */
+export const CORE_SUMMARY_REGENERATE_CANCEL = 'core.summary.regenerate.cancel';
+export const CORE_WORKTREE_SUMMARY_REFRESH_CANCEL =
+  'core.worktree.summary.refresh.cancel';
+
+export const CoreWorktreeSummaryRefreshParamsSchema = z.strictObject({
+  workspaceId: id,
+  worktreeId: id,
+  authorizationCheckId: id.optional(),
+  _meta: CanopyRequestMetadataSchema.required({ idempotencyKey: true }),
+});
+export type CoreWorktreeSummaryRefreshParams = z.output<
+  typeof CoreWorktreeSummaryRefreshParamsSchema
+>;
+
+export const CoreWorktreeSummaryScheduleParamsSchema = z.strictObject({
+  workspaceId: id,
+  worktreeId: id,
+  cadence: z.enum(['debounce', 'ledger']),
+});
+export type CoreWorktreeSummaryScheduleParams = z.output<
+  typeof CoreWorktreeSummaryScheduleParamsSchema
+>;
+
+export const CoreWorktreeSummaryScheduleResultSchema = z.strictObject({
+  scheduled: z.boolean(),
+});
+export type CoreWorktreeSummaryScheduleResult = z.output<
+  typeof CoreWorktreeSummaryScheduleResultSchema
+>;
+
+export const CoreWorktreeSummaryCancelParamsSchema = z.strictObject({
+  workspaceId: id,
+  worktreeId: id,
+});
+export type CoreWorktreeSummaryCancelParams = z.output<
+  typeof CoreWorktreeSummaryCancelParamsSchema
+>;
+
+export const CoreWorktreeSummaryCancelResultSchema = z.strictObject({
+  cancelled: z.boolean(),
+});
+export type CoreWorktreeSummaryCancelResult = z.output<
+  typeof CoreWorktreeSummaryCancelResultSchema
+>;
+
+/**
+ * Worktree summary schedule controls on the core daemon (CAN-9910):
+ * - `core.worktree.summary.refresh`: keyed manual full refresh without CAS,
+ *   optionally re-checking a revocable paired-computer authorization at commit.
+ * - `core.worktree.summary.schedule`: automatic incremental scheduling on the
+ *   daemon's single schedule (preserving debounce and Ledger quiet cadence).
+ * - `core.worktree.summary.cancel`: cancels queued and running summary work
+ *   for a worktree during cleanup.
+ */
+export const CORE_WORKTREE_SUMMARY_INSTRUCTION_DEFINITIONS =
+  defineCanopyInstructionRegistry('core', {
+    'core.worktree.summary.refresh': defineCanopyInstruction({
+      plane: 'core',
+      domain: 'worktree',
+      version: 1,
+      placement: 'core-only',
+      idempotency: 'keyed',
+      requiredGrants: [CORE_SUMMARY_GRANTS.write],
+      params: CoreWorktreeSummaryRefreshParamsSchema,
+      result: CoreSummaryOperationRefSchema,
+      error: CoreSummaryInstructionErrorSchema,
+    }),
+    'core.worktree.summary.schedule': defineCanopyInstruction({
+      plane: 'core',
+      domain: 'worktree',
+      version: 1,
+      placement: 'core-only',
+      idempotency: 'inherent',
+      requiredGrants: [CORE_SUMMARY_GRANTS.write],
+      params: CoreWorktreeSummaryScheduleParamsSchema,
+      result: CoreWorktreeSummaryScheduleResultSchema,
+      error: CoreSummaryInstructionErrorSchema,
+    }),
+    'core.worktree.summary.cancel': defineCanopyInstruction({
+      plane: 'core',
+      domain: 'worktree',
+      version: 1,
+      placement: 'core-only',
+      idempotency: 'inherent',
+      requiredGrants: [CORE_SUMMARY_GRANTS.write],
+      params: CoreWorktreeSummaryCancelParamsSchema,
+      result: CoreWorktreeSummaryCancelResultSchema,
+      error: CoreSummaryInstructionErrorSchema,
+    }),
+  });

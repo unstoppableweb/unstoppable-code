@@ -21,7 +21,7 @@ import type {
 import { isPlanDiagramArtifacts } from '@canopy/protocol/plans';
 import type { Prisma } from '../../../generated/client';
 import {
-  MAX_COMMENTS_PER_THREAD,
+  MAX_COMMENTS_PER_THREAD_READ,
   MAX_COMMENT_THREADS,
 } from './plan-comment-limits';
 
@@ -69,13 +69,13 @@ export const SHARED_PLAN_INCLUDE = {
   },
   commentThreads: {
     orderBy: { createdAt: 'asc' },
-    // Bound the read to the same caps the write paths enforce so a detail
-    // fetch cannot load an unbounded number of rows.
+    // Bound reads to the protocol caps so accumulated threads past 999 comments
+    // still page cleanly without loading an unbounded number of rows.
     take: MAX_COMMENT_THREADS,
     include: {
       comments: {
         orderBy: { createdAt: 'asc' },
-        take: MAX_COMMENTS_PER_THREAD,
+        take: MAX_COMMENTS_PER_THREAD_READ,
         include: {
           authorUser: {
             select: {

@@ -2243,6 +2243,10 @@ License: MIT
 Version: 7946.0.16
 License: MIT
 
+@types/hast
+Version: 3.0.5
+License: MIT
+
 @types/jsonwebtoken
 Version: 9.0.10
 License: MIT
@@ -3323,6 +3327,10 @@ heap-js
 Version: 2.7.1
 License: BSD-3-Clause
 
+highlight.js
+Version: 11.11.2
+License: BSD-3-Clause
+
 html-entities
 Version: 2.6.0
 License: MIT
@@ -3646,6 +3654,10 @@ License: MIT
 lop
 Version: 0.4.2
 License: BSD-2-Clause
+
+lowlight
+Version: 3.3.0
+License: MIT
 
 lru-cache
 Version: 10.4.3

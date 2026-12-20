@@ -458,7 +458,6 @@ function makeCloseServices(
     layoutKey: string,
     groupId: string,
     panelIds: readonly string[],
-    afterClose?: () => void,
   ): void => {
     const unbound = panelIds.filter(
       (panelId) => boundChatId(layoutKey, panelId) === undefined,
@@ -484,7 +483,6 @@ function makeCloseServices(
       if (unbound.length > 0) {
         usePanelLayoutStore.getState().closeTabs(layoutKey, groupId, unbound);
       }
-      afterClose?.();
     });
   };
 
@@ -503,18 +501,21 @@ function makeCloseServices(
       const view = getPanelLayoutViewModel(layoutKey);
       const group = view?.groups.find((g) => g.groupId === groupId);
       const tabs = group?.tabs ?? [];
-      // Bound panes go through the chat-close command; UNBOUND panes (file,
-      // activity) still have to be removed, or a MIXED group left them open
-      // after the user closed it.
+      // A side group can show pins from other chats. Let the shared
+      // layout store retain those tabs when closing the group.
+      if (
+        tabs.every(
+          (tab) => remoteControlChatIdFromInstance(tab.instance) === undefined,
+        )
+      ) {
+        usePanelLayoutStore.getState().closeGroup(layoutKey, groupId);
+        return;
+      }
+      // Mixed groups still need the chat guards and schedule confirmation.
       closeChecked(
         layoutKey,
         groupId,
-        tabs.map((t) => t.panelId),
-        () => {
-          if (tabs.length === 0) {
-            usePanelLayoutStore.getState().closeGroup(layoutKey, groupId);
-          }
-        },
+        tabs.map((tab) => tab.panelId),
       );
     },
     closeTab: closeOne,

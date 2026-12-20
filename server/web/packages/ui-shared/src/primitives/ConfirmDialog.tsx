@@ -26,6 +26,7 @@ import { useNoticeErrorRecording } from './notice-error-recording';
 export interface ConfirmDialogSecondaryAction {
   readonly label: string;
   readonly onSelect: () => void;
+  readonly disabled?: boolean;
   readonly testId?: string;
 }
 
@@ -252,7 +253,7 @@ export function ConfirmDialog({
               variant="secondary"
               size="compact"
               onClick={secondaryAction.onSelect}
-              disabled={busy}
+              disabled={busy || secondaryAction.disabled}
               data-testid={secondaryAction.testId}
             >
               {secondaryAction.label}

@@ -192,6 +192,11 @@ export interface PanelGridSurfaceServices {
   onSetChatUnread?: (chatTabId: string, unread: boolean) => void;
   renderAddTabMenu: (props: PanelAddTabMenuRenderProps) => ReactNode;
   /**
+   * No `+` on any tab strip: a host whose people can't add tabs (a live
+   * share viewer follows the owner's tabs, CAN-10565).
+   */
+  hideAddTab?: boolean;
+  /**
    * Optional host action for the tab strip's `+` button. When provided it
    * REPLACES opening the add-panel menu (desktop: `+` creates a new chat in
    * the group). The menu stays reachable via right-click on the same button
@@ -357,6 +362,7 @@ export function PanelGridSurface({
     getChatReadState,
     onSetChatUnread,
     renderAddTabMenu,
+    hideAddTab = false,
     tabStripAccessoryForGroup,
     emptyContentForGroup,
     onAddTabClick,
@@ -729,6 +735,7 @@ export function PanelGridSurface({
 
   const addTabForGroup = useCallback(
     (group: PanelGroupModel): PanelTabBarAddTab | undefined => {
+      if (hideAddTab) return undefined;
       const hasChat = group.tabs.some((tab) => tab.kind === 'chat');
       const activeKind = group.tabs.find(
         (tab) => tab.panelId === group.activePanelId,
@@ -837,6 +844,7 @@ export function PanelGridSurface({
     [
       addTabLabel,
       addTabOpensMenu,
+      hideAddTab,
       fixedTopology,
       fixedTopologyChromeForGroup,
       onAddTabClick,

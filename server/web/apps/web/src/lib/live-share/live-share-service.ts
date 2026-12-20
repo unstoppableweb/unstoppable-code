@@ -7,9 +7,18 @@ import {
   type LiveShareKind,
   type LiveShareSharedWithMe,
   type LiveShareSharedWithMeResult,
+  LIVE_SHARE_READ_FEATURES,
+  liveShareReadAsks,
+  type LiveSharePersonProfile,
   type LiveShareViewer,
+  type LiveShareViewerListParams,
   type LiveShareViewerListResult,
 } from '@canopy/protocol/canopy-core/core/liveShare/operations';
+import { getObjectStore } from '@/lib/object-storage';
+import {
+  AVATAR_OBJECT_PREFIX,
+  isOwnAvatarPath,
+} from '@/lib/uploads/gcs-config';
 import { normalizeEmailAddress } from '@/lib/email-validation';
 import { loggerFor } from '@/lib/logger';
 import { prisma } from '@/lib/prisma';
@@ -379,6 +388,7 @@ interface ViewerRows {
     recipientEmail: string | null;
     createdAt: Date;
     recipientUserId: number;
+    acceptedAt: Date | null;
   }[];
   invites: { externalId: string; normalizedEmail: string; createdAt: Date }[];
 }
@@ -395,6 +405,7 @@ async function viewerRows(
         recipientEmail: true,
         createdAt: true,
         recipientUserId: true,
+        acceptedAt: true,
       },
     }),
     db.sharedContainerPendingInvite.findMany({
@@ -433,13 +444,128 @@ function viewersOf(rows: ViewerRows): LiveShareViewer[] {
 
 export async function listLiveShareViewers(
   owner: { id: number },
-  shareId: string,
+  params: LiveShareViewerListParams,
 ): Promise<LiveShareViewerListResult> {
-  const container = await ownedContainer(owner.id, shareId);
+  const container = await ownedContainer(owner.id, params.shareId);
+  const rows = await viewerRows(container.id, prisma);
+  const viewers = viewersOf(rows);
+  if (!liveShareReadAsks(params, LIVE_SHARE_READ_FEATURES.identity))
+    return { viewers, maxViewers: LIVE_SHARE_MAX_VIEWERS };
+  const profiles = await acceptedProfiles(container.organizationId, rows);
   return {
-    viewers: viewersOf(await viewerRows(container.id, prisma)),
+    viewers: viewers.map((viewer) => {
+      const profile = profiles.get(viewer.viewerId);
+      return profile === undefined ? viewer : { ...viewer, profile };
+    }),
     maxViewers: LIVE_SHARE_MAX_VIEWERS,
   };
+}
+
+/**
+ * The web's account avatars (CAN-10562): the URL prefix every account's
+ * uploaded avatar is served under, and whether an image is one account's
+ * own. Null when no public store is configured, so nobody's avatar goes out.
+ */
+async function accountAvatars(): Promise<{
+  readonly prefix: string;
+  readonly isOwnAvatar: (url: string, userExternalId: string) => boolean;
+} | null> {
+  try {
+    const store = await getObjectStore('public');
+    const sample = store.publicUrl(`${AVATAR_OBJECT_PREFIX}/x`);
+    // A store whose URLs don't end in the key (a query string, say) would
+    // give a prefix viewers can't check against: then nobody's avatar goes
+    // out.
+    if (!sample.endsWith(`${AVATAR_OBJECT_PREFIX}/x`)) return null;
+    const prefix = sample.slice(0, -1);
+    return {
+      prefix,
+      isOwnAvatar: (url, userExternalId): boolean => {
+        if (!url.startsWith(prefix)) return false;
+        const key = store.keyFromPublicUrl(url);
+        return key !== null && isOwnAvatarPath(key, userExternalId);
+      },
+    };
+  } catch (error) {
+    log.warn('Live share account avatars unavailable', {
+      errorName: error instanceof Error ? error.name : typeof error,
+    });
+    return null;
+  }
+}
+
+/** Where account avatars are served, for a viewer's identity read. */
+export async function liveShareAccountAvatarUrlPrefix(): Promise<
+  string | null
+> {
+  return (await accountAvatars())?.prefix ?? null;
+}
+
+/**
+ * A display name as other people may see it: control characters and
+ * bidirectional overrides removed, so a name can't rearrange what sits
+ * beside it (the email, the External badge), then trimmed and capped.
+ */
+function displayName(name: string): string {
+  return name
+    .replace(
+      /[\u0000-\u001f\u007f-\u009f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g,
+      '',
+    )
+    .trim()
+    .slice(0, 256);
+}
+
+/**
+ * Each accepted grant's profile (CAN-10562), by viewer id: only grants whose
+ * person has opened the share (`acceptedAt`), never a pending invite or a
+ * grant not opened yet, so the owner can't learn from an add that an email
+ * has an account. External means outside the share's organization, as
+ * membership says now; a personal share marks nobody. The avatar goes out
+ * only when it is the account's own upload in the web's avatar store, never
+ * a sign-in provider's URL.
+ */
+async function acceptedProfiles(
+  organizationId: number | null,
+  rows: ViewerRows,
+): Promise<Map<string, LiveSharePersonProfile>> {
+  const accepted = rows.grants.filter(
+    (grant) => grant.acceptedAt !== null && grant.recipientEmail !== null,
+  );
+  if (accepted.length === 0) return new Map();
+  const userIds = [...new Set(accepted.map((grant) => grant.recipientUserId))];
+  const [users, memberships, avatars] = await Promise.all([
+    prisma.user.findMany({
+      where: { id: { in: userIds } },
+      select: { id: true, externalId: true, name: true, image: true },
+    }),
+    organizationId === null
+      ? Promise.resolve([])
+      : // personal-org-memberships: authorization -- Only the share's owning organization, which is never Personal; membership decides whether a person is outside it.
+        prisma.organizationUser.findMany({
+          where: { organizationId, userId: { in: userIds } },
+          select: { userId: true },
+        }),
+    accountAvatars(),
+  ]);
+  const userById = new Map(users.map((user) => [user.id, user]));
+  const members = new Set(memberships.map((row) => row.userId));
+  const profiles = new Map<string, LiveSharePersonProfile>();
+  for (const grant of accepted) {
+    const user = userById.get(grant.recipientUserId);
+    if (!user) continue;
+    const name = displayName(user.name);
+    const image =
+      user.image !== null && avatars?.isOwnAvatar(user.image, user.externalId)
+        ? user.image
+        : undefined;
+    profiles.set(grant.externalId, {
+      ...(name !== '' && { name }),
+      ...(image !== undefined && image.length <= 2048 && { image }),
+      external: organizationId !== null && !members.has(grant.recipientUserId),
+    });
+  }
+  return profiles;
 }
 
 async function allowsOutsideSharing(
@@ -870,6 +996,47 @@ export async function claimPendingLiveShareInvitesBestEffort(
   }
 }
 
+/**
+ * The caller opened a share they hold a grant on (CAN-10562): the grant is
+ * accepted from now on, so its person's profile reaches the owner and other
+ * viewers. Only the grant's own holder can accept it, only while it stands,
+ * and once; written with a raw update that leaves updated_at alone. Anything
+ * else reads as not_found.
+ */
+export async function openLiveShareSharedWithMe(
+  user: { id: number },
+  grantId: string,
+): Promise<{ accepted: boolean }> {
+  const grant = await prisma.sharedContainerGrant.findFirst({
+    where: {
+      externalId: grantId,
+      recipientUserId: user.id,
+      container: { containerType: { in: [...LIVE_SHARE_CONTAINER_TYPES] } },
+    },
+    select: {
+      id: true,
+      externalId: true,
+      audience: true,
+      recipientUserId: true,
+      createdAt: true,
+      acceptedAt: true,
+      container: { select: CONTAINER_SELECT },
+    },
+  });
+  if (
+    !grant ||
+    grant.container.ownerUserId === user.id ||
+    !(await liveGrantStands(grant))
+  )
+    throw notFound();
+  if (grant.acceptedAt !== null) return { accepted: false };
+  const updated = await prisma.$executeRaw`
+    UPDATE "shared_container_grants"
+    SET "accepted_at" = (CURRENT_TIMESTAMP AT TIME ZONE 'UTC')
+    WHERE "id" = ${grant.id} AND "accepted_at" IS NULL`;
+  return { accepted: updated > 0 };
+}
+
 export interface LiveGrantRow {
   id: number;
   externalId: string;
@@ -917,7 +1084,7 @@ function decodeCursor(cursor: string | undefined): number | null {
 /** The live shares the caller can watch now, newest first. */
 export async function listLiveSharesSharedWithMe(
   user: { id: number },
-  params: { cursor?: string; limit?: number },
+  params: { cursor?: string; limit?: number; features?: string[] },
 ): Promise<LiveShareSharedWithMeResult> {
   const before = decodeCursor(params.cursor);
   const limit = params.limit ?? LIVE_SHARE_LIST_DEFAULT_LIMIT;
@@ -952,12 +1119,19 @@ export async function listLiveSharesSharedWithMe(
   const rows = page.slice(0, limit);
   const shares = await sharedWithMeRows(user.id, rows);
   const last = rows.at(-1);
+  const avatarPrefix = liveShareReadAsks(
+    params,
+    LIVE_SHARE_READ_FEATURES.identity,
+  )
+    ? await liveShareAccountAvatarUrlPrefix()
+    : null;
   return {
     shares,
     nextCursor:
       page.length > limit && last !== undefined
         ? Buffer.from(String(last.id), 'utf8').toString('base64url')
         : null,
+    ...(avatarPrefix !== null && { accountAvatarUrlPrefix: avatarPrefix }),
   };
 }
 

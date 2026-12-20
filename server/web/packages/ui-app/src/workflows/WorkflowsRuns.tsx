@@ -18,6 +18,7 @@ import {
   PageSearchFilters,
   PageSearchRow,
   StatusGlyph,
+  TableActionButton,
   TableActionsCell,
   Tooltip,
   pageFilter,
@@ -56,6 +57,7 @@ import {
   primaryWorkflowRunAction,
   workflowRunDurationLabel,
   workflowRunStatusGlyphState,
+  workflowRunStatusLabel,
   workflowRunWhereLabel,
   type WorkflowRunAction,
   type WorkflowRunKind,
@@ -90,6 +92,7 @@ const RUN_MENU_ROWS: Readonly<
   respond: { icon: <MessageIcon />, group: 'chat' },
   'go-to-chat': { icon: <ChatIcon />, group: 'chat' },
   'edit-limit': { icon: <SettingsIcon />, group: 'open' },
+  'review-bot-mode': { icon: <SettingsIcon />, group: 'open' },
   hide: { icon: <EyeOffIcon />, removal: true },
   cancel: { icon: <StopIcon />, destructive: true },
 };
@@ -120,18 +123,28 @@ function afterNextDraw(run: () => void): () => void {
  */
 export function WorkflowRunStatusGlyph({
   status,
+  attention,
 }: {
   readonly status: WorkflowRunStatus;
+  /** A stop that waits on the person shows as Needs you, not Failed. */
+  readonly attention?: WorkflowRunRow['attention'];
 }): JSX.Element {
-  const label = WORKFLOW_RUN_STATUS_LABELS[status];
+  const label = workflowRunStatusLabel(status, attention);
   return (
     <Tooltip label={label}>
       <span
         className="flex h-5 w-4 shrink-0 items-center justify-center"
         data-status={status}
+        data-attention={attention?.kind}
         data-testid="workflows-run-status"
       >
-        <StatusGlyph state={workflowRunStatusGlyphState(status)} />
+        <StatusGlyph
+          state={
+            attention?.kind === 'bot-mode'
+              ? 'needs-you'
+              : workflowRunStatusGlyphState(status)
+          }
+        />
         <span className="sr-only">{label}</span>
       </span>
     </Tooltip>
@@ -282,6 +295,190 @@ function WorkflowRunWhenLine({
   );
 }
 
+export interface WorkflowRunTableRowProps {
+  readonly row: WorkflowRunRow;
+  readonly now: number;
+  readonly locale: string | undefined;
+  readonly busy: boolean;
+  readonly highlighted: boolean;
+  /** The row's recorded output is shown under it. */
+  readonly expanded: boolean;
+  /** Opens the result, or expands the recorded output. */
+  readonly onActivate: (row: WorkflowRunRow) => void;
+  readonly onAction: (row: WorkflowRunRow, action: WorkflowRunAction) => void;
+  readonly renderActions?: (row: WorkflowRunRow) => ReactNode;
+  /** Draws Cancel as an icon action beside More, as the Runs tab does. */
+  readonly cancelAsIcon?: boolean;
+  /** The name wraps instead of truncating. */
+  readonly wrapName?: boolean;
+  /**
+   * Text in place of the name, for a run under its folded row: the time it
+   * started. It keeps the name's test id, so clicking it opens the run.
+   */
+  readonly title?: string;
+  /** Sets the name cell in, under a folded row's name. */
+  readonly indented?: boolean;
+  /**
+   * Names a run on this computer beside its name, as a cloud run's tag
+   * does, for a table with no Where column. The feed sets a local location
+   * only while cloud runs are listed, so it shows only then.
+   */
+  readonly tagLocal?: boolean;
+  /** The cells between the name and the actions. */
+  readonly children: ReactNode;
+}
+
+/**
+ * One run as a table row: the status glyph, the name with its detail line
+ * and recorded output, the host's middle cells, then the row's action and
+ * More. The flat table, the Active table and the history's single and child
+ * rows all draw a run with it.
+ */
+export function WorkflowRunTableRow({
+  row,
+  now,
+  locale,
+  busy,
+  highlighted,
+  expanded,
+  onActivate,
+  onAction,
+  renderActions,
+  cancelAsIcon = false,
+  wrapName = false,
+  title,
+  indented = false,
+  tagLocal = false,
+  children,
+}: WorkflowRunTableRowProps): JSX.Element {
+  const interactive = row.result.available || row.output !== undefined;
+  const primary = primaryWorkflowRunAction(row.actions);
+  const detail =
+    row.detail ?? (row.result.available ? undefined : row.result.reason);
+  return (
+    <DataTableRow
+      data-testid="workflows-run-row"
+      data-run-key={row.key}
+      data-run-kind={row.kind}
+      data-run-status={row.status}
+      data-highlighted={highlighted ? 'true' : undefined}
+      selected={highlighted}
+      focusable={highlighted}
+      verticalAlign="top"
+      aria-expanded={
+        !row.result.available && row.output !== undefined ? expanded : undefined
+      }
+      onActivate={interactive ? (): void => onActivate(row) : undefined}
+    >
+      <DataTableCell tone="primary" overflow={wrapName ? 'wrap' : 'nowrap'}>
+        <div className={`flex min-w-0 gap-2 ${indented ? 'pl-6' : ''}`}>
+          <WorkflowRunStatusGlyph
+            status={row.status}
+            attention={row.attention}
+          />
+          <div className="flex min-w-0 flex-col gap-1">
+            <span className="flex min-w-0 items-center gap-1.5">
+              <span
+                className={`${wrapName ? '' : 'truncate'} fg-primary ${
+                  title === undefined ? REPLAY_MASK_CLASS : 'tabular-nums'
+                }`}
+                data-testid="workflows-run-name"
+              >
+                {title ?? row.name}
+              </span>
+              {/* The Where column is hidden in a narrow table; a cloud run
+                  still says where it ran. */}
+              {row.location === 'cloud' ? (
+                <span
+                  className="shrink-0 text-xs fg-tertiary"
+                  data-testid="workflows-run-location-cloud"
+                >
+                  {WORKFLOW_RUN_LOCATION_LABELS.cloud}
+                </span>
+              ) : tagLocal && row.location === 'local' ? (
+                <span
+                  className="shrink-0 text-xs fg-tertiary"
+                  data-testid="workflows-run-location-local"
+                >
+                  {WORKFLOW_RUN_LOCATION_LABELS.local}
+                </span>
+              ) : null}
+            </span>
+            {detail ? (
+              <span
+                className={`truncate text-xs fg-tertiary ${REPLAY_BLOCK_CLASS}`}
+                data-testid="workflows-run-detail"
+              >
+                {detail}
+              </span>
+            ) : null}
+            <WorkflowRunWhenLine row={row} now={now} locale={locale} />
+            {expanded && row.output !== undefined ? (
+              <div className="pt-1 empty:hidden">
+                <Surface
+                  variant="subtle"
+                  corner="8"
+                  className="overflow-hidden"
+                >
+                  <CodeBlock
+                    variant="document"
+                    inset="compact"
+                    size="xs"
+                    wrap="words"
+                    tone="secondary"
+                    replay="block"
+                    className="max-h-40"
+                    data-testid="workflows-run-output"
+                  >
+                    {row.output}
+                  </CodeBlock>
+                </Surface>
+              </div>
+            ) : null}
+          </div>
+        </div>
+      </DataTableCell>
+      {children}
+      <DataTableCell align="right">
+        <TableActionsCell testId="workflows-run-actions">
+          {renderActions ? (
+            renderActions(row)
+          ) : primary === 'cancel' && cancelAsIcon ? (
+            <TableActionButton
+              label={WORKFLOW_RUN_ACTION_LABELS.cancel}
+              disabled={busy}
+              testId="workflows-run-action-cancel"
+              onClick={(): void => onAction(row, 'cancel')}
+            >
+              <StopIcon size="sm" aria-hidden="true" />
+            </TableActionButton>
+          ) : primary ? (
+            <Button
+              variant="secondary"
+              size="compact"
+              disabled={busy}
+              data-testid={`workflows-run-action-${primary}`}
+              onClick={(): void => onAction(row, primary)}
+            >
+              {WORKFLOW_RUN_ACTION_LABELS[primary]}
+            </Button>
+          ) : null}
+          <WorkflowsRowMenu
+            label={`More actions for ${row.name}`}
+            testId="workflows-run-menu"
+            items={menuWorkflowRunActions(row.actions).map((action) => ({
+              id: action,
+              label: WORKFLOW_RUN_ACTION_LABELS[action],
+              ...RUN_MENU_ROWS[action],
+              onSelect: (): void => onAction(row, action),
+            }))}
+          />
+        </TableActionsCell>
+      </DataTableCell>
+    </DataTableRow>
+  );
+}
+
 export interface WorkflowsRunsTableProps {
   /** Filtered and sorted by the host; drawn in this order. */
   readonly rows: readonly WorkflowRunRow[];
@@ -405,146 +602,42 @@ export const WorkflowsRunsTable = memo(function WorkflowsRunsTable({
           </DataTableHeaderCell>
         </DataTableHead>
         <DataTableBody>
-          {shown.map((row) => {
-            const interactive =
-              row.result.available || row.output !== undefined;
-            const expanded = expandedKey === row.key;
-            const primary = primaryWorkflowRunAction(row.actions);
-            const busy = busyKeys?.has(row.key) === true;
-            const detail =
-              row.detail ??
-              (row.result.available ? undefined : row.result.reason);
-            return (
-              <DataTableRow
-                key={row.key}
-                data-testid="workflows-run-row"
-                data-run-key={row.key}
-                data-run-kind={row.kind}
-                data-run-status={row.status}
-                data-highlighted={highlightKey === row.key ? 'true' : undefined}
-                selected={highlightKey === row.key}
-                focusable={highlightKey === row.key}
-                verticalAlign="top"
-                aria-expanded={
-                  !row.result.available && row.output !== undefined
-                    ? expanded
-                    : undefined
-                }
-                onActivate={interactive ? (): void => activate(row) : undefined}
-              >
-                <DataTableCell tone="primary">
-                  <div className="flex min-w-0 gap-2">
-                    <WorkflowRunStatusGlyph status={row.status} />
-                    <div className="flex min-w-0 flex-col gap-1">
-                      <span className="flex min-w-0 items-center gap-1.5">
-                        <span
-                          className={`truncate fg-primary ${REPLAY_MASK_CLASS}`}
-                          data-testid="workflows-run-name"
-                        >
-                          {row.name}
-                        </span>
-                        {/* The Where column is hidden in a narrow table; a
-                            cloud run still says where it ran. */}
-                        {row.location === 'cloud' ? (
-                          <span
-                            className="shrink-0 text-xs fg-tertiary"
-                            data-testid="workflows-run-location-cloud"
-                          >
-                            {WORKFLOW_RUN_LOCATION_LABELS.cloud}
-                          </span>
-                        ) : null}
-                      </span>
-                      {detail ? (
-                        <span
-                          className={`truncate text-xs fg-tertiary ${REPLAY_BLOCK_CLASS}`}
-                          data-testid="workflows-run-detail"
-                        >
-                          {detail}
-                        </span>
-                      ) : null}
-                      <WorkflowRunWhenLine
-                        row={row}
-                        now={now}
-                        locale={locale}
-                      />
-                      {expanded && row.output !== undefined ? (
-                        <div className="pt-1 empty:hidden">
-                          <Surface
-                            variant="subtle"
-                            corner="8"
-                            className="overflow-hidden"
-                          >
-                            <CodeBlock
-                              variant="document"
-                              inset="compact"
-                              size="xs"
-                              wrap="words"
-                              tone="secondary"
-                              replay="block"
-                              className="max-h-40"
-                              data-testid="workflows-run-output"
-                            >
-                              {row.output}
-                            </CodeBlock>
-                          </Surface>
-                        </div>
-                      ) : null}
-                    </div>
-                  </div>
+          {shown.map((row) => (
+            <WorkflowRunTableRow
+              key={row.key}
+              row={row}
+              now={now}
+              locale={locale}
+              busy={busyKeys?.has(row.key) === true}
+              highlighted={highlightKey === row.key}
+              expanded={expandedKey === row.key}
+              onActivate={activate}
+              onAction={onAction}
+              renderActions={renderActions}
+            >
+              {showKind && (
+                <DataTableCell overflow="truncate" showFrom="md">
+                  {WORKFLOW_RUN_KIND_LABELS[row.kind]}
                 </DataTableCell>
-                {showKind && (
-                  <DataTableCell overflow="truncate" showFrom="md">
-                    {WORKFLOW_RUN_KIND_LABELS[row.kind]}
-                  </DataTableCell>
-                )}
-                <DataTableCell overflow="truncate" showFrom="lg">
-                  {row.starter ? WORKFLOW_RUN_STARTER_LABELS[row.starter] : ''}
-                </DataTableCell>
-                <DataTableCell overflow="truncate" showFrom="xl" replay="mask">
-                  {workflowRunWhereLabel(row)}
-                </DataTableCell>
-                <DataTableCell overflow="truncate" showFrom="sm">
-                  {row.startedAt === undefined
-                    ? ''
-                    : formatRunStarted(row.startedAt, now, locale)}
-                </DataTableCell>
-                <DataTableCell overflow="truncate" showFrom="sm">
-                  <span className="tabular-nums">
-                    {workflowRunDurationLabel(row)}
-                  </span>
-                </DataTableCell>
-                <DataTableCell align="right">
-                  <TableActionsCell testId="workflows-run-actions">
-                    {renderActions ? (
-                      renderActions(row)
-                    ) : primary ? (
-                      <Button
-                        variant="secondary"
-                        size="compact"
-                        disabled={busy}
-                        data-testid={`workflows-run-action-${primary}`}
-                        onClick={(): void => onAction(row, primary)}
-                      >
-                        {WORKFLOW_RUN_ACTION_LABELS[primary]}
-                      </Button>
-                    ) : null}
-                    <WorkflowsRowMenu
-                      label={`More actions for ${row.name}`}
-                      testId="workflows-run-menu"
-                      items={menuWorkflowRunActions(row.actions).map(
-                        (action) => ({
-                          id: action,
-                          label: WORKFLOW_RUN_ACTION_LABELS[action],
-                          ...RUN_MENU_ROWS[action],
-                          onSelect: (): void => onAction(row, action),
-                        }),
-                      )}
-                    />
-                  </TableActionsCell>
-                </DataTableCell>
-              </DataTableRow>
-            );
-          })}
+              )}
+              <DataTableCell overflow="truncate" showFrom="lg">
+                {row.starter ? WORKFLOW_RUN_STARTER_LABELS[row.starter] : ''}
+              </DataTableCell>
+              <DataTableCell overflow="truncate" showFrom="xl" replay="mask">
+                {workflowRunWhereLabel(row)}
+              </DataTableCell>
+              <DataTableCell overflow="truncate" showFrom="sm">
+                {row.startedAt === undefined
+                  ? ''
+                  : formatRunStarted(row.startedAt, now, locale)}
+              </DataTableCell>
+              <DataTableCell overflow="truncate" showFrom="sm">
+                <span className="tabular-nums">
+                  {workflowRunDurationLabel(row)}
+                </span>
+              </DataTableCell>
+            </WorkflowRunTableRow>
+          ))}
         </DataTableBody>
       </DataTableFrame>
       {hiddenLoaded > 0 || hasMore ? (

@@ -46,6 +46,11 @@ export interface OnboardingBotIdentityProps {
   readonly onUseGenerated: (glyph: BotImageGlyph) => void;
   /** A save runs: nothing can change meanwhile. */
   readonly disabled?: boolean;
+  /**
+   * The name field's placeholder; the default Bot's name when absent, as
+   * the onboarding step shows it.
+   */
+  readonly namePlaceholder?: string;
 }
 
 /** The tile's markup as an image source: drawn by the browser, not inserted. */
@@ -78,6 +83,7 @@ export function OnboardingBotIdentity({
   generateAvatar,
   onUseGenerated,
   disabled = false,
+  namePlaceholder = ORCHESTRATOR_LABEL,
 }: OnboardingBotIdentityProps): JSX.Element {
   const describeRef = useRef<HTMLButtonElement>(null);
   const [describing, setDescribing] = useState(false);
@@ -99,7 +105,7 @@ export function OnboardingBotIdentity({
             <TextInput
               {...control}
               value={name}
-              placeholder={ORCHESTRATOR_LABEL}
+              placeholder={namePlaceholder}
               maxLength={nameMaxLength}
               disabled={disabled}
               onChange={(event): void => onNameChange(event.target.value)}

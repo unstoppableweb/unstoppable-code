@@ -17,6 +17,20 @@ const mockPublish = jest.fn();
 jest.mock('../plan-realtime-publish', () => ({
   publishPlanDetailEvent: (...args: unknown[]): unknown => mockPublish(...args),
 }));
+jest.mock('@/lib/brand', () => ({
+  requireBrandForRoute: (): Promise<{ namespace: string }> =>
+    Promise.resolve({ namespace: 'canopy' }),
+}));
+jest.mock('@/lib/canopy-api-auth', () => ({
+  ...jest.requireActual<Record<string, unknown>>('@/lib/canopy-api-auth'),
+  getCurrentCanopyApiUser: (): Promise<{
+    ok: true;
+    user: CurrentCanopyApiUser;
+  }> => Promise.resolve({ ok: true, user: mockUser }),
+}));
+jest.mock('@/lib/observability/api-route', () => ({
+  v1Route: <T>(_label: string, handler: T): T => handler,
+}));
 jest.mock('@/lib/plans/plan-web-session', () => ({
   getCanopyApiUserForWebSession: (): Promise<CurrentCanopyApiUser> =>
     Promise.resolve(mockUser),
@@ -41,9 +55,13 @@ jest.mock('@/lib/web-core/idempotency', () => ({
 }));
 
 import { PublicationSchema } from '@canopy/protocol/canopy-core';
+import type { WirePlanCommentThread } from '@canopy/protocol/plans';
 import type { CurrentCanopyApiUser } from '@/lib/canopy-api-auth';
 import { WEB_CORE_PUBLICATION_OPERATIONS } from '@/lib/web-core/publication-operations';
 import { outcome, webCoreTestSession } from '@/lib/web-core/__tests__/outcome';
+import { GET as getSharedPlanRoute } from '@/app/api/v1/[brandNamespace]/plans/[planId]/route';
+import { planCommentPage } from '../plan-comment-page';
+import { PlanParseError, PlanServiceError } from '../plan-errors';
 import { deleteSharedPlan, deleteSharedPlanRecord } from '../plan-service';
 
 const PLAN_ID = '7b0c3a52-1f7e-4a54-9a59-1f3c9d1e2b40';
@@ -229,5 +247,193 @@ describe('core.publication.delete on the web core (CAN-5904)', () => {
       error: { kind: 'conflict', code: 'core.publication.revisionConflict' },
     });
     expect(mockDeleteMany).not.toHaveBeenCalled();
+  });
+});
+
+describe('shared plan comment paging (CAN-9910)', () => {
+  const mkThread = (id: string, n: number): WirePlanCommentThread => ({
+    id,
+    status: 'open',
+    createdAt: '2026-11-10T09:00:00.000Z',
+    anchor: { quote: 'Plan' },
+    anchorState: 'matched',
+    comments: Array.from({ length: n }, (_, i) => ({
+      id: `c-${String(i)}`,
+      author: 'user' as const,
+      body: 'x'.repeat(4_000),
+      createdAt: '2026-11-10T09:00:00.000Z',
+    })),
+  });
+
+  it('continues a thread past comment offset 999 and validates cursors', () => {
+    const big = mkThread('t-large', 1_030);
+    const empty = mkThread('t-empty', 0);
+    const first = planCommentPage([big], null);
+    expect(first.continued).toBeUndefined();
+    expect(first.nextCursor).toMatch(/^[a-f0-9]{64}\.0\.\d{4,}$/);
+    const splitAt = first.commentThreads[0].comments.length;
+    expect(splitAt).toBeGreaterThan(999);
+    expect(splitAt).toBeLessThan(1_030);
+    const second = planCommentPage([big], first.nextCursor ?? null);
+    expect([second.continued, second.nextCursor]).toEqual([true, undefined]);
+    expect(
+      [first, second].flatMap((p) =>
+        p.commentThreads[0].comments.map((c) => c.id),
+      ),
+    ).toEqual(big.comments.map((c) => c.id));
+    const hash = planCommentPage([big, empty], null).nextCursor?.split('.')[0];
+    expect(hash).toMatch(/^[a-f0-9]{64}$/);
+    for (const bad of [`${hash}.0.0001`, `${hash}.00.1`, `${hash}.0.1030`])
+      expect(() => planCommentPage([big, empty], bad)).toThrow(PlanParseError);
+    expect(() => planCommentPage([big], `${'b'.repeat(64)}.0.0`)).toThrow(
+      PlanServiceError,
+    );
+    expect(planCommentPage([big, empty], `${hash}.1.0`)).toEqual({
+      commentThreads: [empty],
+    });
+  });
+
+  it('pages an oversized thread past offset 999 through GET ?view=comments while keeping reads bounded', async () => {
+    const mkDbComments = (count: number) =>
+      Array.from({ length: count }, (_, i) => ({
+        clientCommentId: `c-${String(i)}`,
+        authorKind: 'USER' as const,
+        body: 'x'.repeat(4_000),
+        createdAt: new Date('2026-11-10T09:00:00.000Z'),
+        authorUser: { externalId: 'u-1', name: 'Creator' },
+      }));
+    const mkDbPlan = (commentCount: number) => ({
+      ...sharedPlanRow({
+        ownerType: 'USER',
+        ownerUserId: 1,
+        ownerOrganizationTeamId: null,
+        ownerOrganizationTeam: null,
+        title: 'Large thread plan',
+        content: '# Plan',
+        contentHash: HASH,
+        diagrams: null,
+        diagramsHash: '',
+        repositories: [],
+        createdByUser: {
+          externalId: 'u-1',
+          name: 'Creator',
+          email: 'creator@example.com',
+        },
+        ownerUser: { externalId: 'u-1', name: 'Creator' },
+      }),
+      commentThreads: [
+        {
+          clientThreadId: 't-large',
+          status: 'OPEN' as const,
+          createdAt: new Date('2026-11-10T09:00:00.000Z'),
+          anchor: { quote: 'Plan' },
+          anchorState: 'MATCHED' as const,
+          comments: mkDbComments(commentCount),
+        },
+      ],
+    });
+    const sliceByInclude = (
+      dbPlan: ReturnType<typeof mkDbPlan>,
+      args: {
+        include?: {
+          commentThreads?: {
+            take?: number;
+            include?: { comments?: { take?: number } };
+          };
+        };
+      },
+    ) => {
+      const threadTake = args.include?.commentThreads?.take;
+      const commentTake = args.include?.commentThreads?.include?.comments?.take;
+      return {
+        ...dbPlan,
+        commentThreads: dbPlan.commentThreads
+          .slice(0, threadTake ?? dbPlan.commentThreads.length)
+          .map((t) => ({
+            ...t,
+            comments: t.comments.slice(0, commentTake ?? t.comments.length),
+          })),
+      };
+    };
+
+    const plan1030 = mkDbPlan(1_030);
+    mockFindUnique.mockImplementation(
+      (args: Parameters<typeof sliceByInclude>[1]) =>
+        Promise.resolve(sliceByInclude(plan1030, args)),
+    );
+    const routeCtx = {
+      params: Promise.resolve({ brandNamespace: 'canopy', planId: PLAN_ID }),
+    };
+    const res1 = await getSharedPlanRoute(
+      new Request(
+        `https://example.test/api/v1/canopy/plans/${PLAN_ID}?view=comments`,
+      ),
+      routeCtx,
+    );
+    expect(res1.status).toBe(200);
+    const page1 = (await res1.json()) as {
+      commentThreads: WirePlanCommentThread[];
+      continued?: boolean;
+      nextCursor?: string;
+    };
+    expect(page1.continued).toBeUndefined();
+    expect(page1.nextCursor).toMatch(/^[a-f0-9]{64}\.0\.\d{4,}$/);
+    expect(page1.commentThreads[0].comments.length).toBeGreaterThan(999);
+    expect(page1.commentThreads[0].comments.length).toBeLessThan(1_030);
+
+    const res2 = await getSharedPlanRoute(
+      new Request(
+        `https://example.test/api/v1/canopy/plans/${PLAN_ID}?view=comments&cursor=${encodeURIComponent(page1.nextCursor ?? '')}`,
+      ),
+      routeCtx,
+    );
+    expect(res2.status).toBe(200);
+    const page2 = (await res2.json()) as {
+      commentThreads: WirePlanCommentThread[];
+      continued?: boolean;
+      nextCursor?: string;
+    };
+    expect([page2.continued, page2.nextCursor]).toEqual([true, undefined]);
+    expect(
+      [page1, page2].flatMap((p) =>
+        p.commentThreads[0].comments.map((c) => c.id),
+      ),
+    ).toEqual(Array.from({ length: 1_030 }, (_, i) => `c-${String(i)}`));
+
+    // Verify reads remain bounded (take is explicitly set and caps >2000 rows).
+    const lastFindArgs = mockFindUnique.mock.calls.at(-1)?.[0] as {
+      include?: {
+        commentThreads?: {
+          take?: number;
+          include?: { comments?: { take?: number } };
+        };
+      };
+    };
+    const commentTake =
+      lastFindArgs?.include?.commentThreads?.include?.comments?.take;
+    expect(commentTake).toBe(2_000);
+    const plan2050 = mkDbPlan(2_050);
+    mockFindUnique.mockImplementation(
+      (args: Parameters<typeof sliceByInclude>[1]) =>
+        Promise.resolve(sliceByInclude(plan2050, args)),
+    );
+    const collected: string[] = [];
+    let cursor: string | undefined;
+    for (let step = 0; step < 5; step++) {
+      const url = cursor
+        ? `https://example.test/api/v1/canopy/plans/${PLAN_ID}?view=comments&cursor=${encodeURIComponent(cursor)}`
+        : `https://example.test/api/v1/canopy/plans/${PLAN_ID}?view=comments`;
+      const res = await getSharedPlanRoute(new Request(url), routeCtx);
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as {
+        commentThreads: WirePlanCommentThread[];
+        nextCursor?: string;
+      };
+      collected.push(...body.commentThreads[0].comments.map((c) => c.id));
+      cursor = body.nextCursor;
+      if (!cursor) break;
+    }
+    expect(cursor).toBeUndefined();
+    expect(collected).toHaveLength(2_000);
   });
 });

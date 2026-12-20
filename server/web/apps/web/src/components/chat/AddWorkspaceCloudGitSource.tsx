@@ -1,9 +1,8 @@
 'use client';
 
 // ---------------------------------------------------------------------------
-// The repository sources of Add project (REG-3021): GitHub, URL and Create
-// new, beside Cowork, in the cloud destination. In an organization
-// (REG-3091) only the organization's own GitHub installation is offered.
+// Add project offers GitHub, URL and Create new in its repository step
+// (REG-3021). Organizations use their own GitHub installation (REG-3091).
 //
 // `useAddWorkspaceCloudGit` holds what the user chose and typed, restores it
 // from this account's create draft after the GitHub round-trip, writes it back
@@ -33,11 +32,12 @@ import {
   useState,
   type JSX,
 } from 'react';
-import { ControlButton } from '@canopy/ui-shared/components';
 import {
   ChoiceField,
   FormField,
-  GitHubRepositoryPicker,
+  Button,
+  ControlButton,
+  ProjectRepositoryPicker,
   LoadingSpinner,
   Notice,
   NoticeButton,
@@ -107,12 +107,7 @@ export function isAddWorkspaceRepositorySource(
 
 export const ADD_WORKSPACE_SOURCE_COPY = {
   sourceGroup: 'Repository source',
-  sourceLabel: 'Source',
-  projectType: 'Project type',
-  coworkDescription: 'Work with chats and files.',
-  githubDescription: 'Work with a repository.',
   repositories: 'Repositories',
-  github: 'GitHub',
   url: 'URL',
   createNew: 'Create new',
   account: 'GitHub account',
@@ -263,6 +258,7 @@ export function isGitHubCloudConnectionChangedCode(
 // ---------------------------------------------------------------------------
 
 export interface AddWorkspaceRepositoryInputs {
+  readonly projectName: string;
   /** The account explicitly chosen; null lets a single usable one stand. */
   readonly installationId: string | null;
   readonly url: string;
@@ -272,6 +268,7 @@ export interface AddWorkspaceRepositoryInputs {
 }
 
 const EMPTY_INPUTS: AddWorkspaceRepositoryInputs = {
+  projectName: '',
   installationId: null,
   url: '',
   newRepoName: '',
@@ -280,15 +277,14 @@ const EMPTY_INPUTS: AddWorkspaceRepositoryInputs = {
   newRepoDescription: '',
 };
 
+type ListedRepository = GitHubCloudRepositories['repositories'][number];
+
 interface RepositorySelection {
-  /**
-   * The listing the repository was chosen in. A choice belongs to that
-   * listing: a new search, account, connection generation or user starts it
-   * over. `null` is a choice restored from the draft, adopted by the first
-   * listing that loads.
-   */
-  readonly listKey: string | null;
-  readonly providerRepoId: string;
+  // A confirmed choice survives a different search, but only within this
+  // account, installation and verified connection. Draft IDs must be checked
+  // against the first loaded listing before becoming a selection.
+  readonly scope: string;
+  readonly row: ListedRepository;
 }
 
 /** What a submit sends: the project name and the repository source. */
@@ -323,11 +319,14 @@ export interface AddWorkspaceCloudGit {
    */
   readonly organizationNotice: AddWorkspaceOrgGitHubNotice | null;
   readonly source: AddWorkspaceCloudSource;
-  /** Last GitHub sub-option; selecting Cowork leaves it available to return to. */
+  /** Keep the last GitHub tab across a trip back to the action list. */
   readonly lastRepositorySource: AddWorkspaceRepositorySource;
-  /** The chosen repository source while offered, else null (Cowork). */
+  /** The chosen repository source while offered, else null (name only). */
   readonly repositorySource: AddWorkspaceRepositorySource | null;
-  readonly selectSource: (source: AddWorkspaceCloudSource) => void;
+  readonly selectSource: (
+    source: AddWorkspaceCloudSource,
+    url?: string,
+  ) => void;
   readonly inputs: AddWorkspaceRepositoryInputs;
   /** The account in effect: the chosen one, else the single usable one. */
   readonly installationId: string | null;
@@ -335,8 +334,9 @@ export interface AddWorkspaceCloudGit {
   readonly selectAccount: (installationId: string) => void;
   readonly search: string;
   readonly setSearch: (value: string) => void;
-  readonly selectedRepositoryId: string | null;
+  readonly selectedRepository: ListedRepository | undefined;
   readonly selectRepository: (providerRepoId: string) => void;
+  readonly setProjectName: (name: string) => void;
   readonly setUrl: (value: string) => void;
   readonly setNewRepoName: (value: string) => void;
   readonly setNewRepoPrivate: (value: boolean) => void;
@@ -386,6 +386,7 @@ function draftInputs(
   providerRepoId: string | null,
 ): RepositoryCreateDraftInputs {
   return {
+    ...(inputs.projectName === '' ? {} : { projectName: inputs.projectName }),
     ...(inputs.installationId === null
       ? {}
       : { installationId: inputs.installationId }),
@@ -425,6 +426,7 @@ function restoreDraft(cloudGit: AddProjectCloudGit | undefined): RestoredDraft {
   return {
     source,
     inputs: {
+      projectName: inputs.projectName ?? '',
       installationId: inputs.installationId ?? null,
       url: inputs.url ?? '',
       newRepoName: inputs.newRepoName ?? '',
@@ -543,11 +545,8 @@ export function useAddWorkspaceCloudGit({
         : 'github',
     );
   const [inputs, setInputs] = useState(restored.inputs);
-  const [selection, setSelection] = useState<RepositorySelection | null>(
-    restored.providerRepoId === null
-      ? null
-      : { listKey: null, providerRepoId: restored.providerRepoId },
-  );
+  const [selection, setSelection] = useState<RepositorySelection | null>(null);
+  const [restoreId, setRestoreId] = useState(restored.providerRepoId);
   const [search, setSearchValue] = useState('');
 
   const offered = cloudGit !== undefined && controller !== null;
@@ -588,12 +587,27 @@ export function useAddWorkspaceCloudGit({
     enabled: repositorySource === 'create-new' && accountReady,
   });
 
-  // A choice restored from the draft belongs to the first listing that loads.
-  if (selection?.listKey === null && listing.loaded) {
-    setSelection({ ...selection, listKey: listing.listKey });
+  const scope = JSON.stringify([cloudGit?.userId, installationId, generation]);
+  const availableRow = (id: string): ListedRepository | undefined =>
+    listing.repositories.find(
+      (row) =>
+        row.providerRepoId === id && repositoryUnavailableReason(row) === null,
+    );
+  if (restoreId !== null && listing.loaded) {
+    const row = availableRow(restoreId);
+    if (row) setSelection({ scope, row });
+    setRestoreId(null);
   }
-  const selectedRepositoryId =
-    selection?.listKey === listing.listKey ? selection.providerRepoId : null;
+  const confirmed = selection?.scope === scope ? selection.row : undefined;
+  // A newer listing can revoke eligibility even while the sheet is open.
+  const current =
+    confirmed &&
+    listing.repositories.find(
+      (row) => row.providerRepoId === confirmed.providerRepoId,
+    );
+  if (current && repositoryUnavailableReason(current)) setSelection(null);
+  const selectedRepository = current ?? confirmed;
+  const selectedRepositoryId = selectedRepository?.providerRepoId ?? null;
 
   useConnectionChangeCheck(
     controller,
@@ -623,16 +637,22 @@ export function useAddWorkspaceCloudGit({
     persist(source, next, selectedRepositoryId);
   };
 
-  const selectSource = (next: AddWorkspaceCloudSource): void => {
+  const selectSource = (next: AddWorkspaceCloudSource, url?: string): void => {
     if (next === source) return;
+    // A URL entered on New project and the move to GitHub must survive
+    // the connection round trip as a single draft update.
+    const nextInputs = url === undefined ? inputs : { ...inputs, url };
+    if (nextInputs !== inputs) setInputs(nextInputs);
     setSource(next);
     if (isAddWorkspaceRepositorySource(next)) setLastRepositorySource(next);
-    persist(next, inputs, selectedRepositoryId);
+    persist(next, nextInputs, selectedRepositoryId);
     onSourceChange(next);
   };
 
   const selectRepository = (providerRepoId: string): void => {
-    setSelection({ listKey: listing.listKey, providerRepoId });
+    const row = availableRow(providerRepoId);
+    if (!row) return;
+    setSelection({ scope, row });
     persist(source, inputs, providerRepoId);
   };
 
@@ -649,6 +669,8 @@ export function useAddWorkspaceCloudGit({
             installationId: installationId ?? inputs.installationId,
           };
     setInputs(patched);
+    setSelection(null);
+    setRestoreId(null);
     if (next === 'github') setSearchValue(name);
     setSource(next);
     setLastRepositorySource(next);
@@ -662,14 +684,7 @@ export function useAddWorkspaceCloudGit({
     installationId,
     inputs,
     parsedUrl,
-    selectedRow:
-      selectedRepositoryId === null
-        ? undefined
-        : listing.repositories.find(
-            (row) =>
-              row.providerRepoId === selectedRepositoryId &&
-              repositoryUnavailableReason(row) === null,
-          ),
+    selectedRow: selectedRepository,
     capability,
   });
 
@@ -684,15 +699,23 @@ export function useAddWorkspaceCloudGit({
     installationId,
     accounts,
     selectAccount: (next) => {
-      // A choice of repository belongs to the account it was made in.
+      if (next === installationId) return;
+      setSelection(null);
+      setRestoreId(null);
+      setSearchValue('');
       const patched = { ...inputs, installationId: next };
       setInputs(patched);
       persist(source, patched, null);
     },
     search,
     setSearch: setSearchValue,
-    selectedRepositoryId,
+    selectedRepository,
     selectRepository,
+    setProjectName: (projectName) => {
+      // A name alone belongs to the form. Persist it only for a GitHub round trip.
+      if (source === 'cowork') setInputs({ ...inputs, projectName });
+      else updateInputs({ projectName });
+    },
     setUrl: (url) => updateInputs({ url }),
     setNewRepoName: (newRepoName) => updateInputs({ newRepoName }),
     setNewRepoPrivate: (newRepoPrivate) => updateInputs({ newRepoPrivate }),
@@ -898,10 +921,22 @@ function AccountChoices({
 
 function RepositoryChoice({
   state,
+  onEdit,
 }: {
   readonly state: AddWorkspaceCloudGit;
+  readonly onEdit: () => void;
 }): JSX.Element {
-  const { listing } = state;
+  const { listing, selectedRepository } = state;
+  const [open, setOpen] = useState(false);
+  const hasSelection = selectedRepository !== undefined;
+  // A return from GitHub can mount both dialogs together. Let the base
+  // register its portal and focus target before presenting the sheet.
+  useEffect(() => {
+    if (hasSelection) return;
+    const frame = requestAnimationFrame(() => setOpen(true));
+    return () => cancelAnimationFrame(frame);
+  }, [hasSelection]);
+  const [previousSearch, setPreviousSearch] = useState(state.search);
   const view = describeRepositoryListing({
     nextCursor: listing.nextCursor,
     searchIncomplete: listing.searchIncomplete,
@@ -909,26 +944,53 @@ function RepositoryChoice({
     query: listing.appliedQuery,
   });
   return (
-    <GitHubRepositoryPicker
-      testId="chat-add-workspace-repo"
-      repositories={listing.repositories.map(repositoryPickerRow)}
-      totalCount={listing.totalCount}
-      loading={listing.loading}
-      error={listing.failure?.message ?? ''}
-      search={state.search}
-      onSearchChange={state.setSearch}
-      selectedId={state.selectedRepositoryId}
-      onSelect={state.selectRepository}
-      onRetry={listing.retry}
-      paging={{
-        hasMore: view.hasMore,
-        loadingMore: listing.loadingMore,
-        error: listing.pageFailure?.message,
-        onLoadMore: listing.loadMore,
-      }}
-      noMatchMessage={view.noMatchMessage}
-      notice={listing.loaded ? view.notice : undefined}
-    />
+    <>
+      <div className="flex items-center justify-between gap-3">
+        <span className="truncate text-s">
+          {selectedRepository?.fullName ?? 'Repository'}
+        </span>
+        <Button
+          type="button"
+          size="compact"
+          onClick={() => {
+            setPreviousSearch(state.search);
+            setOpen(true);
+          }}
+        >
+          Browse
+        </Button>
+      </div>
+      {open && (
+        <ProjectRepositoryPicker
+          mode="single"
+          cancel={() => {
+            state.setSearch(previousSearch);
+            setOpen(false);
+          }}
+          confirm={(id) => {
+            state.selectRepository(id);
+            onEdit();
+            setOpen(false);
+          }}
+          testId="chat-add-workspace-repo"
+          repositories={listing.repositories.map(repositoryPickerRow)}
+          loading={listing.loading}
+          error={listing.failure?.message ?? ''}
+          search={state.search}
+          onSearchChange={state.setSearch}
+          selectedId={selectedRepository?.providerRepoId ?? null}
+          retry={listing.retry}
+          paging={{
+            hasMore: view.hasMore,
+            loadingMore: listing.loadingMore,
+            error: listing.pageFailure?.message,
+            onLoadMore: listing.loadMore,
+          }}
+          noMatchMessage={view.noMatchMessage}
+          notice={listing.loaded ? view.notice : undefined}
+        />
+      )}
+    </>
   );
 }
 
@@ -1237,7 +1299,11 @@ export function AddWorkspaceCloudGitSource({
             {...stepSelection}
           />
           {source === 'github' && state.accountReady ? (
-            <RepositoryChoice state={state} />
+            <RepositoryChoice
+              key={state.installationId}
+              state={state}
+              onEdit={onEdit}
+            />
           ) : null}
           {source === 'create-new' ? (
             <CreateNewFields

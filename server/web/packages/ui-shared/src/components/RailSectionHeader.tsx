@@ -23,7 +23,7 @@ export interface RailSectionHeaderProps extends RailSectionHeaderFrameProps {
   readonly menuContentTestId?: string;
   readonly menuFiltered?: boolean;
   readonly actionsDisabled?: boolean;
-  readonly onCreate?: () => void;
+  readonly onCreate?: (anchor: HTMLButtonElement) => void;
   readonly createRevealed?: boolean;
   readonly createTestId?: string;
   readonly createDataAttrs?: Record<`data-${string}`, string>;
@@ -135,7 +135,7 @@ export const RailSectionHeader = forwardRef<
         {onCreate && (
           <RailIconButton
             icon={PlusMediumIcon}
-            onClick={onCreate}
+            onClick={(event) => onCreate(event.currentTarget)}
             aria-label={createLabel}
             title={createLabel}
             data-testid={createTestId}

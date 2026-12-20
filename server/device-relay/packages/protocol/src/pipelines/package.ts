@@ -626,6 +626,23 @@ export function canonicalizePipelinePackageManifest(
   return JSON.stringify(canonicalManifestObject(manifest));
 }
 
+/**
+ * CAN-9911: a verified package's cache folder under the cache root
+ * (`<data>/pipeline-packages/v1`), as path segments: `packages/<digest
+ * body>`. Its writer (execution-engine's package cache) and its readers (the
+ * daemon's skill materializer) share this one layout. Rejects any digest that
+ * fails {@link isPipelinePackageDigest} so unvalidated input cannot escape
+ * the `packages/` directory.
+ */
+export function pipelinePackageCacheSegments(
+  digest: string,
+): readonly [string, string] {
+  if (!isPipelinePackageDigest(digest)) {
+    throw new RangeError('Invalid pipeline package digest');
+  }
+  return ['packages', digest.slice('pp:v1:'.length)];
+}
+
 export async function computePipelinePackageDigest(
   manifest: PipelinePackageManifestV1,
 ): Promise<string> {

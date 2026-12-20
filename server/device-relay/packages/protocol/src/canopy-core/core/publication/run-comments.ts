@@ -42,6 +42,9 @@ import { PUBLICATION_SHARE_ERROR_CODES } from './plan-sharing';
  * share watches its run, an unshare stops, focus asks for an early poll, and
  * `events` streams each observed change, which desktop relays as
  * runs:comments:updated.
+ *
+ * `core.publication.run.unshare` (CAN-9910): desktop's runs:unshare. The
+ * daemon deletes the hosted run and ends its watch in one call.
  */
 
 const RevisionSchema = PublicationSchema.shape.revision;
@@ -368,6 +371,17 @@ export const PublicationCommentWatchParamsSchema = z.strictObject({
 
 export const PublicationCommentUnwatchParamsSchema = z.strictObject(ChatParams);
 
+/** The shared chat whose hosted run `core.publication.run.unshare` deletes. */
+export const PublicationRunUnshareParamsSchema = z.strictObject(ChatParams);
+
+export const PublicationRunUnshareResultSchema = z.strictObject({
+  /** False when the Cloud had no such run for this account (its 404). */
+  unshared: z.boolean(),
+});
+export type PublicationRunUnshareResult = z.output<
+  typeof PublicationRunUnshareResultSchema
+>;
+
 export const CORE_PUBLICATION_COMMENT_WATCH_INSTRUCTION_DEFINITIONS =
   defineCanopyInstructionRegistry('core', {
     // Watch (or re-watch) a shared run: a new hosted run starts with nothing
@@ -398,6 +412,19 @@ export const CORE_PUBLICATION_COMMENT_WATCH_INSTRUCTION_DEFINITIONS =
       ...comment,
       params: z.strictObject({}),
       result: z.strictObject({ started: z.boolean() }),
+      error: WatchErrorSchema,
+      idempotency: 'inherent',
+      requiredGrants: [PUBLICATION_GRANTS.write],
+    }),
+    // Stop sharing a chat's run (CAN-9910, desktop's runs:unshare): the
+    // hosted run is hard-deleted by the chat's clientLocalRunId as the
+    // caller's expected account, then the chat stops being watched, so the
+    // registry's single writer also ends the watch. 'inherent': the delete is
+    // keyed by the chat, and a repeat answers `unshared: false`.
+    'core.publication.run.unshare': defineCanopyInstruction({
+      ...comment,
+      params: PublicationRunUnshareParamsSchema,
+      result: PublicationRunUnshareResultSchema,
       error: WatchErrorSchema,
       idempotency: 'inherent',
       requiredGrants: [PUBLICATION_GRANTS.write],

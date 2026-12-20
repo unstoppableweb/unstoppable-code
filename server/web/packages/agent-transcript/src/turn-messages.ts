@@ -14,6 +14,7 @@ import type {
   CompactionInfoBlock,
   FileReference,
   LiveShareCommentBlock,
+  LiveSharePresenceBlock,
   PersistedChatBlock,
   PersistedUserMessageSource,
   VoiceTurnBlock,
@@ -65,6 +66,8 @@ export type TurnBlock =
   | VoiceTurnBlock
   // Display-only: a live share viewer's message (CAN-10119).
   | LiveShareCommentBlock
+  // Display-only: a live share arrival or departure line (CAN-10563).
+  | LiveSharePresenceBlock
   // Compaction marker (mirrors {@link CompactionInfoBlock} from persisted
   // transcripts). Included so the renderer's `DisplayMessage[]` →
   // `TurnMessage[]` conversion does not have to filter the variant out;

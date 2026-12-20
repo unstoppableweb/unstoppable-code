@@ -513,6 +513,28 @@ export const APP_ERROR_CATALOG = {
     },
     summary: 'Old MCP server removal incomplete after its references moved',
   },
+  // A device MCP server delete that a step stopped (CAN-8607, CAN-10242).
+  // Kept as fix_first: the delete's retry directive is `never`. The daemon
+  // removes the server before main clears its sign-ins, so
+  // `sign_in_not_cleared` means "removed; sign-in not cleared".
+  'external.mcp_server_sign_in_not_cleared': {
+    kind: 'external',
+    recovery: 'fix_first',
+    copy: {
+      title: "Deleted this MCP server, but couldn't clear its saved sign-in.",
+      description: 'Its saved sign-in may still be stored on this computer.',
+    },
+    summary: 'MCP server deleted; its sign-ins were not cleared after it',
+  },
+  'external.mcp_server_delete_incomplete': {
+    kind: 'external',
+    recovery: 'fix_first',
+    copy: {
+      title: "Couldn't finish deleting this MCP server.",
+      description: "Use Repair to check what's left.",
+    },
+    summary: 'MCP server delete stopped before it finished',
+  },
   // Expected share-install refusals (CAN-10090), classified by main's IPC
   // rejection mapping. Nothing was installed. The pinned-version copy joined
   // equals the sentence the importer throws (SHARED_PLUGIN_PIN_UNAVAILABLE).

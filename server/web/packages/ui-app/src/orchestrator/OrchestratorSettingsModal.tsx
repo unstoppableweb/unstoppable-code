@@ -47,6 +47,11 @@ export interface OrchestratorSettingsModalProps {
    * host serves the agent's terms and Slack is enabled there.
    */
   readonly sections?: readonly SettingsTab[];
+  /**
+   * The tab the dialog opens on. The first tab when absent, or when it names
+   * a tab this dialog doesn't show.
+   */
+  readonly initialTab?: SettingsTab;
   /** The first tab's label; "Defaults" when absent. */
   readonly defaultsLabel?: string;
   /** An action above the instructions editor ("Insert orchestration guidance"). */
@@ -123,6 +128,7 @@ export function OrchestratorSettingsModal({
   onClose,
   title = ORCHESTRATOR_LABEL,
   sections,
+  initialTab,
   defaultsLabel,
   instructionsAction,
   triggers,
@@ -185,7 +191,7 @@ export function OrchestratorSettingsModal({
       : tab,
   );
   const [chosenTab, setActiveTab] = useState<SettingsTab>(
-    tabs[0]?.id ?? 'defaults',
+    initialTab ?? tabs[0]?.id ?? 'defaults',
   );
   const activeTab = tabs.some((tab) => tab.id === chosenTab)
     ? chosenTab

@@ -1,65 +1,7 @@
 'use client';
 
-import {
-  ControlButton,
-  ProjectChoiceCard,
-  ProjectDestinationCard,
-} from '@canopy/ui-shared/components';
-
-// ---------------------------------------------------------------------------
-// One modal behind the sidebar's single "+" (REG-2818).
-//
-// Unifying the workspaces list (REG-2817) left two creation affordances sitting
-// side by side in one header: the former Cloud section's "New workspace" action
-// and the remote-clone "+". The list no longer says which one a row came from,
-// so neither does the entry point — the destination choice moves inside.
-//
-// An unavailable destination is DISABLED rather than hidden, so the set of
-// places a workspace can live reads the same in every state. The exception is a
-// destination the deployment does not have at all (the cloud flag off), which is
-// a kill switch rather than a runtime condition: advertising it would be
-// offering something no retry can reach.
-//
-// A destination has THREE states here, not two: available, unavailable, and
-// not-yet-known. The third one is why `checking` exists. The host resolves the
-// remote link asynchronously, so a dialog that renders unavailability the
-// moment it mounts publishes a verdict it has not reached — the device tile
-// read "not connected" on open and then grew a Connect button once the session
-// fetch landed. A spinner in the line the verdict will occupy says the true
-// thing for that window, and the tile resolves in place rather than reflowing.
-//
-// The device destination carries the pairing action in its unavailable state —
-// "no device is connected" is the one unavailability the user can fix without
-// leaving the dialog. The remedy sits INSIDE that destination's card, directly
-// beneath the status line that states the problem: a Connect button floating
-// between the grid and the Name field belonged to neither, and told the one
-// fixable state twice. (The sidebar's own card, REG-2814, is the other half of
-// this same concept and is unaffected.)
-//
-// That nesting is why a destination is a wrapper `<div>` around its control
-// rather than one button: a `<button>` cannot contain a `<button>`.
-//
-// It is also why the grid is a `role="group"` of `aria-pressed` toggles instead
-// of a `radiogroup` of radios. A radiogroup's only permitted owned children are
-// radios, so a Connect button inside a card would make the group an
-// `aria-required-children` violation — and a `role="radio"` is a leaf role that
-// may not own a focusable child either, so there is no arrangement that keeps
-// radio semantics with the button in the card.
-//
-// Name the cost rather than implying this is a strict win: a toggle group does
-// not announce set size and position ("1 of 2"), and does not carry the
-// mutual-exclusivity contract a radiogroup does. What makes it the better trade
-// here is that this grid never honoured that contract anyway — there is no
-// roving tabindex and no arrow-key handling, so every tile has always been
-// separately tabbable. `radiogroup` was promising keyboard behaviour the markup
-// does not implement.
-//
-// The card wears the chrome; the toggle owns the selection, the tile's padding
-// and hover fill (so paint and hit area are one rectangle), its own
-// `focus-ring`, and the `chat-add-workspace-destination-{id}` testid that
-// `chat-page.test.tsx` and `portal-add-workspace.spec.mjs` both select on.
-// ---------------------------------------------------------------------------
-
+// Cloud creates a project from a name or GitHub. A paired device can
+// clone a URL. Never submit the field from one destination to the other.
 import {
   useEffect,
   useId,
@@ -70,6 +12,7 @@ import {
   type JSX,
   type ReactNode,
 } from 'react';
+import { cloudWorkspaceLocalId } from '@/lib/cloud-client/cloud-snapshot';
 import {
   CLOUD_BACKEND_LABEL,
   REMOTE_CONTROL_LABEL,
@@ -84,24 +27,28 @@ import {
   RepositoryCloneError,
   Button,
   FormField,
-  DialogModal,
+  AddProjectDialog,
+  Disclosure,
+  ProjectNameInput,
+  saveProjectAppearance,
+  type ProjectAppearance,
+  ProjectRepositoryInput,
+  ProjectSources,
+  type ProjectSource,
   LoadingSpinner,
   TextInput,
   ErrorBanner,
   StartingPointChip,
 } from '@canopy/ui-shared/components';
-import {
-  BuildingIcon,
-  CloudBackendIcon,
-  DeviceBackendIcon,
-} from '@canopy/ui-shared/icons';
+import { CloudBackendIcon, DeviceBackendIcon } from '@canopy/ui-shared/icons';
 import {
   OrgRepositoryOwnerNotice,
   orgRepositoryOwnerNoticeCopy,
   orgRepositoryOwnerSwitchFailure,
 } from '@canopy/ui-app';
 import {
-  orgProjectCatalogOption,
+  OrgProjectChooser,
+  type OrgProjectSelection,
   useOrgProjectCatalogWithheld,
 } from '@canopy/ui-app/org-project-catalog';
 import type {
@@ -109,6 +56,7 @@ import type {
   OrgRepositoryOwnerMatch,
 } from '@canopy/protocol/org-projects';
 import type { WorkspaceContextOrganizationRole } from '@canopy/protocol/workspace-context';
+import { GITHUB_REPOSITORY_URL_MAX_LENGTH } from '@/lib/github/repository-url';
 import { GitHubCloudConnectionScope } from '@/components/github-cloud/GitHubCloudConnectionScope';
 import type { GitHubCloudConnectionController } from '@/components/github-cloud/use-github-cloud-connection';
 import { CONNECT_DEVICE_LABEL } from './connect-device-label';
@@ -213,7 +161,7 @@ export interface AddWorkspaceDestinationConfig {
    *
    * Distinct from an omitted `onCreate` on its own, which means the answer is
    * in and it is no. Collapsing the two states let the dialog open on a
-   * verdict it had not reached: the device tile stated "not connected" from
+   * verdict it had not reached: the device row stated "not connected" from
    * the first frame and then, seconds later, grew a Connect button (or went
    * live) when the session fetch landed. A user who read the first frame was
    * told something that was not yet true.
@@ -276,7 +224,7 @@ type OrgOwnerNudgeState =
 
 const IDLE_ORG_OWNER_NUDGE: OrgOwnerNudgeState = { phase: 'idle' };
 
-/** The selected organization's catalog, as the tile policy reads it. */
+/** The selected organization's catalog, as the availability policy reads it. */
 export interface AddWorkspaceOrgCatalogPolicy {
   /** The selected organization's role; `undefined` while unresolved. */
   readonly role: WorkspaceContextOrganizationRole | undefined;
@@ -287,6 +235,7 @@ export interface AddWorkspaceOrgCatalogPolicy {
 }
 
 export interface AddWorkspaceDialogProps {
+  readonly sidebarAnchor?: HTMLButtonElement | undefined;
   readonly onClose: () => void;
   /** Account/session/scope identity, independent of device availability. */
   readonly submissionIdentity?: string;
@@ -296,7 +245,7 @@ export interface AddWorkspaceDialogProps {
    * exactly as it was. It never applies to the cloud destination.
    */
   readonly orgOwnerNudge?: AddWorkspaceOrgOwnerNudge;
-  /** Omitted ⇒ not offered at all. See the kill-switch note above. */
+  /** Omitted when this deployment does not offer cloud projects. */
   readonly cloud?: AddWorkspaceDestinationConfig;
   /** Omitted ⇒ not offered at all. */
   readonly device?: AddWorkspaceDestinationConfig;
@@ -309,7 +258,7 @@ export interface AddWorkspaceDialogProps {
    *
    * Present, the dialog mounts ONE GitHub for cloud controller for its whole
    * lifetime (keyed by `userId`), shared by every source, and the cloud
-   * destination offers Cowork, GitHub, URL and Create new. In an
+   * destination offers the name field and optional repository setup. In an
    * organization only the organization's GitHub installation is offered
    * (REG-3091).
    */
@@ -337,18 +286,15 @@ export interface AddWorkspaceDialogProps {
   /** Member-visible Team and Organization templates, grouped separately. */
   readonly sharedTemplates?: readonly WorkspaceTemplateShareSummary[];
   /**
-   * The selected organization (CAN-3537). The dialog then opens on the
-   * organization's catalog, which is the first tile of the row, as on
-   * desktop. The organization-owned destinations (cloud only) are the tiles
-   * beside it; with none, the catalog tile stands alone. The host renders the
-   * catalog: the shared `OrgProjectCatalogList`.
+   * Organization projects can only be created in the cloud.
    */
   readonly organization?: {
     readonly name: string;
-    readonly catalog: ReactNode;
+    readonly catalog: (selection: OrgProjectSelection) => ReactNode;
+    readonly catalogHandoff?: { readonly projectId: string } | null;
     /**
      * What decides whether a member skips an empty catalog (CAN-3984).
-     * Absent, the catalog tile is always offered.
+     * Absent, the catalog is always offered.
      */
     readonly catalogPolicy?: AddWorkspaceOrgCatalogPolicy;
     /**
@@ -362,11 +308,6 @@ export interface AddWorkspaceDialogProps {
 interface Destination {
   readonly id: AddWorkspaceDestinationId;
   readonly label: string;
-  readonly summary: string;
-  readonly icon: JSX.Element;
-  readonly fieldLabel: string;
-  readonly placeholder: string;
-  readonly hint: string;
   /** Mirrors the destination's own server-side limit, so the field cannot
    * accept input that is guaranteed to fail the round trip. */
   readonly maxLength: number;
@@ -420,6 +361,7 @@ interface AddWorkspaceDialogBodyProps extends AddWorkspaceDialogProps {
 }
 
 function AddWorkspaceDialogBody({
+  sidebarAnchor,
   onClose,
   cloud,
   device,
@@ -434,20 +376,19 @@ function AddWorkspaceDialogBody({
   orgOwnerNudge,
   submissionIdentity,
 }: AddWorkspaceDialogBodyProps): JSX.Element {
-  // An organization opens on its catalog; picking a destination tile leaves it.
-  const [catalogSelected, setCatalogSelected] = useState(true);
+  // The catalog remains the fallback when no creation destination is available.
+  const [catalogSelected, setCatalogSelected] = useState(
+    Boolean(sidebarAnchor && organization),
+  );
+  const [gitUrl, setGitUrl] = useState('');
   const valueFieldId = useId();
+  const formId = useId();
   const destinations = useMemo<readonly Destination[]>(() => {
     const entries: Destination[] = [];
     if (cloud) {
       entries.push({
         id: 'cloud',
         label: CLOUD_BACKEND_LABEL,
-        summary: 'Runs on our servers. No device needed.',
-        icon: <CloudBackendIcon size="sm" />,
-        fieldLabel: 'Name',
-        placeholder: '',
-        hint: 'Chats in a project share one sandbox and its files.',
         // `MAX_NAME_LENGTH` in apps/web/src/app/api/cloud/workspaces/route.ts.
         maxLength: 256,
         pendingLabel: 'Creating…',
@@ -462,17 +403,6 @@ function AddWorkspaceDialogBody({
       entries.push({
         id: 'device',
         label: REMOTE_CONTROL_LABEL,
-        // Describes the DESTINATION, not this form's one way of filling it.
-        // "against a cloned repository" was both jargon and a narrower claim
-        // than the destination makes: a project on a connected device does not
-        // have to be code at all. The clone belongs to the field below, which
-        // is where it is still stated.
-        summary:
-          'Runs on the device you connected, with your own files and tools.',
-        icon: <DeviceBackendIcon size="sm" />,
-        fieldLabel: 'Git repository URL',
-        placeholder: 'https://github.com/org/repo.git',
-        hint: 'Your device makes its own copy and names the project after it.',
         // No server-side cap on the remote URL; this is a sanity bound.
         maxLength: 512,
         pendingLabel: 'Cloning…',
@@ -485,21 +415,39 @@ function AddWorkspaceDialogBody({
   const firstAvailable = destinations.find(
     (entry) => entry.config.onCreate !== undefined,
   );
-  // The draft is SCOPED to the destination it was typed for. A "Git repository
-  // URL" and a project "Name" are not interchangeable, and the effective
-  // destination can change without the user touching anything (see `selected`),
-  // so the value has to travel with its owner rather than live beside the
-  // selection — otherwise a fallback re-labels the field and submits a repo URL
-  // as a cloud workspace name.
+  // The repository sources (REG-3021), offered with Cloud Git on. In an
+  // organization, only its own GitHub installation (REG-3091).
+  const cloudGitState = useAddWorkspaceCloudGit({
+    cloudGit,
+    controller,
+    organization,
+    onSourceChange,
+  });
+
+  // Keep the project name and clone URL separate across Back and re-entry.
+  // A device disconnect can also change the destination without a click.
   const [draft, setDraft] = useState<{
     readonly id: AddWorkspaceDestinationId | null;
-    readonly value: string;
+    readonly cloud: string;
+    readonly device: string;
     readonly error: string | null;
-  }>({ id: firstAvailable?.id ?? null, value: '', error: null });
+  }>({
+    id: firstAvailable?.id ?? null,
+    cloud: cloudGitState.inputs.projectName,
+    device: '',
+    error: null,
+  });
+  const updateDraft = (
+    id: AddWorkspaceDestinationId,
+    value: string,
+    error: string | null = null,
+  ): void => {
+    setDraft((current) => ({ ...current, id, [id]: value, error }));
+  };
   const submissionKey = JSON.stringify([
     submissionIdentity ?? orgOwnerNudge?.identity,
     draft.id,
-    draft.id === 'cloud' ? draft.value.trim() : draft.value,
+    draft.id === 'cloud' ? draft.cloud.trim() : draft.device,
   ]);
   const [submittingKey, setSubmittingKey] = useState<string | null>(null);
   const submitting = submittingKey === submissionKey;
@@ -515,8 +463,9 @@ function AddWorkspaceDialogBody({
     setSubmitting,
     onMessage: (error) =>
       setDraft((current) => ({
+        ...current,
         id: 'cloud',
-        value: current.id === 'cloud' ? current.value.trim() : '',
+        cloud: current.cloud.trim(),
         error,
       })),
   });
@@ -528,21 +477,11 @@ function AddWorkspaceDialogBody({
   // leaving it alone.
   const [blueprintId, setBlueprintId] = useState<string | null>(null);
   const [blueprintsExpanded, setBlueprintsExpanded] = useState(false);
-  // The repository sources (REG-3021), offered with Cloud Git on. In an
-  // organization, only its own GitHub installation (REG-3091).
-  const cloudGitState = useAddWorkspaceCloudGit({
-    cloudGit,
-    controller,
-    organization,
-    onSourceChange,
-  });
-
   // Availability is re-checked on every render, not just membership: a
   // destination can lose its `onCreate` WHILE selected (the remote link drops
   // under an open dialog on a routine session poll). Matching on id alone would
   // hold the selection on a destination that can no longer submit and collapse
-  // the whole form — including Cancel — even though another destination is
-  // still live.
+  // the whole form even though another destination is still live.
   const drafted = destinations.find((entry) => entry.id === draft.id);
   const selected =
     // ...but NOT while its own create is in flight. Swapping the form out from
@@ -552,11 +491,32 @@ function AddWorkspaceDialogBody({
     drafted && (submitting || drafted.config.onCreate !== undefined)
       ? drafted
       : firstAvailable;
-  const create = selected?.config.onCreate;
+  const [appearance, setAppearance] = useState<ProjectAppearance>({});
+  const onCreate = selected?.config.onCreate;
+  const create: AddWorkspaceDestinationConfig['onCreate'] =
+    selected?.id === 'cloud' &&
+    onCreate &&
+    (appearance.glyph || appearance.color)
+      ? async (...args) => {
+          const result = await onCreate(...args);
+          if (
+            result &&
+            typeof result === 'object' &&
+            'workspaceId' in result &&
+            result.workspaceId
+          ) {
+            saveProjectAppearance(
+              cloudWorkspaceLocalId(result.workspaceId),
+              appearance,
+            );
+          }
+          return result;
+        }
+      : onCreate;
   // Owned by another destination ⇒ not this one's input. Untouched in state, so
   // a destination that comes back finds its draft where the user left it.
   const owned = selected !== undefined && draft.id === selected.id;
-  const value = owned ? draft.value : '';
+  const value = owned ? draft[selected.id] : '';
   const trimmed = value.trim();
   // The source tabs belong to the cloud destination; anything else is the
   // form it always was.
@@ -647,30 +607,17 @@ function AddWorkspaceDialogBody({
       : (blueprintChoices.find((entry) => entry.externalId === blueprintId) ??
         null);
   const selectedSharedTemplate =
+    selected?.id !== 'cloud' ||
+    repositorySource !== null ||
     blueprintId === null
       ? null
       : (sharedTemplates.find(
           (entry) => `shared:${entry.externalId}` === blueprintId,
         ) ?? null);
 
-  const deviceUnavailable =
-    device !== undefined && device.onCreate === undefined;
-  // A destination whose verdict has not landed yet. Only meaningful while it is
-  // unavailable — a host that leaves `checking` set after handing over an
-  // `onCreate` has already answered the question.
   const isChecking = (entry: Destination): boolean =>
     entry.config.onCreate === undefined && entry.config.checking === true;
   const anyChecking = destinations.some(isChecking);
-  // "No destination is available" is a verdict too, so it waits for the checks
-  // that produce it. Announcing a dead end the dialog has not established is
-  // the same mistake the tiles above make when they state "not connected"
-  // before asking — and it would contradict itself a second later.
-  //
-  // Silent in the meantime rather than a second spinner: every checking
-  // destination already carries that sentence in its own card, and the one
-  // state where this slot would show it (cloud off, so the device tile is the
-  // whole grid) is exactly where the duplicate lands two lines under the
-  // original.
   const statesNoDestination = !anyChecking;
 
   const select = (id: AddWorkspaceDestinationId): void => {
@@ -678,8 +625,8 @@ function AddWorkspaceDialogBody({
     // already addressed to one of them, so re-pointing mid-flight would label
     // the pending button with the wrong verb and file the outcome against a
     // destination that was never asked to do anything.
-    if (submitting || id === draft.id) return;
-    setDraft({ id, value: '', error: null });
+    if (submitting || nudgeActing || id === draft.id) return;
+    setDraft({ ...draft, id, error: null });
     repositoryCreate.clearFailure();
   };
 
@@ -716,23 +663,38 @@ function AddWorkspaceDialogBody({
   // Leave a withheld catalog for the selected destination, so offering it
   // again later never pulls the member out of a form.
   if (catalogWithheld && catalogSelected) setCatalogSelected(false);
-  const catalogOffered = organization !== undefined && !catalogWithheld;
+  const catalogOffered =
+    organization !== undefined &&
+    (organization.catalogHandoff || !catalogWithheld);
   const catalogOpen =
     catalogOffered &&
-    (catalogSelected || (firstAvailable === undefined && !submitting));
-  const catalogOption =
-    organization === undefined || !catalogOffered
-      ? undefined
-      : orgProjectCatalogOption(organization.name);
+    (organization?.catalogHandoff ||
+      catalogSelected ||
+      (firstAvailable === undefined && !submitting));
+  const reviewUrl = (): void => {
+    if (frozen) return;
+    clearFailure();
+    cloudGitState.selectSource('url', gitUrl.trim());
+    setGitUrl('');
+  };
+  const reviewingUrl =
+    sourcesShown && repositorySource === null && Boolean(gitUrl.trim());
 
   const handleSubmit = async (
     event: FormEvent<HTMLFormElement>,
   ): Promise<void> => {
     event.preventDefault();
+    if (reviewingUrl) {
+      reviewUrl();
+      return;
+    }
     if (repositorySource !== null) {
       const submission = cloudGitState.submission;
       if (canSubmit && create && submission !== null) {
-        await repositoryCreate.submit(create, submission);
+        await repositoryCreate.submit(create, {
+          ...submission,
+          name: trimmed || submission.name,
+        });
       }
       return;
     }
@@ -798,17 +760,13 @@ function AddWorkspaceDialogBody({
     const token = ++createOperation.current;
     // Bind the outcome to the destination that was SUBMITTED, not to whatever
     // is selected when the promise settles — availability can change under an
-    // in-flight create even with the tiles frozen.
+    // in-flight create even with navigation disabled.
     const failWith = (message: string): void => {
       if (createOperation.current !== token) return;
-      setDraft({
-        id: held.destinationId,
-        value: held.draftValue,
-        error: message,
-      });
+      updateDraft(held.destinationId, held.draftValue, message);
     };
     setSubmitting(true);
-    setDraft({ id: held.destinationId, value: held.draftValue, error: null });
+    updateDraft(held.destinationId, held.draftValue);
     try {
       const result = await held.create(held.executionValue, held.blueprint);
       if (createOperation.current !== token) return;
@@ -881,373 +839,223 @@ function AddWorkspaceDialogBody({
     setNudgeState({ ...choice, phase: 'choice', token, error: refusal });
   };
 
-  const tiles = (
-    <div
-      // `group` + `aria-pressed`, not `radiogroup` + `radio`, and what that
-      // trades away — see the header comment at the top of this file.
-      role="group"
-      aria-label={
-        organization ? 'Add project in organization' : 'Project destination'
-      }
-      data-testid="chat-add-workspace-destinations"
-      className="grid gap-2 sm:grid-cols-2"
-    >
-      {catalogOption ? (
-        // The organization's catalog is the first tile (CAN-3537), in the
-        // destinations' own chrome. A create in flight freezes it with the
-        // rest of the row, so its form stays mounted.
-        <ProjectChoiceCard
-          layout="destination"
-          cardTestId="chat-add-workspace-card-catalog"
-          testId="chat-add-workspace-mode-catalog"
-          selected={catalogOpen}
-          disabled={frozen}
-          onSelect={() => setCatalogSelected(true)}
-          icon={<BuildingIcon size="sm" className="shrink-0" />}
-          title={catalogOption.label}
-          description={catalogOption.summary}
-        />
-      ) : null}
-      {destinations.map((entry) => {
-        const available = entry.config.onCreate !== undefined;
-        const active = available && selected?.id === entry.id && !catalogOpen;
-        const checking = isChecking(entry);
-        // Withheld while the check is still running. Pairing is the remedy
-        // for a stated problem, and there is no stated problem yet — the
-        // button appearing beside a spinner and then disappearing again
-        // when the device turns out to be live is the flicker this state
-        // exists to remove.
-        const offersConnect =
-          entry.id === 'device' &&
-          deviceUnavailable &&
-          !checking &&
-          onConnectDevice !== undefined;
-        // Matches the toggle's own `disabled`, so the tile reads as
-        // unreachable in both states — but see the note on the toggle for
-        // why this rides the identity spans and not the toggle itself.
-        const dimmed = !available || frozen;
-        return (
-          // The card is chrome only — no role, no handler, and no padding.
-          // The toggle below owns the selection AND the whole hit area, so
-          // the tile can hold the Connect button without nesting
-          // interactives and without the card's edges becoming dead zones
-          // that still light up on hover.
-          //
-          // Deliberately NOT `overflow-hidden`. The toggle rounds its own
-          // corners instead, because clipping here would also clip the
-          // toggle's `focus-ring` — `outline: 2px solid` at
-          // `outline-offset: 2px` paints entirely OUTSIDE the border box,
-          // and the toggle is now flush with this element's edges. That
-          // erased the keyboard focus indicator on the one control this
-          // component exists to make accessible.
-          <ProjectDestinationCard
-            key={entry.id}
-            testId={`chat-add-workspace-card-${entry.id}`}
-            active={active}
+  const deviceStep = selected?.id === 'device';
+  const gitStep = repositorySource !== null;
+  const canReturnToCloud = deviceStep && cloud?.onCreate !== undefined;
+  // A device-only session can go straight to the URL field. A GitHub
+  // return already has a source and must reopen on that step.
+  const hasChoices =
+    selected?.id === 'cloud' &&
+    (sourcesShown || destinations.length > 1 || catalogOffered);
+  const choosing = !catalogOpen && hasChoices && !gitStep && !repositoryOutcome;
+  const showSubmit =
+    !catalogOpen &&
+    repositoryOutcome === null &&
+    selected !== undefined &&
+    (create !== undefined || submitting) &&
+    nudge.phase !== 'choice' &&
+    nudge.phase !== 'action';
+  const sources: ProjectSource[] = [];
+  if (choosing || (!catalogOpen && !selected && !repositoryOutcome)) {
+    for (const entry of destinations) {
+      if (entry.id === selected?.id) continue;
+      const checking = isChecking(entry);
+      const available = entry.config.onCreate !== undefined;
+      const connect =
+        entry.id === 'device' && !available && !checking
+          ? onConnectDevice
+          : undefined;
+      // Keep the connection status live and its remedy independently operable,
+      // including when the row itself cannot be selected.
+      sources.push({
+        testId: `chat-add-workspace-destination-${entry.id}`,
+        label:
+          entry.id === 'device'
+            ? 'Clone on a connected device'
+            : `Create in ${entry.label}`,
+        icon: entry.id === 'device' ? DeviceBackendIcon : CloudBackendIcon,
+        disabled: !available || frozen,
+        description: !available ? (
+          <span aria-live="polite" className="fg-secondary">
+            {checking ? (
+              <span data-testid={`chat-add-workspace-checking-${entry.id}`}>
+                <LoadingSpinner decorative /> {CHECKING_LABEL}
+              </span>
+            ) : (
+              <span data-testid={`chat-add-workspace-unavailable-${entry.id}`}>
+                {connect
+                  ? 'Connect a computer to clone a repository there.'
+                  : entry.config.unavailableReason}
+              </span>
+            )}
+          </span>
+        ) : (
+          'Paste a Git URL to clone on your computer.'
+        ),
+        action: connect ? (
+          <Button
+            size="compact"
+            disabled={frozen}
+            onClick={() => {
+              onClose();
+              connect();
+            }}
+            data-testid="chat-add-workspace-connect-device"
           >
-            <ControlButton
-              presentation={
-                available
-                  ? 'project-destination'
-                  : 'project-destination-unavailable'
-              }
-              type="button"
-              aria-pressed={active}
-              disabled={!available || frozen}
-              onClick={() => {
-                if (frozen) return;
-                setCatalogSelected(false);
-                select(entry.id);
-              }}
-              data-testid={`chat-add-workspace-destination-${entry.id}`}
-              // The dimming stays inside the toggle: the Connect button
-              // under it is the one live thing in an unavailable card and
-              // must not be greyed out alongside the state it fixes.
-              //
-              // It is on the identity spans rather than on the toggle,
-              // because `opacity` on the toggle also dims the status line —
-              // and that line is the one sentence the user has to read to
-              // understand the tile. `fg-secondary` on `bg-base` is 6.66:1,
-              // but at 60% it collapses to 2.71:1 in light mode (4.09:1
-              // dark), below the 4.5:1 body-text threshold, with a live
-              // action sitting directly beneath it. WCAG exempts inactive
-              // controls, so this is not a violation — it is just the wrong
-              // text to make hard to read.
-              //
-              // `focus-ring` stays HERE as well as on the card. The card's
-              // `focus-within` ring also lights up for the Connect button
-              // below, so it marks the tile, not the focused control — and
-              // this tile is the one place in the dialog with two focus
-              // stops in it. The toggle keeps the same 2px outline it wore
-              // before the split.
-              //
-              // The tile's padding and hover fill live HERE rather than on
-              // the card. When the card owned them, the padding ring and
-              // the strip above Connect were dead click zones that hover
-              // still advertised as selectable — the split's one real
-              // regression. Paint and hit area are the same rectangle now.
-              //
-              // `flex-1` is part of that, not decoration. The grid stretches
-              // both cards to the taller row height, so without it a
-              // content-height toggle leaves a dead strip under the shorter
-              // card — and that shorter card is the cloud one in exactly the
-              // state this dialog exists for, where the device card is taller
-              // by a status line plus a Connect button. `bg-subtle` paints
-              // the whole selected card, so that strip would still look
-              // selectable. It just moves the dead zone from the edges to
-              // the bottom.
-              //
-              // Rounding its own corners is what lets the card skip
-              // `overflow-hidden` and keep the focus outline paintable.
-              // Unconditional, including the bottom pair: a tile that has a
-              // Connect button is by definition unavailable, so it has no
-              // hover fill and its card has no `bg-subtle` — there is no
-              // background down there for a square corner to matter to. The
-              // radius shapes the focus outline, which is drawn on every
-              // tile.
-            >
-              <span
-                className={`flex items-center gap-2 text-s font-medium fg-primary ${
-                  dimmed ? 'opacity-60' : ''
-                }`}
-              >
-                {entry.icon}
-                {entry.label}
-              </span>
-              <span
-                className={`text-xs fg-secondary ${dimmed ? 'opacity-60' : ''}`}
-              >
-                {entry.summary}
-              </span>
-              {/* One live region for the whole status slot, spanning both
-                      branches below. The checking line and the verdict occupy
-                      the same row by design, and the swap between them is the
-                      one thing here a user has to be told about — but it
-                      happens inside a DISABLED button, which is out of the tab
-                      order, so an assistive-tech user would otherwise never
-                      learn the check landed. `polite` because it interrupts
-                      nothing; an empty region while the tile is available is
-                      inert. */}
-              <span aria-live="polite" className="contents">
-                {checking ? (
-                  // Occupies the SAME line the verdict will, so the status
-                  // resolves in place rather than the sentence shifting
-                  // under the user's pointer. Note this does not make the
-                  // CARD static: an unavailable device still grows a
-                  // Connect button when the check lands, which is a
-                  // deliberate ~35px reflow, not an oversight.
-                  //
-                  // The spinner is `decorative` because it renders inside
-                  // the toggle: a descendant `aria-label` is folded into the
-                  // button's accessible name, so a labelled one would have
-                  // it announce as "Loading Remote Control …". The text
-                  // beside it already names what is happening.
-                  <span
-                    data-testid={`chat-add-workspace-checking-${entry.id}`}
-                    className={`flex items-center gap-1.5 text-xs fg-secondary ${
-                      submitting ? 'opacity-60' : ''
-                    }`}
-                  >
-                    <LoadingSpinner decorative />
-                    {CHECKING_LABEL}
-                  </span>
-                ) : !available && entry.config.unavailableReason ? (
-                  // A condition, not a mistake the user made. The remedy
-                  // directly below carries whatever urgency this needs.
-                  //
-                  // ...and when that remedy is present, it carries the
-                  // CONDITION too. "Connect a device" under a disabled
-                  // Remote Control tile says "no device is connected"
-                  // already, so printing the sentence as well spends two
-                  // lines and a reflow saying one thing twice. The sentence
-                  // survives only where nothing else states it: a link that
-                  // is reconnecting, or a viewer with no pairing
-                  // entitlement — the states with no button under them.
-                  //
-                  // Kept in the accessibility tree rather than deleted,
-                  // because this span is the live region's payload. Dropping
-                  // it outright would leave that region empty at the exact
-                  // moment the check lands, so an assistive-tech user would
-                  // hear "Checking connection…" and then silence, with no
-                  // announcement that a button they cannot see had appeared.
-                  // Sighted users get the tile they asked for; everyone else
-                  // still gets told what happened.
-                  //
-                  // Exempt from the dimming only for the reason it is
-                  // exempt: an unavailable tile is one the user has to READ.
-                  // While a create is in flight there is nothing to read and
-                  // nothing to act on, so it dims with the rest of the tile
-                  // rather than standing alone at full weight among two
-                  // dimmed siblings and a disabled button.
-                  <span
-                    data-testid={`chat-add-workspace-unavailable-${entry.id}`}
-                    className={
-                      offersConnect
-                        ? 'sr-only'
-                        : `text-xs fg-secondary ${
-                            submitting ? 'opacity-60' : ''
-                          }`
-                    }
-                  >
-                    {entry.config.unavailableReason}
-                  </span>
-                ) : null}
-              </span>
-            </ControlButton>
-            {offersConnect ? (
-              // Solid, like this dialog's own footer buttons. The dashed
-              // outline it used to wear read as a placeholder rather than
-              // an action.
-              <div className="px-3 pb-2.5 empty:hidden">
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  // Handing over to the pairing dialog unmounts this one,
-                  // which would discard the outcome of a create the user is
-                  // still waiting on.
-                  disabled={frozen}
-                  onClick={() => {
-                    if (frozen) return;
-                    onClose();
-                    onConnectDevice();
-                  }}
-                  data-testid="chat-add-workspace-connect-device"
-                >
-                  {CONNECT_DEVICE_LABEL}
-                </Button>
-              </div>
-            ) : null}
-          </ProjectDestinationCard>
-        );
-      })}
-    </div>
-  );
+            {CONNECT_DEVICE_LABEL}
+          </Button>
+        ) : undefined,
+        onSelect: () => select(entry.id),
+      });
+    }
+  }
 
-  // The Name field and the Blueprints: the whole form without Cloud Git,
-  // and the Cowork source with it.
-  const coworkFields = selected ? (
-    <>
+  const projectFields =
+    selected?.id === 'device' ? (
       <FormField
-        label={selected.fieldLabel}
+        label="Git repository URL"
         id={valueFieldId}
-        description={selected.hint}
+        description="Your device makes its own copy and names the project after it."
         dataTestId="chat-add-workspace-value-field"
       >
         <TextInput
           id={valueFieldId}
           value={value}
           autoFocus
+          data-dialog-initial-focus=""
           maxLength={selected.maxLength}
           disabled={submitting || nudgeActing}
-          placeholder={selected.placeholder || undefined}
-          onChange={(event) => {
-            setDraft({
-              id: selected.id,
-              value: event.target.value,
-              error: null,
-            });
-          }}
+          placeholder="https://github.com/org/repo.git"
+          onChange={(event) => updateDraft('device', event.target.value)}
           data-testid="chat-add-workspace-value"
         />
       </FormField>
-      {selected.id === 'cloud' ? (
-        // Selected state uses `inset-ring-*`, not a `border-<color>`
-        // utility, so the selection edge adds no layout box.
-        <div
-          className="flex flex-col gap-1.5"
-          data-testid="chat-add-workspace-blueprints"
-        >
-          <span className="text-s font-medium fg-secondary">Start from</span>
-          {/*
+    ) : selected ? (
+      <>
+        <ProjectNameInput
+          id={valueFieldId}
+          appearance={appearance}
+          onAppearanceChange={setAppearance}
+          value={value}
+          maxLength={selected.maxLength}
+          disabled={submitting}
+          onChange={(name) => {
+            updateDraft('cloud', name);
+            cloudGitState.setProjectName(name);
+          }}
+          testId="chat-add-workspace-value"
+        />
+        {sourcesShown && controller && !blueprintId && (
+          <ProjectRepositoryInput
+            id="chat-project-repository"
+            value={gitUrl}
+            maxLength={GITHUB_REPOSITORY_URL_MAX_LENGTH}
+            onChange={setGitUrl}
+            onAdd={reviewUrl}
+            addLabel="Continue"
+            placeholder="Paste a GitHub URL"
+            onBrowse={() => selectSource(cloudGitState.lastRepositorySource)}
+            disabled={frozen}
+            browseTestId="chat-add-workspace-project-github"
+          />
+        )}
+        {!reviewingUrl &&
+        (blueprintChoices.length > 0 || sharedTemplates.length > 0) ? (
+          <Disclosure
+            label="Use a template"
+            dataTestId="chat-add-workspace-blueprints"
+            hint={selectedSharedTemplate?.name ?? selectedBlueprint?.name}
+            defaultOpen={blueprintId !== null}
+          >
+            {/*
               Toggle buttons rather than radios: the selection is optional
               and clicking the active chip clears it, which a radio group
               cannot express now that there is no "none" option to check.
             */}
-          <div
-            role="group"
-            aria-label="Starting point"
-            className="flex flex-wrap gap-1.5"
-          >
-            {visibleBlueprints.map((entry) => {
-              const active = blueprintId === entry.externalId;
-              return (
-                <StartingPointChip
-                  key={entry.externalId}
-                  name={entry.name}
-                  description={entry.description}
-                  selected={active}
-                  disabled={submitting}
-                  onToggle={() =>
-                    setBlueprintId(active ? null : entry.externalId)
-                  }
-                  data-testid={`chat-add-workspace-blueprint-${entry.externalId}`}
-                />
-              );
-            })}
-          </div>
-          {sharedTemplates.length > 0 ? (
             <div
-              className="pt-2 flex flex-col gap-1.5"
-              data-testid="chat-add-workspace-shared-templates"
+              role="group"
+              aria-label="Starting point"
+              className="flex flex-wrap gap-1.5"
             >
-              <span className="text-xs font-medium fg-secondary">
-                Shared with you
-              </span>
-              <div className="flex flex-wrap gap-1.5">
-                {sharedTemplates.map((entry) => {
-                  const selectionId = `shared:${entry.externalId}`;
-                  const active = blueprintId === selectionId;
-                  return (
-                    <StartingPointChip
-                      key={entry.externalId}
-                      name={entry.name}
-                      description={entry.description}
-                      selected={active}
-                      disabled={submitting}
-                      onToggle={() =>
-                        setBlueprintId(active ? null : selectionId)
-                      }
-                      data-testid={`chat-add-workspace-shared-template-${entry.externalId}`}
-                    />
-                  );
-                })}
-              </div>
+              {visibleBlueprints.map((entry) => {
+                const active = blueprintId === entry.externalId;
+                return (
+                  <StartingPointChip
+                    key={entry.externalId}
+                    name={entry.name}
+                    description={entry.description}
+                    selected={active}
+                    disabled={submitting}
+                    onToggle={() =>
+                      setBlueprintId(active ? null : entry.externalId)
+                    }
+                    data-testid={`chat-add-workspace-blueprint-${entry.externalId}`}
+                  />
+                );
+              })}
             </div>
-          ) : null}
-          {hiddenBlueprints > 0 && !blueprintsExpanded ? (
-            <div className="text-xs">
-              <Button
-                variant="link"
-                onClick={() => setBlueprintsExpanded(true)}
-                data-testid="chat-add-workspace-blueprints-see-more"
+            {sharedTemplates.length > 0 ? (
+              <div
+                className="pt-2 flex flex-col gap-1.5"
+                data-testid="chat-add-workspace-shared-templates"
               >
-                Show {hiddenBlueprints} more
-              </Button>
-            </div>
-          ) : null}
-          <span className="text-xs fg-secondary">
-            {selectedSharedTemplate
-              ? selectedSharedTemplate.description
-              : selectedBlueprint
-                ? selectedBlueprint.description
-                : 'Sets up instructions and suggestions. You can change any of this later.'}
-          </span>
-        </div>
-      ) : null}
-    </>
-  ) : null;
+                <span className="text-xs font-medium fg-secondary">
+                  Shared with you
+                </span>
+                <div className="flex flex-wrap gap-1.5">
+                  {sharedTemplates.map((entry) => {
+                    const selectionId = `shared:${entry.externalId}`;
+                    const active = blueprintId === selectionId;
+                    return (
+                      <StartingPointChip
+                        key={entry.externalId}
+                        name={entry.name}
+                        description={entry.description}
+                        selected={active}
+                        disabled={submitting}
+                        onToggle={() =>
+                          setBlueprintId(active ? null : selectionId)
+                        }
+                        data-testid={`chat-add-workspace-shared-template-${entry.externalId}`}
+                      />
+                    );
+                  })}
+                </div>
+              </div>
+            ) : null}
+            {hiddenBlueprints > 0 && !blueprintsExpanded ? (
+              <div className="text-xs">
+                <Button
+                  variant="link"
+                  onClick={() => setBlueprintsExpanded(true)}
+                  data-testid="chat-add-workspace-blueprints-see-more"
+                >
+                  Show {hiddenBlueprints} more
+                </Button>
+              </div>
+            ) : null}
+            <span className="text-xs fg-secondary">
+              {selectedSharedTemplate
+                ? selectedSharedTemplate.description
+                : selectedBlueprint
+                  ? selectedBlueprint.description
+                  : 'Sets up instructions and suggestions. You can change any of this later.'}
+            </span>
+          </Disclosure>
+        ) : null}
+      </>
+    ) : null;
 
   const submitLabel =
     nudge.phase === 'lookup'
       ? OWNER_LOOKUP_LABEL
       : addWorkspaceSubmitLabel(repositorySource, submitting, selected);
-  const sources =
-    sourcesShown && controller !== null ? (
+  const repositoryFields =
+    repositorySource !== null && controller !== null ? (
       <AddWorkspaceSourceTabs
         state={cloudGitState}
         controller={controller}
         repositorySource={repositorySource}
-        coworkFields={coworkFields}
         busy={submitting}
         onSelect={selectSource}
         onEdit={clearFailure}
@@ -1313,12 +1121,13 @@ function AddWorkspaceDialogBody({
             its form would hide what the user is waiting on. */}
         {selected && (create || submitting) ? (
           <form
-            className="flex flex-col gap-3"
+            id={formId}
+            className="flex flex-col gap-4"
             onSubmit={(event) => {
               void handleSubmit(event);
             }}
           >
-            {sources ?? coworkFields}
+            {repositoryFields ?? projectFields}
             {nudge.phase === 'choice' || nudge.phase === 'action' ? (
               // In place of the submit row (CAN-3591): the clone is held until
               // the member picks. The dialog's own close still dismisses it.
@@ -1355,25 +1164,7 @@ function AddWorkspaceDialogBody({
                   }}
                 />
               </div>
-            ) : (
-              <div className="flex justify-end gap-2">
-                <Button
-                  type="button"
-                  variant="secondary"
-                  disabled={submitting}
-                  onClick={onClose}
-                >
-                  Cancel
-                </Button>
-                <Button
-                  type="submit"
-                  disabled={!canSubmit}
-                  data-testid="chat-add-workspace-submit"
-                >
-                  {submitLabel}
-                </Button>
-              </div>
-            )}
+            ) : null}
           </form>
         ) : statesNoDestination ? (
           <p
@@ -1387,36 +1178,97 @@ function AddWorkspaceDialogBody({
       </>
     );
 
+  if (catalogOpen && organization) {
+    return (
+      <OrgProjectChooser
+        key={JSON.stringify([
+          organization.catalogPolicy?.sessionKey ?? organization.name,
+          organization.catalogHandoff?.projectId,
+        ])}
+        initialProjectId={organization.catalogHandoff?.projectId}
+        anchor={organization.catalogHandoff ? undefined : sidebarAnchor}
+        organizationName={organization.name}
+        dataTestId="chat-add-workspace-dialog"
+        onClose={onClose}
+        onCreate={
+          firstAvailable && !organization.catalogHandoff
+            ? () => setCatalogSelected(false)
+            : undefined
+        }
+      >
+        {organization.catalog}
+      </OrgProjectChooser>
+    );
+  }
   return (
-    <DialogModal
-      inset="flush"
-      onClose={submitting ? (): void => undefined : onClose}
-      closeOnBackdrop={!submitting}
-      closeOnEscape={!submitting}
-      title="Add project"
-      subtitle={catalogOpen ? undefined : 'Choose where the project runs.'}
-      maxWidth={organization || cloudGitState.offered ? 'xl' : 'md'}
-      maxHeight={organization ? '88vh' : undefined}
+    <AddProjectDialog
+      projectForm={
+        (!gitStep || repositorySource === 'github') && !repositoryOutcome
+      }
+      onClose={onClose}
+      busy={submitting}
+      scopeName={
+        organization?.name ??
+        (!choosing && selected?.id === 'cloud'
+          ? CLOUD_BACKEND_LABEL
+          : undefined)
+      }
+      stepTitle={
+        repositoryOutcome
+          ? 'Repository setup'
+          : gitStep
+            ? 'Use GitHub'
+            : deviceStep
+              ? 'Clone on a connected device'
+              : selected?.id === 'cloud' && !catalogOpen
+                ? organization
+                  ? `New project in ${organization.name}`
+                  : 'New project'
+                : undefined
+      }
+      back={
+        (gitStep || canReturnToCloud) && !repositoryOutcome && !nudgeActing
+          ? {
+              testId: 'chat-add-workspace-back',
+              onSelect: () => {
+                if (gitStep) {
+                  setCatalogSelected(false);
+                  selectSource('cowork');
+                } else if (deviceStep) select('cloud');
+                else clearFailure();
+              },
+            }
+          : undefined
+      }
       dataTestId="chat-add-workspace-dialog"
+      footer={
+        showSubmit ? (
+          <>
+            <Button
+              type="button"
+              size="compact"
+              disabled={submitting}
+              onClick={onClose}
+            >
+              Cancel
+            </Button>
+            <Button
+              type="submit"
+              form={formId}
+              formNoValidate={reviewingUrl}
+              variant="primary"
+              size="compact"
+              disabled={reviewingUrl ? frozen : !canSubmit}
+              data-testid="chat-add-workspace-submit"
+            >
+              {reviewingUrl ? 'Continue' : submitLabel}
+            </Button>
+          </>
+        ) : undefined
+      }
     >
-      {organization ? (
-        // Desktop's Add project body (CAN-3453, CAN-3537): the option tiles,
-        // then the catalog or the create form. Its padding is the catalog's
-        // sticky search header's to cover.
-        <div className="min-h-0 min-w-0 flex flex-col gap-4 p-6 pt-3 text-s">
-          {tiles}
-          {catalogOpen ? (
-            organization.catalog
-          ) : (
-            <div className="flex flex-col gap-4">{createForm}</div>
-          )}
-        </div>
-      ) : (
-        <div className="flex flex-col gap-4 px-6 pb-6 pt-4">
-          {tiles}
-          {createForm}
-        </div>
-      )}
-    </DialogModal>
+      {createForm}
+      <ProjectSources sources={sources} autoFocus={!selected} />
+    </AddProjectDialog>
   );
 }

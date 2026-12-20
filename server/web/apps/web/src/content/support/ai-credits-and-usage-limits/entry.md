@@ -2,7 +2,7 @@
 title: 'AI credits and usage limits'
 description: 'Buy AI credits, bill a chat to credits, and choose what happens when you reach a Claude or Codex usage limit.'
 date: 2026-10-05
-updated: 2026-12-18
+updated: 2026-12-20
 author: aaron-quirk
 category: accounts-and-billing
 keywords:
@@ -70,7 +70,7 @@ The card also says how long the chat uses credits. When you move the chat to cre
 
 To use credits automatically whenever you reach a provider limit, sign in, open **Settings**, and select **AI Credits**. Under **Balance**, set **When a usage limit is reached** to **Use credits automatically**. Choose **Wait** to go back to waiting for your limit to reset. The setting applies to this computer. Claude chats on credits can't use claude.ai connectors.
 
-This setting covers only your own Claude or Codex sign-in. Chats that run through the [Multi-account proxy](/support/accounts-and-billing/use-several-subscription-accounts) never move to credits on their own. They wait for another proxy account instead.
+This setting covers only your own Claude or Codex sign-in. Chats that run through the [Multi-account proxy](/support/accounts-and-billing/use-several-subscription-accounts) never move to credits on their own. They wait for a proxy account instead.
 
 ## Related articles
 

@@ -42,11 +42,25 @@ const BLOG_DATE_FORMAT = new Intl.DateTimeFormat('en-US', {
   year: 'numeric',
 });
 
-export function formatBlogDate(isoDate: string): string {
+const BLOG_SHORT_DATE_FORMAT = new Intl.DateTimeFormat('en-US', {
+  day: 'numeric',
+  month: 'short',
+  timeZone: 'UTC',
+  year: 'numeric',
+});
+
+function formatIsoDate(isoDate: string, format: Intl.DateTimeFormat): string {
   const parsed = new Date(`${isoDate}T00:00:00.000Z`);
-  return Number.isNaN(parsed.valueOf())
-    ? isoDate
-    : BLOG_DATE_FORMAT.format(parsed);
+  return Number.isNaN(parsed.valueOf()) ? isoDate : format.format(parsed);
+}
+
+export function formatBlogDate(isoDate: string): string {
+  return formatIsoDate(isoDate, BLOG_DATE_FORMAT);
+}
+
+/** `Dec 16, 2026`, for the dense post list's date column. */
+export function formatBlogShortDate(isoDate: string): string {
+  return formatIsoDate(isoDate, BLOG_SHORT_DATE_FORMAT);
 }
 
 /**

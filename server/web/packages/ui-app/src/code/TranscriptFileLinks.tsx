@@ -1,6 +1,5 @@
 'use client';
 
-import { ControlButton } from '@canopy/ui-shared/components';
 import {
   createContext,
   useContext,
@@ -16,7 +15,7 @@ import {
   TranscriptMarkdownAnchor,
   isNavigableTranscriptHref,
   type MarkdownOptions,
-  Tooltip,
+  TranscriptFileLink,
 } from '@canopy/ui-shared/components';
 import {
   parseFileLinkLineSuffix,
@@ -95,13 +94,6 @@ export function TranscriptFileLinkInteractionProvider({
 type AnchorProps = ComponentPropsWithoutRef<'a'>;
 type LinkState = 'idle' | 'opening' | 'unavailable';
 
-/** `12` or `12-20`, for the `data-file-link-line` attribute. */
-function lineAttribute(location: FileLinkLineLocation): string {
-  return location.lineEnd === undefined
-    ? String(location.line)
-    : `${location.line}-${location.lineEnd}`;
-}
-
 function TranscriptFileLinkAnchor(props: AnchorProps): JSX.Element {
   const { href, children } = props;
   const interaction = useContext(TranscriptFileLinkInteractionContext);
@@ -162,25 +154,17 @@ function TranscriptFileLinkAnchor(props: AnchorProps): JSX.Element {
     );
   };
 
-  // A button, not an anchor: a path has no meaning as a site URL, so an
-  // `href` would let middle-click or copy-link navigate to a 404.
   return (
     <FileLinkStatus failure={failure}>
-      <Tooltip label={href} contentClassName="max-w-96 break-all" replayBlock>
-        <ControlButton
-          presentation="transcript-file-open"
-          data-testid="markdown-file-link"
-          data-file-link-state={state}
-          data-file-link-line={
-            location === null ? undefined : lineAttribute(location)
-          }
-          aria-busy={state === 'opening' || undefined}
-          disabled={state === 'opening'}
-          onClick={onClick}
-        >
-          {children}
-        </ControlButton>
-      </Tooltip>
+      <TranscriptFileLink
+        href={href}
+        location={location}
+        opening={state === 'opening'}
+        dataTestId="markdown-file-link"
+        onClick={onClick}
+      >
+        {children}
+      </TranscriptFileLink>
     </FileLinkStatus>
   );
 }

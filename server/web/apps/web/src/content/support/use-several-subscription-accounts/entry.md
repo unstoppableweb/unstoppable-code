@@ -1,7 +1,8 @@
 ---
 title: 'Use several subscription accounts'
-description: 'The Multi-account proxy runs Claude and Codex chats on several subscription accounts and moves a chat to another account when one hits its limit.'
+description: 'The Multi-account proxy runs Claude and Codex chats on several subscription accounts, switches accounts at a limit, and lets you pin a chat to one account.'
 date: 2026-12-17
+updated: 2026-12-20
 author: drew-steadman
 category: accounts-and-billing
 keywords:
@@ -9,13 +10,13 @@ keywords:
   - second claude or codex account
   - more than one chatgpt subscription
   - switch accounts at usage limit
-  - round robin accounts
+  - choose which account a chat uses
   - claude.ai connectors unavailable
 heroImage: /support/accounts-and-billing/use-several-subscription-accounts/hero.png
 draft: false
 ---
 
-The **Multi-account proxy** runs your Claude and Codex chats on several subscription accounts, so work continues on another account when one reaches its limit. The proxy is CLIProxyAPI, an open-source program that runs on your computer or on a server you run, never on Unstoppable servers. When it runs on your computer, the proxy saves each account's sign-in in the app's data folder itself, and the app doesn't encrypt them.
+The **Multi-account proxy** runs your Claude and Codex chats on several subscription accounts, so work continues on another account when one reaches its limit. A chat you pin to one account waits for that account instead. The proxy is CLIProxyAPI, an open-source program that runs on your computer or on a server you run, never on Unstoppable servers. When it runs on your computer, the proxy saves each account's sign-in in the app's data folder itself, and the app doesn't encrypt them.
 
 ## Before you start
 
@@ -54,23 +55,27 @@ Under **Proxy routing**:
 
 On a server, **Account order** applies to everyone who uses that server.
 
-The proxy always picks the account. The app has no way to choose a specific account for a chat or a project.
+## Choose the account for one chat
+
+A chat starts on **Automatic**, and the proxy picks its account with the settings above. From the usage control in the composer, you can pin one account to a chat instead. In a Claude chat, you can also choose **Claude login** to run it on your own Claude sign-in. Both choices apply to that chat only. See [Choose which account a chat uses](/support/accounts-and-billing/choose-which-account-a-chat-uses).
 
 ## When an account reaches its limit
 
-When the chat's account reaches its limit, the proxy moves the chat to another ready account. The chat keeps its conversation, and a line in the chat says so, such as "Work account reached its usage limit. Continued on Team account."
+When the account of a chat on **Automatic** reaches its limit, the proxy moves the chat to another ready account. The chat keeps its conversation, and a line in the chat says so, such as "Work account reached its usage limit. Continued on Team account."
 
-When no account is ready, the chat waits and continues on its own once an account is back. If every account is turned off, signed out, or missing, the chat shows **The multi-account proxy can't run this chat.** Select **Open proxy settings** to fix the accounts, or turn off **Use for Claude** or **Use for Codex**.
+When no account is ready, a chat on **Automatic** waits and continues on its own once an account is back. If every account is turned off, signed out, or missing, the chat shows **The multi-account proxy can't run this chat.** Select **Open proxy settings** to fix the accounts, or turn off **Use for Claude** or **Use for Codex**.
+
+A pinned chat doesn't move. It waits for its own account, as [Choose which account a chat uses](/support/accounts-and-billing/choose-which-account-a-chat-uses) explains.
 
 ## AI credits and the proxy
 
-**When a usage limit is reached** set to **Use credits automatically** covers only your own Claude or Codex sign-in. Proxy accounts never fall back to AI credits. To run one chat on credits anyway, turn on **Use AI Credits** in its model picker, which takes priority over the proxy.
+**When a usage limit is reached** set to **Use credits automatically** covers only your own Claude or Codex sign-in. Proxy accounts never fall back to AI credits. To run one chat on credits anyway, turn on **Use AI Credits** in its model picker, which takes priority over the proxy and over a pin.
 
-If the proxy can't be reached, rejects the key, or is stopped, the app uses your own sign-in instead.
+If the proxy can't be reached, rejects the key, or is stopped, a chat on **Automatic** uses your own sign-in instead. A pinned chat stops and sends nothing elsewhere.
 
 ## claude.ai connectors
 
-Claude chats through the proxy can't use claude.ai connectors, such as Slack and Linear. Claude Code turns them off when another sign-in is used, and the chat shows **claude.ai connectors unavailable in this chat**. To use those tools, select **Manage connections** and connect them in Unstoppable Code. Codex chats are not affected.
+Claude chats through the proxy can't use claude.ai connectors, such as Slack and Linear. Claude Code turns them off when another sign-in is used, and the chat shows **claude.ai connectors unavailable in this chat**. To use them in one Claude chat, choose **Claude login** for it. To use those tools in every chat, select **Manage connections** and connect them in Unstoppable Code. Codex chats are not affected.
 
 ## What passes through the proxy
 

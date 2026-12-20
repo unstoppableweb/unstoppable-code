@@ -2971,6 +2971,390 @@ body {
   margin-block: calc(var(--spacing) * 1.5);
 }
 
+/* The completed work label and the reply share one body text style. */
+.canopy-transcript-body,
+[data-role='assistant'] .canopy-transcript-prose {
+  color: var(--fg-primary);
+  font-size: var(--text-s);
+  font-weight: var(--font-weight-normal);
+  line-height: 1.625;
+}
+
+[data-role='assistant'] .canopy-transcript-prose {
+  --tw-prose-bullets: var(--fg-primary);
+  --tw-prose-counters: var(--fg-primary);
+
+  /* Each paragraph can switch languages, including the plain-text fast path. */
+  & :where(p, h1, h2, h3, h4, h5, h6):not(:where(.not-prose, .not-prose *)) {
+    unicode-bidi: plaintext;
+  }
+
+  &
+    :where(.markdown-code-copy-host, code):not(
+      :where(.not-prose, .not-prose *)
+    ) {
+    direction: ltr;
+    unicode-bidi: isolate;
+  }
+
+  & > :is(ol, ul) + :is(ol, ul) {
+    margin-block-start: calc(var(--spacing) * 4);
+  }
+}
+
+[data-role='assistant'] .canopy-transcript-prose > p,
+[data-role='assistant']
+  .canopy-transcript-prose
+  :where(li):not(:where(.not-prose, .not-prose *))
+  > p {
+  margin-block: 0;
+  text-wrap: pretty;
+
+  & + p {
+    margin-block-start: calc(var(--spacing) * 4);
+  }
+}
+
+[data-role='assistant']
+  .canopy-transcript-prose
+  :where(ol, ul):not(:where(.not-prose, .not-prose *)) {
+  /* Nested lists size their own markers independently of the parent. */
+  --canopy-list-extra-digits: 0;
+  margin-block: var(--spacing);
+  padding-inline-start: calc(
+    var(--spacing) * (5 + 2 * var(--canopy-list-extra-digits))
+  );
+
+  /* Nested and quoted lists keep the surrounding line spacing below them. */
+  &:not(:where(li > *, blockquote > *)) + p {
+    margin-block-start: calc(var(--spacing) * 2);
+  }
+}
+
+[data-role='assistant']
+  .canopy-transcript-prose
+  :where(li):not(:where(.not-prose, .not-prose *)) {
+  margin-block: 0;
+  padding-inline-start: var(--spacing);
+
+  & > :is(ol, ul) {
+    margin-block: calc(var(--spacing) * 2) 0;
+  }
+
+  /* An unordered task replaces the bullet. An ordered task needs a second
+   * gutter after its number so wrapped lines still align with the label. */
+  &:has(> .canopy-task-marker, > p:first-child > .canopy-task-marker) {
+    position: relative;
+    --canopy-task-start: calc(var(--spacing) * -5);
+
+    &:is(ul > li) {
+      list-style-type: none;
+    }
+
+    &:is(ol > li) {
+      --canopy-task-start: var(--spacing);
+      padding-inline-start: calc(var(--spacing) * 7);
+    }
+
+    & > .canopy-task-marker,
+    & > p:first-child > .canopy-task-marker {
+      position: absolute;
+      inset-block-start: 0;
+      inset-inline-start: var(--canopy-task-start);
+      padding: 0;
+      block-size: 1lh;
+      align-items: center;
+    }
+  }
+}
+
+/* Inter's app-wide @font-face range stops at 500. Set the weight axis on
+ * authored Markdown so the UI label scale stays unchanged. */
+:is([data-role='assistant'], .canopy-reply-file-preview)
+  .canopy-transcript-prose
+  :where(strong, h1, h2, h3, h4, h5, h6, th):not(
+    :where(.not-prose, .not-prose *)
+  ) {
+  font-variation-settings: 'wght' 600;
+}
+
+:is([data-role='assistant'], .canopy-reply-file-preview)
+  .canopy-transcript-prose {
+  & :where(h1, h2, h3, h4, h5, h6):not(:where(.not-prose, .not-prose *)) {
+    margin-block: calc(var(--spacing) * 6) calc(var(--spacing) * 2);
+    color: var(--fg-primary);
+    font-size: inherit;
+    line-height: inherit;
+    text-wrap: balance;
+
+    &:is(h1) {
+      --canopy-inline-code-size: var(--text-lg);
+      font-size: var(--text-xl);
+      line-height: var(--text-xl--line-height);
+    }
+
+    &:is(h2) {
+      --canopy-inline-code-size: var(--text-m);
+      font-size: var(--text-lg);
+      line-height: var(--text-lg--line-height);
+    }
+  }
+
+  & :where(hr):not(:where(.not-prose, .not-prose *)) {
+    margin-block: calc(var(--spacing) * 6);
+    border-block-start: var(--border-hairline) solid var(--line-base);
+
+    & + :is(h1, h2, h3, h4, h5, h6) {
+      margin-block-start: calc(var(--spacing) * 8);
+    }
+  }
+
+  & :where(:not(pre) > code):not(:where(.not-prose, .not-prose *)) {
+    /* Wrap a long identifier within the sentence, including in table cells. */
+    display: inline;
+    box-decoration-break: clone;
+    padding-inline: var(--spacing);
+    white-space: break-spaces;
+    overflow-wrap: anywhere;
+    font-size: var(--canopy-inline-code-size, var(--text-xs));
+    line-height: inherit;
+    vertical-align: baseline;
+  }
+
+  & .canopy-markdown-footnotes {
+    margin-block-start: calc(var(--spacing) * 4);
+    color: var(--fg-secondary);
+
+    & > div + div {
+      margin-block-start: var(--spacing);
+    }
+
+    & > div:focus-visible {
+      outline: 2px solid var(--line-focus);
+      outline-offset: var(--spacing);
+    }
+  }
+
+  /* Only plain text and lists use the smaller gap below a heading. */
+  &
+    :where(blockquote, .markdown-code-copy-host, .canopy-markdown-table):not(
+      :where(.not-prose, .not-prose *)
+    ) {
+    margin-block: calc(var(--spacing) * 4);
+  }
+
+  & :where(blockquote):not(:where(.not-prose, .not-prose *)) {
+    border-inline-start: var(--spacing) solid var(--line-base);
+    padding-inline-start: calc(var(--spacing) * 3);
+    color: inherit;
+    font-style: normal;
+    font-weight: inherit;
+
+    & > :is(p, blockquote, ol, ul) {
+      margin-block: 0;
+    }
+
+    & p::before,
+    & p::after {
+      content: none;
+    }
+  }
+
+  & > .markdown-code-copy-host {
+    /* A padded transcript row lets the well extend into its gutters. */
+    max-width: none;
+
+    /* Sibling margins collapse, so include the space below the code here. */
+    &
+      + :is(
+        p,
+        ol,
+        ul,
+        blockquote,
+        .canopy-markdown-table,
+        .markdown-code-copy-host
+      ) {
+      margin-block-start: calc(var(--spacing) * 8);
+    }
+
+    & + :is(h1, h2, h3, h4, h5, h6, hr) {
+      margin-block-start: calc(var(--spacing) * 10);
+    }
+  }
+
+  & .markdown-code-copy-host {
+    background: color-mix(in srgb, var(--fg-primary) 6%, transparent);
+    border-radius: var(--radius-xl);
+
+    & > .markdown-code-copy-control {
+      position: static;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: calc(var(--spacing) * 2);
+      padding: calc(var(--spacing) * 2) calc(var(--spacing) * 2) 0
+        calc(var(--spacing) * 3);
+      opacity: 1;
+      pointer-events: auto;
+    }
+
+    & > .markdown-code-copy-control[data-language]::before {
+      content: attr(data-language);
+      flex: 1;
+      min-width: 0;
+      overflow: hidden;
+      white-space: nowrap;
+      text-overflow: ellipsis;
+      color: var(--fg-secondary);
+      font-size: var(--text-xs);
+      user-select: none;
+    }
+
+    & > pre {
+      margin: 0;
+      padding: calc(var(--spacing) * 2) calc(var(--spacing) * 3)
+        calc(var(--spacing) * 3);
+      border-start-start-radius: 0;
+      border-start-end-radius: 0;
+      background: transparent;
+      color: var(--fg-primary);
+      font-size: var(--text-xs);
+      line-height: 1.6;
+
+      /* Only inline code should scale down relative to its parent. */
+      & > code {
+        display: block;
+        width: max-content;
+        min-width: 100%;
+        font-size: inherit;
+      }
+    }
+
+    &[data-wrapped] > pre,
+    &[data-wrapped] > pre > code {
+      width: auto;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+    }
+
+    & :is(.hljs-comment, .hljs-quote) {
+      color: var(--fg-secondary);
+    }
+
+    & :is(.hljs-keyword, .hljs-selector-tag, .hljs-meta) {
+      color: var(--fg-special-strong);
+    }
+
+    & :is(.hljs-string, .hljs-addition, .hljs-regexp) {
+      color: var(--fg-success-strong);
+    }
+
+    & :is(.hljs-number, .hljs-literal, .hljs-type, .hljs-built_in) {
+      color: var(--fg-warning-strong);
+    }
+
+    & :is(.hljs-title, .hljs-attr, .hljs-name, .hljs-attribute) {
+      color: var(--fg-info);
+    }
+
+    & .hljs-deletion {
+      color: var(--fg-destructive-strong);
+    }
+
+    /* Without a language, keep Copy beside the scrollport. Its own width
+     * reserves space even when a touch target is larger than the badge. */
+    &:has(> .markdown-code-copy-control:not([data-language])) {
+      display: flex;
+      flex-direction: row-reverse;
+      align-items: flex-start;
+
+      & > .markdown-code-copy-control {
+        flex: none;
+        padding: calc(var(--spacing) * 2);
+      }
+
+      & > pre {
+        flex: 1;
+        min-width: 0;
+        padding-block-start: calc(var(--spacing) * 3);
+      }
+    }
+  }
+
+  & .canopy-markdown-table > table {
+    display: table;
+    margin: 0;
+    font-size: var(--text-s);
+    line-height: var(--text-s--line-height);
+    /* Size columns for whole words before falling back to horizontal scroll. */
+    overflow-wrap: break-word;
+
+    & thead,
+    & tbody tr:not(:last-child) {
+      border-block-end: var(--border-hairline) solid var(--line-base);
+    }
+
+    & :is(th, td) {
+      padding: calc(var(--spacing) * 2);
+      vertical-align: top;
+      color: var(--fg-primary);
+
+      &:first-child {
+        padding-inline-start: 0;
+      }
+
+      &:last-child {
+        padding-inline-end: 0;
+      }
+    }
+  }
+
+  & > :first-child,
+  & blockquote > :first-child {
+    margin-block-start: 0;
+  }
+
+  & > :last-child,
+  & blockquote > :last-child {
+    margin-block-end: 0;
+  }
+}
+
+/* Web links retain a visible underline. File actions have a leading glyph. */
+.canopy-transcript-file-link {
+  overflow-wrap: anywhere;
+  color: var(--fg-info);
+
+  /* Keep the icon with the first word without adding text to the selection. */
+  & label::before {
+    content: '\00a0';
+  }
+
+  &:hover label,
+  & button:focus-visible + label {
+    text-decoration: underline;
+    text-underline-offset: var(--spacing);
+  }
+}
+
+[data-role='assistant'] .canopy-transcript-prose .canopy-inline-link {
+  color: var(--fg-info);
+  text-decoration-color: color-mix(in srgb, currentColor 30%, transparent);
+}
+
+[data-role='assistant']
+  .canopy-transcript-prose
+  :is(.canopy-inline-link, .canopy-transcript-file-link)
+  :is(strong, code) {
+  color: inherit;
+}
+
+[data-role='assistant']
+  .canopy-transcript-prose
+  .canopy-inline-link:is(:hover, :focus-visible) {
+  text-decoration-color: currentColor;
+}
+
 /* Rendered Markdown retains its document rhythm, including nested lists and
  * adjacent block margins that collapse in prose flow. */
 .prose.canopy-description-prose

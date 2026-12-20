@@ -30,9 +30,11 @@ import {
 import {
   OrgProjectCatalogList,
   isOrgProjectAddAllowed,
+  isOrgProjectCloudAddSupported,
   isOrgProjectAdded,
   selectOrgProjectCatalogProjects,
   type OrgProjectCatalogManagement,
+  type OrgProjectSelection,
 } from '@canopy/ui-app/org-project-catalog';
 import { useOptionalCanopyClient } from '@canopy/app-state';
 import { REMOTE_CONTROL_CAPABILITY_SHARED_MULTI_REPO } from '@canopy/protocol/remote-control/shell';
@@ -88,6 +90,7 @@ export interface RemoteControlOrgProjectCatalogComputer {
 }
 
 export interface RemoteControlOrgProjectCatalogProps {
+  readonly selection: OrgProjectSelection;
   readonly organizationName: string;
   readonly onClose: () => void;
   /** The selected direct computer; decides whether Add can run on it. */
@@ -153,6 +156,7 @@ function navigateToDesktopLink(url: string): void {
 }
 
 export function RemoteControlOrgProjectCatalog({
+  selection,
   organizationName,
   onClose,
   computer,
@@ -179,7 +183,7 @@ export function RemoteControlOrgProjectCatalog({
   const knownUnpaired = !paired && computer.knownUnpaired;
   const cloudOnly = knownUnpaired && cloudAdd !== undefined;
   const [error, setError] = useState('');
-  // A failed Cancel setup, shown under the setup notice.
+  // A failed cancellation while the selected desktop is still setting up.
   const [cancelError, setCancelError] = useState('');
   const [adding, setAdding] = useState(false);
   const setupClient = useOptionalCanopyClient()?.sharedMultiRepo;
@@ -287,10 +291,6 @@ export function RemoteControlOrgProjectCatalog({
           return;
         setSetupProgress(progress);
         if (progress.state === 'ready') void refresh();
-        if (progress.state === 'failed' || progress.state === 'cancelled')
-          setError(
-            'The shared project exists, but setup didn’t finish. Try Add again on this desktop.',
-          );
       } catch {
         if (active)
           setError(
@@ -334,6 +334,7 @@ export function RemoteControlOrgProjectCatalog({
         currentAddOrigin.current.generation === generation;
       addInFlight.current = true;
       setError('');
+      setCancelError('');
       setAdding(true);
       try {
         const outcome = await addOrgProjectFromRemoteControl(
@@ -355,13 +356,7 @@ export function RemoteControlOrgProjectCatalog({
         );
         if (isCurrent() && outcome.status === 'setup-started') {
           setSetupProgress(outcome.progress);
-          if (
-            outcome.progress.state === 'failed' ||
-            outcome.progress.state === 'cancelled'
-          )
-            setError(
-              'The shared project exists, but setup didn’t finish. Try Add again on this desktop.',
-            );
+          if (outcome.progress.state === 'ready') void refresh();
         }
         if (isCurrent() && outcome.status === 'setup-unavailable')
           setError(
@@ -378,6 +373,7 @@ export function RemoteControlOrgProjectCatalog({
     },
     [
       brand.internalName,
+      refresh,
       startSetup,
       setupClientPending,
       addOrigin,
@@ -481,6 +477,7 @@ export function RemoteControlOrgProjectCatalog({
     // catalog stays open and says so in its own rows.
     if (
       project === undefined ||
+      selection.projectId !== project.id ||
       !paired ||
       isOrgProjectAdded(project, addedProjectIds) ||
       !isOrgProjectAddAllowed(project, catalogStale)
@@ -504,6 +501,7 @@ export function RemoteControlOrgProjectCatalog({
     catalogSettledRefresh,
     catalogStale,
     handoff,
+    selection.projectId,
     dialogIdentity,
     computerId,
     onHandoffConsumed,
@@ -513,39 +511,7 @@ export function RemoteControlOrgProjectCatalog({
   if (context === null) return null;
   return (
     <Stack gap="group">
-      {(setupPending || setupProgress?.state === 'ready') && (
-        <Notice
-          intent="neutral"
-          role="status"
-          // A failed cancel matters only while setup is still running.
-          {...(cancelError === '' || !setupPending
-            ? {}
-            : { detail: cancelError, announceDetail: true })}
-          actions={
-            setupPending && organizationId && setupProgress ? (
-              <NoticeButton
-                onClick={() => {
-                  setCancelError('');
-                  void setupClient
-                    ?.cancelSetup(organizationId, setupProgress.projectId)
-                    .catch(() =>
-                      setCancelError(
-                        'Couldn’t cancel setup. Reconnect to the selected desktop and try again.',
-                      ),
-                    );
-                }}
-              >
-                Cancel setup
-              </NoticeButton>
-            ) : undefined
-          }
-        >
-          {setupProgress?.state === 'ready'
-            ? 'Your shared project is ready on the selected desktop.'
-            : 'Setting up every repository on the selected desktop. You can close this view while setup continues.'}
-        </Notice>
-      )}
-      {knownUnpaired && !cloudOnly && (
+      {!selection.projectId && knownUnpaired && !cloudOnly && (
         <Notice
           data-testid="remote-control-org-catalog-unpaired"
           title="No device connected"
@@ -568,13 +534,45 @@ export function RemoteControlOrgProjectCatalog({
         </Notice>
       )}
       <OrgProjectCatalogList
+        selection={selection}
+        {...(setupProgress && organizationId
+          ? {
+              setupProgress: { [setupProgress.projectId]: setupProgress },
+              onCancelSetup: (id: string) => {
+                setCancelError('');
+                void setupClient
+                  ?.cancelSetup(organizationId, id)
+                  .catch(() =>
+                    setCancelError(
+                      'Couldn’t cancel setup. Reconnect to the selected desktop and try again.',
+                    ),
+                  );
+              },
+            }
+          : {})}
         organizationId={context.organizationId}
         organizationName={organizationName}
         projects={catalog.loaded ? catalog.projects : undefined}
         stale={catalog.degraded}
         unauthorized={false}
-        error={error}
+        onRetry={refresh}
+        retrying={catalog.refreshing}
+        error={
+          (setupPending && cancelError) ||
+          error ||
+          (selection.projectId &&
+          cloudAdd?.installationId === null &&
+          !cloudCopyIds.has(selection.projectId) &&
+          catalog.projects.some(
+            (project) =>
+              project.id === selection.projectId &&
+              isOrgProjectCloudAddSupported(project),
+          )
+            ? 'Your organization needs a GitHub connection to add this project to the cloud.'
+            : '')
+        }
         addedProjectIds={addedProjectIds}
+        adding={adding}
         addAvailable={(project): boolean =>
           paired &&
           !(project.topology === 'multi-repo' && setupClientPending) &&
@@ -608,7 +606,7 @@ export function RemoteControlOrgProjectCatalog({
           void addProject(project);
         }}
       />
-      {cloudOnly && onConnectDevice !== undefined && (
+      {!selection.projectId && cloudOnly && onConnectDevice !== undefined && (
         <p
           data-testid="remote-control-org-catalog-connect-hint"
           className="text-xs fg-secondary"

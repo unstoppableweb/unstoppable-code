@@ -102,3 +102,46 @@
 
   /* Keep this in the same layer as Tailwind important menu descendant utilities. */
 }
+
+/* The drop target mounts once per drag entry. Hinge the cover at its
+   lower edge and let the two sheets settle back into the open folder. */
+@media (prefers-reduced-motion: no-preference) {
+  .folder-drop-lip,
+  .folder-drop-sheet-back,
+  .folder-drop-sheet-front {
+    transform-box: fill-box;
+    transform-origin: bottom center;
+  }
+
+  .folder-drop-lip {
+    animation: folder-drop-open 360ms ease-out;
+  }
+
+  .folder-drop-sheet-back {
+    --sheet-lift: translateY(-1.25px) rotate(-2.5deg);
+    animation: folder-drop-lift 380ms ease-out 30ms backwards;
+  }
+
+  .folder-drop-sheet-front {
+    --sheet-lift: translateY(-0.75px) rotate(2deg);
+    animation: folder-drop-lift 360ms ease-out 70ms backwards;
+  }
+}
+
+@keyframes folder-drop-open {
+  from {
+    transform: scale(0.97, 1.08);
+  }
+  45% {
+    transform: scale(1.01, 0.96);
+  }
+}
+
+@keyframes folder-drop-lift {
+  from {
+    transform: translateY(0.5px);
+  }
+  40% {
+    transform: var(--sheet-lift);
+  }
+}

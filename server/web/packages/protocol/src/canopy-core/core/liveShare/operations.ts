@@ -52,6 +52,58 @@ export const LiveShareSchema = z.strictObject({
 export type LiveShare = z.output<typeof LiveShareSchema>;
 
 /**
+ * What a live-share read may carry beyond its original result (CAN-10562).
+ * The original results are strict objects, so the web core adds a field
+ * only when the request names it in `features`: a desktop on an earlier
+ * version never asks. A web core on an earlier version refuses the unknown
+ * `features` param (`invalid_argument`), and the desktop asks again without
+ * it, so mixed versions always work.
+ */
+export const LIVE_SHARE_READ_FEATURES = {
+  /**
+   * `viewer.list`: each accepted person's `profile`. `sharedWithMe.list`:
+   * the `accountAvatarUrlPrefix` a profile's avatar must start with.
+   */
+  identity: 'identity',
+} as const;
+
+/** A read's `features`: unknown names are ignored, so later ones add fields. */
+const readFeatures = z.array(z.string().min(1).max(64)).max(16).optional();
+
+/** Whether a read's params ask for `feature`. */
+export function liveShareReadAsks(
+  params: { readonly features?: readonly string[] | undefined },
+  feature: string,
+): boolean {
+  return (params.features ?? []).includes(feature);
+}
+
+/**
+ * Who an accepted person is (CAN-10562): their account's display name and
+ * avatar, and whether they are outside the share's organization. Only for a
+ * grant whose person has opened the share (`sharedWithMe.open`), so
+ * adding an email never tells the owner it has an account. A personal share
+ * marks nobody external.
+ */
+export const LiveSharePersonProfileSchema = z.strictObject({
+  /** The account's display name; absent when it has none. */
+  name: z.string().trim().min(1).max(256).optional(),
+  /**
+   * The account's uploaded avatar, under the web's account-avatar URL
+   * prefix; absent otherwise (initials are shown instead).
+   */
+  image: z
+    .url({ protocol: /^https?$/ })
+    .max(2048)
+    .optional(),
+  /** Outside the share's organization: shown with the email and External. */
+  external: z.boolean(),
+});
+export type LiveSharePersonProfile = z.output<
+  typeof LiveSharePersonProfileSchema
+>;
+
+/**
  * A person on a share, as its owner sees them. An email the owner entered
  * reads the same whether it matched an account, so the owner never learns who
  * has one. `viewerId` stays the same when a pending invite is claimed.
@@ -60,6 +112,12 @@ export const LiveShareViewerSchema = z.strictObject({
   viewerId: z.uuid(),
   email: z.string().min(3).max(256),
   addedAt: isoInstant,
+  /**
+   * Who they are, once they opened the share (CAN-10562); only when the
+   * read asked for {@link LIVE_SHARE_READ_FEATURES.identity}. A pending
+   * invite, and a grant not opened yet, never carry one.
+   */
+  profile: LiveSharePersonProfileSchema.optional(),
 });
 export type LiveShareViewer = z.output<typeof LiveShareViewerSchema>;
 
@@ -92,6 +150,13 @@ export type LiveShareCreateParams = z.output<
 
 export const LiveShareRefParamsSchema = z.strictObject({ shareId: z.uuid() });
 export type LiveShareRefParams = z.output<typeof LiveShareRefParamsSchema>;
+
+export const LiveShareViewerListParamsSchema = LiveShareRefParamsSchema.extend({
+  features: readFeatures,
+});
+export type LiveShareViewerListParams = z.output<
+  typeof LiveShareViewerListParamsSchema
+>;
 
 export const LiveShareDeleteResultSchema = z.strictObject({
   /** False when the share was already gone. */
@@ -130,6 +195,7 @@ export type LiveShareViewerListResult = z.output<
 export const LiveShareSharedWithMeParamsSchema = z.strictObject({
   cursor: cursor.optional(),
   limit: z.number().int().min(1).max(LIVE_SHARE_LIST_MAX_LIMIT).optional(),
+  features: readFeatures,
 });
 export type LiveShareSharedWithMeParams = z.output<
   typeof LiveShareSharedWithMeParamsSchema
@@ -160,9 +226,42 @@ export type LiveShareSharedWithMe = z.output<
 export const LiveShareSharedWithMeResultSchema = z.strictObject({
   shares: z.array(LiveShareSharedWithMeSchema),
   nextCursor: cursor.nullable(),
+  /**
+   * Where this web serves account avatars (CAN-10562), only when the read
+   * asked for {@link LIVE_SHARE_READ_FEATURES.identity}: a viewer loads a
+   * person's avatar from another person's computer only when its URL starts
+   * with this, so a share's owner can't make the viewer's computer fetch
+   * anything else. Absent when the web has no avatar store configured.
+   */
+  accountAvatarUrlPrefix: z
+    .url({ protocol: /^https?$/ })
+    .max(2048)
+    .optional(),
 });
 export type LiveShareSharedWithMeResult = z.output<
   typeof LiveShareSharedWithMeResultSchema
+>;
+
+/**
+ * The caller opened a share they were invited to (CAN-10562): from now on
+ * their grant counts as accepted, and their profile reaches the share's
+ * owner and other viewers. Sent by the viewer's desktop when the person opens
+ * the share, never by the background presence connection, so being invited
+ * and having the app running tells the owner nothing.
+ */
+export const LiveShareSharedWithMeOpenParamsSchema = z.strictObject({
+  grantId: z.uuid(),
+});
+export type LiveShareSharedWithMeOpenParams = z.output<
+  typeof LiveShareSharedWithMeOpenParamsSchema
+>;
+
+export const LiveShareSharedWithMeOpenResultSchema = z.strictObject({
+  /** True when this call recorded the acceptance; false when it already was. */
+  accepted: z.boolean(),
+});
+export type LiveShareSharedWithMeOpenResult = z.output<
+  typeof LiveShareSharedWithMeOpenResultSchema
 >;
 
 /** Operation-specific error codes. */
@@ -209,7 +308,7 @@ export const CORE_LIVE_SHARE_QUERIES = defineCanopyQueryRegistry('core', {
     ...BASE,
     requiredGrants: ['core.liveShare.owner'],
     idempotency: 'inherent',
-    params: LiveShareRefParamsSchema,
+    params: LiveShareViewerListParamsSchema,
     result: LiveShareViewerListResultSchema,
     error: ownerErrors,
   }),
@@ -275,6 +374,16 @@ export const CORE_LIVE_SHARE_INSTRUCTIONS = defineCanopyInstructionRegistry(
       params: LiveShareViewerRemoveParamsSchema,
       result: LiveShareViewerRemoveResultSchema,
       error: ownerErrors,
+    }),
+    'core.liveShare.sharedWithMe.open': defineCanopyInstruction({
+      ...BASE,
+      requiredGrants: ['core.liveShare.viewer'],
+      idempotency: 'inherent',
+      params: LiveShareSharedWithMeOpenParamsSchema,
+      result: LiveShareSharedWithMeOpenResultSchema,
+      error: inherentOperationErrorSchema([
+        LIVE_SHARE_ERROR_CODES.storeUnavailable,
+      ]),
     }),
   },
 );

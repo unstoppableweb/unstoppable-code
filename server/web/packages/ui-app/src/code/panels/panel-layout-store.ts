@@ -115,6 +115,7 @@ import {
   collectChatTabIds,
   groupHiddenTabPredicate,
   isChatScopedPanelKind,
+  isPinnedReference,
   resolveChatScope,
   shownIndexToTabIndex,
   type PanelChatScope,
@@ -153,8 +154,8 @@ export interface PanelTabDescriptor {
    */
   readonly pinned?: boolean;
   /**
-   * The chat tab this content tab belongs to; hidden while another chat is
-   * selected. Persisted through `ISerializedPanelEntry.chatScope`. See
+   * The chat this content tab belongs to, even while a pin makes it visible
+   * in other chats. Persisted through `ISerializedPanelEntry.chatScope`. See
    * `panel-chat-scope.ts`.
    */
   readonly chatScope?: string;
@@ -1960,13 +1961,15 @@ function workTakeTabs(
 /**
  * A content tab another chat owns, moved to the selected chat. Ownership
  * decides, not visibility: a tab can show beside the chats yet still belong
- * to another chat, and would hide once it leaves their group.
+ * to another chat, and would hide once it leaves their group. A shared
+ * pin stays with its owner until the user unpins it.
  */
 function adoptTabIntoSelectedChat(
   tab: PanelTabDescriptor,
   scope: PanelChatScope | null,
 ): PanelTabDescriptor {
   return scope !== null &&
+    !isPinnedReference(tab) &&
     isChatScopedPanelKind(tab.kind) &&
     tab.chatScope !== undefined &&
     tab.chatScope !== scope.activeChatTabId
@@ -2798,24 +2801,42 @@ export const usePanelLayoutStore = create<PanelLayoutState>((set, get) => {
 
     closeGroup: (worktreeKey, groupId): boolean => {
       if (hasFixedTopology(worktreeKey)) return false;
-      const layout = get().layouts[worktreeKey];
-      if (!layout) {
-        return false;
-      }
-      const group = layout.groups[groupId];
-      const isHidden =
-        group === undefined
-          ? (): boolean => false
-          : groupHiddenTabPredicate(group, layout.chatScope);
-      const protectedTabs =
-        group?.tabs.filter((tab) => isCloseProtectedTab(worktreeKey, tab)) ??
-        [];
-      if (group && protectedTabs.length > 0) {
-        // A busy chat keeps its group. Other chats' hidden content stays too;
+      const { layouts } = get();
+      const layout = layouts[worktreeKey];
+      const group = layout?.groups[groupId];
+      if (!layout || !group) return false;
+
+      // A shared pin is visible here but still belongs to its original
+      // chat, even if that chat is currently in a popped-out window.
+      const scope = layout.chatScope;
+      const isHidden = groupHiddenTabPredicate(group, scope);
+      const pinOwners =
+        scope !== null &&
+        group.tabs.some(isPinnedReference) &&
+        !group.tabs.some((tab) => tab.kind === 'chat')
+          ? collectChatTabIds(
+              collectFamilyLayoutKeys(layouts, worktreeKey).map(
+                (key) => layouts[key].groups,
+              ),
+            )
+          : undefined;
+      const keepForOtherChat = (tab: PanelTabDescriptor): boolean =>
+        isHidden(tab) ||
+        (isPinnedReference(tab) &&
+          tab.chatScope !== undefined &&
+          tab.chatScope !== scope?.activeChatTabId &&
+          pinOwners?.has(tab.chatScope) === true);
+      const protectedTabs = group.tabs.filter((tab) =>
+        isCloseProtectedTab(worktreeKey, tab),
+      );
+      if (protectedTabs.length > 0) {
+        // A busy chat keeps its group. Other chats' content stays too;
         // close only the unprotected, shown tabs.
         const protectedIds = new Set(protectedTabs.map((tab) => tab.panelId));
         const closeIds = group.tabs
-          .filter((tab) => !protectedIds.has(tab.panelId) && !isHidden(tab))
+          .filter(
+            (tab) => !protectedIds.has(tab.panelId) && !keepForOtherChat(tab),
+          )
           .map((tab) => tab.panelId);
         if (closeIds.length > 0) {
           const work = startWork(layout);
@@ -2832,7 +2853,7 @@ export const usePanelLayoutStore = create<PanelLayoutState>((set, get) => {
         return false;
       }
       const work = startWork(layout);
-      const hiddenTabs = group?.tabs.filter(isHidden) ?? [];
+      const retainedTabs = group.tabs.filter(keepForOtherChat);
       const remainingGroupIds = collectLeafOrder(work.grid).filter(
         (id) => id !== groupId,
       );
@@ -2840,8 +2861,7 @@ export const usePanelLayoutStore = create<PanelLayoutState>((set, get) => {
         (id) => !work.groups[id].tabs.some((tab) => tab.kind === 'chat'),
       );
       if (
-        group &&
-        hiddenTabs.length > 0 &&
+        retainedTabs.length > 0 &&
         remainingGroupIds.length > 0 &&
         contentGroupId === undefined
       ) {
@@ -2875,7 +2895,7 @@ export const usePanelLayoutStore = create<PanelLayoutState>((set, get) => {
           // when no hook did.
           let detached = false;
           for (const tab of group.tabs) {
-            if (isHidden(tab)) continue;
+            if (keepForOtherChat(tab)) continue;
             workDetachTab(
               work,
               groupId,
@@ -2900,14 +2920,14 @@ export const usePanelLayoutStore = create<PanelLayoutState>((set, get) => {
         // group always closes; other chats' tabs then join a chat group.
       }
       const receivingGroupId = contentGroupId ?? remainingGroupIds[0];
-      if (hiddenTabs.length > 0 && receivingGroupId !== undefined) {
+      if (retainedTabs.length > 0 && receivingGroupId !== undefined) {
         // Closing a group closes this chat's tabs, not another chat's work.
-        // Prefer a content group so the retained tabs stay hidden; keep their
+        // Prefer a content group so the retained tabs stay scoped; keep their
         // ownership and the receiving group's selection unchanged.
         const receiving = work.groups[receivingGroupId];
         work.groups[receivingGroupId] = {
           ...receiving,
-          tabs: partitionTabsByPinned([...receiving.tabs, ...hiddenTabs]),
+          tabs: partitionTabsByPinned([...receiving.tabs, ...retainedTabs]),
         };
       }
       if (!workRemoveGroup(work, groupId)) {
@@ -3169,8 +3189,7 @@ export const usePanelLayoutStore = create<PanelLayoutState>((set, get) => {
     },
 
     setTabPinned: (worktreeKey, groupId, panelId, pinned): void => {
-      // Pinning only reorders tabs within their group, so a fixed topology
-      // (Minimal mode) allows it too.
+      // Pinning never changes group topology, so Minimal mode allows it too.
       const layout = get().layouts[worktreeKey];
       const group = layout?.groups[groupId];
       if (!layout || !group) {
@@ -3203,7 +3222,15 @@ export const usePanelLayoutStore = create<PanelLayoutState>((set, get) => {
       // unpinned partition. Both resolve to this same index.
       const insertIndex = remaining.filter((tab) => tab.pinned === true).length;
       const tabs = [...remaining];
-      tabs.splice(insertIndex, 0, updatedTab);
+      // Unpinning a reference from another chat should leave it open here.
+      // Peer tabs in a chat group stay visible without changing ownership.
+      const tab =
+        !pinned &&
+        isPinnedReference(current) &&
+        !group.tabs.some((candidate) => candidate.kind === 'chat')
+          ? adoptTabIntoSelectedChat(updatedTab, layout.chatScope)
+          : updatedTab;
+      tabs.splice(insertIndex, 0, tab);
 
       const work = startWork(layout);
       work.groups[groupId] = { ...group, tabs };

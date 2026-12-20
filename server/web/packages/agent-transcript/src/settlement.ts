@@ -224,7 +224,13 @@ export function settledToolInterruption(
  * owning turn. Retain carrier ids/timestamps so transcript anchors stay stable. */
 export function supersedeToolInterruptions(
   messages: PersistedChatMessage[],
-): PersistedChatMessage[] {
+): PersistedChatMessage[];
+export function supersedeToolInterruptions(
+  messages: readonly PersistedChatMessage[],
+): readonly PersistedChatMessage[];
+export function supersedeToolInterruptions(
+  messages: readonly PersistedChatMessage[],
+): readonly PersistedChatMessage[] {
   if (
     !messages.some((message) =>
       message.blocks.some((block) => settledToolInterruption(message, block)),

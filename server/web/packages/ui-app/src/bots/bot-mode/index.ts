@@ -4,3 +4,6 @@ export * from './BotModeDialog';
 export * from './BotModeDefaultSettings';
 export * from './BotModeIntroCard';
 export * from './BotModeNudgeCard';
+export * from './bot-mode-block-copy';
+export * from './BotModeScheduleImpact';
+export * from './BotModeBlockNotice';

@@ -24,7 +24,10 @@ import {
   type BotAvatarGenerator,
 } from '@canopy/ui-shared/components';
 import { REPLAY_MASK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
-import { OrchestratorSettingsModal } from '../orchestrator/OrchestratorSettingsModal';
+import {
+  OrchestratorSettingsModal,
+  type OrchestratorSettingsTab,
+} from '../orchestrator/OrchestratorSettingsModal';
 import {
   BotIdentityFields,
   type BotIdentityProject,
@@ -83,6 +86,8 @@ export function BotPluginsSaveFailure({
 
 export interface BotSettingsDialogProps {
   readonly dialog: BotSettingsDialogControls;
+  /** The tab the settings open on; the first tab when absent. */
+  readonly initialTab?: OrchestratorSettingsTab;
   /**
    * The Bot's instructions and chat retention, where the host can read and
    * save them. Absent, Bot settings show the Bot's identity read-only.
@@ -305,6 +310,7 @@ function EditableBotSettings({
   generateAvatar,
   onClose,
   title,
+  initialTab,
 }: BotSettingsDialogProps & {
   readonly settingsClient: OrchestratorSettingsDraftClient;
   readonly title: string;
@@ -324,6 +330,7 @@ function EditableBotSettings({
     <OrchestratorSettingsModal
       onClose={onClose}
       title={title}
+      {...(initialTab === undefined ? {} : { initialTab })}
       defaultsLabel={BOT_SETTINGS_COPY.generalTab}
       testIdPrefix={PREFIX}
       slackAgent={slackAgent}

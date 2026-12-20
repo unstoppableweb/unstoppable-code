@@ -63,6 +63,7 @@ import {
   type PlanCopyState,
   type TurnTerminalStatus,
   TRANSCRIPT_PROSE_CLASS,
+  TRANSCRIPT_PROSE_OPTIONS,
   useTranscriptBlockWindow,
 } from '@canopy/ui-shared/components';
 import {
@@ -276,7 +277,10 @@ const Prose = memo(function Prose({
   // provided (CAN-3172); explicit options (user bubbles) always win.
   const transcriptOptions = useTranscriptProseOptions();
   return (
-    <Markdown options={options ?? transcriptOptions} streaming={streaming}>
+    <Markdown
+      options={options ?? transcriptOptions ?? TRANSCRIPT_PROSE_OPTIONS}
+      streaming={streaming}
+    >
       {content}
     </Markdown>
   );

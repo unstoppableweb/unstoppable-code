@@ -266,7 +266,7 @@ const RESULT = 'worker.agent.claudeWorker.result';
 
 export const WORKER_AGENT_CLAUDE_WORKER_INSTRUCTION_DEFINITIONS =
   defineCanopyInstructionRegistry('worker', {
-    [RUN]: defineCanopyInstruction({
+    'worker.agent.claudeWorker.run': defineCanopyInstruction({
       ...worker,
       idempotency: 'keyed',
       requiredGrants: [WORKER_AGENT_GRANTS.execute],
@@ -287,7 +287,7 @@ export const WORKER_AGENT_CLAUDE_WORKER_INSTRUCTION_DEFINITIONS =
 
 export const WORKER_AGENT_CLAUDE_WORKER_QUERY_DEFINITIONS =
   defineCanopyQueryRegistry('worker', {
-    [RESULT]: defineCanopyQuery({
+    'worker.agent.claudeWorker.result': defineCanopyQuery({
       ...worker,
       idempotency: 'inherent',
       requiredGrants: [WORKER_AGENT_GRANTS.execute],

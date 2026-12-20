@@ -17,7 +17,9 @@ export function planCommentPage(
   threads: WirePlanCommentThread[],
   cursor: string | null,
 ): CommentPage {
-  const match = cursor?.match(/^([a-f0-9]{64})\.(\d{1,4})\.(\d{1,3})$/);
+  const match = cursor?.match(
+    /^([a-f0-9]{64})\.(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})$/,
+  );
   if (cursor !== null && !match)
     throw new PlanParseError('Invalid comment cursor');
   const start = Number(match?.[2] ?? 0);
@@ -29,7 +31,11 @@ export function planCommentPage(
   };
   if (match && match[1] !== snapshot())
     throw new PlanServiceError(409, 'Plan comments changed');
-  if (match && (!threads[start] || offset > threads[start].comments.length))
+  if (
+    match &&
+    (!threads[start] ||
+      (offset > 0 && offset >= threads[start].comments.length))
+  )
     throw new PlanParseError('Invalid comment cursor');
 
   const commentThreads: WirePlanCommentThread[] = [];

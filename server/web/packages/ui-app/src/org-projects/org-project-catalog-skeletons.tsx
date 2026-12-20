@@ -2,7 +2,7 @@
 
 import type { JSX } from 'react';
 import { Button, EmptyState } from '@canopy/ui-shared';
-import { Skeleton } from '@canopy/ui-shared/components';
+import { ChoiceList, Skeleton } from '@canopy/ui-shared/components';
 import type { OrgProjectSummary } from '@canopy/protocol/org-projects';
 import { OrgProjectRow } from './OrgProjectRow';
 
@@ -68,7 +68,7 @@ export function OrgProjectCatalogRowsSkeleton({
       label="Loading projects"
       testId="add-workspace-org-catalog-loading"
     >
-      <section aria-label="Projects" className="flex flex-col gap-2">
+      <ChoiceList aria-label="Projects">
         {SAMPLE_PROJECTS.map((project) => (
           <OrgProjectRow
             key={project.id}
@@ -81,7 +81,7 @@ export function OrgProjectCatalogRowsSkeleton({
             }
           />
         ))}
-      </section>
+      </ChoiceList>
     </Skeleton>
   );
 }

@@ -27,7 +27,7 @@ import { useOptionalSettingsHost } from '@canopy/ui-app/settings/host';
 import { Notice, Stack } from '@canopy/ui-shared/components';
 
 /** `undefined` while the first read is pending. */
-function useWebBotTriggers(
+export function useWebBotTriggers(
   read: (botId: string) => Promise<BotTriggersRead | null>,
   botId: string,
 ): {

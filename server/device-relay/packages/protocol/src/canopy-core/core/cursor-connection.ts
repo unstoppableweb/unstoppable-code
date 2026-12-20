@@ -13,17 +13,21 @@ import { CanopyErrorPayloadSchema, type CanopyErrorPayload } from '../errors';
 import { inherentOperationErrorSchema } from './shared';
 
 // ---------------------------------------------------------------------------
-// The Cursor connection status and setup admission on the core (CAN-9909).
+// The Cursor connection status, account read and setup admission on the core
+// (CAN-9909).
 //
-// Under RC-10 / CAN-3745, the core owns only the `cursorEnabled` preference
-// and setup admission: it admits and reserves one setup at a time, writes
-// `cursorEnabled: false` on reserve or disconnect, and writes
-// `cursorEnabled: true` only when the admitted setup finishes (`enable`).
-// Generic and owner preferences saves refuse any change to `cursorEnabled`.
+// The core owns the `cursorEnabled` preference, setup/account-change
+// admission, managed runtime install inspection (`runtimeStatus.get`), and
+// managed CLI account reads (`account.get`): it admits and reserves one setup
+// or account change at a time, writes `cursorEnabled: false` on setup reserve
+// or disconnect, writes `cursorEnabled: true` only when the admitted setup
+// finishes (`enable`), and stands down/drains in-flight account probes before
+// main runs connect, account change (logout/login), or disconnect. Generic and
+// owner preferences saves refuse any change to `cursorEnabled`.
 //
-// Electron main keeps runtime installation, CLI sign-in, account reads,
+// Electron main keeps runtime installation/downloads, browser sign-in,
 // account changes, and model discovery until a production split agent worker
-// owns provider runtime operations.
+// owns provider runtime writes.
 // ---------------------------------------------------------------------------
 
 /** Only Electron main's own session holds this; windows and other peers never do. */
@@ -53,6 +57,31 @@ export type CoreCursorConnectionStatus = z.output<
   typeof CoreCursorConnectionStatusSchema
 >;
 
+export const CoreCursorRuntimeStatusSchema = z.strictObject({
+  supported: z.boolean(),
+  installed: z.boolean(),
+  enabled: z.boolean(),
+  setupActive: z.boolean(),
+  version: z.string().min(1).max(64),
+  phase: z.enum(['idle', 'connected']),
+  archiveBytes: z.number().int().nonnegative().optional(),
+});
+export type CoreCursorRuntimeStatus = z.output<
+  typeof CoreCursorRuntimeStatusSchema
+>;
+
+export const CoreCursorAccountSchema = z.strictObject({
+  email: z.string().max(254),
+});
+export type CoreCursorAccount = z.output<typeof CoreCursorAccountSchema>;
+
+export const CoreCursorAccountResultSchema = z.strictObject({
+  account: CoreCursorAccountSchema.nullable(),
+});
+export type CoreCursorAccountResult = z.output<
+  typeof CoreCursorAccountResultSchema
+>;
+
 export const CoreCursorSetupReserveResultSchema = z.strictObject({
   setupId: SETUP_ID,
   enabled: z.boolean(),
@@ -60,6 +89,14 @@ export const CoreCursorSetupReserveResultSchema = z.strictObject({
 });
 export type CoreCursorSetupReserveResult = z.output<
   typeof CoreCursorSetupReserveResultSchema
+>;
+
+export const CoreCursorAccountChangeReserveResultSchema = z.strictObject({
+  changeId: SETUP_ID,
+  setupActive: z.boolean(),
+});
+export type CoreCursorAccountChangeReserveResult = z.output<
+  typeof CoreCursorAccountChangeReserveResultSchema
 >;
 
 /** An instruction's refusals: only the codes its handler can raise. */
@@ -76,6 +113,10 @@ const cursorError = <
     retry: z.strictObject({ kind: z.literal('never') }),
   });
 const cursorQueryError = inherentOperationErrorSchema([
+  'core.cursor.connection.failed',
+]);
+const cursorAccountQueryError = inherentOperationErrorSchema([
+  'core.cursor.connection.busy',
   'core.cursor.connection.failed',
 ]);
 
@@ -95,6 +136,37 @@ export const CORE_CURSOR_CONNECTION_QUERY_DEFINITIONS =
       }),
       result: CoreCursorConnectionStatusSchema,
       error: cursorQueryError,
+    }),
+    // Full runtime status: combines daemon `cursorEnabled` and setup slot
+    // state with pinned artifact metadata and local install inspection.
+    'core.cursor.connection.runtimeStatus.get': defineCanopyQuery({
+      plane: 'core',
+      domain: 'cursor',
+      version: 1,
+      placement: 'core-only',
+      requiredGrants: [CORE_CURSOR_CONNECTION_GRANT],
+      idempotency: 'inherent',
+      params: z.strictObject({
+        _meta: CanopyQueryRequestMetadataSchema.optional(),
+      }),
+      result: CoreCursorRuntimeStatusSchema,
+      error: cursorQueryError,
+    }),
+    // Verifies the installed pinned Cursor runtime and probes the signed-in
+    // account via `status --format json` using a throwaway scratch overlay
+    // with the shared private home for sign-in reads/refreshes.
+    'core.cursor.connection.account.get': defineCanopyQuery({
+      plane: 'core',
+      domain: 'cursor',
+      version: 1,
+      placement: 'core-only',
+      requiredGrants: [CORE_CURSOR_CONNECTION_GRANT],
+      idempotency: 'inherent',
+      params: z.strictObject({
+        _meta: CanopyQueryRequestMetadataSchema.optional(),
+      }),
+      result: CoreCursorAccountResultSchema,
+      error: cursorAccountQueryError,
     }),
   });
 
@@ -154,7 +226,44 @@ export const CORE_CURSOR_CONNECTION_INSTRUCTION_DEFINITIONS =
       result: z.strictObject({}),
       error: cursorError(['core.cursor.connection.failed']),
     }),
-    // Saves `cursorEnabled: false`. Refused while a setup holds the slot.
+    // Reserves the admission slot without changing `cursorEnabled` and drains
+    // any in-flight daemon account probes before main runs account change
+    // (`logout` / browser sign-in).
+    'core.cursor.connection.accountChange.reserve': defineCanopyInstruction({
+      plane: 'core',
+      domain: 'cursor',
+      version: 1,
+      placement: 'core-only',
+      requiredGrants: [CORE_CURSOR_CONNECTION_GRANT],
+      idempotency: 'none',
+      params: z.strictObject({
+        changeId: SETUP_ID,
+        _meta: CanopyRequestMetadataSchema.optional(),
+      }),
+      result: CoreCursorAccountChangeReserveResultSchema,
+      error: cursorError([
+        'core.cursor.connection.busy',
+        'core.cursor.connection.cancelled',
+        'core.cursor.connection.failed',
+      ]),
+    }),
+    // Releases the named account-change reservation. A release that overtakes
+    // `accountChange.reserve` is remembered and refuses that reservation.
+    'core.cursor.connection.accountChange.release': defineCanopyInstruction({
+      plane: 'core',
+      domain: 'cursor',
+      version: 1,
+      placement: 'core-only',
+      requiredGrants: [CORE_CURSOR_CONNECTION_GRANT],
+      idempotency: 'none',
+      params: z.strictObject({
+        changeId: SETUP_ID,
+        _meta: CanopyRequestMetadataSchema.optional(),
+      }),
+      result: z.strictObject({}),
+      error: cursorError(['core.cursor.connection.failed']),
+    }),
+    // Saves `cursorEnabled: false`. Refused while a setup or account change holds the slot.
     'core.cursor.connection.disconnect': defineCanopyInstruction({
       plane: 'core',
       domain: 'cursor',

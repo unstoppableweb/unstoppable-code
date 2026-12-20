@@ -32,6 +32,7 @@ import {
   ListRow,
   workspaceChildUnitLabel,
 } from '@canopy/ui-shared/components';
+import { DEFAULT_SIDEBAR_WIDTH_PX } from '@canopy/protocol';
 import { DEFAULT_ARCHIVE_RETENTION_DAYS } from '@canopy/protocol/archive-retention';
 import type { ArchiveScheduleImpact } from '@canopy/protocol/automations';
 import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
@@ -536,7 +537,11 @@ export interface SidebarSurfaceProps {
   readonly onCreateWorkspace?: (
     payload: RemoteControlWorkspaceCreatePayload,
   ) => Promise<WorkspaceCreateResult>;
-  readonly onOpenCreateWorkspaceOverride?: () => boolean;
+  /** Additional project types available through the host's create flow. */
+  readonly renderProjectCreationMenuItems?: (close: () => void) => ReactNode;
+  readonly onOpenCreateWorkspaceOverride?: (
+    anchor: HTMLButtonElement,
+  ) => boolean;
   /**
    * A creating host returns its result. `undefined`, returned or resolved,
    * means no create was started (a navigation-only rail hands off to another
@@ -4337,10 +4342,7 @@ function SidebarSurfaceContent(
 
   const style: CSSProperties | undefined = fillsParent
     ? undefined
-    : // Hosts seed `--worktree-panel-width` (web: SIDEBAR_RAIL_DEFAULT_WIDTH);
-      // the fallback mirrors desktop's fixed 280px rail rather than a viewport
-      // fraction so an unseeded mount cannot drift back to the old 28% width.
-      { width: 'var(--worktree-panel-width, 280px)' };
+    : { width: `var(--worktree-panel-width, ${DEFAULT_SIDEBAR_WIDTH_PX}px)` };
   // Placement only; the frame paints itself on `--bg-sidebar` like desktop's
   // rail (web chat parity, slice 6) and owns the responsive `split`.
   const className = fillsParent
@@ -4608,10 +4610,12 @@ function SidebarSurfaceContent(
           // behind it would ring the 16px badge and avatar with project color.
           const icon = (
             <ProjectAvatarBadge
+              workspaceId={workspace.localId}
               testIdSuffix={testIdSuffix}
               kind={workspaceKind(workspace)}
               temporary={workspace.temporary}
-              color={workspaceColor(workspace)}
+              color={workspace.temporary ? undefined : workspace.color}
+              fallbackColor={workspaceColor(workspace)}
               avatarUrl={workspace.avatarUrl}
             />
           );
@@ -4891,8 +4895,10 @@ function SidebarSurfaceContent(
             // The same badge as the project's row, so a project without a
             // stored colour (a cloud one) shows its rail colour here too.
             <ProjectAvatarBadge
+              workspaceId={workspace.localId}
               kind={workspaceKind(workspace)}
-              color={workspaceColor(workspace)}
+              color={workspace.temporary ? undefined : workspace.color}
+              fallbackColor={workspaceColor(workspace)}
               temporary={workspace.temporary}
               avatarUrl={workspace.avatarUrl}
               testIdSuffix="-visibility"
@@ -5311,11 +5317,12 @@ function SidebarSurfaceContent(
     onImportSession !== undefined && listedProjectIds.length === 1
       ? listedProjectIds[0]
       : undefined;
-  // Every host's Projects menu: the sort choice, then session import, then
+  // After optional creation actions, every host shows sort, session import and
   // the one hidden-projects control. Picking a sort mode is a command and
   // closes the menu; the visibility rows are multi-select and leave it open.
   const renderProjectsMenuItems = (close: () => void): ReactNode => (
     <>
+      {props.renderProjectCreationMenuItems?.(close)}
       <SidebarSortMenuItems
         mode={projectSortMode}
         testIdPrefix="sidebar-projects-sort"
@@ -5430,8 +5437,9 @@ function SidebarSurfaceContent(
       }
       onCreate={
         canAddWorkspace
-          ? (): void => {
-              if (props.onOpenCreateWorkspaceOverride?.() === true) return;
+          ? (anchor): void => {
+              if (props.onOpenCreateWorkspaceOverride?.(anchor) === true)
+                return;
               if (props.onCreateWorkspace) setCreateOpen(true);
             }
           : undefined
@@ -5583,6 +5591,7 @@ function SidebarSurfaceContent(
           data-testid="remote-control-shared-with-me-section"
           aria-labelledby="portal-shared-with-me-heading"
           className="contents"
+          data-sidebar-flow-section=""
         >
           {/* The shared rail header, as Bots and Projects use: it sticks,
               under a sticky Chats header when one is up, and names the
@@ -5728,6 +5737,10 @@ function SidebarSurfaceContent(
       </div>
     </>
   );
+  // A section the order can put ahead of Projects carries
+  // `data-sidebar-flow-section` (or, for the Chats rows,
+  // `data-sidebar-chats-mask`): the desktop rail sums their heights to know
+  // when the project rows reach its sticky band (SIDEBAR_FLOW_SECTION_SELECTOR).
   const sectionNodes: Readonly<Record<SidebarSectionId, ReactNode>> = {
     bots: props.botsSection,
     chats: chatsNode,
@@ -6368,6 +6381,12 @@ function SidebarSurfaceContent(
         props.onUpdateWorkspace && (
           <DeferredWorkspaceSettingsDialog
             workspaceName={settingsWorkspace.name}
+            projectIdentity={{
+              workspaceId: settingsWorkspace.localId,
+              kind: settingsWorkspace.type ?? 'single-repo',
+              avatarUrl: settingsWorkspace.avatarUrl,
+              temporary: settingsWorkspace.temporary,
+            }}
             initialTab={settingsDialog.initialTab}
             initialValues={{
               name: settingsWorkspace.name,

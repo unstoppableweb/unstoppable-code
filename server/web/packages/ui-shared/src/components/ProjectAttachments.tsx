@@ -1,0 +1,896 @@
+'use client';
+
+import { useId, useRef, useState, type JSX, type ReactNode } from 'react';
+import {
+  ChevronRightIcon,
+  CircleXIcon,
+  CloseMediumIcon,
+  FolderDropIllustration,
+  FolderIcon,
+  GitHubIcon,
+  GitIcon,
+  MoreHorizontalIcon,
+  RetryIcon,
+  TrashIcon,
+} from '../icons/AppIcons';
+import {
+  ActionMenuItems,
+  ActionMenuRowStyle,
+} from '../primitives/ActionMenuItems';
+import { Badge } from '../primitives/Badge';
+import { Button, ControlButton } from '../primitives/Button';
+import { ChoiceField } from '../primitives/Choice';
+import { ChoiceList } from '../primitives/ChoiceList';
+import { DialogModal } from '../primitives/DialogModal';
+import { FORM_FIELD_LABEL_CLASS } from '../primitives/FormField';
+import { ListRowStatic } from '../primitives/ListRow';
+import { Skeleton } from '../primitives/Skeleton';
+import { Menu } from '../primitives/Menu';
+import { Notice } from '../primitives/Notice';
+import { OverlayScrollArea } from '../primitives/OverlayScrollArea';
+import { ProgressBar } from '../primitives/Progress';
+import { SearchEmptyState, SearchField } from '../primitives/SearchField';
+import { Inline } from '../primitives/Stack';
+import { ErrorState } from '../primitives/StatusBlocks';
+import { StatusGlyph } from '../primitives/StatusGlyph';
+import { REPLAY_BLOCK_CLASS } from '../lib/replay-privacy';
+import { Tooltip } from '../primitives/Tooltip';
+import {
+  PagingFooter,
+  useLoadMoreFocus,
+  type GitHubRepositoryPickerPaging,
+} from './RepositoryPaging';
+import type { GitHubRepositoryPickerRow } from './GitHubRepositoryPicker';
+import { OptionalProjectLabel } from './AddProjectDialog';
+import { ProjectBrowseAvatar, repositoryOwner } from './ProjectBrowseAvatar';
+
+export {
+  ProjectBrowseAvatar,
+  RepositoryImageContext,
+  type RepositoryImageProps,
+} from './ProjectBrowseAvatar';
+
+export interface ProjectRepository {
+  readonly url: string;
+  readonly name: string;
+  readonly fullName: string;
+  readonly github: boolean;
+  readonly isPrivate?: boolean;
+}
+
+/** GitHub names ignore case. Other hosts can have distinct paths by case. */
+export function projectRepositoryKey(repo: ProjectRepository): string {
+  return repo.github ? repo.fullName.toLowerCase() : repo.fullName;
+}
+
+export interface ProjectCloneState {
+  readonly active?: string;
+  readonly failed?: string;
+  readonly completed: readonly string[];
+  readonly percent?: number;
+}
+const sourceIconProps = { size: 'md', drawnStrokeWidth: 1.5 } as const;
+
+const sourceTray = 'flex flex-col gap-0.5 rounded-lg bg-depth p-0.5';
+const sourceTile = 'rounded-row bg-tertiary shadow-2xs';
+const insetControl = {
+  presentation: 'search-field-endcap',
+  appearance: { nest: 'field-md', tone: 'ghost' },
+} as const;
+
+function FailedCloneMenu({
+  retry,
+  remove,
+}: {
+  retry: () => void;
+  remove: () => void;
+}): JSX.Element {
+  const anchor = useRef<HTMLButtonElement>(null);
+  const [open, setOpen] = useState(false);
+  const id = useId();
+  return (
+    <>
+      <ControlButton
+        {...insetControl}
+        ref={anchor}
+        type="button"
+        aria-label="More repository actions"
+        aria-haspopup="menu"
+        aria-expanded={open}
+        aria-controls={open ? id : undefined}
+        onClick={() => setOpen(!open)}
+      >
+        <MoreHorizontalIcon
+          size="md"
+          drawnStrokeWidth={1}
+          fill="currentColor"
+        />
+      </ControlButton>
+      <Menu
+        id={id}
+        open={open}
+        onOpenChange={setOpen}
+        anchorRef={anchor}
+        returnFocusRef={anchor}
+        placement="bottom-right"
+        interaction="menu"
+        aria-label="Repository actions"
+      >
+        <ActionMenuRowStyle>
+          <ActionMenuItems
+            items={[
+              {
+                key: 'retry',
+                label: 'Try again',
+                icon: <RetryIcon size="md" />,
+              },
+              {
+                key: 'remove',
+                label: 'Remove',
+                icon: <TrashIcon size="md" />,
+                tone: 'destructive',
+                separatorBefore: true,
+              },
+            ]}
+            onSelect={({ key }) => {
+              setOpen(false);
+              if (key === 'retry') retry();
+              else remove();
+            }}
+          />
+        </ActionMenuRowStyle>
+      </Menu>
+    </>
+  );
+}
+
+type ProjectClonePhase = 'done' | 'running' | 'failed' | 'queued';
+
+function ProjectCloneStatus({
+  progress,
+}: {
+  readonly progress: ProjectClonePhase;
+}): JSX.Element {
+  return (
+    <StatusGlyph
+      state={progress}
+      label={
+        {
+          done: 'Cloned',
+          failed: 'Clone failed',
+          running: 'Cloning',
+          queued: 'Waiting',
+        }[progress]
+      }
+    />
+  );
+}
+
+/** The containing row establishes the stacking context for this fill. */
+function ProjectCloneProgress({
+  percent,
+}: {
+  readonly percent: number;
+}): JSX.Element {
+  return (
+    <ProgressBar
+      presentation="row"
+      value={percent}
+      label="Cloning repository"
+      hideLabel
+      tone="neutral"
+    />
+  );
+}
+
+function ProjectClonePercent({
+  percent,
+}: {
+  readonly percent: number;
+}): JSX.Element {
+  return (
+    <span className="tabular-nums fg-secondary">{Math.round(percent)}%</span>
+  );
+}
+
+function AttachmentRow({
+  name,
+  path,
+  kind,
+  remove,
+  retry,
+  progress,
+  percent,
+  disabled,
+}: {
+  readonly name: string;
+  readonly path: string;
+  readonly disabled: boolean;
+  readonly kind: 'folder' | 'github' | 'git';
+  readonly remove?: () => void;
+  readonly retry?: () => void;
+  readonly progress?: ProjectClonePhase;
+  readonly percent?: number;
+}): JSX.Element {
+  return (
+    <ListRowStatic
+      icon={
+        progress ? (
+          <ProjectCloneStatus progress={progress} />
+        ) : kind === 'folder' ? (
+          <FolderIcon {...sourceIconProps} />
+        ) : kind === 'github' ? (
+          <GitHubIcon size="lg" />
+        ) : (
+          <GitIcon {...sourceIconProps} />
+        )
+      }
+      trailing={
+        progress === 'failed' ? (
+          <span className="fg-destructive-strong">Clone failed</span>
+        ) : percent !== undefined ? (
+          <ProjectClonePercent percent={percent} />
+        ) : undefined
+      }
+      actionsReveal={false}
+      actions={
+        remove && (
+          <span className="inline-flex pr-0.5">
+            {retry ? (
+              <FailedCloneMenu retry={retry} remove={remove} />
+            ) : (
+              <ControlButton
+                {...insetControl}
+                type="button"
+                aria-label={
+                  kind === 'folder' ? 'Remove folder' : 'Remove repository'
+                }
+                disabled={disabled}
+                onClick={remove}
+              >
+                <CloseMediumIcon size="sm" />
+              </ControlButton>
+            )}
+          </span>
+        )
+      }
+    >
+      <Tooltip
+        label={path}
+        replayBlock
+        tone="inverse"
+        className="max-w-full align-middle"
+        showOnTouch
+      >
+        <span
+          className={`focus-ring focus-ring-inset truncate pl-2 ${REPLAY_BLOCK_CLASS}`}
+          tabIndex={0}
+        >
+          {name}
+        </span>
+      </Tooltip>
+    </ListRowStatic>
+  );
+}
+
+export type FolderDropRejection = 'file' | 'multiple';
+export type ProjectFolderDrag = 'folder' | 'unknown' | FolderDropRejection;
+
+// During dragover Chromium hides the entry. A blank MIME type can also
+// be an extensionless file, so the drop handler still checks the entry.
+export function inspectProjectFolderDrag(
+  data: DataTransfer,
+): ProjectFolderDrag {
+  const items = Array.from(data.items).filter((item) => item.kind === 'file');
+  if (items.length > 1) return 'multiple';
+  const type = items[0]?.type;
+  if (!type) return 'unknown';
+  return type === 'inode/directory' || type === 'application/x-directory'
+    ? 'folder'
+    : 'file';
+}
+
+export function ProjectFolderPrompt({
+  rejection,
+  choose,
+  disabled,
+}: {
+  readonly rejection?: FolderDropRejection;
+  readonly choose?: () => void;
+  readonly disabled?: boolean;
+}): JSX.Element {
+  return (
+    <div
+      className={`flex h-full flex-col items-center justify-center gap-3 text-xs fg-secondary ${rejection ? 'bg-destructive-subtle/50' : ''} ${choose ? '' : 'pointer-events-none'}`}
+    >
+      {rejection ? (
+        <span
+          role="status"
+          className="flex select-none flex-col items-center gap-2 text-s font-medium fg-primary"
+        >
+          <CircleXIcon size={20} className="fg-destructive-strong" />
+          {rejection === 'multiple'
+            ? 'Drop one folder at a time'
+            : 'Drop a folder instead of a file'}
+        </span>
+      ) : (
+        'Drop a folder here'
+      )}
+      {choose && (
+        <Button
+          type="button"
+          variant="secondary"
+          size="compact"
+          disabled={disabled}
+          data-testid="add-workspace-choose-folder"
+          onClick={choose}
+        >
+          Add folder
+        </Button>
+      )}
+    </div>
+  );
+}
+
+export function ProjectFolderTray({
+  drag,
+  attached,
+  children,
+  testId,
+}: {
+  readonly drag?: ProjectFolderDrag;
+  readonly attached: boolean;
+  readonly children: ReactNode;
+  readonly testId: string;
+}): JSX.Element {
+  const active = drag === 'folder' || drag === 'unknown';
+  return (
+    <div
+      data-testid={testId}
+      data-drag-active={active || undefined}
+      className={`${sourceTray} group/tray data-[drag-active]:p-1.5 motion-safe:transition-[height,padding] duration-250 ease-drawer ${attached ? 'h-10 pointer-coarse:h-12' : 'h-32'}`}
+    >
+      <div
+        className={`${sourceTile} flex min-h-0 flex-1 flex-col justify-center overflow-hidden group-data-[drag-active]/tray:rounded-field-button-md motion-safe:transition-[border-radius] duration-250 ease-drawer`}
+      >
+        {drag === 'file' || drag === 'multiple' ? (
+          <ProjectFolderPrompt rejection={drag} />
+        ) : active ? (
+          <span
+            role="status"
+            className="pointer-events-none flex flex-col items-center gap-2 text-xs fg-secondary motion-safe:transition-[opacity,translate] duration-200 ease-drawer motion-safe:starting:translate-y-1 motion-safe:starting:opacity-0"
+          >
+            <FolderDropIllustration />
+            Drop to attach
+          </span>
+        ) : (
+          children
+        )}
+      </div>
+    </div>
+  );
+}
+
+export function ProjectFolderHeader(): JSX.Element {
+  return (
+    <span className={FORM_FIELD_LABEL_CLASS}>
+      <OptionalProjectLabel>Source folder</OptionalProjectLabel>
+    </span>
+  );
+}
+
+export function InitializeGitField({
+  checked,
+  disabled,
+  onChange,
+}: {
+  readonly checked?: boolean;
+  readonly disabled?: boolean;
+  readonly onChange?: (checked: boolean) => void;
+}): JSX.Element {
+  return (
+    <ChoiceField
+      label={<span className="text-xs select-none">Initialize Git</span>}
+      data-testid="add-workspace-init-git"
+      checked={checked}
+      disabled={disabled}
+      onChange={(event) => onChange?.(event.target.checked)}
+    />
+  );
+}
+
+export function ProjectFolderField({
+  folder,
+  drag,
+  rejection,
+  choose,
+  remove,
+  disabled,
+}: {
+  readonly folder?: { readonly name: string; readonly path: string };
+  readonly drag?: ProjectFolderDrag;
+  readonly rejection?: FolderDropRejection;
+  readonly choose: () => void;
+  readonly remove: () => void;
+  readonly disabled: boolean;
+}): JSX.Element {
+  return (
+    <div className="flex flex-col gap-2">
+      <ProjectFolderHeader />
+      <ProjectFolderTray
+        testId="add-workspace-folder-drop"
+        drag={folder || disabled ? undefined : drag}
+        attached={Boolean(folder)}
+      >
+        {folder ? (
+          <AttachmentRow
+            disabled={disabled}
+            kind="folder"
+            name={folder.name}
+            path={folder.path}
+            remove={remove}
+          />
+        ) : (
+          <ProjectFolderPrompt
+            rejection={rejection}
+            choose={choose}
+            disabled={disabled}
+          />
+        )}
+      </ProjectFolderTray>
+    </div>
+  );
+}
+
+const repositoryTile = `${sourceTile} relative isolate overflow-clip py-0.5 not-first:rounded-t-field-button-md not-last:rounded-b-field-button-md pointer-coarse:py-0`;
+
+/** Organization setup reports one progress value for the entire project. */
+export function ProjectRepositorySummary({
+  repositories,
+  progress,
+  percent,
+}: {
+  readonly repositories: readonly { owner: string; name: string }[];
+  readonly progress?: ProjectClonePhase | undefined;
+  readonly percent?: number | null;
+}): JSX.Element {
+  const multiple = repositories.length > 1;
+  const rowPercent = multiple ? undefined : (percent ?? undefined);
+  const phase = multiple && progress !== 'done' ? undefined : progress;
+  return (
+    <>
+      <ul className={sourceTray} aria-live="polite">
+        {repositories.map(({ owner, name }) => {
+          const path = `${owner}/${name}`;
+          return (
+            <li key={path} className={repositoryTile}>
+              {rowPercent != null && (
+                <ProjectCloneProgress percent={rowPercent} />
+              )}
+              <AttachmentRow
+                name={name}
+                path={path}
+                kind="github"
+                disabled
+                progress={phase}
+                percent={rowPercent}
+              />
+            </li>
+          );
+        })}
+      </ul>
+      {multiple && progress === 'running' && (
+        <ProgressBar
+          value={percent ?? 0}
+          indeterminate={percent == null}
+          tone="neutral"
+          label="Cloning repositories"
+        />
+      )}
+    </>
+  );
+}
+
+export function ProjectCloneDestination({
+  destination,
+  chooseDestination,
+  disabled,
+  describedBy,
+  testId = 'add-workspace-clone-destination',
+}: {
+  readonly destination: string;
+  readonly chooseDestination: () => void;
+  readonly describedBy?: string;
+  readonly disabled: boolean;
+  readonly testId?: string;
+}): JSX.Element {
+  return (
+    <div className="text-xs" data-testid={testId}>
+      <Inline gap="tight">
+        <span className="shrink-0 fg-tertiary">Clone to</span>
+        <Tooltip
+          label={destination}
+          replayBlock
+          tone="inverse"
+          whenClipped
+          allowShrink
+        >
+          <ControlButton
+            type="button"
+            presentation="disclosure-inline"
+            data-testid={`${testId}-change`}
+            aria-haspopup="dialog"
+            aria-describedby={describedBy}
+            aria-label="Choose clone destination"
+            disabled={disabled}
+            onClick={chooseDestination}
+          >
+            <span className={`truncate ${REPLAY_BLOCK_CLASS}`}>
+              {destination || 'Choose a folder'}
+            </span>
+            <ChevronRightIcon size="sm" className="-ml-0.5 shrink-0" />
+          </ControlButton>
+        </Tooltip>
+      </Inline>
+    </div>
+  );
+}
+
+export function ProjectRepositoryRows({
+  repositories,
+  clone,
+  remove,
+  retry,
+  destination,
+  chooseDestination,
+  disabled,
+}: {
+  readonly disabled: boolean;
+  readonly repositories: readonly ProjectRepository[];
+  readonly clone: ProjectCloneState;
+  readonly remove: (url: string) => void;
+  readonly retry: () => void;
+  readonly destination: string;
+  readonly chooseDestination: () => void;
+}): JSX.Element | null {
+  if (!repositories.length) return null;
+  return (
+    <>
+      <ul className={sourceTray} aria-live="polite">
+        {repositories.map((repo) => {
+          const active = clone.active === repo.url;
+          const percent = active ? clone.percent : undefined;
+          const failed = clone.failed === repo.url;
+          return (
+            <li key={repo.url} className={repositoryTile}>
+              {percent !== undefined && (
+                <ProjectCloneProgress percent={percent} />
+              )}
+              <AttachmentRow
+                disabled={disabled}
+                name={repo.name}
+                path={repo.fullName}
+                kind={repo.github ? 'github' : 'git'}
+                remove={() => remove(repo.url)}
+                retry={failed && !disabled ? retry : undefined}
+                progress={
+                  failed
+                    ? 'failed'
+                    : active
+                      ? 'running'
+                      : clone.completed.includes(repo.url)
+                        ? 'done'
+                        : clone.active
+                          ? 'queued'
+                          : undefined
+                }
+                percent={percent}
+              />
+            </li>
+          );
+        })}
+      </ul>
+      <ProjectCloneDestination
+        destination={destination}
+        disabled={disabled}
+        chooseDestination={chooseDestination}
+      />
+    </>
+  );
+}
+
+export function ProjectBrowseName({
+  owner,
+  name,
+  testId,
+}: {
+  readonly owner: string;
+  readonly name: string;
+  readonly testId?: string;
+}): JSX.Element {
+  return (
+    <Tooltip
+      label={`${owner}/${name}`}
+      tone="inverse"
+      allowShrink
+      whenClipped
+      replayBlock
+    >
+      <span className="flex min-w-0">
+        <span className={`truncate fg-secondary ${REPLAY_BLOCK_CLASS}`}>
+          {owner}/
+        </span>
+        <span data-testid={testId} className="max-w-full shrink-0 truncate">
+          {name}
+        </span>
+      </span>
+    </Tooltip>
+  );
+}
+
+interface RepositoryPickerBase {
+  readonly loading: boolean;
+  readonly retry: () => void;
+  readonly cancel: () => void;
+}
+
+interface MultipleRepositories extends RepositoryPickerBase {
+  readonly mode?: 'multiple';
+  readonly attached: readonly ProjectRepository[];
+  readonly repositories: readonly ProjectRepository[];
+  readonly failed: boolean;
+  readonly confirm: (next: ProjectRepository[]) => void;
+}
+
+interface SingleRepository extends RepositoryPickerBase {
+  readonly mode: 'single';
+  readonly repositories: readonly GitHubRepositoryPickerRow[];
+  readonly selectedId: string | null;
+  readonly search: string;
+  readonly onSearchChange: (value: string) => void;
+  readonly error?: string;
+  readonly notice?: string;
+  readonly noMatchMessage?: string;
+  readonly paging: GitHubRepositoryPickerPaging;
+  readonly testId: string;
+  readonly confirm: (id: string) => void;
+}
+
+export function ProjectRepositoryPicker(
+  props: MultipleRepositories | SingleRepository,
+): JSX.Element {
+  const { loading, retry, cancel } = props;
+  const single = props.mode === 'single' ? props : undefined;
+  const kind = single ? 'radio' : 'checkbox';
+  // A restored choice may arrive with the first page, after the sheet mounts.
+  const [pendingId, setPendingId] = useState<string>();
+  const pickedId = pendingId ?? single?.selectedId;
+  const [selected, setSelected] = useState(() =>
+    props.mode === 'single' ? [] : [...props.attached],
+  );
+  const [localSearch, setLocalSearch] = useState('');
+  const search = single?.search ?? localSearch;
+  const query = localSearch.trim().toLowerCase();
+  const keys = new Set(selected.map(projectRepositoryKey));
+  const rows =
+    props.mode === 'single'
+      ? props.repositories.map((repo) => ({
+          ...repo,
+          name: repo.fullName.slice(repo.fullName.indexOf('/') + 1),
+          github: true,
+          checked: repo.id === pickedId,
+          choose: (): void => setPendingId(repo.id),
+        }))
+      : props.repositories
+          .filter((repo) => repo.fullName.toLowerCase().includes(query))
+          .map((repo) => {
+            const id = projectRepositoryKey(repo);
+            const checked = keys.has(id);
+            return {
+              ...repo,
+              id,
+              checked,
+              private: repo.isPrivate,
+              archived: false,
+              unavailableReason: undefined,
+              choose: (): void =>
+                setSelected(
+                  checked
+                    ? selected.filter(
+                        (item) => projectRepositoryKey(item) !== id,
+                      )
+                    : [...selected, repo],
+                ),
+            };
+          });
+  const changed =
+    props.mode === 'single'
+      ? pickedId !== props.selectedId &&
+        rows.some((row) => row.checked && !row.unavailableReason)
+      : selected.length !== props.attached.length ||
+        props.attached.some((repo) => !keys.has(projectRepositoryKey(repo)));
+  const failed = props.mode === 'single' ? Boolean(props.error) : props.failed;
+  const paging = single?.paging;
+  const searchRef = useRef<HTMLInputElement>(null);
+  const { rowRefs, beginLoad } = useLoadMoreFocus<HTMLInputElement>(
+    searchRef,
+    Boolean(paging?.loadingMore),
+    rows.length,
+  );
+  const settled = !loading && !failed;
+  const emptyMessage = single?.noMatchMessage ?? 'No repositories found';
+  const github = (
+    <>
+      <div className="shrink-0 px-6 pt-1 pb-3">
+        <SearchField
+          autoFocus
+          size="md"
+          aria-label="Search repositories"
+          placeholder="Search repositories"
+          value={search}
+          ref={searchRef}
+          onValueChange={single?.onSearchChange ?? setLocalSearch}
+          onKeyDown={(event) => {
+            if (event.key === 'Enter') event.preventDefault();
+          }}
+        />
+      </div>
+      <OverlayScrollArea
+        className="flex-1"
+        viewportClassName="snap-y snap-proximity overscroll-contain"
+        contentClassName="px-6"
+        thumbEndInset={0}
+        edgeFadeSize={16}
+      >
+        <div data-testid={single?.testId} aria-busy={loading || undefined}>
+          <span role="status" className="sr-only">
+            {paging?.loadingMore
+              ? 'Loading more repositories'
+              : settled
+                ? rows.length === 0
+                  ? emptyMessage
+                  : rows.length === 1
+                    ? '1 repository'
+                    : `${rows.length} repositories`
+                : null}
+          </span>
+          {failed ? (
+            <ErrorState
+              space="panel"
+              message={
+                single?.error || 'Couldn’t load repositories from GitHub.'
+              }
+              subtitle={single ? undefined : 'Check your connection.'}
+              onRetry={retry}
+            />
+          ) : loading ? (
+            <Skeleton
+              loading
+              label="Loading repositories"
+              testId="repository-list-skeleton"
+            >
+              <ChoiceList aria-label="GitHub repositories" kind={kind}>
+                {[
+                  'design-system',
+                  'web',
+                  'mobile-app',
+                  'api',
+                  'documentation',
+                  'cli',
+                  'web-admin',
+                  'tools',
+                ].map((name) => (
+                  <ChoiceField
+                    key={name}
+                    kind={kind}
+                    layout="row"
+                    markPosition="end"
+                    disabled
+                    leading={<ProjectBrowseAvatar name={name} />}
+                    label={'organization/' + name}
+                  />
+                ))}
+              </ChoiceList>
+            </Skeleton>
+          ) : !rows.length ? (
+            <SearchEmptyState title={emptyMessage} />
+          ) : (
+            <ChoiceList aria-label="GitHub repositories" kind={kind}>
+              {rows.map((repo, index) => {
+                const owner = repositoryOwner(repo.fullName);
+                return (
+                  <ChoiceField
+                    key={repo.id}
+                    ref={(node) => {
+                      rowRefs.current[index] = node;
+                    }}
+                    kind={kind}
+                    layout="row"
+                    markPosition="end"
+                    className="snap-start select-none"
+                    leading={
+                      <ProjectBrowseAvatar
+                        owner={owner}
+                        name={repo.name}
+                        github={repo.github}
+                      />
+                    }
+                    label={
+                      <Inline as="span">
+                        <ProjectBrowseName owner={owner} name={repo.name} />
+                        {repo.private && <Badge>Private</Badge>}
+                        {repo.archived && <Badge>Archived</Badge>}
+                      </Inline>
+                    }
+                    description={repo.unavailableReason}
+                    disabled={Boolean(repo.unavailableReason)}
+                    focusableWhenDisabled
+                    checked={repo.checked}
+                    onChange={repo.choose}
+                  />
+                );
+              })}
+            </ChoiceList>
+          )}
+          {settled && paging?.hasMore && (
+            <PagingFooter
+              sheet
+              paging={paging}
+              testId={single?.testId}
+              onLoadMore={() => {
+                if (paging.loadingMore) return;
+                beginLoad(rows.length);
+                paging.onLoadMore();
+              }}
+            />
+          )}
+          {single?.notice && (
+            <div className="pt-3">
+              <Notice data-testid={`${single.testId}-notice`}>
+                {single.notice}
+              </Notice>
+            </div>
+          )}
+        </div>
+      </OverlayScrollArea>
+    </>
+  );
+  return (
+    <DialogModal
+      title="GitHub repositories"
+      onClose={cancel}
+      dataTestId="add-workspace-github-repo-list"
+      headerBorder={false}
+      inset="flush"
+      scrollableBody={false}
+      maxHeight="min(640px, 100%)"
+      maxWidth="md"
+      motion="stack-sheet"
+      // Start a cold fetch with room for a full page. Cached short lists
+      // still open at their natural height.
+      height={loading ? 'min(640px, 100%)' : undefined}
+      retainContentHeight
+      footer={
+        <>
+          <Button type="button" size="compact" onClick={cancel}>
+            Cancel
+          </Button>
+          <Button
+            type="button"
+            variant="primary"
+            size="compact"
+            disabled={!changed || loading || failed}
+            onClick={() => {
+              if (props.mode !== 'single') props.confirm(selected);
+              else if (pickedId && changed) props.confirm(pickedId);
+            }}
+          >
+            Confirm
+          </Button>
+        </>
+      }
+    >
+      {github}
+    </DialogModal>
+  );
+}

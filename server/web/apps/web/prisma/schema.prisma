@@ -1916,6 +1916,10 @@ model SharedContainerGrant {
   /// Owner-facing responses render this instead of exposing account existence.
   recipientEmail      String?           @map("recipient_email") @db.VarChar(256)
   lastNotifiedAt      DateTime?         @map("last_notified_at")
+  /// Live share (CAN-10562): when the person first opened the share
+  /// (core.liveShare.sharedWithMe.open). Only then does their profile reach
+  /// the owner and other viewers.
+  acceptedAt          DateTime?         @map("accepted_at")
 
   viaLinkId Int?                 @map("via_link_id")
   viaLink   SharedContainerLink? @relation(fields: [viaLinkId], references: [id], onDelete: Cascade)

@@ -126,6 +126,8 @@ const classificationCodes: Record<AppErrorCode, true> = {
   'external.mcp_server_removal_refused': true,
   'external.mcp_refs_move_incomplete': true,
   'external.mcp_server_retirement_incomplete': true,
+  'external.mcp_server_delete_incomplete': true,
+  'external.mcp_server_sign_in_not_cleared': true,
   'external.shared_plugin_version_unavailable': true,
   'external.shared_plugin_not_installed': true,
   'external.file_comment_unchangeable': true,

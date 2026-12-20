@@ -39,6 +39,7 @@
 import {
   Fragment,
   useCallback,
+  useEffect,
   useId,
   useRef,
   useState,
@@ -112,12 +113,10 @@ import {
   MESSAGING_PAUSED_TEXT,
   messagingChannelUnavailableText,
   messagingListenSaveFailedText,
-  messagingNotListeningHereText,
 } from '../../settings/messaging/messaging-apps-copy';
 import {
   TELEGRAM_UNNAMED_ACCOUNT_PHRASE,
   telegramAttentionText,
-  telegramOfflineText,
 } from '../../settings/telegram/telegram-link-copy';
 import type { BotTelegramTrigger } from './telegram-link';
 import { EventToggleRow } from './EventToggleRow';
@@ -140,6 +139,17 @@ import {
 
 const MENU_GAP = 4;
 
+/** How a tab pins a project to the Bot before it turns on (CAN-10616 P7). */
+export interface BotTriggersPinProject {
+  /** The host's project picker; `picked` is `''` until one is chosen. */
+  readonly renderPicker: (
+    picked: string,
+    onPick: (projectId: string) => void,
+  ) => ReactNode;
+  /** Pins `projectId` to the Bot. Resolves whether it was pinned. */
+  readonly pin: (projectId: string) => Promise<boolean>;
+}
+
 export interface BotTriggersPanelProps {
   readonly botId: string;
   readonly botName: string;
@@ -152,6 +162,12 @@ export interface BotTriggersPanelProps {
   readonly onChange: (change: BotTriggerChange) => void;
   /** Whether the Bot has pinned projects: where GitHub events come from. */
   readonly hasPinnedProjects: boolean;
+  /**
+   * CAN-10616 P7: a tab that needs a pinned project, for a Bot with none,
+   * offers the host's project picker inline; Turn on pins the picked
+   * project, then turns the source on. Absent: the tab asks for a pin.
+   */
+  readonly pinProject?: BotTriggersPinProject;
   /**
    * The pinned projects' names, or none when the host can't name every one
    * (the lines then say "its pinned projects").
@@ -228,7 +244,7 @@ export interface BotWebhookHost {
   readonly needsComputerSetup: boolean;
 }
 
-const SOURCE_GLYPHS = {
+export const SOURCE_GLYPHS = {
   slack: SlackIcon,
   telegram: TelegramIcon,
   linear: LinearIcon,
@@ -276,12 +292,15 @@ export function BotTriggersPanel(props: BotTriggersPanelProps): JSX.Element {
   // tabs use that read), and the webhook does what was asked: Create URL, or
   // the Regenerate that was refused.
   const { linear, webhook } = props;
+  const telegramWatchSetUp = props.telegram?.watchSetUp;
   const onSetUp = useCallback(
     (source: ThisComputerSetupSource): void => {
       linear?.retry();
       if (source === 'webhook') webhook?.rotate();
+      // Telegram reads its link until it no longer says Set up (T7).
+      if (source === 'telegram') telegramWatchSetUp?.();
     },
-    [linear, webhook],
+    [linear, telegramWatchSetUp, webhook],
   );
   const computerSetup = useThisComputerSetup(props.thisComputer, onSetUp);
   const readOnly = props.readOnly !== undefined;
@@ -310,6 +329,10 @@ export function BotTriggersPanel(props: BotTriggersPanelProps): JSX.Element {
           readOnly={readOnly}
           loadFailed={loadFailed}
           onRetry={onRetry}
+          computerSetup={
+            props.thisComputer === undefined ? null : computerSetup
+          }
+          appName={props.thisComputer?.appName ?? ''}
           id={`${prefix}-telegram`}
         />
       );
@@ -680,6 +703,22 @@ function suggestedSetUp(
   return null;
 }
 
+/**
+ * What Turn on saves for a source not set up: the template's suggestion,
+ * else the source with its default events (Linear with the Bot's label).
+ */
+function setUpChange(
+  props: BotTriggersPanelProps,
+  source: TriggersTabSource,
+): BotTriggerChange {
+  return (
+    suggestedSetUp(props, source) ??
+    (source === 'linear'
+      ? { op: 'setUp', source, label: defaultBotTriggerLabel(props.botName) }
+      : { op: 'setUp', source })
+  );
+}
+
 /** A tab whose source isn't set up: one line and one button. */
 function SetUpSource(
   props: BotTriggersPanelProps & {
@@ -687,15 +726,8 @@ function SetUpSource(
     readonly prefix: string;
   },
 ): JSX.Element {
-  const {
-    source,
-    botName,
-    hasPinnedProjects,
-    onChange,
-    webhook,
-    prefix,
-    ...rest
-  } = props;
+  const { source, hasPinnedProjects, onChange, webhook, prefix, ...rest } =
+    props;
   if (rest.readOnly !== undefined)
     return (
       <div className="flex min-h-64 flex-col items-center justify-center">
@@ -741,6 +773,14 @@ function SetUpSource(
       </div>
     );
   const noPins = source === 'github' && !hasPinnedProjects;
+  if (noPins && rest.pinProject !== undefined)
+    return (
+      <PickProjectThenSetUp
+        {...props}
+        pinProject={rest.pinProject}
+        change={setUpChange(props, source)}
+      />
+    );
   const setUpLine = noPins
     ? COPY.setUpLine.githubNoPins
     : COPY.setUpLine[source];
@@ -756,7 +796,6 @@ function SetUpSource(
       setUpLine
     ),
   );
-  const suggested = suggestedSetUp(props, source);
   // Create URL asks the host for the URL; the host saves the webhook with it.
   const createUrl = source === 'webhook' ? webhook : undefined;
   return (
@@ -774,17 +813,7 @@ function SetUpSource(
             disabled={noPins}
             onClick={(): void => {
               if (createUrl !== undefined) createUrl.rotate();
-              else if (suggested !== null) onChange(suggested);
-              else
-                onChange(
-                  source === 'linear'
-                    ? {
-                        op: 'setUp',
-                        source,
-                        label: defaultBotTriggerLabel(botName),
-                      }
-                    : { op: 'setUp', source },
-                );
+              else onChange(setUpChange(props, source));
             }}
             data-testid={`${prefix}-${source}-setup`}
           >
@@ -801,6 +830,96 @@ function SetUpSource(
           data-testid={`${prefix}-${source}-setup-failure`}
         >
           {createUrl.failure}
+        </Notice>
+      ) : null}
+    </div>
+  );
+}
+
+/**
+ * CAN-10616 P7: a tab that needs a pinned project, for a Bot with none. The
+ * heading, the template's suggestion on its own line, one line, then the
+ * host's project picker and Turn on: it pins the picked project, and only
+ * once that is saved turns the source on. One Turn on at a time.
+ */
+function PickProjectThenSetUp(
+  props: BotTriggersPanelProps & {
+    readonly source: TriggersTabSource;
+    readonly prefix: string;
+    readonly pinProject: BotTriggersPinProject;
+    readonly change: BotTriggerChange;
+  },
+): JSX.Element {
+  const { source, prefix, pinProject, change, onChange } = props;
+  const [picked, setPicked] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const running = useRef(false);
+  const alive = useRef(true);
+  useEffect(
+    () => (): void => {
+      alive.current = false;
+    },
+    [],
+  );
+  const suggestion = suggestionLine(props, source, prefix);
+  const turnOn = (): void => {
+    if (picked === '' || running.current) return;
+    running.current = true;
+    setBusy(true);
+    setFailed(false);
+    void pinProject
+      .pin(picked)
+      .catch(() => false)
+      .then((pinned) => {
+        running.current = false;
+        if (!alive.current) return;
+        setBusy(false);
+        if (pinned) onChange(change);
+        else setFailed(true);
+      });
+  };
+  return (
+    <div className="flex min-h-64 flex-col items-center justify-center gap-2">
+      <EmptyState
+        testId={`${prefix}-${source}-pick-project`}
+        art={SOURCE_GLYPHS[source]}
+        title={COPY.notSetUp[source]}
+        subtitle={
+          <>
+            {suggestion === null ? null : (
+              <span className="block fg-tertiary">{suggestion}</span>
+            )}
+            <span className="block">{COPY.setUpLine.githubPickProject}</span>
+          </>
+        }
+        inset="none"
+        action={
+          <div className="flex items-center gap-2">
+            {pinProject.renderPicker(picked, (projectId): void => {
+              setPicked(projectId);
+              setFailed(false);
+            })}
+            <Button
+              variant="primary"
+              size="compact"
+              loading={busy}
+              disabled={picked === '' || busy}
+              onClick={turnOn}
+              data-testid={`${prefix}-${source}-setup`}
+            >
+              {COPY.setUpAction[source]}
+            </Button>
+          </div>
+        }
+      />
+      {failed ? (
+        <Notice
+          intent="attention"
+          announcement="assertive"
+          data-testid={`${prefix}-${source}-pin-failure`}
+        >
+          {COPY.pinFailed}
         </Notice>
       ) : null}
     </div>
@@ -1555,13 +1674,23 @@ function SourceMoreMenu({
   );
 }
 
-/** The Telegram tab: where messages go, then Answer Telegram messages. */
+/**
+ * The Telegram tab (CAN-10612, T6/T9): every state that isn't ready follows
+ * the Linear tab's setup pattern (a centred heading, one line and one
+ * primary button), each leading to the next: set up this computer, connect
+ * Telegram, send Telegram here, turn it on here. Only when ready does the
+ * Answer Telegram messages switch show, with a worked example and a quiet
+ * Manage in Connections link. Read only (web Remote Control), the steps
+ * show with no button.
+ */
 function TelegramSection({
   telegram,
   botName,
   readOnly,
   loadFailed,
   onRetry,
+  computerSetup,
+  appName,
   id,
 }: {
   readonly telegram: BotTelegramTrigger;
@@ -1570,30 +1699,331 @@ function TelegramSection({
   /** The Bot's settings couldn't be read, so the switch isn't known. */
   readonly loadFailed: boolean;
   readonly onRetry: () => void;
+  readonly computerSetup: ThisComputerSetup | null;
+  readonly appName: string;
+  readonly id: string;
+}): JSX.Element | null {
+  const [confirmingMove, setConfirmingMove] = useState(false);
+  const { link } = telegram;
+  // The confirm belongs to the step that asked; another step drops it.
+  const canMove = link.kind === 'elsewhere' || link.kind === 'offline';
+  if (confirmingMove && !canMove) setConfirmingMove(false);
+  if (link.kind === 'loading' || link.kind === 'unavailable')
+    return (
+      <DelayedLoadingPlaceholder>
+        <Skeleton loading label={COPY.loading} testId={`${id}-skeleton`}>
+          <div className="min-h-64" />
+        </Skeleton>
+      </DelayedLoadingPlaceholder>
+    );
+  if (link.kind === 'ready')
+    return (
+      <TelegramReady
+        telegram={telegram}
+        botName={botName}
+        readOnly={readOnly}
+        loadFailed={loadFailed}
+        onRetry={onRetry}
+        accountName={link.accountName}
+        hereName={link.hereName}
+        id={id}
+      />
+    );
+  const step = telegramStep(telegram, botName, computerSetup, appName, () =>
+    setConfirmingMove(true),
+  );
+  const otherName =
+    (link.kind === 'elsewhere' || link.kind === 'offline') && !link.nameShared
+      ? link.computerName
+      : null;
+  return (
+    <div className="flex min-h-64 flex-col items-center justify-center gap-4">
+      <EmptyState
+        testId={`${id}-step-${link.kind}`}
+        art={SOURCE_GLYPHS.telegram}
+        title={step.title}
+        subtitle={step.line}
+        inset="none"
+        {...(readOnly || step.action === null
+          ? {}
+          : {
+              action: (
+                <Button
+                  variant="primary"
+                  size="compact"
+                  loading={step.action.busy}
+                  loadingLabel={step.action.busyLabel}
+                  disabled={step.action.busy}
+                  onClick={step.action.run}
+                  data-testid={`${id}-step-action`}
+                >
+                  {step.action.label}
+                </Button>
+              ),
+            })}
+      />
+      {readOnly || telegram.connect?.waiting !== true ? null : (
+        <Button
+          variant="link"
+          onClick={telegram.connect.cancel}
+          data-testid={`${id}-connect-cancel`}
+        >
+          {COPY.telegram.steps.cancel}
+        </Button>
+      )}
+      {step.failure === null ? null : (
+        <p
+          className="text-xs fg-secondary"
+          role="status"
+          data-testid={`${id}-step-failure`}
+        >
+          {step.failure}
+        </p>
+      )}
+      {confirmingMove && canMove && telegram.sendHere !== undefined ? (
+        <ConfirmDialog
+          title={COPY.telegram.steps.moveConfirmTitle}
+          message={
+            otherName === null ? (
+              COPY.telegram.steps.moveConfirmBody(null)
+            ) : (
+              <span className={REPLAY_MASK_CLASS}>
+                {COPY.telegram.steps.moveConfirmBody(otherName)}
+              </span>
+            )
+          }
+          confirmLabel={COPY.telegram.steps.moveConfirm}
+          onConfirm={(): void => {
+            setConfirmingMove(false);
+            telegram.sendHere?.run();
+          }}
+          onCancel={(): void => setConfirmingMove(false)}
+          dataTestId={`${id}-move-dialog`}
+          confirmTestId={`${id}-move-confirm`}
+          cancelTestId={`${id}-move-cancel`}
+        />
+      ) : null}
+    </div>
+  );
+}
+
+interface TelegramStepView {
+  readonly title: ReactNode;
+  readonly line: ReactNode;
+  readonly action: {
+    readonly label: string;
+    readonly run: () => void;
+    readonly busy: boolean;
+    readonly busyLabel?: string;
+  } | null;
+  readonly failure: string | null;
+}
+
+/** The setup step a not-ready Telegram tab shows (T6). */
+function telegramStep(
+  telegram: BotTelegramTrigger,
+  botName: string,
+  computerSetup: ThisComputerSetup | null,
+  appName: string,
+  askMove: () => void,
+): TelegramStepView {
+  const { link, onOpenConnections, turnOn, connect, sendHere } = telegram;
+  const S = COPY.telegram.steps;
+  const manage =
+    onOpenConnections === undefined
+      ? null
+      : { label: S.manage, run: onOpenConnections, busy: false };
+  switch (link.kind) {
+    case 'not_set_up': {
+      const phase = computerSetup?.phase;
+      const failed = phase?.kind === 'failed' && phase.source === 'telegram';
+      return {
+        title: COPY.notSetUp.telegram,
+        line: S.notSetUpLine,
+        action:
+          computerSetup === null
+            ? null
+            : {
+                label: failed
+                  ? COPY.thisComputer.retry
+                  : COPY.thisComputer.action,
+                run: (): void => computerSetup.start('telegram'),
+                busy: phase?.kind === 'running',
+                busyLabel: COPY.thisComputer.busy,
+              },
+        failure: failed
+          ? thisComputerSetupFailedText(phase.reason, appName)
+          : null,
+      };
+    }
+    case 'not_connected':
+      return {
+        title: S.connectTitle,
+        line:
+          connect?.waiting === true ? (
+            S.connectWaiting
+          ) : (
+            <>
+              {S.connectLine[0]}
+              <span className={REPLAY_MASK_CLASS}>{botName}</span>
+              {S.connectLine[1]}
+            </>
+          ),
+        action:
+          connect === undefined
+            ? manage
+            : {
+                label: connect.failed ? COPY.telegram.retry : S.connect,
+                run: connect.run,
+                busy: connect.busy || connect.waiting,
+                busyLabel: connect.waiting ? S.waiting : S.connecting,
+              },
+        failure: connect?.failed === true ? S.connectFailed : null,
+      };
+    case 'elsewhere':
+    case 'offline':
+      return {
+        title: link.nameShared ? (
+          S.elsewhereShared
+        ) : (
+          <>
+            {S.elsewhereNamed[0]}
+            <span className={REPLAY_MASK_CLASS}>{link.computerName}</span>
+          </>
+        ),
+        line:
+          link.hereName === null ? (
+            <>
+              {S.elsewhereLine[0]}
+              <span className={REPLAY_MASK_CLASS}>{botName}</span>
+              {S.elsewhereLine[1]}
+            </>
+          ) : (
+            <>
+              <span className={REPLAY_MASK_CLASS}>{botName}</span>
+              {S.elsewhereControlled[0]}
+              <span className={REPLAY_MASK_CLASS}>{link.hereName}</span>
+              {S.elsewhereControlled[1]}
+            </>
+          ),
+        action:
+          sendHere === undefined
+            ? manage
+            : {
+                label: sendHere.failed ? COPY.telegram.retry : S.sendHere,
+                run: askMove,
+                busy: sendHere.busy,
+                busyLabel: S.sending,
+              },
+        failure: sendHere?.failed === true ? S.moveFailed : null,
+      };
+    case 'not_listening':
+      return {
+        title: S.pausedHereTitle,
+        line: S.pausedHereLine,
+        action:
+          turnOn === undefined
+            ? manage
+            : {
+                label: turnOn.failed
+                  ? COPY.telegram.retry
+                  : COPY.telegram.turnOn,
+                run: turnOn.run,
+                busy: turnOn.busy,
+                busyLabel: COPY.telegram.turningOn,
+              },
+        failure:
+          turnOn?.failed === true
+            ? messagingListenSaveFailedText('telegram')
+            : null,
+      };
+    case 'paused':
+      return {
+        title: S.pausedTitle,
+        line: MESSAGING_PAUSED_TEXT,
+        action: manage,
+        failure: null,
+      };
+    case 'needs_attention':
+      return {
+        title: S.attentionTitle,
+        line: (
+          <span className={REPLAY_MASK_CLASS}>
+            {telegramAttentionText(
+              link.link.attentionReason,
+              link.link.computer.name,
+            )}
+          </span>
+        ),
+        action: manage,
+        failure: null,
+      };
+    case 'channel_unavailable':
+      return {
+        title: S.unavailableTitle,
+        line: messagingChannelUnavailableText('telegram'),
+        action: null,
+        failure: null,
+      };
+    case 'unknown_computer':
+      return {
+        title: S.unknownTitle,
+        line: (
+          <>
+            {COPY.telegram.unknownComputer[0]}
+            <TelegramAccount name={link.accountName} />
+            {COPY.telegram.unknownComputer[1]}
+          </>
+        ),
+        action: manage,
+        failure: null,
+      };
+    case 'load_failed':
+    default:
+      return {
+        title: S.loadFailedTitle,
+        line: COPY.telegram.loadFailed,
+        action: {
+          label: COPY.telegram.retry,
+          run: telegram.onRetry,
+          busy: false,
+        },
+        failure: null,
+      };
+  }
+}
+
+/** Ready: the switch, a worked example (T9), and Manage in Connections. */
+function TelegramReady({
+  telegram,
+  botName,
+  readOnly,
+  loadFailed,
+  onRetry,
+  accountName,
+  hereName,
+  id,
+}: {
+  readonly telegram: BotTelegramTrigger;
+  readonly botName: string;
+  readonly readOnly: boolean;
+  readonly loadFailed: boolean;
+  readonly onRetry: () => void;
+  readonly accountName: string;
+  readonly hereName: string | null;
   readonly id: string;
 }): JSX.Element {
-  const { onAnswersChange, answers } = telegram;
+  const { onAnswersChange, answers, onOpenConnections } = telegram;
   const bot = telegram.botUsername.trim();
-  const name = <CopyText text={botName} testId={`${id}-chip-name`} />;
-  const line =
+  const S = COPY.telegram.steps;
+  const handle =
     bot === '' ? (
-      <>
-        {COPY.telegram.addressNoBot[0]}
-        {name}
-        {COPY.telegram.addressNoBot[1]}
-      </>
+      S.theBot
     ) : (
-      <>
-        {COPY.telegram.address[0]}
-        <CopyText text={`@${bot}`} testId={`${id}-chip-bot`} />
-        {COPY.telegram.address[1]}
-        {name}
-        {COPY.telegram.address[2]}
-      </>
+      <CopyText text={`@${bot}`} testId={`${id}-chip-bot`} />
     );
   return (
     <Stack gap="section">
-      <TelegramStatus telegram={telegram} botName={botName} id={id} />
       {loadFailed && answers === null ? (
         <ErrorState
           space="panel"
@@ -1606,7 +2036,12 @@ function TelegramSection({
       <SettingsRowsSection dataTestId={`${id}-section`}>
         <EventToggleRow
           name={COPY.telegram.answer}
-          line={line}
+          line={
+            <>
+              {S.messageIntro}
+              {handle}:
+            </>
+          }
           checked={answers === true}
           disabled={
             readOnly ||
@@ -1616,6 +2051,35 @@ function TelegramSection({
           onChange={(on): void => onAnswersChange?.(on)}
           testId={`${id}-answers`}
         >
+          <div
+            className="flex flex-col gap-1.5 pt-2 text-xs fg-secondary"
+            data-testid={`${id}-example`}
+          >
+            <span className="flex flex-wrap items-center gap-1.5">
+              <CopyText
+                text={`${botName}${S.exampleHi}`}
+                testId={`${id}-chip-hi`}
+              />
+              <span aria-hidden>→</span>
+              <span>
+                <span className={REPLAY_MASK_CLASS}>{botName}</span>
+                {S.exampleReplies}
+              </span>
+            </span>
+            <span className="flex flex-wrap items-center gap-1.5">
+              <CopyText text={S.exampleNext} testId={`${id}-chip-next`} />
+              <span aria-hidden>→</span>
+              <span>
+                <span className={REPLAY_MASK_CLASS}>{botName}</span>
+                {S.exampleKeeps}
+              </span>
+            </span>
+            <span>
+              {S.groupIntro}
+              {bot === '' ? S.theBot : `@${bot}`}
+              {S.groupOutro}
+            </span>
+          </div>
           {answers === 'unknown' ? (
             <p
               className="pt-1 text-xs fg-tertiary"
@@ -1626,6 +2090,28 @@ function TelegramSection({
           ) : null}
         </EventToggleRow>
       </SettingsRowsSection>
+      <div className="flex flex-wrap items-baseline gap-x-1 text-xs fg-tertiary">
+        <p data-testid={`${id}-status`}>
+          {COPY.telegram.ready[0]}
+          <TelegramAccount name={accountName} />
+          {COPY.telegram.ready[1]}
+          {hereName === null ? (
+            COPY.telegram.thisComputer
+          ) : (
+            <span className={REPLAY_MASK_CLASS}>{hereName}</span>
+          )}
+          .
+        </p>
+        {onOpenConnections === undefined ? null : (
+          <Button
+            variant="link"
+            onClick={onOpenConnections}
+            data-testid={`${id}-manage`}
+          >
+            {S.manage}
+          </Button>
+        )}
+      </div>
     </Stack>
   );
 }
@@ -1636,146 +2122,5 @@ function TelegramAccount({ name }: { readonly name: string }): JSX.Element {
     <span className={REPLAY_BLOCK_CLASS}>
       {name === '' ? TELEGRAM_UNNAMED_ACCOUNT_PHRASE : name}
     </span>
-  );
-}
-
-/** One line on where Telegram messages go, with at most one button. */
-function TelegramStatus({
-  telegram,
-  botName,
-  id,
-}: {
-  readonly telegram: BotTelegramTrigger;
-  readonly botName: string;
-  readonly id: string;
-}): JSX.Element | null {
-  const { link, onOpenConnections, turnOn } = telegram;
-  const openConnections =
-    onOpenConnections === undefined ? null : (
-      <NoticeButton
-        onClick={onOpenConnections}
-        data-testid={`${id}-open-connections`}
-      >
-        {COPY.telegram.openConnections}
-      </NoticeButton>
-    );
-  let line: ReactNode;
-  let action: ReactNode = null;
-  let attention = true;
-  let detail: string | undefined;
-  switch (link.kind) {
-    case 'loading':
-    case 'unavailable':
-      return null;
-    case 'load_failed':
-      line = COPY.telegram.loadFailed;
-      action = (
-        <NoticeButton onClick={telegram.onRetry} data-testid={`${id}-retry`}>
-          {COPY.telegram.retry}
-        </NoticeButton>
-      );
-      break;
-    case 'not_connected':
-      line = COPY.telegram.notConnected;
-      action = openConnections;
-      break;
-    case 'channel_unavailable':
-      line = messagingChannelUnavailableText('telegram');
-      break;
-    case 'needs_attention':
-      line = (
-        <span className={REPLAY_MASK_CLASS}>
-          {telegramAttentionText(
-            link.link.attentionReason,
-            link.link.computer.name,
-          )}
-        </span>
-      );
-      action = openConnections;
-      break;
-    case 'paused':
-      line = MESSAGING_PAUSED_TEXT;
-      action = openConnections;
-      break;
-    case 'offline':
-      line = (
-        <span className={REPLAY_MASK_CLASS}>
-          {telegramOfflineText(link.computerName)}
-        </span>
-      );
-      action = openConnections;
-      break;
-    case 'elsewhere':
-      line = (
-        <>
-          {COPY.telegram.elsewhere[0]}
-          <span className={REPLAY_MASK_CLASS}>{link.computerName}</span>
-          {COPY.telegram.elsewhere[1]}
-          <span className={REPLAY_MASK_CLASS}>{botName}</span>
-          {COPY.telegram.elsewhere[2]}
-          {link.hereName === null ? (
-            COPY.telegram.thisOne
-          ) : (
-            <span className={REPLAY_MASK_CLASS}>{link.hereName}</span>
-          )}
-          .
-        </>
-      );
-      action = openConnections;
-      break;
-    case 'not_listening':
-      line = messagingNotListeningHereText('telegram');
-      if (turnOn === undefined) action = openConnections;
-      else {
-        action = (
-          <NoticeButton
-            busy={turnOn.busy}
-            busyLabel={COPY.telegram.turningOn}
-            onClick={turnOn.run}
-            data-testid={`${id}-turn-on`}
-          >
-            {COPY.telegram.turnOn}
-          </NoticeButton>
-        );
-        if (turnOn.failed) detail = messagingListenSaveFailedText('telegram');
-      }
-      break;
-    case 'unknown_computer':
-      attention = false;
-      line = (
-        <>
-          {COPY.telegram.unknownComputer[0]}
-          <TelegramAccount name={link.accountName} />
-          {COPY.telegram.unknownComputer[1]}
-        </>
-      );
-      break;
-    case 'ready':
-      attention = false;
-      line = (
-        <>
-          {COPY.telegram.ready[0]}
-          <TelegramAccount name={link.accountName} />
-          {COPY.telegram.ready[1]}
-          {link.hereName === null ? (
-            COPY.telegram.thisComputer
-          ) : (
-            <span className={REPLAY_MASK_CLASS}>{link.hereName}</span>
-          )}
-          .
-        </>
-      );
-      break;
-  }
-  return (
-    <Notice
-      intent={attention ? 'attention' : 'neutral'}
-      data-testid={`${id}-status`}
-      actions={action ?? undefined}
-      detail={detail}
-      announceDetail
-    >
-      {line}
-    </Notice>
   );
 }

@@ -355,7 +355,11 @@ function NewBotForm({
                 </li>
               ))}
             </ul>
-            <span className="fg-secondary">{NEW_BOT_COPY.comesWithOff}</span>
+            <span className="fg-secondary">
+              {comesWith.length === 1
+                ? NEW_BOT_COPY.comesWithOffOne
+                : NEW_BOT_COPY.comesWithOff}
+            </span>
           </div>
         )}
         <InstructionsEditor
@@ -367,6 +371,7 @@ function NewBotForm({
           disabled={fieldsDisabled}
           mono
           textareaTestId="new-bot-instructions"
+          grow
           notices={
             instructionsMessage === null ? undefined : (
               <Notice

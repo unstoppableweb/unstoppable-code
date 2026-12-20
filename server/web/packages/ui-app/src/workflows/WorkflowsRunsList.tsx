@@ -23,6 +23,7 @@ import {
   WorkflowsRunsToolbar,
   type WorkflowsRunsLibraryPreview,
 } from './WorkflowsRuns';
+import { WorkflowsRunsSections } from './WorkflowsRunsSections';
 
 export interface WorkflowsRunsListProps {
   /** Every row the host lists, before the search and filters apply. */
@@ -58,6 +59,12 @@ export interface WorkflowsRunsListProps {
   readonly libraryPreview?: WorkflowsRunsLibraryPreview;
   /** A row to mark as selected. */
   readonly highlightKey?: string | null;
+  /**
+   * `flat` (the default) is one table, for a single workflow's history.
+   * `sectioned` is the page-level Runs list: Active, then a section per day
+   * that folds repeated runs of one workflow into one row.
+   */
+  readonly layout?: 'flat' | 'sectioned';
 }
 
 /**
@@ -87,6 +94,7 @@ export function WorkflowsRunsList({
   onBrowseMarketplace,
   libraryPreview,
   highlightKey,
+  layout = 'flat',
 }: WorkflowsRunsListProps): JSX.Element {
   // One clock for the table, advancing each minute.
   const now = useMinuteClock();
@@ -154,6 +162,23 @@ export function WorkflowsRunsList({
             </div>
           )}
         </>
+      ) : layout === 'sectioned' ? (
+        <WorkflowsRunsSections
+          rows={visible}
+          now={now}
+          onOpen={onOpen}
+          onAction={onAction}
+          busyKeys={busyKeys}
+          hasMore={hasMore}
+          loadingMore={loadingMore}
+          onLoadMore={onLoadMore}
+          highlightKey={highlightKey}
+          onShowFailedOnly={
+            filters.status === 'failure'
+              ? undefined
+              : (): void => onFiltersChange({ ...filters, status: 'failure' })
+          }
+        />
       ) : (
         <WorkflowsRunsTable
           rows={visible}

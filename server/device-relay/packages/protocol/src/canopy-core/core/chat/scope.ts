@@ -281,6 +281,276 @@ export const CoreChatScopeImportTabsResultSchema = z.strictObject({
   importedChatIds: z.array(id).max(CORE_CHAT_SCOPE_IMPORT_TABS_MAX_TABS),
 });
 
+export const CORE_CHAT_SCOPE_SPLIT_MAX_TARGETS = 256;
+export const CORE_CHAT_SCOPE_SPLIT_MAX_ATTACHMENTS = 10_000;
+export const CORE_CHAT_SCOPE_SPLIT_MAX_BYTES = 16 * 1024 * 1024;
+
+const splitRewriteString = z.string().min(1).max(4096);
+const splitAttachmentName = z
+  .string()
+  .min(1)
+  .max(512)
+  .refine(
+    (name) =>
+      name !== '.' &&
+      name !== '..' &&
+      !name.includes('/') &&
+      !name.includes('\\') &&
+      !name.includes('\0'),
+    'Attachment name must be a single file name.',
+  );
+const sha256Hex = z.string().regex(/^[0-9a-f]{64}$/);
+const splitRecoveryLocation = z.strictObject({
+  kind: z.literal('splitRecovery'),
+  projectId: storageId,
+  recoveryId: storageId,
+});
+const splitDestination = z.strictObject({
+  destination: CoreChatScopeSchema,
+  chatIds: chatIds.optional(),
+  archiveIds: chatIds.optional(),
+  /** Pure string prefix rewrite for migrated file tabs' `filePath` (no host I/O). */
+  checkoutPathRewrite: z
+    .strictObject({
+      fromPrefix: splitRewriteString,
+      toPrefix: splitRewriteString,
+    })
+    .optional(),
+  /** Attachment file names whose references move with this destination. */
+  attachmentNames: z
+    .array(splitAttachmentName)
+    .max(CORE_CHAT_SCOPE_SPLIT_MAX_ATTACHMENTS)
+    .optional(),
+  /** Pure string directory rewrite for paths naming `attachmentNames` (no host I/O). */
+  attachmentDirRewrite: z
+    .strictObject({ fromDir: splitRewriteString, toDir: splitRewriteString })
+    .optional(),
+});
+const splitChatBaseline = z.strictObject({
+  chatId: id,
+  tabSha256: sha256Hex,
+  questionsSha256: sha256Hex,
+});
+const splitArchiveBaseline = z.strictObject({
+  chatId: id,
+  entrySha256: sha256Hex,
+});
+const splitMigratedDestination = z.strictObject({
+  destination: CoreChatScopeSchema,
+  migratedChatIds: chatIds,
+  migratedArchiveIds: chatIds,
+  chatBaselines: z.array(splitChatBaseline).max(CORE_CHAT_SCOPE_MAX_ENTRIES),
+  archiveBaselines: z
+    .array(splitArchiveBaseline)
+    .max(CORE_CHAT_SCOPE_MAX_ENTRIES)
+    .optional(),
+});
+
+function checkUniqueSplitIds(
+  ids: readonly string[] | undefined,
+  seen: Set<string>,
+  context: z.RefinementCtx,
+  basePath: (string | number)[],
+  label: string,
+): number {
+  for (const [index, entry] of (ids ?? []).entries()) {
+    if (seen.has(entry))
+      context.addIssue({
+        code: 'custom',
+        path: [...basePath, index],
+        message: `Duplicate or conflicting ${label} ${entry}.`,
+      });
+    seen.add(entry);
+  }
+  return ids?.length ?? 0;
+}
+
+function checkSplitDestinations(
+  source: CoreChatScope,
+  items: readonly { readonly destination: CoreChatScope }[],
+  context: z.RefinementCtx,
+  field: 'targets' | 'destinations',
+): void {
+  const seen = new Set<string>();
+  for (const [index, { destination: dest }] of items.entries()) {
+    if (
+      dest.projectId === source.projectId &&
+      dest.worktreeId === source.worktreeId
+    )
+      context.addIssue({
+        code: 'custom',
+        path: [field, index, 'destination'],
+        message: 'Split needs a destination scope other than the source.',
+      });
+    const key = `${dest.projectId}\0${dest.worktreeId}`;
+    if (seen.has(key))
+      context.addIssue({
+        code: 'custom',
+        path: [field, index, 'destination'],
+        message: 'Duplicate split destination scope.',
+      });
+    seen.add(key);
+  }
+}
+
+/**
+ * CAN-9908: snapshot a source scope to `splitRecovery`, copy and rewrite
+ * selected chats and archives into each destination scope, and remove moved
+ * and hard-deleted entries from the source scope.
+ */
+export const CoreChatScopeSplitParamsSchema = z
+  .strictObject({
+    source: CoreChatScopeSchema,
+    targets: z.array(splitDestination).max(CORE_CHAT_SCOPE_SPLIT_MAX_TARGETS),
+    hardDeleteChatIds: chatIds.optional(),
+    hardDeleteArchiveIds: chatIds.optional(),
+    _meta: keyedMetadata,
+  })
+  .superRefine((params, context) => {
+    if (coreChatScopeImportTabsBytes(params) > CORE_CHAT_SCOPE_SPLIT_MAX_BYTES)
+      context.addIssue({
+        code: 'custom',
+        path: ['targets'],
+        message: `The split request is larger than ${CORE_CHAT_SCOPE_SPLIT_MAX_BYTES} bytes.`,
+      });
+    checkSplitDestinations(params.source, params.targets, context, 'targets');
+    const seenChats = new Set<string>();
+    const seenArchives = new Set<string>();
+    let total = 0;
+    for (const [index, target] of params.targets.entries()) {
+      total += checkUniqueSplitIds(
+        target.chatIds,
+        seenChats,
+        context,
+        ['targets', index, 'chatIds'],
+        'split chat id',
+      );
+      total += checkUniqueSplitIds(
+        target.archiveIds,
+        seenArchives,
+        context,
+        ['targets', index, 'archiveIds'],
+        'split archive id',
+      );
+    }
+    total += checkUniqueSplitIds(
+      params.hardDeleteChatIds,
+      seenChats,
+      context,
+      ['hardDeleteChatIds'],
+      'chat id',
+    );
+    total += checkUniqueSplitIds(
+      params.hardDeleteArchiveIds,
+      seenArchives,
+      context,
+      ['hardDeleteArchiveIds'],
+      'archive id',
+    );
+    if (total > CORE_CHAT_SCOPE_MAX_ENTRIES)
+      context.addIssue({
+        code: 'custom',
+        path: ['targets'],
+        message: `Split exceeds ${CORE_CHAT_SCOPE_MAX_ENTRIES} total chat and archive entries.`,
+      });
+  });
+export const CoreChatScopeSplitResultSchema = z.strictObject({
+  outcome,
+  refusal,
+  recoveryLocation: splitRecoveryLocation.optional(),
+  destinations: z
+    .array(splitMigratedDestination)
+    .max(CORE_CHAT_SCOPE_SPLIT_MAX_TARGETS),
+  removedSourceChatIds: chatIds,
+  removedSourceArchiveIds: chatIds,
+});
+
+/**
+ * CAN-9908: restore a split's source scope from its `splitRecovery` copy,
+ * prune unchanged migrated destination entries, and discard the recovery copy
+ * on full undo or split finalization.
+ */
+export const CoreChatScopeSplitUndoParamsSchema = z
+  .strictObject({
+    source: CoreChatScopeSchema,
+    recoveryLocation: splitRecoveryLocation,
+    mode: z.enum(['restore', 'discard']).optional(),
+    restoreChatIds: chatIds.optional(),
+    restoreArchiveIds: chatIds.optional(),
+    destinations: z
+      .array(splitMigratedDestination)
+      .max(CORE_CHAT_SCOPE_SPLIT_MAX_TARGETS)
+      .optional(),
+    discardRecovery: z.boolean().optional(),
+    _meta: keyedMetadata,
+  })
+  .superRefine((params, context) => {
+    if (coreChatScopeImportTabsBytes(params) > CORE_CHAT_SCOPE_SPLIT_MAX_BYTES)
+      context.addIssue({
+        code: 'custom',
+        path: ['destinations'],
+        message: `The split undo request is larger than ${CORE_CHAT_SCOPE_SPLIT_MAX_BYTES} bytes.`,
+      });
+    if (params.mode === 'discard') {
+      if (
+        params.restoreChatIds !== undefined ||
+        params.restoreArchiveIds !== undefined ||
+        (params.destinations?.length ?? 0) > 0
+      )
+        context.addIssue({
+          code: 'custom',
+          path: ['mode'],
+          message:
+            'Discard mode does not accept restore selections or destinations.',
+        });
+      return;
+    }
+    const destinations = params.destinations ?? [];
+    checkSplitDestinations(
+      params.source,
+      destinations,
+      context,
+      'destinations',
+    );
+    const distinctChats = new Set<string>(params.restoreChatIds ?? []);
+    const distinctArchives = new Set<string>(params.restoreArchiveIds ?? []);
+    for (const d of destinations) {
+      for (const chatId of d.migratedChatIds) distinctChats.add(chatId);
+      for (const archiveId of d.migratedArchiveIds)
+        distinctArchives.add(archiveId);
+    }
+    if (
+      distinctChats.size + distinctArchives.size >
+      CORE_CHAT_SCOPE_MAX_ENTRIES
+    )
+      context.addIssue({
+        code: 'custom',
+        path: ['destinations'],
+        message: `Split undo exceeds ${CORE_CHAT_SCOPE_MAX_ENTRIES} total chat and archive entries.`,
+      });
+  });
+export const CoreChatScopeSplitUndoResultSchema = z.strictObject({
+  outcome,
+  refusal,
+  restoredChatIds: chatIds,
+  restoredArchiveIds: chatIds,
+  prunedDestinations: z
+    .array(
+      z.strictObject({
+        destination: CoreChatScopeSchema,
+        removedChatIds: chatIds,
+        removedArchiveIds: chatIds,
+        preserved: z.boolean(),
+      }),
+    )
+    .max(CORE_CHAT_SCOPE_SPLIT_MAX_TARGETS),
+  preservedDestinations: z
+    .array(CoreChatScopeSchema)
+    .max(CORE_CHAT_SCOPE_SPLIT_MAX_TARGETS),
+  discardedRecovery: z.boolean(),
+  recoveryCleanupPending: z.literal(true).optional(),
+});
+
 export const CoreChatScopeDeletionBeginParamsSchema = z.strictObject({
   scope: CoreChatScopeSchema,
   /**
@@ -410,6 +680,28 @@ export const CORE_CHAT_SCOPE_INSTRUCTION_DEFINITIONS =
       requiredGrants: [CORE_CHAT_SCOPE_GRANTS.host],
       params: CoreChatScopeImportTabsParamsSchema,
       result: CoreChatScopeImportTabsResultSchema,
+      error: keyedOperationErrorSchema(SCOPE_CODES),
+    }),
+    'core.chat.scope.split': defineCanopyInstruction({
+      plane: 'core',
+      domain: 'chat',
+      version: 1,
+      placement: 'core-only',
+      idempotency: 'keyed',
+      requiredGrants: [CORE_CHAT_SCOPE_GRANTS.host],
+      params: CoreChatScopeSplitParamsSchema,
+      result: CoreChatScopeSplitResultSchema,
+      error: keyedOperationErrorSchema(SCOPE_CODES),
+    }),
+    'core.chat.scope.split.undo': defineCanopyInstruction({
+      plane: 'core',
+      domain: 'chat',
+      version: 1,
+      placement: 'core-only',
+      idempotency: 'keyed',
+      requiredGrants: [CORE_CHAT_SCOPE_GRANTS.host],
+      params: CoreChatScopeSplitUndoParamsSchema,
+      result: CoreChatScopeSplitUndoResultSchema,
       error: keyedOperationErrorSchema(SCOPE_CODES),
     }),
     'core.chat.scope.deletion.begin': defineCanopyInstruction({

@@ -277,7 +277,51 @@ export const CANOPY_NOT_ADMITTED_CODE = 'core.runtime.notAdmitted';
 /** A dispatched keyed write may still commit. Only sent where declared. */
 export const CANOPY_OUTCOME_UNKNOWN_CODE = 'core.runtime.outcomeUnknown';
 
+/** The message of a control plane's connection-overload refusal. */
+export const CANOPY_OVERLOAD_MESSAGE =
+  'Too many requests in flight on this connection.';
+
+/**
+ * Keyed writes whose clients pin `resource_exhausted` + `same_request` for the
+ * overload refusal sent before admission (they predate keyed overload
+ * retries): the vault writes, whose schemas declare it, and the desktop's
+ * Cowork create, whose client definition accepts that exact payload and
+ * reads it as "nothing was admitted" (CAN-9912). No other keyed operation may
+ * be told to resend without its key.
+ */
+export const CANOPY_LEGACY_SAME_REQUEST_OVERLOAD_OPERATIONS: ReadonlySet<string> =
+  new Set([
+    'core.vault.entry.put',
+    'core.vault.entry.delete',
+    'core.workspace.create',
+  ]);
+
 const UNDECLARED_CODE_PROBE = 'core.runtime.undeclaredCodeProbe';
+const CODE_PROBE_MESSAGES = [
+  'probe',
+  'The outcome is unknown.',
+  'The runtime is unavailable.',
+  CANOPY_OVERLOAD_MESSAGE,
+] as const;
+
+function unwrapCodeSchema(schema: z.ZodType): z.ZodType {
+  let current: z.ZodType = schema;
+  for (;;) {
+    if (
+      current instanceof z.ZodOptional ||
+      current instanceof z.ZodNullable ||
+      current instanceof z.ZodDefault ||
+      current instanceof z.ZodReadonly
+    ) {
+      const inner: unknown = current.unwrap();
+      if (inner instanceof z.ZodType) {
+        current = inner;
+        continue;
+      }
+    }
+    return current;
+  }
+}
 
 /**
  * Whether an operation's error schema names `code` itself, rather than
@@ -287,13 +331,46 @@ export function canopyErrorSchemaDeclaresCode(
   schema: z.ZodType,
   code: string,
 ): boolean {
+  if (
+    schema instanceof z.ZodUnion ||
+    schema instanceof z.ZodDiscriminatedUnion
+  ) {
+    const options: readonly unknown[] = schema.options;
+    return options.some(
+      (option) =>
+        option instanceof z.ZodType &&
+        canopyErrorSchemaDeclaresCode(option, code),
+    );
+  }
+  if (schema instanceof z.ZodReadonly || schema instanceof z.ZodDefault) {
+    const inner: unknown = schema.unwrap();
+    if (inner instanceof z.ZodType)
+      return canopyErrorSchemaDeclaresCode(inner, code);
+  }
+  if (schema instanceof z.ZodObject) {
+    const shape: Record<string, unknown> = schema.shape;
+    if (Object.prototype.hasOwnProperty.call(shape, 'code')) {
+      const rawCodeSchema = shape.code;
+      if (rawCodeSchema instanceof z.ZodType) {
+        const codeSchema = unwrapCodeSchema(rawCodeSchema);
+        if (
+          codeSchema.safeParse(code).success &&
+          !codeSchema.safeParse(UNDECLARED_CODE_PROBE).success
+        )
+          return true;
+      }
+    }
+  }
   const probe = (candidate: string): boolean =>
-    schema.safeParse({
-      kind: 'unavailable',
-      message: 'probe',
-      code: candidate,
-      retry: { kind: 'never' },
-    }).success;
+    CODE_PROBE_MESSAGES.some(
+      (message) =>
+        schema.safeParse({
+          kind: 'unavailable',
+          message,
+          code: candidate,
+          retry: { kind: 'never' },
+        }).success,
+    );
   return probe(code) && !probe(UNDECLARED_CODE_PROBE);
 }
 

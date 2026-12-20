@@ -119,9 +119,87 @@ export function liveShareQuoteUnavailableNotice(
   });
 }
 
+/**
+ * An owner's own room message (CAN-10563) the owner sent on to the agent
+ * with `@agent` or Send to agent. It is the owner's own text, so it reads as
+ * part of their request, never as untrusted data.
+ */
+export function formatLiveShareOwnerRoomMessage(comment: {
+  readonly createdAt: string;
+  readonly body: string;
+}): string {
+  return `Earlier, at ${comment.createdAt}, the person wrote this to the people in this chat. It is part of their own request:\n\n${comment.body}`;
+}
+
+/**
+ * Room messages one `@agent` send may attach (CAN-10563): the most recent
+ * ones since the agent's last reply, at most this many and this many UTF-8
+ * bytes of message text in all. Main and core-daemon leave out anything
+ * past the byte budget, with a notice, so a send never carries more.
+ */
+export const LIVE_SHARE_ROOM_ATTACH_MAX_MESSAGES = 20;
+export const LIVE_SHARE_ROOM_ATTACH_MAX_BYTES = 32 * 1024;
+
+/** The tag a room message attached with `@agent` is referenced by. */
+export const LIVE_SHARE_ROOM_MESSAGE_TAG = 'room_message';
+
+/** What a turn gets for attached room messages left out over the budget. */
+export function liveShareRoomMessagesOmittedNotice(count: number): string {
+  return formatUntrustedQuotes({
+    lead: `The person attached ${count} more room ${count === 1 ? 'message' : 'messages'} from this chat, left out because the attached messages were too long.`,
+    quotes: [],
+  });
+}
+
+/**
+ * The attached messages a turn gets (CAN-10563), in order. An explicit quote
+ * (Attach to prompt, at most 16 KiB) is always kept. Room messages are kept
+ * newest first while their text fits {@link LIVE_SHARE_ROOM_ATTACH_MAX_BYTES},
+ * the same rule the composer's chips follow; older ones past it are named
+ * only as a count.
+ */
+export function joinLiveShareAttached(
+  resolved: readonly {
+    readonly text: string;
+    readonly bodyBytes?: number;
+    /** Attach to prompt's quote, not a room message. */
+    readonly quoted?: boolean;
+  }[],
+): string {
+  const keep = new Set<number>();
+  let bytes = 0;
+  // Once a room message doesn't fit, every older one is left out too.
+  let full = false;
+  for (let index = resolved.length - 1; index >= 0; index -= 1) {
+    const entry = resolved[index];
+    if (entry === undefined) continue;
+    if (entry.quoted === true) {
+      keep.add(index);
+      continue;
+    }
+    if (full) continue;
+    const next = bytes + (entry.bodyBytes ?? 0);
+    if (next > LIVE_SHARE_ROOM_ATTACH_MAX_BYTES) {
+      full = true;
+      continue;
+    }
+    bytes = next;
+    keep.add(index);
+  }
+  const kept = resolved.flatMap((entry, index) =>
+    keep.has(index) ? [entry.text] : [],
+  );
+  const omitted = resolved.length - kept.length;
+  if (omitted > 0) kept.push(liveShareRoomMessagesOmittedNotice(omitted));
+  return kept.join('\n\n');
+}
+
 const UUID = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
-const MARKER = new RegExp(
+const QUOTE_MARKER = new RegExp(
   `^<${LIVE_SHARE_QUOTE_TAG} id="(${UUID})" />(?:\\n|$)`,
+);
+const ROOM_MARKER = new RegExp(
+  `^<${LIVE_SHARE_ROOM_MESSAGE_TAG} id="(${UUID})" />(?:\\n|$)`,
 );
 
 /**
@@ -134,11 +212,79 @@ export function liveShareQuoteMarker(commentId: string): string {
   return `<${LIVE_SHARE_QUOTE_TAG} id="${commentId.toLowerCase()}" />`;
 }
 
-/** The quoted comment id and the rest of the text, or null without one. */
+/**
+ * The reference to one room message an `@agent` send attached (CAN-10563),
+ * one line each after any quote marker. The sent message shows them as
+ * "N room messages attached".
+ */
+export function liveShareRoomMarker(commentId: string): string {
+  return `<${LIVE_SHARE_ROOM_MESSAGE_TAG} id="${commentId.toLowerCase()}" />`;
+}
+
+/**
+ * The text an owner's send carries: the quote marker, then one room marker
+ * per attached room message, then what the owner typed. Only the messages
+ * still attached when they pressed Send are named.
+ */
+export function withLiveShareMarkers(
+  text: string,
+  attached: {
+    readonly quotedCommentId?: string | null;
+    readonly roomCommentIds?: readonly string[];
+  },
+): string {
+  const lines = [
+    ...(attached.quotedCommentId
+      ? [liveShareQuoteMarker(attached.quotedCommentId)]
+      : []),
+    ...(attached.roomCommentIds ?? []).map(liveShareRoomMarker),
+  ];
+  return lines.length === 0 ? text : `${lines.join('\n')}\n${text}`;
+}
+
+export interface LiveShareQuoteMarkers {
+  /** The first attached comment's id. */
+  readonly commentId: string;
+  /** Every attached comment, in order: the quoted one, then room messages. */
+  readonly commentIds: readonly string[];
+  /** The message Attach to prompt quoted, if any. */
+  readonly quotedCommentId: string | null;
+  /**
+   * Room messages `@agent` attached (CAN-10563). Reads at most one more
+   * than {@link LIVE_SHARE_ROOM_ATTACH_MAX_MESSAGES}, so a send carrying too
+   * many is refused rather than cut.
+   */
+  readonly roomCommentIds: readonly string[];
+  /** The text after the markers. */
+  readonly rest: string;
+}
+
+/** The attached comments' ids and the rest of the text, or null without any. */
 export function parseLiveShareQuoteMarker(
   text: string,
-): { readonly commentId: string; readonly rest: string } | null {
-  const match = MARKER.exec(text);
-  if (!match?.[1]) return null;
-  return { commentId: match[1], rest: text.slice(match[0].length) };
+): LiveShareQuoteMarkers | null {
+  let rest = text;
+  let quotedCommentId: string | null = null;
+  const quoted = QUOTE_MARKER.exec(rest);
+  if (quoted?.[1]) {
+    quotedCommentId = quoted[1];
+    rest = rest.slice(quoted[0].length);
+  }
+  // Each message is attached at most once: a repeated marker, or a room
+  // marker naming the quoted message, is dropped.
+  const roomCommentIds: string[] = [];
+  while (roomCommentIds.length <= LIVE_SHARE_ROOM_ATTACH_MAX_MESSAGES) {
+    const room = ROOM_MARKER.exec(rest);
+    if (!room?.[1]) break;
+    if (room[1] !== quotedCommentId && !roomCommentIds.includes(room[1]))
+      roomCommentIds.push(room[1]);
+    rest = rest.slice(room[0].length);
+  }
+  const commentIds = [
+    ...(quotedCommentId === null ? [] : [quotedCommentId]),
+    ...roomCommentIds,
+  ];
+  const [commentId] = commentIds;
+  if (commentId === undefined) return null;
+  return { commentId, commentIds, quotedCommentId, roomCommentIds, rest };
 }

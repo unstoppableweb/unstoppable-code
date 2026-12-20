@@ -448,6 +448,28 @@ export interface LiveShareCommentBlock {
   anchorMessageId: string | null;
   /** The replied-to message's first text, for the reply line. */
   replyExcerpt: string | null;
+  /** The owner wrote it, in room mode (CAN-10563). */
+  byOwner?: boolean;
+  /**
+   * The next message in a run from the same person (CAN-10563): it stacks
+   * under the first one's name.
+   */
+  continued?: boolean;
+}
+
+/**
+ * Display-only (CAN-10563): the line a live share chat shows when people
+ * arrive or leave ("Sergii joined", "Dana joined · Sergii left"), merged
+ * into the display list while the chat is open. Never stored: the
+ * transcript storage validator refuses it.
+ */
+export interface LiveSharePresenceBlock {
+  type: 'live_share_presence';
+  /** One per line, stable while it's shown. */
+  lineId: string;
+  text: string;
+  /** Unix ms when it happened. */
+  timestamp: number;
 }
 
 /**
@@ -692,6 +714,7 @@ export type PersistedChatBlock =
   | { type: 'automation_info'; activityName?: string; timestamp: number }
   | VoiceTurnBlock
   | LiveShareCommentBlock
+  | LiveSharePresenceBlock
   | CompactionInfoBlock
   | ClaudeTerminalSyncWarningBlock
   | AccountProxySwitchBlock

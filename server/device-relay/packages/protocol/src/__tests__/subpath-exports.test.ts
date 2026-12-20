@@ -3,6 +3,14 @@ import { existsSync, lstatSync, readdirSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { runInNewContext } from 'node:vm';
 import { TextDecoder, TextEncoder } from 'node:util';
+import {
+  MAX_CUSTOM_SKILL_NAME_LENGTH,
+  MAX_SKILL_FILE_PATH_DEPTH,
+  MAX_SKILL_FILE_PATH_LENGTH,
+  MAX_SKILL_FILE_PATH_SEGMENT_LENGTH,
+  getCustomSkillNameValidationError,
+  getSkillFilePathValidationError,
+} from '../skills';
 
 /**
  * Every `@canopy/protocol/<subpath>` an in-repo source file imports must be
@@ -425,4 +433,204 @@ it('re-exports the same Git selection helpers from core-runtime/node and desktop
     runInNewContext(output.text, context);
   }
   expect(Reflect.get(context.module.exports, 'verified')).toBe(true);
+});
+
+it('bundles skill-name validation helpers for browsers and preserves desktop-shared re-export identity', async () => {
+  const browserResult = await build({
+    absWorkingDir: REPO_ROOT,
+    stdin: {
+      resolveDir: REPO_ROOT,
+      contents: `
+        import {
+          MAX_CUSTOM_SKILL_NAME_LENGTH,
+          MAX_SKILL_FILE_PATH_DEPTH,
+          MAX_SKILL_FILE_PATH_LENGTH,
+          MAX_SKILL_FILE_PATH_SEGMENT_LENGTH,
+          getCustomSkillNameValidationError,
+          getSkillFilePathValidationError,
+        } from '@canopy/protocol/skills';
+        import * as compatibility from '@canopy/desktop-shared/skill-name.ts';
+        export {
+          MAX_CUSTOM_SKILL_NAME_LENGTH,
+          MAX_SKILL_FILE_PATH_DEPTH,
+          MAX_SKILL_FILE_PATH_LENGTH,
+          MAX_SKILL_FILE_PATH_SEGMENT_LENGTH,
+          getCustomSkillNameValidationError,
+          getSkillFilePathValidationError,
+          compatibility,
+        };
+      `,
+    },
+    tsconfigRaw: { compilerOptions: {} },
+    bundle: true,
+    platform: 'browser',
+    format: 'esm',
+    write: false,
+    metafile: true,
+  });
+  const inputs = Object.keys(browserResult.metafile.inputs);
+  expect(inputs).toContain('packages/protocol/src/skills/skill-name.ts');
+  expect(inputs).toContain('packages/desktop-shared/src/skill-name.ts');
+  const forbidden = inputs.filter(
+    (input) =>
+      input !== '<stdin>' &&
+      input !== 'packages/desktop-shared/src/skill-name.ts' &&
+      !input.startsWith('packages/protocol/src/') &&
+      !/^node_modules\/(?:\.pnpm\/zod@[^/]+\/node_modules\/)?zod\//.test(input),
+  );
+  expect(forbidden).toEqual([]);
+
+  const identityResult = await build({
+    absWorkingDir: REPO_ROOT,
+    stdin: {
+      resolveDir: REPO_ROOT,
+      contents: `
+        import assert from 'node:assert/strict';
+        import * as protocolSkills from '@canopy/protocol/skills';
+        import * as compatibility from '@canopy/desktop-shared/skill-name.ts';
+        const names = [
+          'MAX_CUSTOM_SKILL_NAME_LENGTH',
+          'MAX_SKILL_FILE_PATH_DEPTH',
+          'MAX_SKILL_FILE_PATH_LENGTH',
+          'MAX_SKILL_FILE_PATH_SEGMENT_LENGTH',
+          'getCustomSkillNameValidationError',
+          'getSkillFilePathValidationError',
+        ];
+        assert.deepEqual(Object.keys(compatibility).sort(), names);
+        for (const name of names) {
+          assert.equal(compatibility[name], protocolSkills[name], name);
+        }
+        export const verified = true;
+      `,
+    },
+    tsconfigRaw: { compilerOptions: {} },
+    bundle: true,
+    platform: 'node',
+    format: 'cjs',
+    write: false,
+  });
+  const context = {
+    module: { exports: {} },
+    require,
+    process,
+    Buffer,
+    TextDecoder,
+    TextEncoder,
+  };
+  for (const output of identityResult.outputFiles) {
+    runInNewContext(output.text, context);
+  }
+  expect(Reflect.get(context.module.exports, 'verified')).toBe(true);
+});
+
+describe('skill-name validation helpers', () => {
+  it('validates custom skill names consistently across platforms', () => {
+    expect(getCustomSkillNameValidationError('my-skill-1')).toBeNull();
+    expect(getCustomSkillNameValidationError('a')).toBeNull();
+    expect(
+      getCustomSkillNameValidationError(
+        'a'.repeat(MAX_CUSTOM_SKILL_NAME_LENGTH),
+      ),
+    ).toBeNull();
+    expect(getCustomSkillNameValidationError('con-1')).toBeNull();
+
+    expect(getCustomSkillNameValidationError('')).toBe(
+      'Skill name is required.',
+    );
+    expect(
+      getCustomSkillNameValidationError(
+        'a'.repeat(MAX_CUSTOM_SKILL_NAME_LENGTH + 1),
+      ),
+    ).toBe(
+      `Skill name must be at most ${MAX_CUSTOM_SKILL_NAME_LENGTH} characters.`,
+    );
+    expect(getCustomSkillNameValidationError('MySkill')).toBe(
+      'Skill name can only contain lowercase letters, numbers, and hyphens.',
+    );
+    expect(getCustomSkillNameValidationError('my_skill')).toBe(
+      'Skill name can only contain lowercase letters, numbers, and hyphens.',
+    );
+    expect(getCustomSkillNameValidationError('-leading')).toBe(
+      'Skill name must start with a lowercase letter or number.',
+    );
+    expect(getCustomSkillNameValidationError('trailing-')).toBe(
+      'Skill name must end with a lowercase letter or number.',
+    );
+    for (const reserved of ['con', 'prn', 'aux', 'nul', 'com1', 'lpt9']) {
+      expect(getCustomSkillNameValidationError(reserved)).toBe(
+        'Skill name cannot use a Windows reserved device name.',
+      );
+    }
+  });
+
+  it('validates relative skill file paths consistently across platforms', () => {
+    expect(getSkillFilePathValidationError('references/api.md')).toBeNull();
+    expect(
+      getSkillFilePathValidationError(
+        Array.from(
+          { length: MAX_SKILL_FILE_PATH_DEPTH },
+          (_, index) => `d${index}`,
+        ).join('/'),
+      ),
+    ).toBeNull();
+    expect(getSkillFilePathValidationError('nested/SKILL.md')).toBeNull();
+    expect(getSkillFilePathValidationError('con-1/file.md')).toBeNull();
+
+    expect(getSkillFilePathValidationError('')).toBe('File path is required.');
+    expect(
+      getSkillFilePathValidationError(
+        'a'.repeat(MAX_SKILL_FILE_PATH_LENGTH + 1),
+      ),
+    ).toBe(
+      `File path must be at most ${MAX_SKILL_FILE_PATH_LENGTH} characters.`,
+    );
+    expect(getSkillFilePathValidationError('references\\api.md')).toBe(
+      'File path must use forward slashes.',
+    );
+    expect(getSkillFilePathValidationError('/references/api.md')).toBe(
+      'File path cannot start or end with a slash.',
+    );
+    expect(getSkillFilePathValidationError('references/api.md/')).toBe(
+      'File path cannot start or end with a slash.',
+    );
+    expect(
+      getSkillFilePathValidationError(
+        Array.from(
+          { length: MAX_SKILL_FILE_PATH_DEPTH + 1 },
+          (_, index) => `d${index}`,
+        ).join('/'),
+      ),
+    ).toBe(
+      `File path can be at most ${MAX_SKILL_FILE_PATH_DEPTH} levels deep.`,
+    );
+    expect(getSkillFilePathValidationError('references//api.md')).toBe(
+      'File path cannot contain empty segments.',
+    );
+    expect(
+      getSkillFilePathValidationError(
+        `dir/${'a'.repeat(MAX_SKILL_FILE_PATH_SEGMENT_LENGTH + 1)}`,
+      ),
+    ).toBe(
+      `File names must be at most ${MAX_SKILL_FILE_PATH_SEGMENT_LENGTH} characters.`,
+    );
+    expect(getSkillFilePathValidationError('.hidden')).toBe(
+      'File names can only contain letters, numbers, dots, hyphens, and underscores, and must start with a letter or number.',
+    );
+    expect(getSkillFilePathValidationError('dir/../escape.md')).toBe(
+      'File names can only contain letters, numbers, dots, hyphens, and underscores, and must start with a letter or number.',
+    );
+    expect(getSkillFilePathValidationError('dir/trailing.')).toBe(
+      'File names cannot end with a dot.',
+    );
+    for (const reserved of ['CON', 'aux.md', 'dir/LPT9.txt']) {
+      expect(getSkillFilePathValidationError(reserved)).toBe(
+        'File names cannot use Windows reserved device names.',
+      );
+    }
+    for (const reservedRoot of ['SKILL.md', 'skill.md', 'Skill.MD']) {
+      expect(getSkillFilePathValidationError(reservedRoot)).toBe(
+        'SKILL.md is reserved for the main skill file.',
+      );
+    }
+  });
 });

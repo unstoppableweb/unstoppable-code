@@ -306,6 +306,8 @@ export function renderRemoteControlPanelContent(
           // applies each Refresh's reply (CAN-7433).
           onVisible={context.providerUsageHost?.load}
           onProjection={context.providerUsageHost?.apply}
+          onRefreshStart={context.providerUsageHost?.beginRefresh}
+          onRefreshFailed={context.providerUsageHost?.handleRefreshFailure}
           {...(context.providerUsageHost?.hostOutdated === true
             ? { unavailableMessage: PROVIDER_USAGE_HOST_OUTDATED }
             : {})}

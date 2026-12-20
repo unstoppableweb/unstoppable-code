@@ -82,14 +82,36 @@ export function CalendarAgendaDot({
   );
 }
 
-/** Current-time line inside a calendar column. */
-export function CalendarNowMark({
-  top,
-  testId,
-}: {
-  readonly top: number;
-  readonly testId?: string;
-}): JSX.Element {
+/**
+ * The current-time line: across a calendar column at `top` pixels, or, with
+ * `left` (a share of the track such as `42%`), down through a lane track,
+ * as the Schedule lanes draw it.
+ */
+export function CalendarNowMark(
+  props:
+    | { readonly top: number; readonly testId?: string }
+    | { readonly left: string; readonly testId?: string },
+): JSX.Element {
+  if ('left' in props) {
+    return (
+      <div
+        aria-hidden="true"
+        data-testid={props.testId}
+        className="pointer-events-none absolute inset-y-0 z-20 flex -translate-x-px flex-col items-center"
+        style={{ left: props.left }}
+      >
+        <svg
+          aria-hidden="true"
+          viewBox="0 0 8 8"
+          className="-mt-1 size-2 shrink-0"
+        >
+          <circle cx="4" cy="4" r="4" fill="var(--bg-destructive)" />
+        </svg>
+        <span className="w-0.5 flex-1 bg-destructive" />
+      </div>
+    );
+  }
+  const { top, testId } = props;
   return (
     <div
       aria-hidden="true"

@@ -78,6 +78,12 @@ export type ComposerSendButtonProps =
        * editor does, so the key its tooltip shows works here too.
        */
       onSendOtherWay?: () => void;
+      /**
+       * `neutral` (grey) when the message starts no turn: a live share room
+       * message, which everyone in the chat sees and the agent never
+       * receives (CAN-10563). Defaults to the accent.
+       */
+      tone?: 'accent' | 'neutral';
       dataTestId?: string;
       tapTarget?: ComposerSendButtonTapTarget;
     };
@@ -120,6 +126,7 @@ export function ComposerSendButton(
     actionLabel = 'Send',
     moreShortcuts,
     onSendOtherWay,
+    tone = 'accent',
     dataTestId,
   } = props;
   return (
@@ -148,7 +155,7 @@ export function ComposerSendButton(
           : {})}
         disabled={disabled || pending}
         presentation="composer-send"
-        appearance={{ tapTarget }}
+        appearance={{ tapTarget, tone }}
         aria-label="Send message"
         aria-busy={pending}
         data-testid={dataTestId}

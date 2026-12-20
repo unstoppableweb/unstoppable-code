@@ -121,3 +121,5 @@ export const CORE_CONFIG_TELEMETRY_SHARING_INSTRUCTION_DEFINITIONS =
       error: CoreConfigTelemetrySharingEnableErrorSchema,
     }),
   });
+
+export * from './telemetry-sync';

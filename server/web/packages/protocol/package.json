@@ -300,6 +300,7 @@
     "./bots/bot-mode": "./src/bots/bot-mode.ts",
     "./bots/bot-approval-phrases": "./src/bots/bot-approval-phrases.ts",
     "./bots/bot-mode-origins": "./src/bots/bot-mode-origins.ts",
+    "./bots/bot-mode-step-block": "./src/bots/bot-mode-step-block.ts",
     "./bots/bot-mode-intro": "./src/bots/bot-mode-intro.ts",
     "./bots/bot-triggers": "./src/bots/bot-triggers.ts",
     "./bots/gmail-trigger-status": "./src/bots/gmail-trigger-status.ts",

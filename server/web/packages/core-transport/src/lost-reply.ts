@@ -31,3 +31,24 @@ export function canopyLostReply(
 export function isCanopyLostReply(message: object): boolean {
   return lostReplies.has(message);
 }
+
+/**
+ * Errors a binding raised before handing a request's bytes to its transport
+ * (invalid envelope, oversized frame, expired deadline before write, or
+ * already-closed connection). Held by identity in this process so a client can
+ * distinguish a proven pre-write refusal from a post-write failure.
+ */
+const preWriteRefusals = new WeakSet<object>();
+
+/** Marks `error` as a refusal raised before any request bytes were written. */
+export function markCanopyPreWriteRefusal<T extends object>(error: T): T {
+  preWriteRefusals.add(error);
+  return error;
+}
+
+/** Whether `error` was marked as a proven pre-write refusal by a binding. */
+export function isCanopyPreWriteRefusal(error: unknown): boolean {
+  return (
+    typeof error === 'object' && error !== null && preWriteRefusals.has(error)
+  );
+}

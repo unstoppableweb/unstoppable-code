@@ -241,6 +241,21 @@ export const CoreWorkspaceMcpAccountRefSchema = z.strictObject({
  */
 export const CORE_WORKSPACE_PLUGINS_UPDATE_ADD_MCP_ACCOUNT_REVISION = 2;
 
+/**
+ * Schema revision 3 of `core.workspace.plugins.update` (CAN-10590): no wire
+ * change. A core advertising it resolves legacy `account:<connectionId>` MCP
+ * refs itself, from its own account MCP list, for a call whose
+ * `_meta.expectedCloudAccountId` names the account: a `setDefaults` selection
+ * and the stored defaults an `addMcpAccount` decides on. A ref the account
+ * still has is mapped, a ref to a deleted connection is dropped, and every
+ * ref is kept when the list is unavailable. A call without the key is
+ * decided as before. Only the desktop daemon advertises it, and it serves
+ * `addMcpAccount` only through its own recommended connector use-here, not
+ * on this wire: the number follows the web core's revision 2 without
+ * implying that add, so a client must not offer Use here on it.
+ */
+export const CORE_WORKSPACE_PLUGINS_UPDATE_ACCOUNT_MCP_REFS_REVISION = 3;
+
 export const CoreWorkspacePluginsUpdateParamsSchema = z.strictObject({
   workspaceId: slug,
   expectedRevision: revision.optional(),
@@ -467,6 +482,16 @@ export const CORE_WORKSPACE_COWORK_UPDATE_SCHEMA_REVISION = 2;
  * answers no `cloudSettings`.
  */
 export const CORE_WORKSPACE_COWORK_UPDATE_WORK_ENTRY_BASELINE_REVISION = 3;
+
+/**
+ * Schema revision 4 of `core.workspace.cowork.update` (CAN-10590): no wire
+ * change. A core advertising it resolves legacy `account:<connectionId>` MCP
+ * refs in the incoming presets itself, from its own account MCP list, for a
+ * call whose `_meta.expectedCloudAccountId` names the account, so its client
+ * skips its own canonicalization. A call without the key is decided as
+ * before. It builds on revision 3; only the desktop daemon advertises it.
+ */
+export const CORE_WORKSPACE_COWORK_UPDATE_ACCOUNT_MCP_REFS_REVISION = 4;
 
 /**
  * The cap on Cowork presets and on each of their selection lists: the values

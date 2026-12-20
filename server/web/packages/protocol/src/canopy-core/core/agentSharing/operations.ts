@@ -54,6 +54,11 @@ export const CORE_AGENT_SHARING_ERROR_CODES = [
   'core.agentSharing.unauthorized',
   'core.agentSharing.hostUnavailable',
   'core.agentSharing.unavailable',
+  // A desktop host step refused by an outage or a missing service (revision 3
+  // `operation` host errors); one code per kind and retry, so each presents.
+  'core.agentSharing.hostServiceUnavailable',
+  'core.agentSharing.hostServiceUnavailableNotRetried',
+  'core.agentSharing.hostServiceNotOffered',
 ] as const;
 
 export type CoreAgentSharingErrorCode =
@@ -673,11 +678,20 @@ export const SHARED_AGENT_READER_VERSION_HEADER =
 /**
  * Minor schema revisions of this module (protocol rule 5). Revision 2 of
  * `core.agentSharing.hostRequests` admits `pinnedPluginRefs`: a host that
- * sends it reads plugin pins in its requests (CAN-10044).
+ * sends it reads plugin pins in its requests (CAN-10044). Revision 3 admits
+ * the `operation` host error kind in `core.agentSharing.hostRequest.respond`
+ * (CAN-10577).
  */
 export const CORE_AGENT_SHARING_SCHEMA_REVISIONS = {
-  'core.agentSharing.hostRequests': 2,
+  'core.agentSharing.hostRequests': 3,
 } as const;
+
+/**
+ * CAN-10577: the `core.agentSharing.hostRequests` revision from which a
+ * daemon accepts `kind: 'operation'` host errors. A host sends `plain` to
+ * any older daemon, whose strict `respond` schema would reject the reply.
+ */
+export const CORE_AGENT_SHARING_OPERATION_HOST_ERROR_REVISION = 3;
 
 // ---- Operation parameter & result schemas ----------------------------------
 
@@ -998,8 +1012,15 @@ export type CoreAgentSharingPackageCommitResult = z.output<
 // ---- Host-request reverse callback schemas (auth/safeStorage/OS stay in Electron) ----
 
 export const CoreAgentSharingSerializedHostErrorSchema = z.strictObject({
-  kind: z.enum(['cloud', 'share', 'resource_refusal', 'plain']),
+  /**
+   * Revision 3 (CAN-10577): `operation` is a typed host refusal, an outage
+   * (`unavailable`) or a missing service (`capability_unavailable`), with
+   * `operationKind` and `retry`. Sent only to a daemon that advertises it.
+   */
+  kind: z.enum(['cloud', 'share', 'resource_refusal', 'plain', 'operation']),
   message: text,
+  operationKind: z.enum(['unavailable', 'capability_unavailable']).optional(),
+  retry: z.enum(['never', 'same_request']).optional(),
   cloudCode: z
     .enum([
       'cloud-not-configured',

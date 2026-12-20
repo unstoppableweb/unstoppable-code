@@ -17,10 +17,10 @@ import { buildSupportMetadata } from '@/lib/support/support-metadata';
 import { supportContactEmail } from '@/lib/support/support-origin';
 import { SUPPORT_INDEX_PATH } from '@/lib/support/support-paths';
 import {
-  normalizeSupportSearchQuery,
   supportCategoryTiles,
   supportStartHereArticles,
 } from '@/lib/support/support-presentation';
+import { normalizeContentSearchQuery } from '@/lib/markdown-content/content-search';
 import { requireMarketingBrandForCurrentRequest } from '@/lib/unstoppable-marketing-brand';
 
 type SupportSearchParams = Record<string, string | string[] | undefined>;
@@ -38,7 +38,7 @@ export async function generateMetadata({
     getRequestOrigin(),
   ]);
   const hasArticles = publishedSupportArticles().length > 0;
-  const isSearch = normalizeSupportSearchQuery(q) !== '';
+  const isSearch = normalizeContentSearchQuery(q) !== '';
   return buildSupportMetadata({
     brand,
     description: SUPPORT_INDEX_DESCRIPTION,
@@ -68,7 +68,7 @@ export default async function SupportIndexPage({
     ]);
   const categories = supportCategoryTiles();
   if (categories.length === 0) notFound();
-  const query = normalizeSupportSearchQuery(q);
+  const query = normalizeContentSearchQuery(q);
   return (
     <UnstoppableMarketingShell
       autoActivateSignups={autoActivateSignups}

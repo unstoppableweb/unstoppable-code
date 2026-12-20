@@ -13,7 +13,9 @@ import {
   isCuratedAutomationSummary,
 } from '../../../automation-catalog';
 import { isCuratedCatalogKey } from '../../../plugin-catalog';
+import { isPipelinePackageDigest } from '../../../pipelines/package';
 import { serializedByteLength } from '../../../agents';
+import { PipelinePackageReadinessRequirementSchema } from '../pipeline/packages';
 import { PipelinePackageSummarySchema } from '../pipeline/shared';
 import {
   CanopyQueryRequestMetadataSchema,
@@ -72,6 +74,10 @@ export const CORE_AUTOMATION_SHARED_OPERATIONS = [
   // CAN-9910: the curated catalog, read under the same cloud account lease.
   'core.automation.curated.list',
   'core.automation.curated.get',
+  // CAN-10571: the curated Bot template catalog, read the same way.
+  'core.automation.curated.botTemplates.list',
+  // CAN-9910: shared, curated, and public automation capability package readiness.
+  'core.automation.shared.packageReadiness.get',
 ] as const;
 
 // One URL path segment: never a separator, `.` or `..`.
@@ -214,6 +220,71 @@ export const AutomationCuratedGetParamsSchema = z.strictObject({
   _meta: CanopyQueryRequestMetadataSchema.optional(),
 });
 const CuratedKeySchema = z.string().min(1).max(64).refine(isCuratedCatalogKey);
+
+const PackageDigestSchema = z
+  .string()
+  .max(128)
+  .refine(isPipelinePackageDigest, 'Invalid pipeline package digest');
+
+export const AutomationSharedPackageReadinessGetParamsSchema =
+  z.discriminatedUnion('source', [
+    z.strictObject({
+      source: z.literal('shared'),
+      remoteId: RemoteIdSchema,
+      expectedPackageDigest: PackageDigestSchema,
+      credentialGeneration: generation,
+      _meta: CanopyQueryRequestMetadataSchema.optional(),
+    }),
+    z.strictObject({
+      source: z.literal('curated'),
+      remoteId: CuratedKeySchema,
+      expectedPackageDigest: PackageDigestSchema,
+      credentialGeneration: generation,
+      _meta: CanopyQueryRequestMetadataSchema.optional(),
+    }),
+    z.strictObject({
+      source: z.literal('public'),
+      remoteId: RemoteIdSchema,
+      expectedPackageDigest: PackageDigestSchema,
+      _meta: CanopyQueryRequestMetadataSchema.optional(),
+    }),
+  ]);
+export type AutomationSharedPackageReadinessGetParams = z.output<
+  typeof AutomationSharedPackageReadinessGetParamsSchema
+>;
+
+const AUTOMATION_PACKAGE_RESOURCE_KINDS = [
+  'standalone_skill',
+  'plugin_skill',
+  'plugin_command',
+  'plugin_agent',
+  'pipeline_action',
+  'child_pipeline',
+  'automation_pipeline',
+  'file_asset',
+  'pipeline_definition',
+  'automation_definition',
+  'agent_definition',
+  'hook_definition',
+] as const;
+
+export const AutomationSharedPackageIncludedResourceSchema = z.strictObject({
+  id: z.string().min(1),
+  displayName: z.string().min(1),
+  kind: z.enum(AUTOMATION_PACKAGE_RESOURCE_KINDS),
+  executableFiles: z.array(z.string().min(1)).optional(),
+});
+
+export const AutomationSharedPackageReadinessGetResultSchema = z.strictObject({
+  status: z.enum(['ready', 'setup_required', 'invalid']),
+  requirements: z.array(PipelinePackageReadinessRequirementSchema),
+  includedResources: z
+    .array(AutomationSharedPackageIncludedResourceSchema)
+    .optional(),
+});
+export type AutomationSharedPackageReadinessGetResult = z.output<
+  typeof AutomationSharedPackageReadinessGetResultSchema
+>;
 const CuratedNullableText = (max: number): z.ZodNullable<z.ZodString> =>
   z.string().max(max).nullable();
 // A catalog row's bounded metadata, as main's `isCuratedAutomationSummary`
@@ -274,6 +345,41 @@ export const AutomationCuratedDetailSchema = z
     package: PipelinePackageSummarySchema.optional(),
   })
   .refine(isCuratedAutomationDetail);
+
+/**
+ * CAN-10571: the curated Bot template catalog
+ * (`/api/v1/curated-bot-templates`), one signed read under the same lease
+ * as the workflow catalog. Main keeps the page cache and checks each
+ * entry's content and hash (CAN-10551 R11), dropping only an entry that
+ * fails, so the content crosses as sent, bounded but not validated here.
+ */
+export const AutomationCuratedBotTemplatesListParamsSchema = z.strictObject({
+  limit: z.number().int().min(1).max(100).optional(),
+  credentialGeneration: generation,
+  _meta: CanopyQueryRequestMetadataSchema.optional(),
+});
+export type AutomationCuratedBotTemplatesListParams = z.output<
+  typeof AutomationCuratedBotTemplatesListParamsSchema
+>;
+const BotTemplateRowSchema = z.object({
+  key: CuratedKeySchema,
+  // Twice the catalog's 8 KiB content cap: main refuses anything over it.
+  content: z
+    .looseObject({})
+    .refine((content) => serializedByteLength(content) <= 16 * 1024),
+  contentHash: z.string().regex(/^[a-f0-9]{64}$/),
+  contentVersion: z.number().int().min(1).max(1_000_000),
+  popular: z.boolean(),
+  sortOrder: z.number().int().min(-1_000_000).max(1_000_000),
+  revision: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER),
+  createdAt: z.string().max(40),
+  updatedAt: z.string().max(40),
+});
+export const AutomationCuratedBotTemplatesListResultSchema = z.object({
+  version: z.literal(1),
+  data: z.array(BotTemplateRowSchema).max(100),
+  nextCursor: z.string().max(2_048).nullable(),
+});
 
 // Project the hosted wire contract: unknown keys never cross to the desktop.
 // Kinds stay open text: web adds them without a desktop release, and the
@@ -402,6 +508,16 @@ export const CORE_AUTOMATION_SHARED_QUERY_DEFINITIONS =
       ...query,
       params: AutomationCuratedGetParamsSchema,
       result: AutomationCuratedDetailSchema,
+    }),
+    'core.automation.curated.botTemplates.list': defineCanopyQuery({
+      ...query,
+      params: AutomationCuratedBotTemplatesListParamsSchema,
+      result: AutomationCuratedBotTemplatesListResultSchema,
+    }),
+    'core.automation.shared.packageReadiness.get': defineCanopyQuery({
+      ...query,
+      params: AutomationSharedPackageReadinessGetParamsSchema,
+      result: AutomationSharedPackageReadinessGetResultSchema,
     }),
   });
 

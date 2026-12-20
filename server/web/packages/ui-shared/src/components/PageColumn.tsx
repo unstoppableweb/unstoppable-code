@@ -7,14 +7,18 @@ import { SPACE_ROLE_GAP_CLASS } from '../primitives/Stack';
  * page by page); add a width when a page's call lands, never in advance.
  *
  * - `content`: a 640px reading column (704px box with the 32px gutters).
- *   Decided on 2026-11-01; no page uses it since the Feed widened.
- * - `wide`: the Workflows page's width, desktop `PageContent`'s 1152px box
- *   (1088px of content between the 32px gutters), for a page with a table.
- *   Decided for the Feed on 2026-11-02.
+ *   Decided on 2026-11-01.
+ * - `wide`: desktop `PageContent`'s default 1152px box (1088px of content
+ *   between the 32px gutters), for a page with a table. Decided for the
+ *   Feed on 2026-11-02.
+ * - `xwide`: a 1440px box for the Workflows page, whose Runs, Schedule and
+ *   Library tabs share one width so the heading and tab bar stay still when
+ *   the tab changes. Decided on 2026-12-18.
  */
 export const PAGE_COLUMN_WIDTH_CLASS = {
   content: 'max-w-176',
   wide: 'max-w-6xl',
+  xwide: 'max-w-360',
 } as const;
 
 export type PageColumnWidth = keyof typeof PAGE_COLUMN_WIDTH_CLASS;

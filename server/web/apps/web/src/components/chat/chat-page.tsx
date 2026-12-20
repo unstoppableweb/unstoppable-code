@@ -26,7 +26,7 @@ import {
 //
 // Both backends render in ONE workspace list, each row wearing a backend pip
 // (REG-2817). What used to be per-section chrome is now list-level: the sidebar
-// header's single "+" opens ONE add-workspace modal covering both destinations
+// header opens the organization picker or the Personal project form covering both destinations
 // (REG-2818), and "Connect a device" sits beneath the list.
 //
 // The desktop's rows are rendered only while its link is `active`. A cached row
@@ -2865,10 +2865,13 @@ export function ChatPage({
   // disconnected desktop no longer removes the button along with the one
   // destination it gates.
   const openAddProject = addWorkspace.openAddProject;
-  const openAddWorkspace = useCallback((): boolean => {
-    openAddProject('cowork');
-    return true;
-  }, [openAddProject]);
+  const openAddWorkspace = useCallback(
+    (sidebarAnchor?: HTMLButtonElement): boolean => {
+      openAddProject('cowork', sidebarAnchor);
+      return true;
+    },
+    [openAddProject],
+  );
 
   const openWorkspaceSettings = useCallback(
     (workspaceLocalId: string, initialTab?: string): boolean => {
@@ -3095,13 +3098,17 @@ export function ChatPage({
     orgOwnerEligible,
     organizationIds,
   ]);
-  const [orgAddHandoff, setOrgAddHandoff] =
-    useState<RemoteControlOrgProjectAddHandoff | null>(null);
+  const [orgAddHandoff, setOrgAddHandoff] = useState<
+    (RemoteControlOrgProjectAddHandoff & { consumed?: boolean }) | null
+  >(null);
   const orgAddHandoffSequence = useRef(0);
   const consumeOrgAddHandoff = useCallback((requestId: string): void => {
-    // Named, so an older request's consumption cannot clear a newer one.
+    // Claim the command once, but keep the catalog in its dialog until
+    // close. Switching to the anchored picker would unmount the pending Add.
     setOrgAddHandoff((current) =>
-      current?.requestId === requestId ? null : current,
+      current?.requestId === requestId
+        ? { ...current, consumed: true }
+        : current,
     );
   }, []);
   // A handoff belongs to one open dialog under one account and computer.
@@ -3173,6 +3180,8 @@ export function ChatPage({
   const activeOrgAddHandoff =
     addWorkspaceOpen &&
     orgAddHandoff !== null &&
+    workspaceContext.kind === 'organization' &&
+    orgAddHandoff.organizationId === workspaceContext.organizationId &&
     orgAddHandoff.dialogIdentity === orgOwnerDialogIdentity
       ? orgAddHandoff
       : null;
@@ -4159,6 +4168,7 @@ export function ChatPage({
               onNavigate,
             }) => (
               <AddWorkspaceDialog
+                sidebarAnchor={addWorkspace.sidebarAnchor}
                 onClose={addWorkspace.close}
                 submissionIdentity={JSON.stringify([
                   orgOwnerDialogIdentity,
@@ -4222,13 +4232,13 @@ export function ChatPage({
                 onConnectDevice={
                   canPairFromAddWorkspace ? openPairing : undefined
                 }
-                // In an organization the dialog opens on its catalog, the shared
-                // list desktop's Add project shows (CAN-3537).
+                // A repository handoff needs the catalog mounted to finish the add.
                 organization={
                   addWorkspaceOrganizationName === undefined
                     ? undefined
                     : {
                         name: addWorkspaceOrganizationName,
+                        catalogHandoff: activeOrgAddHandoff,
                         catalogPolicy: {
                           role: addWorkspaceRole,
                           knownEmpty: orgCatalogKnownEmpty,
@@ -4237,9 +4247,10 @@ export function ChatPage({
                             contextOrganizationId,
                           ]),
                         },
-                        catalog: (
+                        catalog: (selection) => (
                           <CanopyClientProvider client={workspacesClient}>
                             <RemoteControlOrgProjectCatalog
+                              selection={selection}
                               organizationName={addWorkspaceOrganizationName}
                               refreshRevision={orgCatalogOpenRevision}
                               role={addWorkspaceRole}
@@ -4253,7 +4264,11 @@ export function ChatPage({
                                   : undefined
                               }
                               computer={orgCatalogComputer}
-                              handoff={activeOrgAddHandoff}
+                              handoff={
+                                activeOrgAddHandoff?.consumed
+                                  ? null
+                                  : activeOrgAddHandoff
+                              }
                               dialogIdentity={orgOwnerDialogIdentity}
                               onHandoffConsumed={consumeOrgAddHandoff}
                               {...(orgCatalogCloudAdd === undefined

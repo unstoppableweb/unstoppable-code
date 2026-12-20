@@ -1,5 +1,10 @@
 import { z } from 'zod';
 
+import {
+  API_PIPELINE_TRIGGER_TYPES,
+  PIPELINE_EXECUTION_SCOPES,
+  PIPELINE_SHARE_SCOPES,
+} from '../../../pipelines';
 import { THINKING_LEVELS } from '../../../thinking';
 import { CanopyQueryRequestMetadataSchema } from '../../common';
 import {
@@ -36,7 +41,8 @@ const id = z.string().min(1).max(512);
 const relativePath = z.string().min(1).max(2048);
 
 export const CORE_PIPELINE_EXECUTION_LIST_MAX_LIMIT = 10_000;
-export const CORE_PIPELINE_WORKTREE_EXECUTION_LIST_MAX_LIMIT = 500;
+export const CORE_PIPELINE_WORKTREE_EXECUTION_LIST_DEFAULT_LIMIT = 20;
+export const CORE_PIPELINE_WORKTREE_EXECUTION_LIST_MAX_LIMIT = 100;
 
 export const CORE_PIPELINE_EXECUTION_QUERY_ERROR_CODES = [
   'core.pipeline.executionNotFound',
@@ -440,6 +446,27 @@ export const CorePipelineWorktreeListParamsSchema = z.strictObject({
   _meta: CanopyQueryRequestMetadataSchema.optional(),
 });
 
+/** Minimal bounded share-link metadata carried on worktree pipeline list rows. */
+export const CorePipelineWorktreeShareLinkSchema = z.strictObject({
+  accountId: id.optional(),
+  remoteId: id,
+  shareScope: z.enum(PIPELINE_SHARE_SCOPES),
+});
+
+export type CorePipelineWorktreeShareLink = z.output<
+  typeof CorePipelineWorktreeShareLinkSchema
+>;
+
+/** A valid local-only (`workflow`) project definition that still shadows stored IDs. */
+export const CorePipelineWorktreeLocalOnlyProjectSchema = z.strictObject({
+  pipelineId: id,
+  checkoutRelativePath: relativePath,
+});
+
+export type CorePipelineWorktreeLocalOnlyProject = z.output<
+  typeof CorePipelineWorktreeLocalOnlyProjectSchema
+>;
+
 export const CorePipelineWorktreeListItemSchema = z.looseObject({
   pipelineId: id,
   name: z.string(),
@@ -450,8 +477,27 @@ export const CorePipelineWorktreeListItemSchema = z.looseObject({
   readonly: z.boolean(),
   createdAt: z.string(),
   updatedAt: z.string(),
-  /** Relative path within the checkout for project pipelines, when applicable. */
+  /** Authoritative list/index trigger types when known. */
+  triggerTypes: z
+    .array(z.enum(API_PIPELINE_TRIGGER_TYPES))
+    .max(API_PIPELINE_TRIGGER_TYPES.length)
+    .optional(),
+  /** Authoritative list/index step count when known. */
+  stepCount: z.number().int().min(0).max(10_000).optional(),
+  /** Authoritative list/index execution scopes when known. */
+  scopes: z
+    .array(z.enum(PIPELINE_EXECUTION_SCOPES))
+    .min(1)
+    .max(PIPELINE_EXECUTION_SCOPES.length)
+    .optional(),
+  /** Relative path within the checkout's pipelines folder for project pipelines. */
   relativeFilePath: relativePath.optional(),
+  /** Relative path within the checkout root for project pipelines; never a host path. */
+  checkoutRelativePath: relativePath.optional(),
+  /** Bounded author-side cloud share link when present on the stored or project definition. */
+  remote: CorePipelineWorktreeShareLinkSchema.optional(),
+  /** True when a stored user pipeline is owned by a live automation. */
+  ownedByAutomation: z.boolean().optional(),
   content: z.looseObject({}),
   document: z.string(),
 });
@@ -459,6 +505,37 @@ export const CorePipelineWorktreeListItemSchema = z.looseObject({
 export const CorePipelineWorktreeListResultSchema = z.looseObject({
   worktreeId: id.nullable(),
   pipelines: z.array(CorePipelineWorktreeListItemSchema),
+  /**
+   * True when the host resolved worktree scope authoritatively and completed
+   * bounded project discovery with checkout-relative path provenance and no
+   * truncation. Absent or false signals a partial or legacy catalog.
+   */
+  complete: z.boolean().optional(),
+  /**
+   * True when the host owned this checkout's project discovery but it was
+   * partial: refused by checkout confinement or excluded descendant roots,
+   * cut at its bounds, or failed mid-scan. Callers must not rescan the
+   * checkout themselves and should present the list as truncated.
+   */
+  projectDiscoveryPartial: z.literal(true).optional(),
+  /**
+   * Stored definitions shadowed by a project definition of the same ID,
+   * retained so callers that filter project definitions by resource context
+   * can restore an eligible stored definition if its shadowing project row is
+   * excluded.
+   */
+  shadowedStoredPipelines: z
+    .array(CorePipelineWorktreeListItemSchema)
+    .optional(),
+  /**
+   * Valid project definitions with only local triggers (`workflow`), carried
+   * so callers can apply resource-context authorization and let authorized
+   * local-only project definitions shadow stored definitions before hiding
+   * them from Portal.
+   */
+  localOnlyProjectPipelines: z
+    .array(CorePipelineWorktreeLocalOnlyProjectSchema)
+    .optional(),
 });
 
 export const CorePipelineWorktreeGetParamsSchema = z.strictObject({

@@ -205,6 +205,7 @@
     "ansi_up": "^6.0.6",
     "dompurify": "3.4.17",
     "katex": "^0.18.1",
+    "lowlight": "3.3.0",
     "markdown-to-jsx": "^9.9.0",
     "mdast-util-from-markdown": "^2.0.3",
     "mdast-util-gfm": "^3.1.0",

@@ -5,7 +5,10 @@ import type {
 } from '@canopy/protocol/installed-items';
 import { Button } from '../primitives/Button';
 import { ChevronDownMediumIcon } from '../icons/AppIcons';
-import type { CustomizeRowMenuItem } from './CustomizeRowMenu';
+import {
+  CustomizeRowMenu,
+  type CustomizeRowMenuItem,
+} from './CustomizeRowMenu';
 import { MenuItem } from '../primitives/MenuItem';
 import { Menu } from '../primitives/Menu';
 import {
@@ -147,8 +150,10 @@ export function CustomizeRowSplitButton({
     statuses.length === 0 &&
     action.reason === undefined &&
     menuItems.length > 0;
-  if (action.onPrimary === undefined && !menuOnly)
-    return (
+  // A status runs nothing, so the row's own actions (Test connection,
+  // Remove…) keep their ⋯ menu beside it, under the caret's test id.
+  if (action.onPrimary === undefined && !menuOnly) {
+    const statusControl = (
       <div className="flex shrink-0 flex-col items-end gap-1">
         {statuses.length === 0 ? (
           <InstalledItemStatusUnavailable
@@ -181,6 +186,22 @@ export function CustomizeRowSplitButton({
         )}
       </div>
     );
+    return (
+      <div className="flex shrink-0 items-start gap-1">
+        {statusControl}
+        {menuItems.length > 0 && (
+          <span className="flex w-7 shrink-0 justify-end pointer-coarse:w-11">
+            <CustomizeRowMenu
+              entryName={entryName}
+              idPrefix={idPrefix}
+              items={menuItems}
+              testId={testId}
+            />
+          </span>
+        )}
+      </div>
+    );
+  }
   // An action is a button; with a menu of related actions, a split button.
   const onPrimary = action.onPrimary;
   const label = action.busy ? (

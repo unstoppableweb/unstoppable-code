@@ -2,7 +2,7 @@
 title: 'Fix common error messages'
 description: 'What common messages in chats, workflows, connectors, and the command-line tool mean, and what to do about each one.'
 date: 2026-12-17
-updated: 2026-12-18
+updated: 2026-12-20
 author: drew-steadman
 category: troubleshooting
 keywords:
@@ -88,7 +88,7 @@ If messages still wait in the queue after a turn ends, select **Try again** on t
 
 ### claude.ai connectors unavailable in this chat
 
-Also shown as "claude.ai connectors may be unavailable in this chat". The connectors you added on claude.ai only load when Claude runs on your own Claude sign-in. Chats that run through the Multi-account proxy, on AI credits, on an AI gateway, or with an API key can't use them. Select **Manage connections** to add the same tools to the app instead. See [Connect an MCP server](/support/agents-and-models/connect-an-mcp-server).
+Also shown as "claude.ai connectors may be unavailable in this chat". The connectors you added on claude.ai only load when Claude runs on your own Claude sign-in. Chats that run through the Multi-account proxy, on AI credits, on an AI gateway, or with an API key can't use them. For one Claude chat on the Multi-account proxy, choose **Claude login** in its usage control (see [Choose which account a chat uses](/support/accounts-and-billing/choose-which-account-a-chat-uses)). To use the same tools in every chat, select **Manage connections** and add them to the app. See [Connect an MCP server](/support/agents-and-models/connect-an-mcp-server).
 
 ### Agent send acceptance could not be confirmed
 

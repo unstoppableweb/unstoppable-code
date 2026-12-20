@@ -15,7 +15,7 @@
 // yet, or a read that failed) shows the shared "not available here" note.
 // ---------------------------------------------------------------------------
 
-import { useEffect, useMemo, useState, type JSX } from 'react';
+import { useEffect, useMemo, useState, type JSX, type ReactNode } from 'react';
 import { useChatStore } from '@canopy/app-state';
 import type { CanopyClient } from '@canopy/app-core';
 import type { BotRecord } from '@canopy/protocol/canopy-core/core';
@@ -57,6 +57,8 @@ export interface RemoteControlBotChatProps {
   readonly onClose: () => void;
   readonly onOpenSettings?: () => void;
   readonly onOpenBotsList: () => void;
+  /** The Bot's setup, shown while its Primary chat is empty (CAN-10615). */
+  readonly emptyState?: ReactNode;
 }
 
 const TEST_ID_PREFIX = 'remote-control-bot';
@@ -74,6 +76,7 @@ export function RemoteControlBotChat({
   onClose,
   onOpenBotsList,
   onOpenSettings,
+  emptyState,
 }: RemoteControlBotChatProps): JSX.Element {
   const botId = bot.botId;
   const reader = useDirectOrchestrator({
@@ -262,6 +265,7 @@ export function RemoteControlBotChat({
           providerType={primary?.providerType}
           visibleStatus={visibleStatus}
           canUsePlanMode={false}
+          emptyState={emptyState}
           composerNotice={
             contextProject === undefined ? null : (
               <div

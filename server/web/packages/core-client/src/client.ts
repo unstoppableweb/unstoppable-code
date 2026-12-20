@@ -1,11 +1,22 @@
 // Browser-safe: protocol values plus transport types only.
-import { isCanopyLostReply } from '@canopy/core-transport/lost-reply';
-import { markCanopyAnswer, markCanopyInvalidResult } from './outcome';
+import {
+  isCanopyLostReply,
+  isCanopyPreWriteRefusal,
+} from '@canopy/core-transport/lost-reply';
+import {
+  CanopyOutcomeUnknownError,
+  markCanopyAnswer,
+  markCanopyInvalidResult,
+} from './outcome';
 import type { CanopyFramedConnection } from '@canopy/core-transport/types';
 import {
   CANOPY_HOST_EXECUTION_MEMBER,
   CANOPY_JSON_RPC_PROTOCOL_ERROR_CODES,
   CANOPY_JSON_RPC_VERSION,
+  CANOPY_LEGACY_SAME_REQUEST_OVERLOAD_OPERATIONS,
+  CANOPY_NOT_ADMITTED_CODE,
+  CANOPY_OUTCOME_UNKNOWN_CODE,
+  CANOPY_OVERLOAD_MESSAGE,
   CanopyOperationNameSchema,
   CanopyStreamCursorSchema,
   CanopyStreamEndSchema,
@@ -13,9 +24,15 @@ import {
   CORE_ERROR_REFERENCE_CAPABILITY,
   WORKER_GIT_BRANCH_LIST_CANCEL,
   CORE_CHAT_TRANSCRIPT_SEARCH_CANCEL,
+  CORE_SUMMARY_REGENERATE_CANCEL,
+  CORE_WORKSPACE_ITEM_COWORK_ATTACHMENTS_SCHEMA_REVISION,
+  CORE_WORKSPACE_ITEM_IMPORT_CANCEL,
+  CORE_WORKSPACE_ITEM_ROLLBACK_PROMOTED_CANCEL,
+  CORE_WORKTREE_SUMMARY_REFRESH_CANCEL,
   CORE_CHAT_TRANSCRIPT_SEARCH_SCHEMA_REVISION,
   WORKER_GIT_BRANCH_LIST_SCHEMA_REVISION,
   CoreClientLeaseEvictedSchema,
+  canopyErrorSchemaDeclaresCode,
   composeCanopyOperationEnvelopes,
   safeParseCanopySchema,
   type CanopyErrorPayload,
@@ -134,6 +151,7 @@ const MAX_REFUSED_ID_BYTES = 1024 * 1024;
 const MAX_ORPHANED_STREAMS = 1_024;
 // Subscriptions already asked to be dropped, so a resent end asks no more.
 const MAX_ASKED_UNSUBSCRIBES = 1_024;
+const OUTCOME_UNKNOWN_GRACE_MS = 250;
 
 function clientError(
   kind: CanopyErrorPayload['kind'],
@@ -153,6 +171,17 @@ const deadlineExceeded = (): CanopyClientError =>
   clientError('deadline_exceeded', 'The request deadline passed.', {
     kind: 'same_request',
   });
+const outcomeUnknown = (): CanopyClientError =>
+  new CanopyClientError({
+    kind: 'unavailable',
+    message: 'The outcome is unknown.',
+    code: CANOPY_OUTCOME_UNKNOWN_CODE,
+    retry: { kind: 'never' },
+  });
+const tracksOutcomeUnknown = (d: Definition | undefined): boolean =>
+  d?.kind === 'instruction' &&
+  d.idempotency !== 'keyed' &&
+  canopyErrorSchemaDeclaresCode(d.error, CANOPY_OUTCOME_UNKNOWN_CODE);
 
 const streamBufferExhausted = (): CanopyClientError =>
   clientError('resource_exhausted', 'Stream buffer capacity exceeded.', {
@@ -566,6 +595,14 @@ class ClientSession {
         spec.definition?.kind === 'instruction' &&
         spec.definition.idempotency === 'keyed' &&
         spec.definition.abandonedRetry === 'same_idempotency_key';
+      const tracksUnknown = tracksOutcomeUnknown(spec.definition);
+      const preClosed = this.connection.signal.aborted;
+      let handoff: 'before' | 'checking' | 'sent' | 'refused' = 'before';
+      const mayHaveSent = (): boolean =>
+        tracksUnknown &&
+        !preClosed &&
+        handoff !== 'checking' &&
+        handoff !== 'refused';
       const interrupted = (error: CanopyClientError): CanopyClientError =>
         error.payload.kind === 'cancelled' && sameKeyOnAbandon
           ? clientError(
@@ -573,7 +610,9 @@ class ClientSession {
               'The response was abandoned; the operation may have completed. Retry with the same idempotency key.',
               { kind: 'same_idempotency_key' },
             )
-          : local(error);
+          : mayHaveSent()
+            ? outcomeUnknown()
+            : local(error);
       let releaseDeadline = (): void => {};
       const release = (): void => {
         releaseDeadline();
@@ -581,31 +620,46 @@ class ClientSession {
       };
       // CAN-9912: the cancel a revision-2 branch list waits on the core for.
       let draining: CanopyClientError | null = null;
+      // CAN-9912: a rollback retired without the core's answer may still be
+      // moving files, so it never reports the cancel as settled.
+      let unacknowledged: CanopyClientError | null = null;
       const abandon = (error: CanopyClientError, expired = false): void => {
         if (!this.pending.has(id)) return;
         // Keep the connection and sibling requests alive. Only this revision
         // admits remote-default effects and understands their cancellation.
-        if (
-          !draining &&
+        // CAN-9912: a Cowork rollback drains the same way, so an aborted
+        // caller never settles while the core may still remove files.
+        const drainCancel =
           method === 'worker.git.branch.list' &&
           this.accepted?.manifest.schemaRevisions?.get(method) ===
             WORKER_GIT_BRANCH_LIST_SCHEMA_REVISION
-        ) {
-          void this.connection
-            .send({
-              jsonrpc: CANOPY_JSON_RPC_VERSION,
-              method: WORKER_GIT_BRANCH_LIST_CANCEL,
-              params: { requestId: id },
-            })
-            .catch((failure: unknown) =>
-              this.failClosed(toCanopyClientError(failure)),
-            );
+            ? WORKER_GIT_BRANCH_LIST_CANCEL
+            : method === 'core.workspace.item.rollbackPromoted' &&
+                this.accepted?.manifest.has('operations', method)
+              ? CORE_WORKSPACE_ITEM_ROLLBACK_PROMOTED_CANCEL
+              : method === 'core.summary.regenerate' &&
+                  this.accepted?.manifest.has('operations', method)
+                ? CORE_SUMMARY_REGENERATE_CANCEL
+                : method === 'core.worktree.summary.refresh' &&
+                    this.accepted?.manifest.has('operations', method)
+                  ? CORE_WORKTREE_SUMMARY_REFRESH_CANCEL
+                  : undefined;
+        if (!draining && drainCancel !== undefined) {
+          void this.sendCancel(drainCancel, id).catch((failure: unknown) =>
+            this.failClosed(toCanopyClientError(failure)),
+          );
           if (!expired) {
             // Settle once the core answers this id. It answers after the
             // handler ends, so the cancel has reached it, each write it
             // started has drained, and none can start later. The deadline
             // still bounds the wait, and connection loss still settles it.
             draining = error;
+            if (
+              drainCancel === CORE_WORKSPACE_ITEM_ROLLBACK_PROMOTED_CANCEL ||
+              drainCancel === CORE_SUMMARY_REGENERATE_CANCEL ||
+              drainCancel === CORE_WORKTREE_SUMMARY_REFRESH_CANCEL
+            )
+              unacknowledged = new CanopyOutcomeUnknownError();
             this.pending.set(id, {
               respond: () => {
                 release();
@@ -613,7 +667,7 @@ class ClientSession {
               },
               fail: () => {
                 release();
-                reject(error);
+                reject(unacknowledged ?? error);
               },
             });
             spec.signal?.removeEventListener('abort', onAbort);
@@ -631,19 +685,28 @@ class ClientSession {
           this.accepted?.manifest.schemaRevisions?.get(method) ===
             CORE_CHAT_TRANSCRIPT_SEARCH_SCHEMA_REVISION
         )
-          void this.connection
-            .send({
-              jsonrpc: CANOPY_JSON_RPC_VERSION,
-              method: CORE_CHAT_TRANSCRIPT_SEARCH_CANCEL,
-              params: { requestId: id },
-            })
-            .catch(() => undefined);
+          void this.sendCancel(CORE_CHAT_TRANSCRIPT_SEARCH_CANCEL, id).catch(
+            () => undefined,
+          );
+        // CAN-9912: a revision-2 import is told to start no further copy, so
+        // its later sources are `notAttempted`. A copy in progress completes
+        // and the key replays it, so the call settles now; a lost cancel never
+        // fails the connection.
+        if (
+          !draining &&
+          method === 'core.workspace.item.import' &&
+          (this.accepted?.manifest.schemaRevisions?.get(method) ?? 0) >=
+            CORE_WORKSPACE_ITEM_COWORK_ATTACHMENTS_SCHEMA_REVISION
+        )
+          void this.sendCancel(CORE_WORKSPACE_ITEM_IMPORT_CANCEL, id).catch(
+            () => undefined,
+          );
         // Expired or not opted in: a late answer is retired as abandoned.
         this.pending.delete(id);
         this.rememberAbandoned(id);
         if (!draining) spec.abandoned?.(id);
         release();
-        reject(draining ?? error);
+        reject(unacknowledged ?? draining ?? error);
       };
       const onAbort = (): void => abandon(interrupted(cancelled()));
       // Registered before sending, so no reply can outrun its call.
@@ -663,11 +726,32 @@ class ClientSession {
       });
       spec.signal?.addEventListener('abort', onAbort, { once: true });
       if (spec.deadlineAt !== undefined)
-        releaseDeadline = onDeadline(spec.deadlineAt, () =>
-          abandon(local(deadlineExceeded()), true),
+        releaseDeadline = onDeadline(
+          spec.deadlineAt + (tracksUnknown ? OUTCOME_UNKNOWN_GRACE_MS : 0),
+          () => abandon(interrupted(deadlineExceeded()), true),
         );
-      this.connection
-        .send(
+      const handleSendFailure = (error: unknown): void => {
+        const failure = toCanopyClientError(error);
+        if (isCanopyPreWriteRefusal(error)) {
+          if (!this.pending.delete(id)) return;
+          release();
+          reject(local(failure));
+          return;
+        }
+        // A cancelled send may have delivered the request before failing.
+        // Keep its id routable so a late reply cannot poison the session.
+        if (
+          (sameKeyOnAbandon && failure.payload.kind === 'cancelled') ||
+          mayHaveSent()
+        )
+          return abandon(interrupted(failure));
+        if (!this.pending.delete(id)) return;
+        release();
+        reject(local(failure));
+      };
+      let sending: Promise<void>;
+      try {
+        sending = this.connection.send(
           {
             jsonrpc: CANOPY_JSON_RPC_VERSION,
             id,
@@ -675,17 +759,28 @@ class ClientSession {
             params,
           },
           spec.markDispatched === undefined &&
+            !tracksUnknown &&
             spec.headers === undefined &&
             spec.background === undefined &&
             spec.keepalive === undefined
             ? undefined
             : {
-                ...(spec.markDispatched === undefined
+                ...(spec.markDispatched === undefined && !tracksUnknown
                   ? {}
                   : {
                       beforeWrite: (): void => {
-                        if (spec.signal?.aborted) throw cancelled();
-                        spec.markDispatched?.();
+                        handoff = 'checking';
+                        try {
+                          if (spec.signal?.aborted || !this.pending.has(id))
+                            throw cancelled();
+                          spec.markDispatched?.();
+                          if (spec.signal?.aborted || !this.pending.has(id))
+                            throw cancelled();
+                        } catch (error) {
+                          handoff = 'refused';
+                          throw error;
+                        }
+                        handoff = 'sent';
                       },
                     }),
                 ...(spec.headers === undefined
@@ -698,17 +793,12 @@ class ClientSession {
                   ? {}
                   : { keepalive: spec.keepalive }),
               },
-        )
-        .catch((error: unknown) => {
-          const failure = toCanopyClientError(error);
-          // A cancelled send may have delivered the request before failing.
-          // Keep its id routable so a late reply cannot poison the session.
-          if (sameKeyOnAbandon && failure.payload.kind === 'cancelled')
-            return abandon(interrupted(failure));
-          if (!this.pending.delete(id)) return;
-          release();
-          reject(local(failure));
-        });
+        );
+      } catch (error) {
+        handleSendFailure(error);
+        return;
+      }
+      void sending.catch(handleSendFailure);
     });
   }
 
@@ -735,7 +825,7 @@ class ClientSession {
         : { keepalive: options.keepalive }),
       accept: (response) => {
         if ('error' in response)
-          throw this.responseError(prepared.definition, response);
+          throw this.responseError(name, prepared.definition, response);
         const result = safeParseCanopySchema(
           prepared.definition.result,
           response.result,
@@ -765,7 +855,7 @@ class ClientSession {
     // frame, after the frames that outran this reply.
     const accept = (response: Response): StreamHandle => {
       if ('error' in response)
-        throw this.responseError(prepared.definition, response);
+        throw this.responseError(name, prepared.definition, response);
       const parsed = safeParseCanopySchema(openResult, response.result);
       const opened: Record<string, unknown> =
         parsed.success && isRecord(parsed.data) ? parsed.data : {};
@@ -957,12 +1047,37 @@ class ClientSession {
    * errors the operation declares (CAN-6940).
    */
   private responseError(
+    name: string,
     definition: Definition,
     response: CanopyJsonRpcErrorResponse,
   ): CanopyClientError {
     return isCanopyLostReply(response)
-      ? forDefinition(this.decodeError(response.error), definition)
-      : markCanopyAnswer(this.operationError(definition, response.error));
+      ? tracksOutcomeUnknown(definition)
+        ? outcomeUnknown()
+        : forDefinition(this.decodeError(response.error), definition)
+      : markCanopyAnswer(this.operationError(name, definition, response.error));
+  }
+
+  /**
+   * Sends a cancel notification. A binding that throws synchronously rejects
+   * the returned promise instead, so the caller's abort handling always runs
+   * to the end and its own failure policy applies.
+   */
+  private async sendCancel(
+    method:
+      | typeof WORKER_GIT_BRANCH_LIST_CANCEL
+      | typeof CORE_WORKSPACE_ITEM_ROLLBACK_PROMOTED_CANCEL
+      | typeof CORE_CHAT_TRANSCRIPT_SEARCH_CANCEL
+      | typeof CORE_WORKSPACE_ITEM_IMPORT_CANCEL
+      | typeof CORE_SUMMARY_REGENERATE_CANCEL
+      | typeof CORE_WORKTREE_SUMMARY_REFRESH_CANCEL,
+    requestId: number,
+  ): Promise<void> {
+    await this.connection.send({
+      jsonrpc: CANOPY_JSON_RPC_VERSION,
+      method,
+      params: { requestId },
+    });
   }
 
   /** A reply's error, without a reference this connection did not ask for. */
@@ -977,13 +1092,75 @@ class ClientSession {
 
   /** Errors outside the operation's declared schema fail closed as `internal`. */
   private operationError(
+    name: string,
     definition: Definition,
     error: unknown,
   ): CanopyClientError {
-    const decoded = this.decodeError(error);
-    return safeParseCanopySchema(definition.error, decoded.payload).success
-      ? decoded
-      : clientError('internal', 'The core returned an undeclared error.');
+    const d = this.decodeError(error);
+    const tracked = tracksOutcomeUnknown(definition);
+    const notAdmitted = d.payload.code === CANOPY_NOT_ADMITTED_CODE;
+    let err =
+      d.payload.code === CANOPY_OUTCOME_UNKNOWN_CODE
+        ? new CanopyClientError({
+            ...d.payload,
+            kind: 'unavailable',
+            retry: { kind: 'never' },
+          })
+        : d;
+    const ok = (p: CanopyErrorPayload): boolean =>
+      safeParseCanopySchema(definition.error, p).success;
+    if (!ok(err.payload)) {
+      const rest: CanopyErrorPayload = { ...err.payload };
+      delete rest.code;
+      if (!notAdmitted || !tracked || !ok(rest))
+        return clientError(
+          'internal',
+          'The core returned an undeclared error.',
+        );
+      err = new CanopyClientError(rest);
+    }
+    if (
+      tracked &&
+      !notAdmitted &&
+      (err.payload.retry.kind === 'same_request' ||
+        err.payload.retry.kind === 'same_idempotency_key')
+    )
+      return outcomeUnknown();
+    if (
+      definition.kind === 'instruction' &&
+      definition.idempotency === 'keyed' &&
+      !notAdmitted &&
+      err.payload.retry.kind === 'same_request'
+    ) {
+      const declaresOu = canopyErrorSchemaDeclaresCode(
+        definition.error,
+        CANOPY_OUTCOME_UNKNOWN_CODE,
+      );
+      const isLegacyUnkeyedOverload =
+        !declaresOu &&
+        CANOPY_LEGACY_SAME_REQUEST_OVERLOAD_OPERATIONS.has(name) &&
+        err.payload.kind === 'resource_exhausted' &&
+        err.payload.code === undefined &&
+        err.payload.message === CANOPY_OVERLOAD_MESSAGE;
+      if (!isLegacyUnkeyedOverload) {
+        const sameKey: CanopyErrorPayload = {
+          ...err.payload,
+          retry: { ...err.payload.retry, kind: 'same_idempotency_key' },
+        };
+        if (ok(sameKey)) return new CanopyClientError(sameKey);
+        if (declaresOu) return outcomeUnknown();
+        const neverRetry: CanopyErrorPayload = {
+          ...err.payload,
+          retry: { kind: 'never' },
+        };
+        if (ok(neverRetry)) return new CanopyClientError(neverRetry);
+        return clientError(
+          'internal',
+          'The core returned an undeclared error.',
+        );
+      }
+    }
+    return err;
   }
 
   private async receiveLoop(): Promise<void> {

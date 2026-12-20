@@ -16,6 +16,7 @@ export interface OrgProjectCatalogValue {
   /** False until this organization's first catalog read settles. */
   loaded: boolean;
   degraded: boolean;
+  refreshing: boolean;
   pending: boolean;
   error: string | null;
   /** Resolves `true` once the server confirmed the new preference. */
@@ -239,6 +240,7 @@ export function useOrgProjectCatalog(
     loaded: current,
     settledRefresh: current ? state.refreshRevision : -1,
     degraded: current && state.degraded,
+    refreshing: current && state.refreshRevision < revision,
     error: current ? state.error : null,
     pending,
     setPreference,

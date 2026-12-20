@@ -8,6 +8,7 @@ import type {
   PipelinePackageProgressEvent,
   PipelinePackageReferenceDismissal,
 } from '@canopy/protocol/pipelines';
+import type { AppError } from '@canopy/protocol/app-errors';
 import {
   sameInvocationSet,
   sameReferenceSet,
@@ -67,12 +68,38 @@ export interface CapabilityPackageSharePort {
  * shows the message beneath its generic failure copy. Any other rejection
  * shows the generic copy alone, so a host opts in only with a message worth
  * showing the author.
+ *
+ * A host that resolved the typed failure passes it as `appError`. A
+ * background service outage then shows its standard failure and repair step
+ * instead of the generic copy (CAN-10577).
  */
 export class CapabilityPackageAnalysisError extends Error {
-  constructor(message: string) {
+  readonly appError: AppError | undefined;
+
+  constructor(message: string, options: { appError?: AppError } = {}) {
     super(message);
     this.name = 'CapabilityPackageAnalysisError';
+    this.appError = options.appError;
   }
+}
+
+/**
+ * Failures whose own copy says what fixes them, which the generic "Try
+ * again" would contradict: a service that didn't respond, and a background
+ * service only a restart reconnects. Add a code only when its repair step
+ * differs from rerunning the analysis.
+ */
+const PRESENTED_ANALYSIS_FAILURE_CODES: ReadonlySet<string> = new Set<
+  AppError['code']
+>(['external.service_unavailable', 'external.background_service_unavailable']);
+
+function presentedAnalysisFailure(error: unknown): AppError | null {
+  if (!(error instanceof CapabilityPackageAnalysisError)) return null;
+  const { appError } = error;
+  return appError !== undefined &&
+    PRESENTED_ANALYSIS_FAILURE_CODES.has(appError.code)
+    ? appError
+    : null;
 }
 
 /** What the host's `share()` commits; `null` when there is nothing to package. */
@@ -96,6 +123,12 @@ export interface CapabilityPackageShareState {
   readonly failed: boolean;
   /** Why the last analysis failed, when the host said; otherwise null. */
   readonly failureReason: string | null;
+  /**
+   * The last analysis failure's typed error, when it has its own repair step
+   * (a background service outage); otherwise null. Shown in place of the
+   * generic failure and {@link failureReason}.
+   */
+  readonly failureError: AppError | null;
   readonly progress: PipelinePackageProgressEvent | null;
   readonly selectedOptionalResourceIds: readonly string[];
   readonly dismissedInvocations: readonly PipelinePackageInvocationDismissal[];
@@ -197,6 +230,7 @@ export function useCapabilityPackageShare({
   const [analyzing, setAnalyzing] = useState(false);
   const [failed, setFailed] = useState(false);
   const [failureReason, setFailureReason] = useState<string | null>(null);
+  const [failureError, setFailureError] = useState<AppError | null>(null);
   const [attempt, setAttempt] = useState(0);
   // Ids a share may have consumed. A ref, so `selection()` and `blocked`
   // refuse one in the very render that recorded it; the tick re-renders.
@@ -261,6 +295,7 @@ export function useCapabilityPackageShare({
       setAnalyzing(false);
       setFailed(false);
       setFailureReason(null);
+      setFailureError(null);
       return undefined;
     }
     let cancelled = false;
@@ -268,6 +303,7 @@ export function useCapabilityPackageShare({
     setAnalyzing(true);
     setFailed(false);
     setFailureReason(null);
+    setFailureError(null);
     void port
       .analyze({
         ...(analysisDismissals !== null
@@ -342,6 +378,7 @@ export function useCapabilityPackageShare({
             ? error.message.trim()
             : null,
         );
+        setFailureError(presentedAnalysisFailure(error));
       })
       .finally(() => {
         if (!cancelled) setAnalyzing(false);
@@ -500,6 +537,7 @@ export function useCapabilityPackageShare({
     analyzing,
     failed,
     failureReason,
+    failureError,
     progress,
     selectedOptionalResourceIds,
     dismissedInvocations,

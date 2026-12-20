@@ -70,7 +70,7 @@ interface PickerSearchRowProps<T> {
   /** Results are on their way: placeholder rows replace the list. */
   readonly loading?: boolean;
   readonly loadingLabel?: string;
-  /** One sentence for no results: `No commands match.` */
+  /** One sentence for no results, or null when the caller provides a status outside the list. */
   readonly emptyLabel: ReactNode;
   readonly selectedKey?: string;
   readonly optionTestId?: (item: T) => string;
@@ -426,7 +426,7 @@ export function PickerSearchResults<T>({
         <Skeleton loading label={loadingLabel}>
           <PickerSampleOptions rows={4} leading={false} />
         </Skeleton>
-      ) : items.length === 0 ? (
+      ) : items.length === 0 && emptyLabel !== null ? (
         <PickerState role="status">{emptyLabel}</PickerState>
       ) : getSection ? (
         sectionRuns(items, getSection).map((run, index) => {

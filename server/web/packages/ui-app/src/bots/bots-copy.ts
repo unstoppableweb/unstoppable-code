@@ -115,6 +115,8 @@ export const NEW_BOT_COPY = {
     'Your edited instructions were kept, so they don’t include this template’s job.',
   comesWith: 'Comes with',
   comesWithOff: 'Each one stays off until you turn it on.',
+  /** The same line when the Bot comes with one thing (CAN-10616 P3). */
+  comesWithOffOne: 'It stays off until you turn it on.',
   comesWithTrigger: (source: string, events: readonly string[]): string =>
     `${source}: ${events.join(', ')}`,
   comesWithRoutine: (routineName: string, when: string): string =>
@@ -144,6 +146,38 @@ export const NEW_BOT_COPY = {
   templateNotSavedTitle: 'Bot created',
   templateNotSaved:
     'Its template’s setup wasn’t finished. Try again to finish it, or close to keep the Bot as it is.',
+} as const;
+
+/**
+ * The conversational New Bot setup (CAN-10617): the Bot's own lines, as the
+ * onboarding bot steps say them, and the step controls.
+ */
+export const NEW_BOT_SETUP_COPY = {
+  hello: 'Hi! Let’s make me yours: give me a name and a face.',
+  askJob: 'What should I start? Pick a template, or describe my job below.',
+  nameHint: 'Or type a name for me…',
+  jobHint: 'Or describe my job, e.g. Fix failing CI on my pull requests',
+  afterSetupHint: (name: string): string => `Message ${name}…`,
+  namePlaceholder: 'Name your Bot',
+  chooseAvatar: 'Choose avatar',
+  continue: 'Continue',
+  templates: 'Templates',
+  pickTemplate: (templateName: string): string =>
+    `Use the ${templateName} template.`,
+  creating: 'Setting myself up…',
+  done: (name: string, job: string): string =>
+    `Done. I’m **${name}**. My job: ${job}`,
+  editIdentity: 'Edit name and avatar',
+  editJob: 'Edit job',
+  saving: 'Saving…',
+  stepCurrent: (step: number): string => `Step ${String(step)}`,
+  stepDone: (step: number): string => `Step ${String(step)}, done`,
+  templateChanged: 'This template changed. Pick it again.',
+  changedElsewhere: 'This Bot changed somewhere else. Try again.',
+  notAvailable: 'New Bot isn’t available here.',
+  setupNotFinished:
+    'I was created, but part of my setup wasn’t saved. Try again to finish it.',
+  tryAgain: 'Try again',
 } as const;
 
 /** Why a field can't be used, as one sentence. */
@@ -683,12 +717,15 @@ export const BOT_TRIGGERS_COPY = {
     github: 'GitHub isn’t set up',
     webhook: 'Webhook isn’t set up',
     gmail: 'Gmail isn’t set up',
+    telegram: 'Telegram isn’t set up',
   },
   setUpLine: {
     linear:
       'Hand Linear issues to this Bot by assigning, mentioning or labelling them.',
     github: 'Let this Bot react to your pull requests in its pinned projects.',
     githubNoPins: 'Pin a project to this Bot first.',
+    /** GitHub with the project picker inline (CAN-10616 P7). */
+    githubPickProject: 'Pick the project whose pull requests start this Bot.',
     webhook: 'Give this Bot a URL that any service can call.',
     gmail: 'Start this Bot when new email arrives in Gmail.',
   },
@@ -743,6 +780,10 @@ export const BOT_TRIGGERS_COPY = {
   unreadable:
     'Couldn’t save, because this Bot’s settings file couldn’t be read. Try again.',
   saveFailed: 'The change wasn’t saved. Try again.',
+  /** The inline project picker's placeholder (CAN-10616 P7). */
+  pickProject: 'Pick a project',
+  /** The inline project picker's pin was refused (CAN-10616 P7). */
+  pinFailed: 'The project wasn’t pinned. Try again.',
   /** Where triggers can't be changed: web Remote Control (CAN-10466). */
   readOnly: {
     title: 'Read-only here',
@@ -830,23 +871,10 @@ export const BOT_TRIGGERS_COPY = {
   telegram: {
     tab: 'Telegram',
     answer: 'Answer Telegram messages',
-    /** Around the hosted bot's `@username` and the Bot's name, both chips. */
-    address: [
-      'Message ',
-      ' and start with ',
-      '. In a group, mention the bot first.',
-    ] as const,
-    /** The same, where the deployment's bot name is unknown. */
-    addressNoBot: ['Message the Telegram bot and start with ', '.'] as const,
-    notConnected: 'Connect Telegram in Connections.',
-    openConnections: 'Open Connections',
     turnOn: 'Turn on',
     turningOn: 'Turning on…',
     retry: 'Try again',
     loadFailed: 'Couldn’t check your Telegram connection.',
-    /** Around the linked computer's name, then the Bot's computer. */
-    elsewhere: ['Telegram messages go to ', '. ', ' runs on '] as const,
-    thisOne: 'this one',
     /** Around the Telegram account's name. */
     unknownComputer: ['Telegram connected as ', '.'] as const,
     /** Around the account's name, then the computer. */
@@ -854,6 +882,56 @@ export const BOT_TRIGGERS_COPY = {
     thisComputer: 'this computer',
     /** Web Remote Control, when the computer is too old to say. */
     answersUnknown: 'Update the app on your computer to see this here.',
+    /** The setup steps (T6) and the ready tab's worked example (T9). */
+    steps: {
+      notSetUpLine:
+        'Telegram reaches your Bots through this computer. Set it up once to continue.',
+      connectTitle: 'Connect Telegram',
+      /** Around the Bot's name. */
+      connectLine: [
+        'Link your Telegram account so you can message ',
+        ' from your phone.',
+      ],
+      connectWaiting:
+        'Finish in Telegram: tap Start. This page updates by itself.',
+      connect: 'Connect Telegram',
+      connecting: 'Opening Telegram…',
+      waiting: 'Waiting for Telegram…',
+      connectFailed: 'Telegram wasn’t connected. Try again.',
+      elsewhereShared: 'Telegram goes to your other computer',
+      /** Followed by the computer's name. */
+      elsewhereNamed: ['Telegram goes to '],
+      /** Around the Bot's name. */
+      elsewhereLine: ['Send it here so ', ' can answer on this computer.'],
+      /** Web Remote Control: after the Bot's name, around its computer's. */
+      elsewhereControlled: [' runs on ', ', so it doesn’t get these messages.'],
+      sendHere: 'Send Telegram here',
+      sending: 'Moving…',
+      moveFailed: 'Telegram wasn’t moved. Try again.',
+      moveConfirmTitle: 'Send Telegram to this computer?',
+      moveConfirmBody: (otherName: string | null): string =>
+        `Telegram messages will come here instead of ${otherName ?? 'your other computer'}. Bots on that computer stop answering them.`,
+      moveConfirm: 'Send here',
+      pausedHereTitle: 'Telegram is paused on this computer',
+      pausedHereLine: 'Turn it on so Bots here can answer Telegram messages.',
+      pausedTitle: 'Telegram is paused',
+      attentionTitle: 'Telegram needs attention',
+      unavailableTitle: 'Telegram isn’t available',
+      unknownTitle: 'Telegram is connected',
+      loadFailedTitle: 'Couldn’t check Telegram',
+      manage: 'Manage in Connections',
+      cancel: 'Cancel',
+      theBot: 'the Telegram bot',
+      messageIntro: 'Message ',
+      /** Each after the Bot's name. */
+      exampleReplies: ' replies',
+      exampleKeeps: ' keeps answering until you name another Bot',
+      /** The example's first message: the Bot's name, then this. */
+      exampleHi: ', hi',
+      exampleNext: 'what’s next?',
+      groupIntro: 'In a group, mention ',
+      groupOutro: ' first.',
+    },
   },
   /**
    * The Gmail tab (CAN-10507). The status line only ever names fixed kinds

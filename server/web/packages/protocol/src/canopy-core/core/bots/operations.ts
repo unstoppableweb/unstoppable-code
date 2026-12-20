@@ -79,6 +79,10 @@ import {
   BotSharedUpdatesCheckResultSchema,
   BotShareDeletionParamsSchema,
   BotShareDeletionResultSchema,
+  BotShareImportParamsSchema,
+  BotShareImportResultSchema,
+  BotShareInspectImportParamsSchema,
+  BotShareInspectImportResultSchema,
   BotSharePublishParamsSchema,
   BotSharePublishResultSchema,
   BotShareStateParamsSchema,
@@ -439,13 +443,25 @@ export const BOT_QUERY_DEFINITIONS = defineCanopyQueryRegistry('core', {
   'core.bots.proposals.get': defineCanopyQuery({
     plane: 'core',
     domain: 'bots',
-    version: 4,
+    version: 5,
     placement: 'core-only',
     params: BotProposalGetParamsSchema,
     result: BotProposalGetResultSchema,
     error: BotProposalQueryErrorSchema,
     idempotency: 'inherent',
     requiredGrants: [BOT_GRANTS.read],
+  }),
+  // CAN-9910: the install modal's read of a shared Bot, core-daemon only.
+  'core.bots.share.inspectImport': defineCanopyQuery({
+    plane: 'core',
+    domain: 'bots',
+    version: 1,
+    placement: 'core-only',
+    params: BotShareInspectImportParamsSchema,
+    result: BotShareInspectImportResultSchema,
+    error: BotQueryErrorSchema,
+    idempotency: 'inherent',
+    requiredGrants: [BOT_GRANTS.shareWrite],
   }),
 });
 
@@ -487,7 +503,7 @@ export const BOT_LEGACY_MIGRATION_QUERY_DEFINITIONS = defineCanopyQueryRegistry(
  * uses another build's daemon for them only at this revision: an older one
  * still applies a Bot's "Don't ask again" choices without a card.
  */
-export const CORE_BOTS_PROPOSALS_SCHEMA_REVISION = 4;
+export const CORE_BOTS_PROPOSALS_SCHEMA_REVISION = 5;
 
 export const BOT_INSTRUCTION_DEFINITIONS = defineCanopyInstructionRegistry(
   'core',
@@ -680,6 +696,20 @@ export const BOT_INSTRUCTION_DEFINITIONS = defineCanopyInstructionRegistry(
       idempotency: 'inherent',
       requiredGrants: [BOT_GRANTS.shareWrite],
     }),
+    // CAN-9910: adding a copy of a shared Bot (CAN-9527), core-daemon only.
+    // Replays answer from the saved import receipt (Rule R) and unfinished
+    // imports resume from the daemon's pending-import store (Rule P/S).
+    'core.bots.share.import': defineCanopyInstruction({
+      plane: 'core',
+      domain: 'bots',
+      version: 1,
+      placement: 'core-only',
+      params: BotShareImportParamsSchema,
+      result: BotShareImportResultSchema,
+      error: BotInstructionErrorSchema,
+      idempotency: 'inherent',
+      requiredGrants: [BOT_GRANTS.shareWrite],
+    }),
     'core.bots.monitors.start': defineCanopyInstruction({
       plane: 'core',
       domain: 'bots',
@@ -716,7 +746,7 @@ export const BOT_INSTRUCTION_DEFINITIONS = defineCanopyInstructionRegistry(
     'core.bots.proposals.answer': defineCanopyInstruction({
       plane: 'core',
       domain: 'bots',
-      version: 4,
+      version: 5,
       placement: 'core-only',
       params: BotProposalAnswerParamsSchema,
       result: BotProposalAnswerResultSchema,

@@ -367,6 +367,25 @@ export interface SkillUpdateProgress {
 }
 
 export {
+  MAX_CUSTOM_SKILL_NAME_LENGTH,
+  MAX_SKILL_FILE_PATH_DEPTH,
+  MAX_SKILL_FILE_PATH_LENGTH,
+  MAX_SKILL_FILE_PATH_SEGMENT_LENGTH,
+  getCustomSkillNameValidationError,
+  getSkillFilePathValidationError,
+} from './skill-name';
+
+export {
+  sharedSkillCreateBody,
+  sharedSkillUpdateBody,
+  type SharedSkillAudience,
+  type SharedSkillCreateBody,
+  type SharedSkillCreateFields,
+  type SharedSkillUpdateBody,
+  type SharedSkillUpdateFields,
+} from './share-body';
+
+export {
   extractSkillDependencies,
   parseStoredSkillDependencies,
   skillDependenciesToEnvironmentRequirements,

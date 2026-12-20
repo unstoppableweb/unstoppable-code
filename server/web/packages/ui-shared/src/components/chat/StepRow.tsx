@@ -98,7 +98,7 @@ export interface StepRowProps {
    */
   quiet?: boolean;
   /**
-   * A minor informational row such as "Worked for": the chat meta text style
+   * A minor informational row such as "Reverted turn": the chat meta text style
    * (the "Message from" line's small tertiary ink) with normal row padding.
    */
   meta?: boolean;

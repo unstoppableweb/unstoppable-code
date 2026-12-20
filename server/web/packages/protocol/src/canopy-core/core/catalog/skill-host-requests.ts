@@ -19,7 +19,8 @@ export * from './skill-host-payloads';
 const host = {
   plane: 'core',
   domain: 'catalog',
-  version: 1,
+  // v2 (CAN-9911): adds the `approvePackagePublish` callback.
+  version: 2,
   placement: 'core-only',
   requiredGrants: ['core.catalog.skillHost.peer'],
   error: z.strictObject({

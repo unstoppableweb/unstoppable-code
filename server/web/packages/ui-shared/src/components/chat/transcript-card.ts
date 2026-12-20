@@ -26,6 +26,10 @@ export const TRANSCRIPT_CARD_TILE_CLASS =
  * wraps message rows), so the reset matches both.
  */
 export const TRANSCRIPT_ROW_CARD_BLEED_CLASS = [
+  // Even a one-line example gets the whole column. Only top-level fences
+  // reach the edges, so a quoted example stays within its own block.
+  '[&[data-role=assistant]>:has(.markdown-code-copy-host,.canopy-markdown-table)]:w-full',
+  '[&[data-role=assistant]_.canopy-transcript-prose>.markdown-code-copy-host]:-mx-3',
   '[&_[data-transcript-card]]:-mx-3',
   '[&_[data-chat-reveal-body]_[data-transcript-card]]:ml-0',
   '[&_[data-testid=chat-tool-step-live]_[data-transcript-card]]:ml-0',

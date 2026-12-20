@@ -1,6 +1,6 @@
 import { useId, type JSX } from 'react';
 import { InfoIcon } from '../icons/InfoIcon';
-import { Button } from '../primitives/Button';
+import { ControlButton } from '../primitives/Button';
 import { Disclosure } from '../primitives/Disclosure';
 import { SettingsRowsRow } from './settings/SettingsRows';
 import { Stack } from '../primitives/Stack';
@@ -153,25 +153,38 @@ export function PrivateMemoryInlineToggle({
   dataTestId = 'private-memory',
 }: PrivateMemoryInlineToggleProps): JSX.Element {
   return (
-    <div data-testid={dataTestId} className="flex min-w-0 items-center gap-2">
+    <div data-testid={dataTestId} className="flex min-w-0 items-center">
       <ToggleSwitchField
         checked={checked}
         disabled={disabled}
-        caption={PRIVATE_MEMORY_LABEL}
+        size="sm"
+        label={PRIVATE_MEMORY_LABEL}
+        caption={
+          <span className="pl-0.5 select-none">{PRIVATE_MEMORY_LABEL}</span>
+        }
         onChange={onChange}
         dataTestId={`${dataTestId}-toggle`}
       />
-      <Tooltip label={PRIVATE_MEMORY_EXPLANATION}>
-        <Button
-          variant="ghost"
-          size="sm"
-          iconOnly
+      <Tooltip
+        label={
+          <span className="block max-w-56 text-balance">
+            {PRIVATE_MEMORY_EXPLANATION}
+          </span>
+        }
+        tone="inverse"
+        showOnTouch
+        showOnPress
+      >
+        <ControlButton
+          type="button"
+          presentation="workflow-scope-info"
           data-testid={`${dataTestId}-info`}
           aria-label={`About ${PRIVATE_MEMORY_LABEL}`}
-          className="-my-1.5"
         >
-          <InfoIcon />
-        </Button>
+          <span className="inline-flex size-7 items-center justify-center fg-tertiary transition-colors hover:fg-secondary pointer-coarse:size-11">
+            <InfoIcon />
+          </span>
+        </ControlButton>
       </Tooltip>
     </div>
   );

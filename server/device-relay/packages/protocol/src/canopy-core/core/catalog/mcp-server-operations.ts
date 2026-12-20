@@ -12,6 +12,8 @@ import {
   CatalogMcpServerConnectionTestParamsSchema,
   CatalogMcpServerConnectionTestResultSchema,
   CatalogMcpServerDeleteParamsSchema,
+  CatalogMcpServerDeletePlanParamsSchema,
+  CatalogMcpServerDeletePlanResultSchema,
   CatalogMcpServerDeleteResultSchema,
   CatalogMcpServerDetectedListParamsSchema,
   CatalogMcpServerDetectedListResultSchema,
@@ -27,6 +29,8 @@ import {
   CatalogMcpServerStatusListResultSchema,
   CatalogMcpServerToolsGetParamsSchema,
   CatalogMcpServerToolsGetResultSchema,
+  CORE_CATALOG_MCP_SERVER_DELETE_REVISION,
+  CORE_CATALOG_MCP_SERVER_STORED_VALUES_REVISION,
 } from './mcp-server-schemas';
 
 export const CORE_CATALOG_MCP_SERVER_CODES = {
@@ -41,7 +45,12 @@ export const CORE_CATALOG_MCP_SERVER_CODES = {
     'core.catalog.mcpServer.storedSecretDestinationChanged',
     'core.catalog.mcpServer.curatedTransitionRefused',
   ],
-  delete: ['core.catalog.mcpServer.indexWriteFailed'],
+  delete: [
+    'core.catalog.mcpServer.indexWriteFailed',
+    'core.catalog.mcpServer.sourceChanged',
+    'core.catalog.mcpServer.unlinkFailed',
+  ],
+  deletePlan: ['core.catalog.mcpServer.stateUnusable'],
   setEnabled: [
     'core.catalog.mcpServer.notFound',
     'core.catalog.mcpServer.configNotFound',
@@ -54,6 +63,19 @@ export const CORE_CATALOG_MCP_SERVER_CODES = {
     'core.catalog.mcpServer.invalidConfig',
   ],
 } as const;
+
+/**
+ * Minor schema revisions the daemon's MCP server module advertises for these
+ * operations (rule 5): `index.list` and `get` (CAN-10371), `delete` (CAN-10242).
+ */
+export const CORE_CATALOG_MCP_SERVER_SCHEMA_REVISIONS: Readonly<
+  Record<string, number>
+> = {
+  'core.catalog.mcpServer.index.list':
+    CORE_CATALOG_MCP_SERVER_STORED_VALUES_REVISION,
+  'core.catalog.mcpServer.get': CORE_CATALOG_MCP_SERVER_STORED_VALUES_REVISION,
+  'core.catalog.mcpServer.delete': CORE_CATALOG_MCP_SERVER_DELETE_REVISION,
+};
 
 /**
  * Local MCP server registry reads, tools cache read, status list and detected
@@ -116,6 +138,21 @@ export const CORE_CATALOG_MCP_SERVER_QUERY_DEFINITIONS =
       params: CatalogMcpServerDetectedListParamsSchema,
       result: CatalogMcpServerDetectedListResultSchema,
       error: inherentOperationErrorSchema(CORE_CATALOG_MCP_SERVER_CODES.read),
+    }),
+    // Read-only (CAN-10242): what a delete would remove now, for the caller's
+    // recovery record before an uninstall's delete.
+    'core.catalog.mcpServer.delete.plan': defineCanopyQuery({
+      plane: 'core',
+      domain: 'catalog',
+      version: 1,
+      placement: 'core-only',
+      idempotency: 'inherent',
+      requiredGrants: [CATALOG_GRANTS.read],
+      params: CatalogMcpServerDeletePlanParamsSchema,
+      result: CatalogMcpServerDeletePlanResultSchema,
+      error: inherentOperationErrorSchema(
+        CORE_CATALOG_MCP_SERVER_CODES.deletePlan,
+      ),
     }),
   });
 

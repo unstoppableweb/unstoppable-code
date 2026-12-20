@@ -1,6 +1,10 @@
 import { z } from 'zod';
 import { DEVICE_ID_PATTERN } from '../../../device-relay/device-id';
-import { LIVE_SHARE_WITHHELD_FILE_REASONS } from '../../../live-share';
+import {
+  LIVE_SHARE_RANGE_CHECK_MARGIN_BYTES,
+  LIVE_SHARE_RANGE_READ_MAX_BYTES,
+  LIVE_SHARE_WITHHELD_FILE_REASONS,
+} from '../../../live-share';
 import {
   CanopyStreamCursorSchema,
   CanopyStreamEndSchema,
@@ -17,6 +21,12 @@ import {
   LiveShareKindSchema,
 } from '../liveShare/operations';
 import { inherentOperationErrorSchema } from '../shared';
+import {
+  LiveShareLayoutWatchItemSchema,
+  LiveShareOwnerLayoutSchema,
+} from './layout';
+
+export * from './layout';
 
 /**
  * The host side of live share (CAN-10120, docs/live-share.md): the owner's
@@ -47,6 +57,13 @@ export const LIVE_SHARE_HOST_ERROR_CODES = {
   withheld: 'core.liveShareHost.withheld',
   /** The viewer read files faster than the limit (D13). */
   rateLimited: 'core.liveShareHost.rateLimited',
+  /**
+   * A range read's file is not the one its `expect` names: it changed since
+   * the read began (CAN-10565), so chunks of two versions are never joined.
+   */
+  fileChanged: 'core.liveShareHost.fileChanged',
+  /** Range reads serve only PDF, Office files and video (CAN-10565). */
+  rangeUnsupported: 'core.liveShareHost.rangeUnsupported',
   storeUnavailable: 'core.liveShareHost.storeUnavailable',
 } as const;
 
@@ -254,6 +271,77 @@ const fileErrors = inherentOperationErrorSchema([
   'worker.filesystem.watch.snapshotRequired',
 ]);
 
+const rangeFileErrors = inherentOperationErrorSchema([
+  LIVE_SHARE_HOST_ERROR_CODES.notAdmitted,
+  LIVE_SHARE_HOST_ERROR_CODES.withheld,
+  LIVE_SHARE_HOST_ERROR_CODES.rateLimited,
+  LIVE_SHARE_HOST_ERROR_CODES.storeUnavailable,
+  LIVE_SHARE_HOST_ERROR_CODES.fileChanged,
+  LIVE_SHARE_HOST_ERROR_CODES.rangeUnsupported,
+  'worker.filesystem.file.notFound',
+  'worker.filesystem.file.outsideRoots',
+  'worker.filesystem.file.notRegularFile',
+  'worker.filesystem.file.invalidState',
+]);
+
+/** The file version a range read must still find (CAN-10565). */
+export const LiveShareRangeExpectSchema = z.strictObject({
+  sizeBytes: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER),
+  mtimeMs: z.number().min(0),
+});
+
+export const LiveShareRangeReadParamsSchema = z.strictObject({
+  viewer: LiveShareViewerIdentitySchema,
+  fileRootId,
+  relativePath: z.string().min(1).max(4096),
+  offset: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER),
+  length: z.number().int().min(1).max(LIVE_SHARE_RANGE_READ_MAX_BYTES),
+  expect: LiveShareRangeExpectSchema.optional(),
+});
+
+export type LiveShareRangeReadParams = z.output<
+  typeof LiveShareRangeReadParamsSchema
+>;
+
+/**
+ * One chunk of a file a viewer renders from bytes. `content` is base64 with
+ * `encoding: 'base64'`, as `files.read`'s binary reads are, so the host's
+ * recorded-secret check runs on it. Fewer bytes than asked means the end
+ * of the file.
+ */
+export const LiveShareRangeReadResultSchema = z.strictObject({
+  sizeBytes: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER),
+  mtimeMs: z.number().min(0),
+  offset: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER),
+  kind: z.enum(['pdf', 'docx', 'xlsx', 'pptx', 'video']),
+  mediaType: z.string().min(1).max(128),
+  encoding: z.literal('base64'),
+  content: z.string().max(Math.ceil(LIVE_SHARE_RANGE_READ_MAX_BYTES / 3) * 4),
+  /**
+   * The chunk with up to {@link LIVE_SHARE_RANGE_CHECK_MARGIN_BYTES} either
+   * side, from the same handle, for the owner's computer only: it checks
+   * the whole window for recorded agent secrets and removes it before the
+   * result leaves, so a viewer can't split a secret across two ranges.
+   */
+  window: z
+    .strictObject({
+      offset: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER),
+      content: z
+        .string()
+        .max(
+          Math.ceil(
+            (LIVE_SHARE_RANGE_READ_MAX_BYTES +
+              2 * LIVE_SHARE_RANGE_CHECK_MARGIN_BYTES) /
+              3,
+          ) * 4,
+        ),
+    })
+    .optional(),
+});
+export type LiveShareRangeReadResult = z.output<
+  typeof LiveShareRangeReadResultSchema
+>;
+
 export const CORE_LIVE_SHARE_HOST_QUERY_DEFINITIONS = defineCanopyQueryRegistry(
   'core',
   {
@@ -357,6 +445,17 @@ export const CORE_LIVE_SHARE_HOST_QUERY_DEFINITIONS = defineCanopyQueryRegistry(
       result: WorkerFilesystemFileReadResultSchema,
       error: fileErrors,
     }),
+    'core.liveShareHost.files.readRange': defineCanopyQuery({
+      plane: 'core',
+      domain: 'liveShareHost',
+      version: 1,
+      placement: 'core-only',
+      idempotency: 'inherent',
+      requiredGrants: ['core.liveShareHost.transport'],
+      params: LiveShareRangeReadParamsSchema,
+      result: LiveShareRangeReadResultSchema,
+      error: rangeFileErrors,
+    }),
   },
 );
 
@@ -421,6 +520,30 @@ export const CORE_LIVE_SHARE_HOST_INSTRUCTION_DEFINITIONS =
         LIVE_SHARE_HOST_ERROR_CODES.storeUnavailable,
       ]),
     }),
+    /**
+     * The owner's window publishes a shared entry's main window layout
+     * (CAN-10565). Core keeps only what live share serves, in memory, and
+     * sends it to the entry's viewers on `core.liveShareHost.layout.watch`.
+     * An entry that isn't shared keeps nothing.
+     */
+    'core.liveShareHost.layout.publish': defineCanopyInstruction({
+      plane: 'core',
+      domain: 'liveShareHost',
+      version: 1,
+      placement: 'core-only',
+      idempotency: 'inherent',
+      requiredGrants: ['core.liveShareHost.owner'],
+      params: z.strictObject({
+        projectId: entityId,
+        entryId: entityId,
+        layout: LiveShareOwnerLayoutSchema,
+      }),
+      result: z.strictObject({
+        /** Whether the entry is shared, so the layout was kept. */
+        published: z.boolean(),
+      }),
+      error: ownerErrors,
+    }),
     'core.liveShareHost.viewer.remove': defineCanopyInstruction({
       plane: 'core',
       domain: 'liveShareHost',
@@ -455,5 +578,29 @@ export const CORE_LIVE_SHARE_HOST_STREAM_DEFINITIONS =
       item: LiveShareHostFileWatchItemSchema,
       end: CanopyStreamEndSchema.extend({ error: fileErrors.nullable() }),
       error: fileErrors,
+    }),
+    /**
+     * The shared entry's layout as the owner shows it (CAN-10565): the
+     * latest one at once, when there is one, then each new one. Admitted
+     * again every 15 seconds.
+     */
+    'core.liveShareHost.layout.watch': defineCanopyStream({
+      plane: 'core',
+      domain: 'liveShareHost',
+      version: 1,
+      placement: 'core-only',
+      idempotency: 'inherent',
+      requiredGrants: ['core.liveShareHost.transport'],
+      params: z.strictObject({
+        viewer,
+        cursor: CanopyStreamCursorSchema.nullable().optional(),
+      }),
+      openResult: z.strictObject({
+        subscriptionId: z.string().min(1).max(512),
+        acceptedCursor: CanopyStreamCursorSchema.nullable(),
+      }),
+      item: LiveShareLayoutWatchItemSchema,
+      end: CanopyStreamEndSchema.extend({ error: viewerErrors.nullable() }),
+      error: viewerErrors,
     }),
   });

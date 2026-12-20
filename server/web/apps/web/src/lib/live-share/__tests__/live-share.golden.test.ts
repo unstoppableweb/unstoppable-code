@@ -12,6 +12,7 @@ import { randomUUID } from 'node:crypto';
 import {
   LIVE_SHARE_MAX_VIEWERS,
   LiveShareSchema,
+  LiveShareSharedWithMeOpenResultSchema,
   LiveShareSharedWithMeResultSchema,
   LiveShareViewerListResultSchema,
   LiveShareViewerRemoveResultSchema,
@@ -26,7 +27,7 @@ import {
 import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
 import type { EmailSendRequested } from '@canopy/email-events';
 import { createEmailRenderer } from '@canopy/email-templates';
-import type { ZodType } from 'zod';
+import { z, type ZodType } from 'zod';
 
 type Row = Record<string, unknown> & { id: number };
 type SortOrder = 'asc' | 'desc';
@@ -373,6 +374,8 @@ jest.mock('@/lib/prisma', () => {
         externalId: randomUUID(),
         createdAt: new Date(mockDb.now),
         updatedAt: new Date(mockDb.now),
+        // Nullable columns read as null, as Prisma returns them.
+        ...(name === 'sharedContainerGrant' && { acceptedAt: null }),
         ...data,
         id: mockDb.nextId,
       };
@@ -435,9 +438,20 @@ jest.mock('@/lib/prisma', () => {
   prisma.$transaction = async (run: (tx: unknown) => Promise<unknown>) =>
     run(prisma);
   // The per-owner advisory lock; the store runs one call at a time anyway.
-  prisma.$executeRaw = async (strings: TemplateStringsArray) => {
-    if (strings.join('?').includes('pg_advisory_xact_lock'))
-      mockDb.ownerLocks += 1;
+  prisma.$executeRaw = async (
+    strings: TemplateStringsArray,
+    ...values: unknown[]
+  ) => {
+    const sql = strings.join('?');
+    if (sql.includes('pg_advisory_xact_lock')) mockDb.ownerLocks += 1;
+    // The mint records a grant's first opening (CAN-10562), once.
+    if (sql.includes('SET "accepted_at" =')) {
+      const grant = all('sharedContainerGrant').find(
+        (row) => row.id === values[0],
+      );
+      if (!grant || grant.acceptedAt != null) return 0;
+      grant.acceptedAt = new Date(mockDb.now);
+    }
     return 1;
   };
   // The mint's FOR SHARE read of one grant row.
@@ -446,6 +460,18 @@ jest.mock('@/lib/prisma', () => {
       ? [{ id }]
       : [];
   return { prisma };
+});
+
+// The public avatar store, as the hosted GCS bucket serves it.
+jest.mock('@/lib/object-storage', () => {
+  const base = 'https://storage.example.test/assets/';
+  return {
+    getObjectStore: async () => ({
+      publicUrl: (key: string) => `${base}${key}`,
+      keyFromPublicUrl: (url: string) =>
+        url.startsWith(base) ? url.slice(base.length) : null,
+    }),
+  };
 });
 
 jest.mock('@/lib/verified-email-user', () => ({
@@ -2285,6 +2311,160 @@ describe('live share on the web core', () => {
     expect((await add(shareId, 'target@example.com')).ok).toBe(true);
     expect(mockDb.emails.at(-1)?.to).toBe('target@example.com');
     jest.useRealTimers();
+  });
+
+  it('shows a person’s name, avatar and whether they’re outside only once they opened the share (never from a token alone), and only to a read that asks (CAN-10562)', async () => {
+    bindWorkspace(OWNER, 'ws-10', ORG);
+    const shareId = await share();
+    const avatar = `https://storage.example.test/assets/canopy/avatars/user/${externalIdOf(MEMBER)}/a.png`;
+    Object.assign(rows('user').find((row) => row.id === MEMBER) ?? {}, {
+      name: 'Priya Member',
+      image: avatar,
+    });
+    // A sign-in provider's picture, or another account's upload, never goes
+    // out: a viewer's computer loads only the web's own account avatars.
+    // Control and bidirectional-override characters never reach anyone.
+    Object.assign(rows('user').find((row) => row.id === OUTSIDER) ?? {}, {
+      name: ' Sergii\u202e Outside\u0007 ',
+      image: `https://storage.example.test/assets/canopy/avatars/user/${externalIdOf(MEMBER)}/a.png`,
+    });
+    const member = await add(shareId, 'member@example.com');
+    const outsider = await add(shareId, 'outsider@example.com');
+    const invite = await add(shareId, 'nobody@example.com');
+    const id = (answer: typeof member): string =>
+      answer.ok ? answer.result.viewerId : '';
+    const list = (params: Record<string, unknown>) =>
+      call(
+        OWNER,
+        'core.liveShare.viewer.list',
+        { shareId, ...params },
+        LiveShareViewerListResultSchema,
+      );
+    const profiles = async (): Promise<Record<string, unknown>> => {
+      const listed = await list({ features: ['identity', 'later-feature'] });
+      if (!listed.ok) throw new Error(listed.error.message);
+      return Object.fromEntries(
+        listed.result.viewers.map((viewer) => [
+          viewer.email,
+          viewer.profile ?? null,
+        ]),
+      );
+    };
+
+    // Added but not opened: a grant reads like an invite, so the owner can't
+    // tell which emails have an account.
+    expect(await profiles()).toEqual({
+      'member@example.com': null,
+      'outsider@example.com': null,
+      'nobody@example.com': null,
+    });
+
+    // A token alone accepts nothing: a recipient's desktop mints one for
+    // the owner's online dot without anyone opening the share.
+    expect((await mint(MEMBER, id(member))).status).toBe(200);
+    expect((await mint(OUTSIDER, id(outsider))).status).toBe(200);
+    expect(rows('sharedContainerGrant').map((g) => g.acceptedAt)).toEqual([
+      null,
+      null,
+    ]);
+    expect(await profiles()).toEqual({
+      'member@example.com': null,
+      'outsider@example.com': null,
+      'nobody@example.com': null,
+    });
+
+    // Only the grant's own holder opens it; anyone else reads not_found.
+    const open = (userId: number, grantId: string) =>
+      call(
+        userId,
+        'core.liveShare.sharedWithMe.open',
+        { grantId },
+        LiveShareSharedWithMeOpenResultSchema,
+      );
+    expect(await open(OUTSIDER, id(member))).toMatchObject({
+      ok: false,
+      error: { kind: 'not_found' },
+    });
+    expect(await open(OWNER, id(member))).toMatchObject({
+      ok: false,
+      error: { kind: 'not_found' },
+    });
+    expect(await open(MEMBER, id(member))).toEqual({
+      ok: true,
+      result: { accepted: true },
+    });
+    expect(await open(OUTSIDER, id(outsider))).toEqual({
+      ok: true,
+      result: { accepted: true },
+    });
+    const acceptedAt = rows('sharedContainerGrant').map((g) => g.acceptedAt);
+    expect(acceptedAt.every((at) => at instanceof Date)).toBe(true);
+    // Opening again keeps the first opening.
+    mockDb.now += 60_000;
+    expect(await open(MEMBER, id(member))).toEqual({
+      ok: true,
+      result: { accepted: false },
+    });
+    expect(rows('sharedContainerGrant').map((g) => g.acceptedAt)).toEqual(
+      acceptedAt,
+    );
+
+    expect(await profiles()).toEqual({
+      'member@example.com': {
+        name: 'Priya Member',
+        image: avatar,
+        external: false,
+      },
+      'outsider@example.com': { name: 'Sergii Outside', external: true },
+      'nobody@example.com': null,
+    });
+    expect(id(invite)).not.toBe('');
+
+    // A desktop on an earlier version never asks, and its strict schema
+    // reads the list as before.
+    const earlier = await list({});
+    const strictEarlierViewer = z.strictObject({
+      viewerId: z.uuid(),
+      email: z.string(),
+      addedAt: z.string(),
+    });
+    expect(
+      earlier.ok &&
+        earlier.result.viewers.every(
+          (viewer) => strictEarlierViewer.safeParse(viewer).success,
+        ),
+    ).toBe(true);
+
+    // A personal share marks nobody external.
+    const personal = await share(OWNER, {
+      entryId: 'wt-personal',
+      workspaceClientLocalId: 'ws-personal',
+    });
+    const personalGrant = await add(personal, 'outsider@example.com');
+    expect((await open(OUTSIDER, id(personalGrant))).ok).toBe(true);
+    const personalList = await call(
+      OWNER,
+      'core.liveShare.viewer.list',
+      { shareId: personal, features: ['identity'] },
+      LiveShareViewerListResultSchema,
+    );
+    expect(personalList.ok && personalList.result.viewers).toMatchObject([
+      { profile: { name: 'Sergii Outside', external: false } },
+    ]);
+
+    // A viewer learns where account avatars live only when it asks.
+    expect((await sharedWithMe(MEMBER)).ok).toBe(true);
+    const plain = await sharedWithMe(MEMBER);
+    expect(plain.ok && 'accountAvatarUrlPrefix' in plain.result).toBe(false);
+    const withIdentity = await call(
+      MEMBER,
+      'core.liveShare.sharedWithMe.list',
+      { features: ['identity'] },
+      LiveShareSharedWithMeResultSchema,
+    );
+    expect(withIdentity.ok && withIdentity.result.accountAvatarUrlPrefix).toBe(
+      'https://storage.example.test/assets/canopy/avatars/user/',
+    );
   });
 
   it('mints a live-share token only for the caller’s own standing grant, and lists each removed grant for the relay', async () => {

@@ -27,6 +27,7 @@ import {
   type CanopyDecodedFrame,
 } from './codec';
 import { expiredRequestDeadline } from './errors';
+import { markCanopyPreWriteRefusal } from './lost-reply';
 import {
   CanopyBindingFrameSchema,
   CanopyChannelOpenFrameSchema,
@@ -709,19 +710,28 @@ class FramedConnection implements CanopyFramedConnection {
     options?: Parameters<CanopyFramedConnection['send']>[1],
   ): Promise<void> {
     if (!CanopyJsonRpcMessageSchema.safeParse(message).success)
-      throw new CanopyTransportError(
-        transportError('invalid_argument', 'Invalid JSON-RPC 2.0 envelope.'),
+      throw markCanopyPreWriteRefusal(
+        new CanopyTransportError(
+          transportError('invalid_argument', 'Invalid JSON-RPC 2.0 envelope.'),
+        ),
       );
-    const frame = encodeCanopyJsonMessage(
-      message,
-      this.maxFrameBytes,
-      this.peerMessageBytes,
-    );
+    let frame: Buffer;
+    try {
+      frame = encodeCanopyJsonMessage(
+        message,
+        this.maxFrameBytes,
+        this.peerMessageBytes,
+      );
+    } catch (error) {
+      if (typeof error === 'object' && error !== null)
+        markCanopyPreWriteRefusal(error);
+      throw error;
+    }
     // Validating and encoding a large envelope takes time, and bytes handed
     // to the duplex cannot be recalled: a request that expired meanwhile is
     // never written (`writeFrame` is synchronous up to the write).
     const expired = expiredRequestDeadline(message);
-    if (expired) throw expired;
+    if (expired) throw markCanopyPreWriteRefusal(expired);
     await this.writeFrame(frame, this.signal, undefined, options?.beforeWrite);
   }
 
@@ -792,7 +802,10 @@ class FramedConnection implements CanopyFramedConnection {
   ): Promise<void> {
     const failureReason =
       reason ?? ((): CanopyErrorPayload => this.closeReason);
-    if (signal.aborted) throw new CanopyTransportError(failureReason());
+    if (signal.aborted)
+      throw markCanopyPreWriteRefusal(
+        new CanopyTransportError(failureReason()),
+      );
     beforeWrite?.();
     if (this.duplex.write(frame)) return;
     try {

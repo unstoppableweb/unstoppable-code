@@ -26,6 +26,12 @@ export interface InstructionsEditorProps {
   readonly mono?: boolean;
   readonly spellCheck?: boolean;
   readonly textareaTestId?: string;
+  /**
+   * For a host that gives the editor no height (a scrolling form): the field
+   * grows with its text from about 8 lines up to a cap (CAN-10616 P2).
+   * Without it the field fills its parent.
+   */
+  readonly grow?: boolean;
 }
 
 /**
@@ -46,6 +52,7 @@ export function InstructionsEditor({
   mono,
   spellCheck,
   textareaTestId,
+  grow = false,
 }: InstructionsEditorProps): JSX.Element {
   const id = useId();
   const labelId = `${id}-label`;
@@ -80,7 +87,8 @@ export function InstructionsEditor({
           : { 'aria-label': label })}
         {...(hasDescription ? { 'aria-describedby': descriptionId } : {})}
         data-testid={textareaTestId}
-        className="min-h-0 flex-1"
+        autoGrow={grow ? 'tall' : false}
+        className={grow ? '' : 'min-h-0 flex-1'}
         placeholder={placeholder}
       />
     </div>

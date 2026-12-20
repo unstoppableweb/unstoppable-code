@@ -25,6 +25,7 @@ import {
   ErrorBanner,
   Notice,
   NoticeButton,
+  type ErrorBannerProps,
   type ShareTarget,
 } from '@canopy/ui-shared/components';
 import { UnshareIcon } from '@canopy/ui-shared/icons/AppIcons';
@@ -605,6 +606,13 @@ export interface ShareResourceDialogProps {
   readonly stagedAccess?: boolean;
   /** The dependency review. Absent on hosts that cannot analyze locally. */
   readonly capabilityPackage?: ShareResourceCapabilityPackage;
+  /**
+   * Renders the dependency review's failure banner in place of the shared
+   * `ErrorBanner`. Desktop passes its own, which offers Restart app when the
+   * background service the analysis needs must be relaunched. Optional; a
+   * host that sets nothing gets the shared banner.
+   */
+  readonly ErrorBanner?: (props: ErrorBannerProps) => JSX.Element | null;
   /** The resource's current share, when it has one. */
   readonly existingShare?: ShareResourceExistingShare;
   /**
@@ -796,6 +804,7 @@ export function ShareResourceDialog({
   includesPlacement = 'disclosure',
   stagedAccess = false,
   capabilityPackage,
+  ErrorBanner: HostErrorBanner,
   existingShare: rawExistingShare,
   audienceChange,
   narrowedAccessNote,
@@ -1207,8 +1216,11 @@ export function ShareResourceDialog({
     if (!pkg.active) return null;
     // A share used the last analysis; the fresh one is on its way.
     if (pkg.consumed) return SHARE_RESOURCE_COPY.checkingContents(resourceNoun);
-    if (pkg.failed) return SHARE_RESOURCE_COPY.contentsFailed(resourceNoun);
-    if (pkg.blocked || packageBlocked)
+    // An outage's banner may offer Restart app instead of Try again, so its
+    // reason names no button.
+    if (pkg.failed && pkg.failureError === null)
+      return SHARE_RESOURCE_COPY.contentsFailed(resourceNoun);
+    if (pkg.failed || pkg.blocked || packageBlocked)
       return SHARE_RESOURCE_COPY.contentsBlocked(resourceNoun);
     if (!pkg.ready) return SHARE_RESOURCE_COPY.checkingContents(resourceNoun);
     return null;
@@ -1907,6 +1919,8 @@ export function ShareResourceDialog({
       loading={pkg.analyzing}
       errored={pkg.failed}
       errorReason={pkg.failureReason}
+      errorAppError={pkg.failureError}
+      {...(HostErrorBanner ? { ErrorBanner: HostErrorBanner } : {})}
       selectedOptionalResourceIds={pkg.selectedOptionalResourceIds}
       onToggleOptionalResource={(resourceId): void =>
         pkg.toggleOptionalResource(resourceId)

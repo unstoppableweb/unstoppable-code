@@ -19,7 +19,7 @@ import { Notice } from '@canopy/ui-shared/components';
 import { useMinuteClock } from '@canopy/ui-shared/lib/useMinuteClock';
 
 /** `undefined` while the read for `botId` is pending. */
-function useWebBotSchedules(
+export function useWebBotSchedules(
   read: (botId: string) => Promise<BotSchedulesRead | null>,
   botId: string,
 ): {

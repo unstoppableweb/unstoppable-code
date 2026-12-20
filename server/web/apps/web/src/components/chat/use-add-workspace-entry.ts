@@ -31,6 +31,7 @@ import {
 } from './cloud-repository-create-draft';
 
 interface AddWorkspaceEntry {
+  readonly sidebarAnchor: HTMLButtonElement | undefined;
   /** The account the dialog was opened for. */
   readonly accountKey: string | undefined;
   readonly initialSource: AddProjectSource;
@@ -47,10 +48,14 @@ export interface UseAddWorkspaceEntryOptions {
 }
 
 export interface AddWorkspaceEntryController {
+  readonly sidebarAnchor: HTMLButtonElement | undefined;
   readonly open: boolean;
   /** What to hand the dialog; `undefined` unless Cloud Git is on. */
   readonly cloudGit: AddProjectCloudGit | undefined;
-  readonly openAddProject: (initialSource: AddProjectSource) => void;
+  readonly openAddProject: (
+    initialSource: AddProjectSource,
+    sidebarAnchor?: HTMLButtonElement,
+  ) => void;
   /** Closes the dialog. Drops an unsubmitted draft, never a pending claim. */
   readonly close: () => void;
 }
@@ -79,8 +84,12 @@ export function useAddWorkspaceEntry({
   const open = entry !== null && entry.accountKey === accountKey;
 
   const openAddProject = useCallback(
-    (initialSource: AddProjectSource): void => {
+    (
+      initialSource: AddProjectSource,
+      sidebarAnchor?: HTMLButtonElement,
+    ): void => {
       setEntry({
+        sidebarAnchor,
         accountKey,
         initialSource,
         returnTo:
@@ -130,5 +139,11 @@ export function useAddWorkspaceEntry({
     if (accountKey !== undefined) purgeRepositoryCreateDraftsExcept(accountKey);
   }, [accountKey]);
 
-  return { open, cloudGit, openAddProject, close };
+  return {
+    open,
+    sidebarAnchor: entry?.sidebarAnchor,
+    cloudGit,
+    openAddProject,
+    close,
+  };
 }

@@ -215,6 +215,7 @@ import {
   WebBotTriggersTab,
 } from '@/components/bots/web-bot-triggers-tab';
 import { WebBotSchedulesTab } from '@/components/bots/web-bot-schedules-tab';
+import { WebBotEmptyState } from '@/components/bots/web-bot-empty-state';
 import { LifecycleJournalQuarantineHost } from '@canopy/ui-app/lifecycle-journal';
 import {
   ProjectDeletionDiscardHost,
@@ -560,7 +561,9 @@ interface RemoteControlShellProps {
    * rather than to the shell's single-destination create dialog (REG-2818).
    * Omitted ⇒ no "+" renders, since the shell no longer owns a create flow.
    */
-  sidebarCreateWorkspaceOverride?: () => boolean;
+  sidebarCreateWorkspaceOverride?: (
+    sidebarAnchor?: HTMLButtonElement,
+  ) => boolean;
   /**
    * Serves the rail's Remote Control row, which opens the host's pairing
    * flow. Supplied only while the host can offer pairing (not a browser
@@ -6726,9 +6729,11 @@ function RemoteControlShellContent({
     );
     const workspaceBadge = badgeWorkspace ? (
       <ProjectAvatarBadge
+        workspaceId={badgeWorkspace.localId}
         kind={badgeWorkspace.type ?? 'single-repo'}
         temporary={badgeWorkspace.temporary}
-        color={workspaceColor(badgeWorkspace)}
+        color={badgeWorkspace.temporary ? undefined : badgeWorkspace.color}
+        fallbackColor={workspaceColor(badgeWorkspace)}
         avatarUrl={badgeWorkspace.avatarUrl}
       />
     ) : undefined;
@@ -6951,6 +6956,14 @@ function RemoteControlShellContent({
           mobile={isMobile}
           onClose={handleCloseAppAdvisor}
           onOpenBotsList={(): void => openBotsList(shownBot.botId)}
+          emptyState={
+            <WebBotEmptyState
+              bot={shownBot}
+              pinNames={botPinNames(shownBot, botsListProjects)}
+              triggersRead={botTriggersRead}
+              schedulesRead={botSchedulesRead}
+            />
+          }
         />
       )}
       {shownBotVisible && !botChatsServed && (

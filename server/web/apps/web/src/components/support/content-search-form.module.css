@@ -1,0 +1,122 @@
+/*
+ * The search box shared by the `/support` and `/blog` landing pages: one
+ * rounded field holding the glyph, the native input, the `/` cap or Clear,
+ * and the Search button nested in its end.
+ *
+ * `--um-accent-*` tokens are scoped to `.pageHero`; both landers render the
+ * form inside it, and the fallbacks cover any other host.
+ */
+
+.searchForm {
+  display: flex;
+  width: min(100%, 720px);
+  height: 60px;
+  align-items: center;
+  gap: 12px;
+  margin-top: 36px;
+  padding: 0 6px 0 20px;
+  border-radius: 14px;
+  background: var(--bg-primary);
+  box-shadow:
+    inset 0 0 0 var(--border-hairline, 0.5px) var(--line-primary),
+    var(--shadow-input-base);
+}
+
+.searchForm:focus-within {
+  /* Transparent until forced colors, which drop box-shadows, paint it. */
+  outline: 2px solid transparent;
+  outline-offset: 2px;
+  box-shadow:
+    inset 0 0 0 1.5px var(--um-accent-text, var(--fg-accent)),
+    var(--shadow-input-base);
+}
+
+.searchGlyph {
+  display: inline-flex;
+  flex: none;
+  color: var(--fg-tertiary);
+}
+
+.searchInput {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--fg-primary);
+  outline: none;
+}
+
+.searchInput::placeholder {
+  color: var(--fg-quaternary);
+}
+
+/* The field draws its own clear control. */
+.searchInput::-webkit-search-cancel-button {
+  appearance: none;
+}
+
+.shortcutCap {
+  flex: none;
+}
+
+.clearLink {
+  display: inline-grid;
+  flex: none;
+  width: 32px;
+  height: 32px;
+  place-items: center;
+  border-radius: 8px;
+  color: var(--fg-tertiary);
+}
+
+.clearLink:hover {
+  background: var(--bg-subtle);
+  color: var(--fg-primary);
+}
+
+.clearLink:focus-visible,
+:where(.searchForm) [data-control='support-search']:focus-visible {
+  outline: 2px solid var(--um-accent-text, var(--fg-accent));
+  outline-offset: 2px;
+}
+
+:where(.searchForm) [data-control='support-search'] {
+  flex: 0 0 auto;
+  height: 48px;
+  padding: 0 22px;
+  border: 0;
+  border-radius: 10px;
+  background: var(--um-accent-solid, var(--bg-accent));
+  color: var(--um-on-accent-ink, var(--fg-emphasis));
+  cursor: pointer;
+}
+
+/* The hint means nothing once the field has focus. */
+.searchForm:focus-within .shortcutCap {
+  display: none;
+}
+
+/* The `/` shortcut needs a keyboard. */
+@media (hover: none) {
+  .shortcutCap {
+    display: none;
+  }
+}
+
+@media (max-width: 640px) {
+  .searchForm {
+    height: 56px;
+    padding-left: 16px;
+  }
+
+  .shortcutCap {
+    display: none;
+  }
+
+  :where(.searchForm) [data-control='support-search'] {
+    height: 44px;
+    padding: 0 16px;
+  }
+}

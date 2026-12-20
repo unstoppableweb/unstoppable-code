@@ -87,6 +87,7 @@ export interface WorkspaceSectionHeaderContextAction {
 }
 
 export interface WorkspaceSectionHeaderProps {
+  workspaceId?: string;
   /** Workspace display name. */
   name: string;
   /**
@@ -96,6 +97,7 @@ export interface WorkspaceSectionHeaderProps {
   nameTone?: 'primary' | 'secondary';
   /** Hex color used to tint the leading badge. Mirrors desktop palette. */
   colorHex?: string;
+  fallbackColorHex?: string;
   /** Workspace kind rendered by the leading badge. */
   workspaceType: WorkspaceSectionType;
   /**
@@ -312,9 +314,11 @@ export interface WorkspaceSectionHeaderProps {
  */
 
 export function WorkspaceSectionHeader({
+  workspaceId,
   name,
   nameTone = 'primary',
   colorHex,
+  fallbackColorHex,
   workspaceType,
   avatarUrl,
   backend,
@@ -620,10 +624,12 @@ export function WorkspaceSectionHeader({
 
   const badgeKind = (
     <ProjectAvatarBadge
+      workspaceId={workspaceId}
       testIdSuffix={testIdSuffix}
       kind={workspaceType}
       temporary={temporary}
       color={colorHex}
+      fallbackColor={fallbackColorHex}
       avatarUrl={avatarUrl}
     />
   );

@@ -2,6 +2,7 @@
 title: 'Track usage and costs'
 description: 'Where the app shows your Claude and Codex limits, AI credits, and estimated costs, what each view counts, and how long activity is kept.'
 date: 2026-12-17
+updated: 2026-12-20
 author: drew-steadman
 category: accounts-and-billing
 keywords:
@@ -27,7 +28,7 @@ When a limit is at 80 percent or more, a dot appears beside **Usage** in the acc
 
 ## Usage in a chat
 
-The usage control in the composer shows how much of the context window the chat uses and the limits that apply to its model. In a personal chat on AI credits, it also shows your balance. In a chat that runs through the Multi-account proxy, a **Proxy accounts** section lists each account that served the chat, its share of the turns, its limits, and when it's back if it reached a limit. Select **Manage** to open the proxy's settings.
+The usage control in the composer shows how much of the context window the chat uses and the limits that apply to its model. In a personal chat on AI credits, it also shows your balance. In a chat that runs through the Multi-account proxy, a **Proxy accounts** section usually lists the proxy's accounts, with each one's share of the chat's turns, its limits, and when it's back if it reached a limit. In a Claude chat, the section is called **Accounts**. You can choose the chat's account there. See [Choose which account a chat uses](/support/accounts-and-billing/choose-which-account-a-chat-uses). Select **Manage** to open the proxy's settings.
 
 ## What Codex "credits left" means
 

@@ -66,7 +66,7 @@ export function ProjectCatalogHeader({
   readonly children: ReactNode;
 }): JSX.Element {
   return (
-    <div className="sticky top-0 z-10 -mx-5 -mt-3 flex flex-col gap-2 bg-card px-5 pt-3 pb-2 after:pointer-events-none after:absolute after:inset-x-0 after:top-full after:h-4 after:bg-linear-to-b after:from-card after:to-transparent">
+    <div className="sticky top-0 z-10 -mx-5 -mt-1 flex flex-col gap-2 bg-card px-5 pt-1 pb-2 after:pointer-events-none after:absolute after:inset-x-0 after:top-full after:h-1 after:bg-linear-to-b after:from-card after:to-transparent">
       {children}
     </div>
   );

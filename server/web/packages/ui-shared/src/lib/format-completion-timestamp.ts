@@ -51,13 +51,27 @@ export function formatCompletionTimestamp(
   const minutes = Math.floor(seconds / 60);
   if (minutes < 11) return `${minutes}m ago`;
 
+  return formatClockTimestamp(timestamp, nowMs);
+}
+
+/**
+ * The absolute half of {@link formatCompletionTimestamp}, never relative:
+ * "10:11 AM" today, "Monday, 9:15 AM" this week, then the date. For a
+ * stamp nothing re-renders, such as a live share message (CAN-10561), where
+ * "0 seconds ago" would never move on. A future time reads as today's.
+ */
+export function formatClockTimestamp(
+  timestamp: number,
+  nowMs: number = Date.now(),
+): string {
+  if (!Number.isFinite(timestamp)) return '';
   const then = new Date(timestamp);
   const now = new Date(nowMs);
   const startOfDay = (d: Date): number =>
     new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
   const dayDiff = Math.round((startOfDay(now) - startOfDay(then)) / 86_400_000);
 
-  if (dayDiff === 0) {
+  if (dayDiff <= 0) {
     return timeFormatter.format(timestamp);
   }
 

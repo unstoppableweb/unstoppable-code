@@ -20,6 +20,7 @@ const CatalogContext = createContext<CatalogContextValue>({
     projects: [],
     loaded: false,
     degraded: false,
+    refreshing: false,
     pending: false,
     error: null,
     setPreference: (): Promise<boolean> => Promise.resolve(false),

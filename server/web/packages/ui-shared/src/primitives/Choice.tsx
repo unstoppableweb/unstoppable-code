@@ -344,11 +344,10 @@ export type ChoiceFieldProps = CheckboxProps & {
    * toggles, so a host's arrow keys can move through it.
    */
   readonly focusableWhenDisabled?: boolean;
-  /**
-   * In a `ChoiceList` row, a glyph or avatar between the mark and the text:
-   * the kind of thing the row picks (a plugin, a skill, a server).
-   */
+  /** In a `ChoiceList` row, a glyph or avatar before the text. */
   readonly leading?: ReactNode;
+  /** Use `end` for a list with a 32px leading avatar and a trailing mark. */
+  readonly markPosition?: 'start' | 'end';
 };
 
 export type ChoiceFieldLayout = 'inline' | 'row';
@@ -367,7 +366,7 @@ const FIELD_LAYOUT_CLASS: Record<ChoiceFieldLayout, string> = {
  * follow the curve.
  */
 const LIST_ROW_CLASS =
-  'flex w-full min-w-0 items-center gap-3 px-3 py-2 text-left text-s fg-primary transition-colors first:rounded-t-lg last:rounded-b-lg pointer-coarse:min-h-11 has-[:focus-visible]:bg-subtle has-[:focus-visible]:outline-2 has-[:focus-visible]:-outline-offset-2 has-[:focus-visible]:outline-line-focus';
+  'flex w-full min-w-0 items-center gap-3 text-left text-s fg-primary transition-colors first:rounded-t-lg last:rounded-b-lg pointer-coarse:min-h-11 has-[:focus-visible]:bg-subtle has-[:focus-visible]:outline-2 has-[:focus-visible]:-outline-offset-2 has-[:focus-visible]:outline-line-focus';
 // A disabled fieldset disables the input without the prop, so the row reads
 // the input's own state.
 const LIST_ROW_ENABLED_CLASS =
@@ -438,6 +437,7 @@ export const ChoiceField = forwardRef<HTMLInputElement, ChoiceFieldProps>(
       indeterminate,
       focusableWhenDisabled = false,
       leading,
+      markPosition = 'start',
       ...props
     },
     ref,
@@ -488,12 +488,15 @@ export const ChoiceField = forwardRef<HTMLInputElement, ChoiceFieldProps>(
       </span>
     ) : null;
     if (inListRow) {
+      // In a 56px row, match each control's outer inset to its vertical clearance.
+      const insets =
+        markPosition === 'end' && leading ? 'py-3 pr-5 pl-3' : 'px-3 py-2';
       return (
         <label
-          className={`${LIST_ROW_CLASS} ${disabled ? LIST_ROW_DISABLED_CLASS : LIST_ROW_ENABLED_CLASS} ${className}`}
+          className={`${LIST_ROW_CLASS} ${insets} ${disabled ? LIST_ROW_DISABLED_CLASS : LIST_ROW_ENABLED_CLASS} ${className}`}
           onFocus={revealFocusedRow}
         >
-          {mark}
+          {markPosition === 'start' && mark}
           {leading}
           <span className="min-w-0 flex-1">
             {label}
@@ -502,6 +505,7 @@ export const ChoiceField = forwardRef<HTMLInputElement, ChoiceFieldProps>(
           {end ? (
             <span className="shrink-0 text-xs fg-secondary">{end}</span>
           ) : null}
+          {markPosition === 'end' && mark}
         </label>
       );
     }

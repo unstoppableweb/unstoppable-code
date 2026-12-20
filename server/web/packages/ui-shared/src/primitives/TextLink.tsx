@@ -37,7 +37,7 @@ export type TextLinkVariant =
 
 /** The prose link look, shared with agent transcripts. */
 export const TEXT_LINK_INLINE_CLASS =
-  'fg-accent underline decoration-accent/30 decoration-1 underline-offset-4 hover:decoration-current focus-visible:decoration-current';
+  'canopy-inline-link fg-accent underline decoration-accent/30 decoration-1 underline-offset-4 hover:decoration-current focus-visible:decoration-current';
 
 const VARIANT_CLASS_NAMES: Record<TextLinkVariant, string> = {
   accent: buttonClassName({ variant: 'link' }),

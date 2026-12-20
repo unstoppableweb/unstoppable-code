@@ -13,15 +13,7 @@ import { DEFAULT_SIDEBAR_WIDTH_PX } from '@canopy/protocol';
 // reader. The old route-specific resizable export no longer exists.
 // ---------------------------------------------------------------------------
 
-/**
- * Width both surfaces start at. Keep the two in sync by importing, not typing.
- *
- * A fixed 280px, the same opening width as the desktop sidebar: both read
- * `DEFAULT_SIDEBAR_WIDTH_PX` from the protocol package (desktop-shared's
- * `DEFAULT_SIDEBAR_WIDTH` is that same constant), so the two cannot drift. The
- * rail used to open at 28% of the viewport, which read ~450px on a wide
- * monitor and ~330px on a laptop while the desktop stayed at 280px on both.
- */
+/** Match the desktop opening width until the user resizes the rail. */
 export const SIDEBAR_RAIL_DEFAULT_WIDTH = `${DEFAULT_SIDEBAR_WIDTH_PX}px`;
 
 /** Where the frame keeps the width the user last dragged the rail to. */

@@ -16,10 +16,12 @@ import {
   inherentOperationErrorSchema,
   keyedOperationErrorSchema,
 } from '../shared';
+import { CANOPY_OUTCOME_UNKNOWN_CODE } from '../../errors';
+import { WATCHER_STORE_GRANT } from './watcher-store';
 
 export const CORE_INITIATED_WORK_WATCHER_GRANTS = {
-  read: 'core.initiatedWork.read',
-  write: 'core.initiatedWork.write',
+  read: 'core.initiatedWork.watcher.read',
+  write: 'core.initiatedWork.watcher.write',
 } as const;
 
 const ID = z.string().min(1).max(512);
@@ -138,6 +140,44 @@ export const WatcherDeleteParamsSchema = z.strictObject({
   _meta: CanopyRequestMetadataSchema.extend({ idempotencyKey: ID }),
 });
 
+export const WatcherFiringHoldParamsSchema = z.strictObject({
+  scope: z.enum(['worktree', 'standalone']),
+  projectId: ID,
+  worktreeId: ID,
+  chatId: ID,
+  _meta: CanopyRequestMetadataSchema.optional(),
+});
+export type WatcherFiringHoldParams = z.output<
+  typeof WatcherFiringHoldParamsSchema
+>;
+
+export const WatcherFiringHoldResultSchema = z.strictObject({
+  ok: z.literal(true),
+});
+export type WatcherFiringHoldResult = z.output<
+  typeof WatcherFiringHoldResultSchema
+>;
+
+export const WatcherDeliveryAcknowledgeParamsSchema = z.strictObject({
+  watcherId: ID,
+  deliveryId: ID,
+  stage: z.enum(['received', 'completed']).optional(),
+  ok: z.boolean(),
+  error: z.string().max(4_096).optional(),
+  _meta: CanopyRequestMetadataSchema.optional(),
+});
+export type WatcherDeliveryAcknowledgeParams = z.output<
+  typeof WatcherDeliveryAcknowledgeParamsSchema
+>;
+
+export const WatcherDeliveryAcknowledgeResultSchema = z.strictObject({
+  ok: z.literal(true),
+  acknowledged: z.boolean(),
+});
+export type WatcherDeliveryAcknowledgeResult = z.output<
+  typeof WatcherDeliveryAcknowledgeResultSchema
+>;
+
 const BASE = {
   plane: 'core',
   domain: 'initiatedWork',
@@ -145,9 +185,9 @@ const BASE = {
   placement: 'core-only',
 } as const;
 
-// Served by the desktop dispatcher over Electron main's watcher service
-// (CAN-5994). Not composed into the shared registries: the daemon and the
-// web core do not serve them.
+// Served on core-daemon to the launching desktop's proven peer (CAN-9910)
+// and on the desktop dispatcher for in-process agent tool tests (CAN-5994).
+// The web core does not serve these operations.
 export const CORE_INITIATED_WORK_WATCHER_QUERY_DEFINITIONS =
   defineCanopyQueryRegistry('core', {
     'core.initiatedWork.watcher.list': defineCanopyQuery({
@@ -172,6 +212,7 @@ export const CORE_INITIATED_WORK_WATCHER_INSTRUCTION_DEFINITIONS =
       result: WatcherReportSchema,
       error: keyedOperationErrorSchema([
         'core.initiatedWork.watcher.unavailable',
+        CANOPY_OUTCOME_UNKNOWN_CODE,
       ]),
     }),
     'core.initiatedWork.watcher.delete': defineCanopyInstruction({
@@ -182,6 +223,48 @@ export const CORE_INITIATED_WORK_WATCHER_INSTRUCTION_DEFINITIONS =
       result: WatcherReportSchema,
       error: keyedOperationErrorSchema([
         'core.initiatedWork.watcher.unavailable',
+        CANOPY_OUTCOME_UNKNOWN_CODE,
       ]),
     }),
   });
+
+// Served on core-daemon to the launching desktop's proven peer under
+// WATCHER_STORE_GRANT (CAN-9910): firing-hold coordination and delivery
+// acknowledgement for App Advisor watchers.
+export const CORE_WATCHER_CONTROL_INSTRUCTION_DEFINITIONS =
+  defineCanopyInstructionRegistry('core', {
+    'core.initiatedWork.watcher.firingHold.set': defineCanopyInstruction({
+      ...BASE,
+      idempotency: 'inherent',
+      requiredGrants: [WATCHER_STORE_GRANT],
+      params: WatcherFiringHoldParamsSchema,
+      result: WatcherFiringHoldResultSchema,
+      error: inherentOperationErrorSchema([
+        'core.initiatedWork.watcher.unavailable',
+      ]),
+    }),
+    'core.initiatedWork.watcher.firingHold.release': defineCanopyInstruction({
+      ...BASE,
+      idempotency: 'inherent',
+      requiredGrants: [WATCHER_STORE_GRANT],
+      params: WatcherFiringHoldParamsSchema,
+      result: WatcherFiringHoldResultSchema,
+      error: inherentOperationErrorSchema([
+        'core.initiatedWork.watcher.unavailable',
+      ]),
+    }),
+    'core.initiatedWork.watcher.delivery.acknowledge': defineCanopyInstruction({
+      ...BASE,
+      idempotency: 'inherent',
+      requiredGrants: [WATCHER_STORE_GRANT],
+      params: WatcherDeliveryAcknowledgeParamsSchema,
+      result: WatcherDeliveryAcknowledgeResultSchema,
+      error: inherentOperationErrorSchema([
+        'core.initiatedWork.watcher.unavailable',
+      ]),
+    }),
+  });
+
+export type WatcherListParams = z.output<typeof WatcherListParamsSchema>;
+export type WatcherCreateParams = z.output<typeof WatcherCreateParamsSchema>;
+export type WatcherDeleteParams = z.output<typeof WatcherDeleteParamsSchema>;

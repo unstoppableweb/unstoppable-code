@@ -20,6 +20,7 @@ import {
   openingFocusTarget,
 } from '../lib/focusable';
 import {
+  enterDialogSheet,
   playDialogExit,
   prepareDialogExitStyles,
   snapshotDialog,
@@ -43,6 +44,9 @@ import { CloseIcon as AppCatalogCloseIcon } from '../icons/AppIcons';
  * starts over.
  */
 export const HiddenSubtreeContext = createContext(false);
+const StackParent = createContext<RefObject<HTMLDivElement | null> | null>(
+  null,
+);
 
 /**
  * Is this element still a real focus target in `doc`?
@@ -258,6 +262,8 @@ interface DialogModalBaseProps {
   height?: string;
   /** CSS min-height for the card, so a short or still-loading body does not collapse it. */
   minHeight?: string;
+  /** Keep search and tabs steady when the result list gets shorter. */
+  retainContentHeight?: boolean;
   /** Wrap children in a scrollable body (default: true); callers that manage their own card-level layout or scrolling can opt out */
   scrollableBody?: boolean;
   /** Close when clicking the backdrop (default: true) */
@@ -354,8 +360,10 @@ interface DialogModalBaseProps {
    * `'none'`: it appears and goes at once, for a dialog opened from the
    * keyboard many times a day (the command and file palettes), where motion
    * would only make it feel slower.
+   * A stack-base keeps its draft mounted and owns the scrim while a nested
+   * stack-sheet takes focus, then restores the draft on dismissal.
    */
-  motion?: 'default' | 'none';
+  motion?: 'default' | 'none' | 'stack-base' | 'stack-sheet';
   /**
    * Where the card sits vertically (default: `center`). `top` pins its top
    * edge a viewport-relative gap below the window's top, so a dialog whose
@@ -956,6 +964,7 @@ export function DialogModal({
   maxHeight,
   height,
   minHeight,
+  retainContentHeight = false,
   scrollableBody = true,
   closeOnBackdrop = true,
   headerBorder = true,
@@ -1122,27 +1131,85 @@ export function DialogModal({
     closeOnBackdrop ? onClose : undefined,
   );
 
-  // Close motion: the owner unmounts the dialog in one frame, so as it goes
-  // a copy of its last frame fades and settles away in its place
+  // The owner unmounts the dialog in one frame. A copy plays its exit
   // (`dialog-exit-motion`). The copy is taken here, while the dialog is still
   // on screen; it is drawn only if the dialog really left the document,
   // which a development double mount does not.
   const overlayRef = useRef<HTMLDivElement | null>(null);
-  const animated = motion === 'default';
+  const animated = motion !== 'none';
+  const parentCard = useContext(StackParent);
+  const sheet = motion === 'stack-sheet';
+  // The sheet slides as a single opaque surface. Keep the form visible
+  // underneath it and move its top edge into the stack on the same curve.
+  useLayoutEffect(() => {
+    const parent = parentCard?.current;
+    const card = cardRef.current;
+    if (!sheet || !parent || !card) return;
+    const align = (): void => {
+      // Keep the percentage live. Confirm can grow the form in the same
+      // commit that starts its return, changing its centered position.
+      parent.style.translate = `0 calc(50% - ${card.offsetHeight / 2 + 8}px)`;
+    };
+    enterDialogSheet(card, parent);
+    parent.inert = true;
+    parent.dataset.covered = '';
+    align();
+    const observer = new ResizeObserver(align);
+    observer.observe(card);
+    return (): void => {
+      observer.disconnect();
+      parent.inert = false;
+      delete parent.dataset.covered;
+      parent.style.removeProperty('translate');
+    };
+  }, [parentCard, sheet]);
+
+  const cardMotion =
+    !animated || sheet
+      ? ''
+      : motion === 'stack-base'
+        ? 'relative origin-top motion-safe:transition-[scale,translate] duration-300 ease-drawer motion-safe:starting:scale-96 data-covered:duration-400 data-covered:scale-94 ' +
+          'after:pointer-events-none after:absolute after:inset-0 after:bg-overlay-scrim after:opacity-0 data-covered:after:opacity-100 motion-safe:after:transition-opacity after:duration-300 after:ease-drawer data-covered:after:duration-400'
+        : 'transition-[scale] duration-250 ease-drawer motion-safe:starting:scale-96';
   useLayoutEffect(() => {
     const node = overlayRef.current;
     if (!node || !animated) return undefined;
     const mountedIn = node.parentNode;
-    prepareDialogExitStyles(node.ownerDocument);
+    const stackBase = sheet ? parentCard?.current : null;
+    if (!stackBase) prepareDialogExitStyles(node.ownerDocument);
     return (): void => {
       const parent = node.parentNode ?? mountedIn;
       const snapshot = snapshotDialog(node);
       if (!snapshot || !parent) return;
       queueMicrotask(() => {
-        if (!node.isConnected) playDialogExit(snapshot, parent);
+        if (!node.isConnected && !stackBase?.inert)
+          playDialogExit(snapshot, parent, stackBase);
       });
     };
-  }, [animated]);
+  }, [animated, parentCard, sheet]);
+
+  // Keep the search field still when results change. Release the minimum
+  // only after the exit snapshot above has captured the current frame.
+  useLayoutEffect(() => {
+    const card = cardRef.current;
+    if (!card || !retainContentHeight) return;
+    // A cached short list must still cover the dimmed form beneath it.
+    const minimum = sheet ? (parentCard?.current?.offsetHeight ?? 0) : 0;
+    let peak = 0;
+    const reserve = (): void => {
+      const height = Math.max(minimum, card.offsetHeight);
+      if (height <= peak) return;
+      peak = height;
+      card.style.setProperty('--dialog-content-height', `${peak}px`);
+    };
+    reserve();
+    const observer = new ResizeObserver(reserve);
+    observer.observe(card);
+    return (): void => {
+      observer.disconnect();
+      card.style.removeProperty('--dialog-content-height');
+    };
+  }, [retainContentHeight, parentCard, sheet]);
 
   const overlay: JSX.Element = (
     <div
@@ -1153,13 +1220,14 @@ export function DialogModal({
       // window-wide shortcuts that must hold still behind the first kind.
       data-canopy-overlay-containment={containment}
       data-testid={overlayDataTestId}
-      // Open motion: one fade for the scrim and everything on it, and the
+      // A stacked sheet owns no scrim and slides without fading.
+      // For standalone dialogs, one fade for the scrim and everything on it, and the
       // card rising from 96% under it, both over 250ms on the same curve, so
       // the two arrive as one surface. The card has no fade of its own: it
       // sits inside this one, and a second fade would multiply with it,
       // holding the card back while the scrim is already in. Under reduced
       // motion it appears at once, as every transition does.
-      className={`${containment === 'parent' ? 'absolute' : 'fixed'} inset-0 z-modal flex ${placementClass} justify-center bg-overlay-scrim ${animated ? 'transition-opacity duration-250 ease-drawer starting:opacity-0' : ''} ${backdrop === 'blur' ? 'backdrop-blur-md' : ''} ${overlayPadClass} ${overlayClassName}`}
+      className={`${containment === 'parent' ? 'absolute' : 'fixed'} inset-0 z-modal flex ${placementClass} justify-center ${sheet ? '' : 'bg-overlay-scrim'} ${animated && !sheet ? 'transition-opacity duration-250 ease-drawer starting:opacity-0' : ''} ${backdrop === 'blur' ? 'backdrop-blur-md' : ''} ${overlayPadClass} ${overlayClassName}`}
       {...backdropDismiss}
     >
       {/* `electron-no-drag`: a card (a page's header and Close above all) can
@@ -1174,9 +1242,16 @@ export function DialogModal({
         aria-describedby={ariaDescribedBy}
         data-testid={dataTestId}
         data-dialog-card=""
+        data-stack-sheet={sheet || undefined}
         tabIndex={trapFocus ? -1 : undefined}
-        className={`electron-no-drag w-full ${widthClass} ${heightClass} flex flex-col overflow-hidden ${radiusClass} bg-card shadow-xl ${animated ? 'transition-[scale] duration-250 ease-drawer motion-safe:starting:scale-96' : ''} ${trapFocus ? 'outline-none' : ''} ${className}`}
-        style={{ maxHeight: resolvedMaxHeight, height, minHeight }}
+        className={`electron-no-drag w-full ${widthClass} ${heightClass} flex flex-col overflow-hidden ${radiusClass} bg-card shadow-xl ${cardMotion} ${trapFocus ? 'outline-none' : ''} ${className}`}
+        style={{
+          maxHeight: resolvedMaxHeight,
+          height,
+          minHeight: retainContentHeight
+            ? `min(${resolvedMaxHeight}, var(--dialog-content-height, 0px))`
+            : minHeight,
+        }}
         onClick={(e) => e.stopPropagation()}
       >
         {header === 'content' ? null : (
@@ -1258,7 +1333,13 @@ export function DialogModal({
   // re-anchor the modal, including iOS Safari's fixed-in-scroll quirk (CAN-1294).
   // A dialog opened from a composer notice is not one of its notices.
   const bounded = (
-    <ComposerNoticeOverlayBoundary>{overlay}</ComposerNoticeOverlayBoundary>
+    <ComposerNoticeOverlayBoundary>
+      {motion === 'stack-base' ? (
+        <StackParent.Provider value={cardRef}>{overlay}</StackParent.Provider>
+      ) : (
+        overlay
+      )}
+    </ComposerNoticeOverlayBoundary>
   );
   if (hidden) return null;
   if (containment === 'parent') return bounded;

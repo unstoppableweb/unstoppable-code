@@ -26,8 +26,7 @@ import type {
   RemoteControlPluginCatalog,
 } from '@canopy/protocol/remote-control/shell';
 import {
-  DialogModal,
-  ErrorBanner,
+  WorkspaceSettingsPending,
   WorkspaceSettingsDialog,
   WorkspaceSettingsFailure,
   type WorkspaceSettingsValues,
@@ -773,27 +772,11 @@ export function CloudWorkspaceSettingsDialog({
 
   if (!settings) {
     return (
-      <DialogModal
+      <WorkspaceSettingsPending
         onClose={onClose}
-        title={`${WORKSPACE_LABEL} settings`}
-        maxWidth="2xl"
         dataTestId="cloud-workspace-settings-dialog"
-      >
-        {loadError ? (
-          <div>
-            <ErrorBanner
-              errorSource="cloud-workspace-settings-dialog-load"
-              className=""
-              error={loadError.message}
-              details={loadError.details}
-            />
-          </div>
-        ) : (
-          <div className="text-s fg-secondary" role="status">
-            {`Loading ${WORKSPACE_LABEL.toLowerCase()} settings…`}
-          </div>
-        )}
-      </DialogModal>
+        error={loadError}
+      />
     );
   }
 
@@ -983,6 +966,10 @@ export function CloudWorkspaceSettingsDialog({
   return (
     <WorkspaceSettingsDialog
       workspaceName={settings.name}
+      projectIdentity={{
+        workspaceId: workspaceLocalId,
+        kind: repositoryProject ? 'single-repo' : 'cowork',
+      }}
       modelOptions={modelOptions}
       modelsLoading={modelsLoading}
       modelsError={modelsError}

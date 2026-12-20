@@ -193,6 +193,14 @@ export interface FileViewerProps {
     request: RemoteControlFileReadPayload,
     signal: AbortSignal,
   ) => Promise<FileDocumentBytesResult>;
+  /**
+   * A URL a video streams from, instead of reading its bytes whole: the
+   * host serves ranges, so playback starts at once and seeks. Null falls
+   * back to `resolveDocumentBytes`.
+   */
+  readonly resolveVideoSrc?: (
+    request: RemoteControlFileReadPayload,
+  ) => string | null;
   /** Host-owned rich-document renderer; ui-app remains vendor-neutral. */
   readonly renderRichDocument?: (slot: FileRichDocumentSlot) => ReactNode;
   /** Rich document kinds this host explicitly supports. Defaults to PDF only. */
@@ -1186,8 +1194,8 @@ function FileImagePreview({
   );
 }
 
-// shortcut: plays from bounded in-memory bytes, so videos above the 100 MiB video
-// budget show the too-large card; stream from a host URL if longer videos matter.
+// Plays from bounded in-memory bytes unless the host streams it
+// (`resolveVideoSrc`): then the host's own limit applies.
 function FileVideoPreview({
   src,
   displayName,
@@ -1344,6 +1352,7 @@ interface FileDocumentPreviewProps {
   readonly trailingHeaderActions?: ReactNode;
   readonly documentRetryGeneration: number;
   readonly deferMissing: boolean;
+  readonly resolveVideoSrc?: FileViewerProps['resolveVideoSrc'];
 }
 
 function FileDocumentPreview({
@@ -1360,6 +1369,7 @@ function FileDocumentPreview({
   trailingHeaderActions,
   documentRetryGeneration,
   deferMissing,
+  resolveVideoSrc,
 }: FileDocumentPreviewProps): JSX.Element {
   const requestKey = fileViewerKey(request);
   const activeRequestKey = useRef(requestKey);
@@ -1372,6 +1382,15 @@ function FileDocumentPreview({
     const controller = new AbortController();
     let active = true;
     let videoSrc: string | null = null;
+    const streamed =
+      renderKind === 'video' ? (resolveVideoSrc?.(request) ?? null) : null;
+    if (streamed !== null) {
+      setState({ status: 'video', src: streamed });
+      return (): void => {
+        active = false;
+        controller.abort();
+      };
+    }
     setState({ status: 'loading' });
     void resolveDocumentBytes(request, controller.signal).then(
       (result) => {
@@ -1407,7 +1426,12 @@ function FileDocumentPreview({
     // intentionally excluded so equivalent host renders do not refetch. The
     // component is keyed by render kind, so `renderKind` never changes here.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [requestKey, resolveDocumentBytes, documentRetryGeneration]);
+  }, [
+    requestKey,
+    resolveDocumentBytes,
+    resolveVideoSrc,
+    documentRetryGeneration,
+  ]);
 
   const onRenderFailure = useCallback(
     (failure: FileDocumentRenderFailure, error?: unknown): void => {
@@ -1522,6 +1546,51 @@ function FileDocumentPreview({
       </Surface>
       {body}
     </div>
+  );
+}
+
+/**
+ * A PDF, Office file, video or image preview for a host that reads the
+ * file's bytes itself rather than through {@link useFileViewerStore} (live
+ * share's viewer, CAN-10565): the same loader, renderers and failure cards
+ * as {@link FileViewer}'s document path.
+ */
+export function FileDocumentView({
+  request,
+  renderKind,
+  resolveDocumentBytes,
+  resolveVideoSrc,
+  renderRichDocument,
+  displayName,
+  documentRecoveryHint = 'Download it to open in its native app.',
+  documentRetryGeneration = 0,
+}: {
+  readonly request: RemoteControlFileReadPayload;
+  readonly renderKind: RichDocumentRenderKind | 'image';
+  readonly resolveDocumentBytes: NonNullable<
+    FileViewerProps['resolveDocumentBytes']
+  >;
+  readonly resolveVideoSrc?: FileViewerProps['resolveVideoSrc'];
+  readonly renderRichDocument: NonNullable<
+    FileViewerProps['renderRichDocument']
+  >;
+  readonly displayName: string;
+  readonly documentRecoveryHint?: string;
+  readonly documentRetryGeneration?: number;
+}): JSX.Element {
+  return (
+    <FileDocumentPreview
+      key={`${fileViewerKey(request)}:${renderKind}`}
+      request={request}
+      renderKind={renderKind}
+      resolveDocumentBytes={resolveDocumentBytes}
+      resolveVideoSrc={resolveVideoSrc}
+      renderRichDocument={renderRichDocument}
+      displayName={displayName}
+      documentRecoveryHint={documentRecoveryHint}
+      documentRetryGeneration={documentRetryGeneration}
+      deferMissing={false}
+    />
   );
 }
 
@@ -1852,6 +1921,7 @@ function FileViewerBody({
   resolveHtmlAsset,
   resolveImageSrc,
   resolveDocumentBytes,
+  resolveVideoSrc,
   renderRichDocument,
   renderImageDocument,
   documentDisplayName,
@@ -2085,6 +2155,7 @@ function FileViewerBody({
         trailingHeaderActions={trailingHeaderActions}
         documentRetryGeneration={documentRetryGeneration}
         deferMissing={deferMissing}
+        resolveVideoSrc={resolveVideoSrc}
         headerActions={headerActions}
         unsupportedFileAction={unsupportedFileAction}
         unsupportedFileActionGap={unsupportedFileActionGap}

@@ -159,6 +159,12 @@ export interface CanopyCapabilities {
   /** Human review and desktop preference API; execution also requires terminalPty. */
   readonly scriptActions?: boolean;
   /**
+   * Local desktop opt-in to personal shell alias scanning (`~/.bashrc`,
+   * `~/.zshrc`, `~/.config/fish/config.fish`). Unset is default-deny so Remote
+   * Control and cloud surfaces never show an opt-in control the host refuses.
+   */
+  readonly scriptActionsShellAliases?: boolean;
+  /**
    * Host keeps onboarding tip dismissals (CAN-4904) through the
    * `onboardingTips.*` operations. Optional and default-deny: unset is the
    * confirmed default for unconfigured and configured-but-unavailable hosts,

@@ -8,6 +8,7 @@ import {
   type BotsSidebarActions,
 } from '@canopy/app-state/bots';
 import type { BotRecord } from '@canopy/protocol/canopy-core/core';
+import { BotDraftGlyph } from './BotDraftGlyph';
 import {
   ActionMenuItems,
   BotGlyph,
@@ -88,6 +89,22 @@ export interface BotsSidebarSectionProps {
    * New Bot; like the Projects **+**, it shows without hover.
    */
   readonly onNewBot?: () => void;
+  /**
+   * A New Bot draft not yet created, listed first ("New Bot" until it is
+   * named). Omitted, no draft row shows and the list is unchanged.
+   */
+  readonly draftRow?: {
+    readonly title: string;
+    /** The named draft's avatar; a dashed circle until then. */
+    readonly glyph?: BotRecord['glyph'];
+    readonly selected: boolean;
+    readonly onOpen: () => void;
+  };
+  /**
+   * A Bot listed first, ahead of its usual place (a Bot still on its New Bot
+   * setup). Omitted, the list keeps its order.
+   */
+  readonly firstBotId?: string;
   /**
    * Opens a Bot's settings, as the Bot page header's gear does. A row the
    * person can edit (`actions` writable) then shows a Settings cog on hover
@@ -296,6 +313,8 @@ export function BotsSidebarSection({
   onOpenBot,
   onOpenBotsList,
   onNewBot,
+  draftRow,
+  firstBotId,
   onOpenBotSettings,
   canOpenBotSettings,
   onShareBot,
@@ -321,7 +340,11 @@ export function BotsSidebarSection({
     // sticks inside its parent box, so a wrapper ending with the Bots rows
     // carried the header away as soon as the last row passed. As a flat
     // sibling it stays seated until the next section's header covers it.
-    <div className="contents" data-testid="sidebar-bots-section">
+    <div
+      className="contents"
+      data-testid="sidebar-bots-section"
+      data-sidebar-flow-section=""
+    >
       <RailSectionHeader
         kind="projects"
         label={BOTS_COPY.sectionLabel}
@@ -406,7 +429,37 @@ export function BotsSidebarSection({
                   data-testid="sidebar-bots-failed"
                 />
               )}
-              {model.rows.map((bot) => (
+              {draftRow !== undefined && (
+                <WorkEntryRow
+                  title={draftRow.title}
+                  testId="sidebar-bot-draft"
+                  entryId="bot-draft"
+                  stickySelection={false}
+                  leadingGlyph={
+                    draftRow.glyph === undefined ||
+                    draftRow.glyph.kind === 'default' ? (
+                      <BotDraftGlyph testId="sidebar-bot-draft-dashed-avatar" />
+                    ) : (
+                      <BotGlyph
+                        value={draftRow.glyph}
+                        size="xs"
+                        emojiTile={false}
+                      />
+                    )
+                  }
+                  selected={draftRow.selected}
+                  hoverActions="compact"
+                  onOpen={draftRow.onOpen}
+                  touchTarget={touch}
+                />
+              )}
+              {(firstBotId === undefined
+                ? model.rows
+                : [
+                    ...model.rows.filter((bot) => bot.botId === firstBotId),
+                    ...model.rows.filter((bot) => bot.botId !== firstBotId),
+                  ]
+              ).map((bot) => (
                 <div key={bot.botId} className="flex flex-col gap-px">
                   <BotSidebarRow
                     bot={bot}

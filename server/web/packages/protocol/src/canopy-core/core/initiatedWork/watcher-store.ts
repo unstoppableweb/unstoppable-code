@@ -1,0 +1,299 @@
+import { z } from 'zod';
+import {
+  CanopyQueryRequestMetadataSchema,
+  CanopyRequestMetadataSchema,
+} from '../../common';
+import {
+  CanopyStreamEndSchema,
+  defineCanopyInstruction,
+  defineCanopyInstructionRegistry,
+  defineCanopyQuery,
+  defineCanopyQueryRegistry,
+  defineCanopyStream,
+  defineCanopyStreamRegistry,
+} from '../../definitions';
+import {
+  CanopyErrorPayloadSchema,
+  canopyJsonValueSchemaWithin,
+} from '../../errors';
+import { inherentOperationErrorSchema } from '../shared';
+
+/**
+ * Only the launching desktop's proven peer holds this grant. Electron main's
+ * watcher service owns the mutation queue, scheduler, and delivery while the
+ * core daemon is the sole writer of `app-advisor-watchers.json` and
+ * `app-advisor-watchers-canonical.json` (CAN-9910 advwatch S2).
+ */
+export const WATCHER_STORE_GRANT = 'core.initiatedWork.watcher.store';
+
+/**
+ * Aggregate UTF-8 byte cap enforced uniformly on both reads and commits before
+ * any rename, so the daemon can never install a store file its own read API
+ * cannot return.
+ */
+export const WATCHER_STORE_MAX_FILE_BYTES = 16 * 1024 * 1024;
+
+export const WATCHER_STORE_ERROR_CODES = {
+  unreadable: 'core.initiatedWork.watcher.unreadable',
+  revisionChanged: 'core.initiatedWork.watcher.revisionChanged',
+  botFenceMismatch: 'core.initiatedWork.watcher.botFenceMismatch',
+  admissionUnavailable: 'core.initiatedWork.watcher.admissionUnavailable',
+} as const;
+
+const revision = z
+  .string()
+  .regex(/^[a-f0-9]{64}$/)
+  .nullable();
+
+const rowJson = canopyJsonValueSchemaWithin(12 * 1024 * 1024);
+const meta = CanopyRequestMetadataSchema.optional();
+const queryMeta = CanopyQueryRequestMetadataSchema.optional();
+const empty = z.strictObject({});
+
+/**
+ * Cross-process Bot admission fence checked by the daemon inside the Bot
+ * registry file lock immediately before each atomic rename attempt
+ * (CAN-9910 advwatch S2 Q2). Custom Bots are verified live while Bots are
+ * enabled; when `primary` is supplied (custom Bot or Orchestrator), the Bot's
+ * persisted `primaryChatId` and `primaryRevision` must match.
+ */
+export const WatcherStoreBotFenceSchema = z.strictObject({
+  rowId: z.string().min(1).max(256).optional(),
+  botId: z.string().min(1).max(256),
+  primary: z
+    .strictObject({
+      chatId: z.string().min(1).max(256).nullable(),
+      revision: z.number().int().min(0),
+    })
+    .optional(),
+});
+export type WatcherStoreBotFence = z.output<typeof WatcherStoreBotFenceSchema>;
+
+export const WatcherStoreReadScopeSchema = z.enum([
+  'both',
+  'legacy',
+  'canonical',
+]);
+export type WatcherStoreReadScope = z.output<
+  typeof WatcherStoreReadScopeSchema
+>;
+
+export const WatcherStoreReadParamsSchema = z.strictObject({
+  scope: WatcherStoreReadScopeSchema.optional(),
+  _meta: queryMeta,
+});
+export type WatcherStoreReadParams = z.output<
+  typeof WatcherStoreReadParamsSchema
+>;
+
+export const WatcherStoreReadResultSchema = z.strictObject({
+  legacy: z
+    .strictObject({
+      revision,
+      raw: z.string().max(WATCHER_STORE_MAX_FILE_BYTES).nullable(),
+    })
+    .optional(),
+  canonical: z
+    .strictObject({
+      revision,
+      rows: z.array(rowJson).max(50_000),
+    })
+    .optional(),
+});
+export type WatcherStoreReadResult = z.output<
+  typeof WatcherStoreReadResultSchema
+>;
+
+export const WatcherStoreLegacyEnvelopeSchema = z.strictObject({
+  version: z.literal(1),
+  updatedAt: z.string().min(1).max(128),
+  watchers: z.array(rowJson).max(50_000),
+});
+export type WatcherStoreLegacyEnvelope = z.output<
+  typeof WatcherStoreLegacyEnvelopeSchema
+>;
+
+export const WatcherStoreCommitParamsSchema = z
+  .strictObject({
+    expectedCanonicalRevision: revision.optional(),
+    expectedLegacyRevision: revision.optional(),
+    canonicalRows: z.array(rowJson).max(50_000).optional(),
+    legacy: WatcherStoreLegacyEnvelopeSchema.optional(),
+    promotedCanonicalRows: z.array(rowJson).max(50_000).optional(),
+    canonicalBotFences: z.array(WatcherStoreBotFenceSchema).max(500).optional(),
+    legacyBotFences: z.array(WatcherStoreBotFenceSchema).max(500).optional(),
+    /**
+     * Request-scoped admission token confirmed with the live desktop owner
+     * inside the Bot registry lock immediately before each publishing rename
+     * attempt, closing post-dispatch Labs, sign-out, and access revocations.
+     */
+    admissionToken: z.string().min(1).max(256).optional(),
+    _meta: meta,
+  })
+  .superRefine((value, ctx) => {
+    if (value.canonicalRows === undefined && value.legacy === undefined) {
+      ctx.addIssue({
+        code: 'custom',
+        message: 'At least one of canonicalRows or legacy must be provided.',
+      });
+    }
+    if (
+      value.canonicalRows !== undefined &&
+      value.expectedCanonicalRevision === undefined
+    ) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['expectedCanonicalRevision'],
+        message:
+          'expectedCanonicalRevision is required when canonicalRows is provided.',
+      });
+    }
+    if (
+      value.legacy !== undefined &&
+      value.expectedLegacyRevision === undefined
+    ) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['expectedLegacyRevision'],
+        message: 'expectedLegacyRevision is required when legacy is provided.',
+      });
+    }
+    if (
+      value.promotedCanonicalRows !== undefined &&
+      (value.canonicalRows === undefined || value.legacy === undefined)
+    ) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['promotedCanonicalRows'],
+        message:
+          'promotedCanonicalRows requires both canonicalRows and legacy.',
+      });
+    }
+    if (
+      ((value.canonicalBotFences && value.canonicalBotFences.length > 0) ||
+        (value.legacyBotFences && value.legacyBotFences.length > 0)) &&
+      value.admissionToken === undefined
+    ) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['admissionToken'],
+        message:
+          'admissionToken is required whenever Bot fences guard a commit.',
+      });
+    }
+  });
+export type WatcherStoreCommitParams = z.output<
+  typeof WatcherStoreCommitParamsSchema
+>;
+
+export const WatcherStoreCommitResultSchema = z.strictObject({
+  legacyRevision: revision,
+  canonicalRevision: revision,
+  legacyRaw: z.string().max(WATCHER_STORE_MAX_FILE_BYTES).nullable(),
+});
+export type WatcherStoreCommitResult = z.output<
+  typeof WatcherStoreCommitResultSchema
+>;
+
+export const WatcherStoreAdmissionRequestSchema = z.strictObject({
+  requestId: z.string().min(1).max(256),
+  admissionToken: z.string().min(1).max(256),
+  stage: z.enum(['canonical', 'legacy']),
+});
+export type WatcherStoreAdmissionRequest = z.output<
+  typeof WatcherStoreAdmissionRequestSchema
+>;
+
+export const WatcherStoreAdmissionRespondParamsSchema = z.strictObject({
+  requestId: z.string().min(1).max(256),
+  outcome: z.enum(['admitted', 'refused', 'unavailable']),
+  rowIds: z.array(z.string().min(1).max(256)).max(500).optional(),
+  botIds: z.array(z.string().min(1).max(256)).max(500).optional(),
+  _meta: meta,
+});
+export type WatcherStoreAdmissionRespondParams = z.output<
+  typeof WatcherStoreAdmissionRespondParamsSchema
+>;
+
+const BASE = {
+  plane: 'core',
+  domain: 'initiatedWork',
+  version: 1,
+  placement: 'core-only',
+  requiredGrants: [WATCHER_STORE_GRANT],
+} as const;
+
+export const CORE_WATCHER_STORE_QUERY_DEFINITIONS = defineCanopyQueryRegistry(
+  'core',
+  {
+    'core.initiatedWork.watcher.store.read': defineCanopyQuery({
+      ...BASE,
+      idempotency: 'inherent',
+      params: WatcherStoreReadParamsSchema,
+      result: WatcherStoreReadResultSchema,
+      error: inherentOperationErrorSchema([
+        WATCHER_STORE_ERROR_CODES.unreadable,
+      ]),
+    }),
+  },
+);
+
+export const WatcherStoreAdmissionRequestsOpenResultSchema = z.strictObject({
+  subscriptionId: z.string().min(1).max(256),
+  acceptedCursor: z.null(),
+});
+
+export const CORE_WATCHER_STORE_INSTRUCTION_DEFINITIONS =
+  defineCanopyInstructionRegistry('core', {
+    'core.initiatedWork.watcher.store.commit': defineCanopyInstruction({
+      ...BASE,
+      idempotency: 'none',
+      params: WatcherStoreCommitParamsSchema,
+      result: WatcherStoreCommitResultSchema,
+      error: CanopyErrorPayloadSchema.extend({
+        code: z
+          .enum([
+            WATCHER_STORE_ERROR_CODES.unreadable,
+            WATCHER_STORE_ERROR_CODES.revisionChanged,
+            WATCHER_STORE_ERROR_CODES.botFenceMismatch,
+            WATCHER_STORE_ERROR_CODES.admissionUnavailable,
+          ])
+          .optional(),
+        retry: z.strictObject({ kind: z.literal('never') }),
+      }),
+    }),
+    'core.initiatedWork.watcher.store.admission.respond':
+      defineCanopyInstruction({
+        ...BASE,
+        idempotency: 'none',
+        params: WatcherStoreAdmissionRespondParamsSchema,
+        result: empty,
+        error: inherentOperationErrorSchema([
+          WATCHER_STORE_ERROR_CODES.admissionUnavailable,
+        ]),
+      }),
+  });
+
+const WatcherStoreStreamErrorSchema = inherentOperationErrorSchema([
+  WATCHER_STORE_ERROR_CODES.admissionUnavailable,
+]);
+
+export const CORE_WATCHER_STORE_STREAM_DEFINITIONS = defineCanopyStreamRegistry(
+  'core',
+  {
+    'core.initiatedWork.watcher.store.admissionRequests': defineCanopyStream({
+      ...BASE,
+      idempotency: 'inherent',
+      params: z.strictObject({
+        cursor: z.null().optional(),
+        _meta: queryMeta,
+      }),
+      openResult: WatcherStoreAdmissionRequestsOpenResultSchema,
+      item: WatcherStoreAdmissionRequestSchema,
+      end: CanopyStreamEndSchema.extend({
+        error: WatcherStoreStreamErrorSchema.nullable(),
+      }),
+      error: WatcherStoreStreamErrorSchema,
+    }),
+  },
+);

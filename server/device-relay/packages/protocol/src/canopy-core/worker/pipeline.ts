@@ -1423,13 +1423,18 @@ export const WorkerPipelineHostResultSchema = z.discriminatedUnion('status', [
   }),
 ]);
 
+/** The most owner request kinds one `worker.pipeline.hostRequests` subscriber names. */
+export const WORKER_PIPELINE_HOST_REQUESTS_MAX_SERVES = 256;
+
 export const WorkerPipelineHostRequestsParamsSchema = z.strictObject({
   /** The stream doesn't resume; a new subscriber gets every pending request. */
   cursor: z.null().optional(),
   /**
    * The owner requests this subscriber answers beyond the ones every owner
    * answers, each at the revision it serves (CAN-7522). A kind this worker
-   * doesn't know is ignored; absent, it receives none of them.
+   * doesn't know is ignored; absent, it receives none of them. Bounded well
+   * above the kinds an owner serves (`WORKER_PIPELINE_OWNER_SERVED_REVISIONS`)
+   * so adding owner kinds never turns a full owner's open invalid.
    */
   serves: z
     .array(
@@ -1438,7 +1443,7 @@ export const WorkerPipelineHostRequestsParamsSchema = z.strictObject({
         revision: z.number().int().min(1).max(1_000_000),
       }),
     )
-    .max(64)
+    .max(WORKER_PIPELINE_HOST_REQUESTS_MAX_SERVES)
     .optional(),
   /**
    * The client instances whose keyed definition writes this owner registers
@@ -1865,7 +1870,14 @@ export const WORKER_PIPELINE_STREAM_DEFINITIONS = defineCanopyStreamRegistry(
       // 17: the owner's definition sources and visibility (CAN-9910).
       // 18: `owner.automation.run.execute` revision 2, live runs (CAN-9910).
       // 19: `owner.w5.liveState.*` live-state drain in `core:w5` (CAN-9912).
-      version: 19,
+      // 20: `owner.watcher.scheduler.tick` local watcher clock in `core:watchers` (CAN-9910 advwatch S3).
+      // 21: `owner.automation.manage` Automations page requests in `core:automation` (CAN-9910).
+      // 22: `owner.bots.{heldTasks.list,sharedUpdates.apply,routineUndo.*,shareImport.*}` in `core:bots` (CAN-9910).
+      // 23: reserved by #14970 (CAN-9910); unused, that change landed as 25.
+      // 24: `owner.summary.generate` worktree summary generation in `core:summary` (CAN-9910).
+      // 25: `owner.watcher.agent.*`, `owner.watcher.firingHold.*`, and `owner.watcher.delivery.acknowledge` in `core:watchers` (CAN-9910).
+      //     Also raises the `serves` cap from 64 to 256: those six kinds took a full owner's list to 66.
+      version: 25,
       placement: 'target-selectable',
       idempotency: 'inherent',
       requiredGrants: [WORKER_PIPELINE_GRANTS.host],

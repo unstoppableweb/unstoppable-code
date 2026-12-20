@@ -3,7 +3,8 @@
 // A custom Bot's page on a directly controlled computer (CAN-8412): it shows
 // the Bot's Primary chat and sends to it, and keeps doing so on a page left
 // open while the Primary changes many times. Each change re-reads the
-// transcript, and the settled-read history keeps only recent reads.
+// transcript, and the settled-read history keeps only recent reads. An
+// empty Primary chat shows the Bot's setup as read (CAN-10615).
 
 import { act, type JSX } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
@@ -48,6 +49,7 @@ import { settingsRouteToPath } from '@canopy/protocol/settings';
 import type { AccountTelegramLinks } from '@canopy/protocol/settings/account-telegram-link';
 import { WebBotTriggersTab } from '@/components/bots/web-bot-triggers-tab';
 import { WebBotSchedulesTab } from '@/components/bots/web-bot-schedules-tab';
+import { WebBotEmptyState } from '@/components/bots/web-bot-empty-state';
 import {
   useWebSuggestedBots,
   type WebSuggestedBotsInput,
@@ -952,7 +954,7 @@ it("shows a custom Bot's schedules read-only after Triggers (CAN-10513)", async 
     find('bot-settings-schedules-row-routine-1-status')?.textContent,
   ).toContain('9:00');
   expect(find('bot-settings-schedules-time-zone')?.textContent).toBe(
-    'Times are in Asia/Tokyo.',
+    'Times are in Tokyo time (UTC+9).',
   );
   expect(
     find('bot-settings-schedules-row-routine-2-status')?.textContent,
@@ -1002,6 +1004,8 @@ it("drops a Bot's schedules read that answers after another Bot shows (CAN-10513
 // CAN-10499: the Telegram tab on the web shows the controlled computer's
 // Telegram status and the Bot's Answer Telegram messages switch, read only;
 // an older computer that doesn't send the switch reads as unknown, not off.
+// CAN-10612 (T6): a link elsewhere shows the setup step read only, with no
+// button; Manage in Connections sits beside the ready line, not in it.
 it("shows a Bot's Telegram tab read-only against the controlled computer (CAN-10499)", async () => {
   const telegramBot = 'bot_telegram_tab';
   const studio = {
@@ -1091,17 +1095,24 @@ it("shows a Bot's Telegram tab read-only against the controlled computer (CAN-10
   expect(answers?.getAttribute('aria-checked')).toBe('true');
   expect(answers).toHaveProperty('disabled', true);
   expect(find('bot-settings-triggers-telegram-open-connections')).toBeNull();
-  // Linked to another computer: one line naming both, and Open Connections.
-  linked = laptop;
-  answersTelegram = undefined;
-  await act(async () => window.dispatchEvent(new Event('focus')));
-  expect(find('bot-settings-triggers-telegram-status')?.textContent).toContain(
-    'Telegram messages go to Work laptop. Helper runs on Studio Mac.',
-  );
-  act(() => find('bot-settings-triggers-telegram-open-connections')?.click());
+  act(() => find('bot-settings-triggers-telegram-manage')?.click());
   expect(opened).toEqual([
     settingsRouteToPath({ scope: 'account', page: 'integrations' }),
   ]);
+  // Linked to another computer: the step names both, with no button here.
+  linked = laptop;
+  await act(async () => window.dispatchEvent(new Event('focus')));
+  const elsewhere = find('bot-settings-triggers-telegram-step-elsewhere');
+  expect(elsewhere?.textContent).toContain('Telegram goes to Work laptop');
+  expect(elsewhere?.textContent).toContain(
+    'Helper runs on Studio Mac, so it doesn’t get these messages.',
+  );
+  expect(find('bot-settings-triggers-telegram-step-action')).toBeNull();
+  expect(find('bot-settings-triggers-telegram-answers')).toBeNull();
+  // Back on the controlled computer, from an older computer.
+  linked = studio;
+  answersTelegram = undefined;
+  await act(async () => window.dispatchEvent(new Event('focus')));
   // The older computer said nothing about the switch.
   expect(
     find('bot-settings-triggers-telegram-answers')?.getAttribute(
@@ -1338,4 +1349,75 @@ test('OrchestratorRemoteSettingsModal shows refresh-first copy instead of retry 
   expect(document.body.textContent).not.toContain(
     "Couldn't save settings. Try again.",
   );
+});
+
+it("shows a custom Bot's setup in its empty Primary chat, as read and without pencils (CAN-10615)", async () => {
+  const triggersReply: BotTriggersRead = {
+    status: 'ok',
+    triggers: {
+      linear: null,
+      github: {
+        events: { ci_failed: true, pr_merged: false, review_requested: false },
+      },
+      webhook: null,
+    },
+    answersTelegram: true,
+  };
+  const schedulesReply: BotSchedulesRead = {
+    status: 'ok',
+    timeZone: 'Asia/Tokyo',
+    rows: [
+      {
+        id: 'routine-1',
+        name: 'Morning summary',
+        kind: 'chat',
+        schedule: { kind: 'cron', expression: '0 9 * * 1-5' },
+        status: { kind: 'on' },
+        local: true,
+        switchable: true,
+      },
+      {
+        id: 'routine-2',
+        name: 'Held',
+        kind: 'chat',
+        schedule: { kind: 'cron', expression: '0 18 * * *' },
+        status: { kind: 'held', hold: 'bot-template' },
+        local: true,
+        switchable: true,
+      },
+    ],
+  };
+  const described = BotRecordSchema.parse({
+    ...bot,
+    description: 'Fixes red CI.',
+    pins: [{ projectId: 'p-1', pinnedAt: '2026-11-01T00:00:00.000Z' }],
+  });
+  act(() =>
+    root.render(
+      <WebBotEmptyState
+        bot={described}
+        pinNames={['canopy']}
+        triggersRead={async () => triggersReply}
+        schedulesRead={async () => schedulesReply}
+      />,
+    ),
+  );
+  await settle();
+  const tile = (id: string): string =>
+    container.querySelector(`[data-testid="bot-empty-tile-${id}"]`)
+      ?.textContent ?? '';
+  expect(tile('job')).toContain('Fixes red CI.');
+  // Only what is on: the held routine and PR merged don't start the Bot.
+  expect(tile('starts')).toContain('You message me');
+  expect(tile('starts')).toContain('GitHub: CI failed');
+  expect(tile('starts')).not.toContain('PR merged');
+  expect(tile('starts')).toContain('Telegram messages');
+  expect(tile('starts')).not.toContain('18:00');
+  expect(tile('works-in')).toContain('canopy');
+  expect(tile('answers-on')).toContain('Telegram');
+  // The Portal can't change a Bot: no pencils, no Mode.
+  expect(container.querySelector('[data-testid$="-change"]')).toBeNull();
+  expect(
+    container.querySelector('[data-testid="bot-empty-tile-mode"]'),
+  ).toBeNull();
 });

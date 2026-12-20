@@ -6,7 +6,12 @@
 // The row is frameless: the list around it owns borders and dividers.
 // ---------------------------------------------------------------------------
 
-import { ControlButton, ProjectCatalogRow } from '@canopy/ui-shared/components';
+import {
+  ControlButton,
+  ProjectBrowseAvatar,
+  ProjectBrowseName,
+  ProjectCatalogRow,
+} from '@canopy/ui-shared/components';
 import { type JSX, type ReactNode, type SyntheticEvent } from 'react';
 import { REPLAY_MASK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
 import { formatRelativeTime } from '@canopy/ui-shared/lib';
@@ -109,6 +114,7 @@ export function OrgProjectRow({
   columns = false,
 }: OrgProjectRowProps): JSX.Element {
   const multiRepo = project.topology === 'multi-repo';
+  const browseRepository = columns || multiRepo ? null : project.repository;
   const visibility = multiRepo
     ? null
     : (project.repository?.visibility ?? null);
@@ -119,7 +125,13 @@ export function OrgProjectRow({
   const activate = (): void => {
     if (!disabled && !busy) onActivate?.();
   };
-  const nameLabel = (
+  const nameLabel = browseRepository ? (
+    <ProjectBrowseName
+      owner={browseRepository.owner}
+      name={name}
+      testId={`${testIdPrefix}-name-${project.id}`}
+    />
+  ) : (
     <span
       data-testid={`${testIdPrefix}-name-${project.id}`}
       className={joinClasses(
@@ -138,6 +150,9 @@ export function OrgProjectRow({
       data-testid={`${testIdPrefix}-row-${project.id}`}
       aria-busy={busy}
     >
+      {!columns && (
+        <ProjectBrowseAvatar owner={browseRepository?.owner} name={name} />
+      )}
       <div className="min-w-0 flex-1">
         <div className="flex min-w-0 items-center gap-2">
           {activatable ? (

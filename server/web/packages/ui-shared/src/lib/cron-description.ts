@@ -36,12 +36,29 @@ function parseDayList(token: string): number[] | null {
   return days;
 }
 
+/** An hour step (`*` then `/N`) with a fixed interval: N divides 24. */
+function hourStep(match: RegExpExecArray): number | null {
+  const step = Number(match[1]);
+  return step < 1 || 24 % step !== 0 ? null : step;
+}
+
 function joinNames(names: readonly string[]): string {
   if (names.length === 1) return names[0] ?? '';
   return `${names.slice(0, -1).join(', ')} and ${names[names.length - 1] ?? ''}`;
 }
 
-export function describeFiveFieldCron(expression: string): string | null {
+export interface DescribeFiveFieldCronOptions {
+  /**
+   * Formats a clock time, such as the viewer's locale clock (`9:00 AM`).
+   * Without it a time reads as 24-hour `09:00`.
+   */
+  readonly formatTime?: (hour: number, minute: number) => string;
+}
+
+export function describeFiveFieldCron(
+  expression: string,
+  options?: DescribeFiveFieldCronOptions,
+): string | null {
   const fields = expression.trim().split(/\s+/);
   if (fields.length !== 5) return null;
   const [minute, hour, dayOfMonth, month, dayOfWeek] = fields;
@@ -81,15 +98,31 @@ export function describeFiveFieldCron(expression: string): string | null {
   }
   const everyHours = /^\*\/(\d{1,2})$/.exec(hour);
   if (minute === '0' && everyHours && dayOfMonth === '*' && dayOfWeek === '*') {
-    const step = Number(everyHours[1]);
-    if (step < 1 || 24 % step !== 0) return null;
+    const step = hourStep(everyHours);
+    if (step === null) return null;
     return step === 1 ? 'Every hour' : `Every ${step} hours`;
   }
 
   const minuteValue = parseNumber(minute, 59);
+  if (minuteValue === null) return null;
+  // `45 * * * *` and `15 */6 * * *`: a fixed minute past the hour.
+  if (dayOfMonth === '*' && dayOfWeek === '*') {
+    const past = `:${pad(minuteValue)}`;
+    if (hour === '*') return `Every hour at ${past}`;
+    if (everyHours) {
+      const step = hourStep(everyHours);
+      if (step === null) return null;
+      return step === 1
+        ? `Every hour at ${past}`
+        : `Every ${step} hours at ${past}`;
+    }
+  }
+
   const hourValue = parseNumber(hour, 23);
-  if (minuteValue === null || hourValue === null) return null;
-  const time = `${pad(hourValue)}:${pad(minuteValue)}`;
+  if (hourValue === null) return null;
+  const time = options?.formatTime
+    ? options.formatTime(hourValue, minuteValue)
+    : `${pad(hourValue)}:${pad(minuteValue)}`;
 
   if (dayOfMonth === '*' && dayOfWeek === '*') return `Every day at ${time}`;
   if (dayOfMonth === '*') {

@@ -7,10 +7,11 @@ import {
 
 export const LOCAL_JEST_MAX_WORKERS_ENV = 'CANOPY_DEV_JEST_MAX_WORKERS';
 export const DEFAULT_LOCAL_JEST_MAX_WORKERS = 6;
+export const DEFAULT_CI_ROOT_JEST_MAX_WORKERS = 6;
 // Budget half of available host memory, allowing 1 GiB per Jest worker.
 const AVAILABLE_MB_PER_WORKER = 2048;
 
-/** Leave CI's existing worker selection unchanged. */
+/** Leave CI's existing worker selection unchanged for shared callers (such as web Jest). */
 export function getLocalJestMaxWorkers({
   env = process.env,
   cores = availableParallelism,
@@ -43,9 +44,31 @@ export function getLocalJestMaxWorkers({
   );
 }
 
-/** Explicit CLI caps also bound Jest's listTests haste-map pool. */
-export function withLocalJestWorkerCap(args, options) {
-  const limit = getLocalJestMaxWorkers(options);
+/**
+ * Cap root Jest workers in CI to half the runner's vCPUs (at most 6), giving
+ * 4 workers on 8-vCPU runners so concurrent daemon-spawning goldens do not
+ * starve each other's event loops on 4 physical cores (CAN-9907). Local runs
+ * keep `getLocalJestMaxWorkers` unchanged.
+ */
+export function getRootJestMaxWorkers({
+  env = process.env,
+  cores = availableParallelism,
+  availableMemoryMb = getAvailableMemoryMb,
+} = {}) {
+  if (!isCiEnvironment(env)) {
+    return getLocalJestMaxWorkers({ env, cores, availableMemoryMb });
+  }
+  const coreCount = cores();
+  if (!Number.isSafeInteger(coreCount) || coreCount < 1) {
+    throw new Error('Unable to determine available cores for Jest workers.');
+  }
+  return Math.max(
+    1,
+    Math.min(DEFAULT_CI_ROOT_JEST_MAX_WORKERS, Math.floor(coreCount / 2)),
+  );
+}
+
+function applyJestWorkerCap(args, limit, options) {
   if (limit === undefined) return [...args];
   const result = [];
   let requestedLimit = limit;
@@ -133,4 +156,14 @@ export function withLocalJestWorkerCap(args, options) {
     }
   }
   return [...result, ...executionOptions()];
+}
+
+/** Explicit CLI caps also bound Jest's listTests haste-map pool. */
+export function withLocalJestWorkerCap(args, options) {
+  return applyJestWorkerCap(args, getLocalJestMaxWorkers(options), options);
+}
+
+/** Applies the local budget locally and the half-vCPU cap to root Jest in CI. */
+export function withRootJestWorkerCap(args, options) {
+  return applyJestWorkerCap(args, getRootJestMaxWorkers(options), options);
 }

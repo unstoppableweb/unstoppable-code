@@ -173,6 +173,8 @@ export type WorkflowRunAction =
   | 'respond'
   | 'cancel'
   | 'edit-limit'
+  /** CAN-10162 R5: open the mode of the Bot that stopped the run. */
+  | 'review-bot-mode'
   | 'retry'
   | 'rerun'
   | 'open-library'
@@ -187,6 +189,7 @@ export const WORKFLOW_RUN_ACTION_LABELS: Readonly<
   respond: 'Respond',
   cancel: 'Cancel',
   'edit-limit': 'Edit limit',
+  'review-bot-mode': 'Review Bot mode',
   retry: 'Try again',
   rerun: 'Rerun',
   'open-library': 'Open in Library',
@@ -200,6 +203,7 @@ const PRIMARY_RUN_ACTIONS: readonly WorkflowRunAction[] = [
   'respond',
   'cancel',
   'edit-limit',
+  'review-bot-mode',
   'retry',
 ];
 
@@ -227,6 +231,18 @@ interface WorkflowRunRowBase {
   readonly endedAt?: number;
   /** What this run did, or why it has no result. */
   readonly detail?: string;
+  /**
+   * CAN-10162 R5: the run stopped because a Bot's mode needs the person's
+   * approval for a step, not because anything broke. It keeps its `failure`
+   * status, and shows as waiting on the person instead of as an error.
+   */
+  readonly attention?: {
+    readonly kind: 'bot-mode';
+    /** The Bot whose mode stopped it; null when none can be named. */
+    readonly botId: string | null;
+    /** The step waits on the person's approval, not on a mode it never gets. */
+    readonly needsApproval: boolean;
+  };
   /** Recorded output a row without a result expands to show. */
   readonly output?: string;
   readonly actions: readonly WorkflowRunAction[];
@@ -324,6 +340,20 @@ export function workflowRunStatusFromWatcher(
     case 'delivery-failed':
       return 'delivery-failed';
   }
+}
+
+/**
+ * A run's status in words. A Bot mode stop (CAN-10162 R5) keeps its
+ * `failure` status but reads as waiting on the person.
+ */
+export function workflowRunStatusLabel(
+  status: WorkflowRunStatus,
+  attention?: WorkflowRunRow['attention'],
+): string {
+  if (attention?.kind !== 'bot-mode') return WORKFLOW_RUN_STATUS_LABELS[status];
+  return attention.needsApproval
+    ? 'Needs your approval'
+    : 'Stopped by Bot mode';
 }
 
 /** Running, waiting for a response, or watching: the rows pinned on top. */
@@ -429,6 +459,7 @@ export function menuWorkflowRunActions(
     'open-workflow',
     'open-library',
     'edit-limit',
+    'review-bot-mode',
     'rerun',
     'retry',
     'respond',

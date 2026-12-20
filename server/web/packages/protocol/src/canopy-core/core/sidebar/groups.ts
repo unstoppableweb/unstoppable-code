@@ -1,9 +1,16 @@
 import { z } from 'zod';
+import { CanopyQueryRequestMetadataSchema } from '../../common';
 import {
   defineCanopyInstruction,
   defineCanopyInstructionRegistry,
+  defineCanopyQuery,
+  defineCanopyQueryRegistry,
 } from '../../definitions';
-import { SIDEBAR_ITEM_GROUP_COLORS } from '../../sidebar-values';
+import { CanopyErrorPayloadSchema } from '../../errors';
+import {
+  SIDEBAR_ITEM_GROUP_COLORS,
+  SIDEBAR_ITEM_GROUP_LIMIT,
+} from '../../sidebar-values';
 import { keyedOperationErrorSchema } from '../shared';
 
 // Local code projects use the W5 daemon. The desktop dispatcher retains
@@ -121,8 +128,27 @@ export const CoreSidebarGroupMoveParamsSchema = z.union([
 
 export const CoreSidebarGroupEmptyResultSchema = z.strictObject({});
 
+/**
+ * `core.sidebar.group.list` (CAN-9905): normalized sidebar groups in left-nav
+ * order for a project or the Default Bot (`app-advisor`), read only.
+ */
+export const CORE_SIDEBAR_GROUP_READ_GRANT = 'core.sidebar.read';
+export const CoreSidebarGroupListParamsSchema = z.strictObject({
+  scope: SidebarGroupScopeSchema,
+  _meta: CanopyQueryRequestMetadataSchema.optional(),
+});
+export const CoreSidebarGroupListResultSchema = z.strictObject({
+  groups: z.array(SidebarGroupSchema).max(SIDEBAR_ITEM_GROUP_LIMIT),
+});
+
 export type SidebarGroupScope = z.output<typeof SidebarGroupScopeSchema>;
 export type SidebarGroup = z.output<typeof SidebarGroupSchema>;
+export type CoreSidebarGroupListParams = z.output<
+  typeof CoreSidebarGroupListParamsSchema
+>;
+export type CoreSidebarGroupListResult = z.output<
+  typeof CoreSidebarGroupListResultSchema
+>;
 export type CoreSidebarGroupCreateParams = z.output<
   typeof CoreSidebarGroupCreateParamsSchema
 >;
@@ -269,3 +295,33 @@ export const CORE_SIDEBAR_GROUP_INSTRUCTION_DEFINITIONS =
       ),
     }),
   });
+
+export const CORE_SIDEBAR_GROUP_QUERY_ERROR_CODES = {
+  'core.sidebar.group.list': [
+    'core.sidebar.readOnlyScope',
+    'core.sidebar.workspaceUnavailable',
+    'core.sidebar.unsupportedVersion',
+  ],
+} as const;
+
+/** Read-only sidebar group listing served by core-daemon (CAN-9905). */
+export const CORE_SIDEBAR_GROUP_QUERY_DEFINITIONS = defineCanopyQueryRegistry(
+  'core',
+  {
+    'core.sidebar.group.list': defineCanopyQuery({
+      plane: 'core',
+      domain: 'sidebar',
+      version: 1,
+      placement: 'core-only',
+      idempotency: 'inherent',
+      requiredGrants: [CORE_SIDEBAR_GROUP_READ_GRANT],
+      params: CoreSidebarGroupListParamsSchema,
+      result: CoreSidebarGroupListResultSchema,
+      error: CanopyErrorPayloadSchema.extend({
+        code: z
+          .enum(CORE_SIDEBAR_GROUP_QUERY_ERROR_CODES['core.sidebar.group.list'])
+          .optional(),
+      }),
+    }),
+  },
+);

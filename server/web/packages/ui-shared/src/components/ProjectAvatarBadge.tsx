@@ -1,5 +1,6 @@
 'use client';
 
+import { useProjectAppearance } from './project-badge-preference';
 import { useCallback, useState, type JSX } from 'react';
 import {
   WORKSPACE_GLYPH_RADIUS_CLASS,
@@ -8,12 +9,15 @@ import {
 } from './WorkspaceKindBadge';
 
 export interface ProjectAvatarBadgeProps {
+  readonly workspaceId?: string;
   /** Which workspace kind glyph the fallback badge renders. */
   kind: WorkspaceKind;
   /** See {@link WorkspaceKindBadge}. */
   temporary?: boolean;
   /** Hex color used for the fallback badge background. */
   color?: string;
+  /** Deterministic rail color when neither metadata nor a local choice exists. */
+  fallbackColor?: string;
   /** See {@link WorkspaceKindBadge}. */
   size?: 'sm' | 'md';
   /**
@@ -42,9 +46,11 @@ export interface ProjectAvatarBadgeProps {
  * footprint identical either way.
  */
 export function ProjectAvatarBadge({
+  workspaceId,
   kind,
   temporary,
   color,
+  fallbackColor,
   size,
   avatarUrl,
   avatarLoaded = false,
@@ -52,7 +58,11 @@ export function ProjectAvatarBadge({
   onAvatarError,
   testIdSuffix = '',
 }: ProjectAvatarBadgeProps): JSX.Element {
-  const url = kind === 'single-repo' && avatarUrl ? avatarUrl : null;
+  const appearance = useProjectAppearance(temporary ? undefined : workspaceId);
+  const url =
+    !appearance?.glyph && kind === 'single-repo' && avatarUrl
+      ? avatarUrl
+      : null;
   // Keyed by URL, so a new avatar starts over without a reset effect.
   const [loadedUrl, setLoadedUrl] = useState<string | null>(null);
   const [failedUrl, setFailedUrl] = useState<string | null>(null);
@@ -76,7 +86,8 @@ export function ProjectAvatarBadge({
       testIdSuffix={testIdSuffix}
       kind={kind}
       temporary={temporary}
-      color={color}
+      color={color ?? appearance?.color ?? fallbackColor}
+      glyph={appearance?.glyph}
       size={size}
       className={loaded ? 'invisible' : undefined}
     />

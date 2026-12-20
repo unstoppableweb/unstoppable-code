@@ -6,17 +6,8 @@
 // recovery when a repository create made nothing.
 // ---------------------------------------------------------------------------
 
-import { useId, type JSX, type ReactNode } from 'react';
-import { CHAT_LABEL } from '@canopy/protocol';
-import {
-  Button,
-  ProjectChoiceCard,
-  SegmentedControl,
-  Notice,
-  Surface,
-} from '@canopy/ui-shared/components';
-import { GitHubIcon } from '@canopy/ui-shared/icons/AppIcons';
-import { CoworkWorkspaceIcon } from '@canopy/ui-shared/icons';
+import { useId, type JSX } from 'react';
+import { Button, SegmentedControl, Notice } from '@canopy/ui-shared/components';
 import type { GitHubCloudConnectionController } from '@/components/github-cloud/use-github-cloud-connection';
 import {
   ADD_WORKSPACE_SOURCE_COPY,
@@ -96,7 +87,9 @@ export function addWorkspaceSubmitLabel(
   repositorySource: AddWorkspaceRepositorySource | null,
   submitting: boolean,
   /** The selected destination; its own busy label for the name form. */
-  destination: { readonly pendingLabel: string } | undefined,
+  destination:
+    | { readonly id: 'cloud' | 'device'; readonly pendingLabel: string }
+    | undefined,
 ): string {
   if (repositorySource === 'create-new') {
     return submitting
@@ -108,28 +101,25 @@ export function addWorkspaceSubmitLabel(
       ? ADD_WORKSPACE_SOURCE_COPY.adding
       : ADD_WORKSPACE_SOURCE_COPY.addProject;
   }
-  return submitting ? (destination?.pendingLabel ?? '') : 'Create';
+  if (submitting) return destination?.pendingLabel ?? '';
+  return destination?.id === 'device' ? 'Clone and add' : 'Create project';
 }
 
 export interface AddWorkspaceSourceTabsProps {
   readonly state: AddWorkspaceCloudGit;
   readonly controller: GitHubCloudConnectionController;
-  /** The chosen repository source, or null for Cowork. */
-  readonly repositorySource: AddWorkspaceRepositorySource | null;
-  /** The Cowork source: the name field and the Blueprints. */
-  readonly coworkFields: ReactNode;
+  readonly repositorySource: AddWorkspaceRepositorySource;
   readonly busy: boolean;
   readonly onSelect: (source: AddWorkspaceCloudSource) => void;
   /** An input changed: a failure shown for the previous one no longer applies. */
   readonly onEdit: () => void;
 }
 
-/** Project type cards, with repository source tabs inside GitHub. */
+/** Only mounted when the user asks to work from a GitHub repository. */
 export function AddWorkspaceSourceTabs({
   state,
   controller,
   repositorySource,
-  coworkFields,
   busy,
   onSelect,
   onEdit,
@@ -138,80 +128,37 @@ export function AddWorkspaceSourceTabs({
   const tabId = (source: AddWorkspaceRepositorySource): string =>
     `${ids}-source-${source}`;
   const panelId = `${ids}-source-panel`;
-  const cowork = repositorySource === null;
   return (
     <>
+      <SegmentedControl
+        value={repositorySource}
+        options={SOURCE_TAB_ORDER.map((source) => ({
+          value: source,
+          label: SOURCE_TAB_LABELS[source],
+          dataTestId: `chat-add-workspace-source-${source}`,
+          id: tabId(source),
+          controls: panelId,
+        }))}
+        onChange={onSelect}
+        label={ADD_WORKSPACE_SOURCE_COPY.sourceGroup}
+        semantics="tabs"
+        width="fill"
+        disabled={busy}
+        dataTestId="chat-add-workspace-source"
+      />
       <div
-        role="group"
-        aria-label={ADD_WORKSPACE_SOURCE_COPY.projectType}
-        data-testid="chat-add-workspace-project-type"
-        className="grid grid-cols-2 gap-2"
+        role="tabpanel"
+        id={panelId}
+        aria-labelledby={tabId(repositorySource)}
       >
-        <ProjectChoiceCard
-          testId="chat-add-workspace-source-cowork"
-          selected={cowork}
-          disabled={busy}
-          onSelect={() => onSelect('cowork')}
-          icon={<CoworkWorkspaceIcon size="sm" />}
-          title={CHAT_LABEL}
-          description={ADD_WORKSPACE_SOURCE_COPY.coworkDescription}
-        />
-        <ProjectChoiceCard
-          testId="chat-add-workspace-project-github"
-          selected={!cowork}
-          disabled={busy}
-          onSelect={() => onSelect(state.lastRepositorySource)}
-          icon={<GitHubIcon size="md" />}
-          title={ADD_WORKSPACE_SOURCE_COPY.github}
-          description={ADD_WORKSPACE_SOURCE_COPY.githubDescription}
+        <AddWorkspaceCloudGitSource
+          state={state}
+          controller={controller}
+          source={repositorySource}
+          busy={busy}
+          onEdit={onEdit}
         />
       </div>
-      {/* Keep the name and template mounted while hidden, preserving both
-          the draft and focus when the user returns to Cowork. */}
-      <div
-        hidden={!cowork}
-        className={cowork ? 'flex flex-col gap-3' : 'hidden'}
-      >
-        {coworkFields}
-      </div>
-      {repositorySource === null ? null : (
-        <Surface variant="subtle" padding="default" gap="group">
-          <div className="flex flex-col gap-2">
-            <div className="text-s font-medium fg-primary">
-              {ADD_WORKSPACE_SOURCE_COPY.sourceLabel}
-            </div>
-            <SegmentedControl
-              value={repositorySource}
-              options={SOURCE_TAB_ORDER.map((source) => ({
-                value: source,
-                label: SOURCE_TAB_LABELS[source],
-                dataTestId: `chat-add-workspace-source-${source}`,
-                id: tabId(source),
-                controls: panelId,
-              }))}
-              onChange={onSelect}
-              label={ADD_WORKSPACE_SOURCE_COPY.sourceGroup}
-              semantics="tabs"
-              width="fill"
-              disabled={busy}
-              dataTestId="chat-add-workspace-source"
-            />
-          </div>
-          <div
-            role="tabpanel"
-            id={panelId}
-            aria-labelledby={tabId(repositorySource)}
-          >
-            <AddWorkspaceCloudGitSource
-              state={state}
-              controller={controller}
-              source={repositorySource}
-              busy={busy}
-              onEdit={onEdit}
-            />
-          </div>
-        </Surface>
-      )}
     </>
   );
 }

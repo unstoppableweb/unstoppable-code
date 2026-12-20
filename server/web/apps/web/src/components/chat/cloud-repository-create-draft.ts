@@ -59,6 +59,7 @@ export const REPOSITORY_CREATE_CLAIM_REQUEST_MAX_LENGTH = 4096;
 
 /** What the user typed or picked. Every field is optional and independent. */
 export interface RepositoryCreateDraftInputs {
+  readonly projectName?: string;
   /** GitHub installation id (canonical decimal string). */
   readonly installationId?: string;
   /** Selected repository's provider id (canonical decimal string). */
@@ -151,6 +152,7 @@ function carriesCredentials(value: string): boolean {
 
 function sanitizeInputs(value: unknown): RepositoryCreateDraftInputs {
   if (!isRecord(value)) return {};
+  const projectName = boundedString(field(value, 'projectName'), 256);
   const installationId = field(value, 'installationId');
   const providerRepoId = field(value, 'providerRepoId');
   const url = boundedString(
@@ -167,6 +169,7 @@ function sanitizeInputs(value: unknown): RepositoryCreateDraftInputs {
     GITHUB_REPOSITORY_DESCRIPTION_MAX_LENGTH,
   );
   return {
+    ...(projectName === null ? {} : { projectName }),
     ...(isCanonicalGitHubId(installationId) ? { installationId } : {}),
     ...(isCanonicalGitHubId(providerRepoId) ? { providerRepoId } : {}),
     ...(url !== null && !carriesCredentials(url) ? { url } : {}),

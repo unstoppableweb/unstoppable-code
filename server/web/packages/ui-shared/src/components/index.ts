@@ -72,6 +72,7 @@ export * from './ReleaseHighlightsDialog';
 export * from './ReleaseHighlightsList';
 export * from './RenameDialog';
 export * from './WorkspaceSettingsDialog';
+export * from './ProjectSettingsWindow';
 export * from './DeferredWorkspaceSettingsDialog';
 export * from './ColorSwatchPicker';
 export * from './SidebarItemGroup';
@@ -161,6 +162,14 @@ export * from './settings/SettingsSwitchWithChoice';
 export * from './settings/SettingsSaveBar';
 export * from '../primitives/ChoiceList';
 export * from './ProviderRowLabel';
+export * from './AddProjectDialog';
+export {
+  clearProjectAppearance,
+  saveProjectAppearance,
+  type ProjectAppearance,
+  type ProjectGlyph,
+} from './project-badge-preference';
+export * from './ProjectAttachments';
 export * from './ProjectChoiceCard';
 export * from '../primitives/OverlayScrollArea';
 export * from '../primitives/MenuItem';
@@ -269,6 +278,7 @@ export * from './PlanSourceMark';
 export * from './PlanProvenance';
 export * from './HighlightedSegments';
 export * from './Markdown';
+export * from './TranscriptFileLink';
 export { useTranscriptBlockWindow } from './use-transcript-block-window';
 export { MarkdownCodeBlock } from './MarkdownCodeBlock';
 export * from './SkillFilePreview';
@@ -395,6 +405,8 @@ export * from './ChatMessageContextMenu';
 // the desktop plugins/skills/MCP views (see
 // docs/planning/2026-08-27-portal-plugins-section/design.md).
 export * from './ProgressDots';
+export * from './RunOutcomeStrip';
+export * from './ScheduleLaneMarks';
 export * from './StatusCounts';
 export * from './WorkPath';
 export * from './BackDetailOverlayShell';

@@ -643,7 +643,8 @@ const LIST_ROW_FRAME_LAYOUT = {
     'relative flex h-9 min-w-0 items-center gap-2.5 pr-1 text-s',
   'linked-memory': 'group flex items-start gap-1 rounded-lg pr-1.5',
   'project-columns': 'col-span-full grid grid-cols-subgrid items-center py-2',
-  'project-inline': 'flex items-center gap-3 py-2',
+  'project-inline':
+    'flex min-w-0 snap-start select-none items-center gap-3 p-3 text-s fg-primary focus-within:bg-subtle',
   'sidebar-account':
     'min-w-0 flex-1 focus-ring flex w-full items-center gap-2 overflow-hidden whitespace-nowrap rounded-row px-2 py-0 text-s font-normal fg-primary pointer-coarse:min-h-11',
   'changed-file': 'group flex items-center gap-2 px-3 py-1',

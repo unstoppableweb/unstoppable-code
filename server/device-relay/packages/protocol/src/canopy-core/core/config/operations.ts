@@ -342,11 +342,11 @@ export const CORE_CONFIG_USAGE_DATA_POLICY_CHANGED_EVENT =
 
 export const ConfigUsageDataPolicyGetParamsSchema = z.strictObject({
   /**
-   * Trusted confirmation from the launching desktop peer that cloud-account
-   * custody reconciliation observed empty (`inactive`) daemon custody while
-   * the desktop account store is confirmed signed out. Only applies when
-   * daemon custody is `inactive`; never overrides `active` or `unavailable`
-   * custody.
+   * Confirmation from the launching desktop peer that cloud-account custody
+   * reconciliation observed empty daemon custody while the desktop account
+   * store is signed out. Accepted for compatibility only: missing or
+   * `inactive` custody already serves the default policy, and the flag never
+   * overrides `active` or `unavailable` custody.
    */
   custodySignedOutConfirmed: z.boolean().optional(),
 });

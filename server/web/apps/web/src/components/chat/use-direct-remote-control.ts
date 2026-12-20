@@ -413,8 +413,16 @@ export function useDirectRemoteSession({
       hostOutdated: providerUsage.hostOutdated,
       load: providerUsage.load,
       apply: providerUsage.apply,
+      beginRefresh: providerUsage.beginRefresh,
+      handleRefreshFailure: providerUsage.handleRefreshFailure,
     }),
-    [providerUsage.hostOutdated, providerUsage.load, providerUsage.apply],
+    [
+      providerUsage.hostOutdated,
+      providerUsage.load,
+      providerUsage.apply,
+      providerUsage.beginRefresh,
+      providerUsage.handleRefreshFailure,
+    ],
   );
 
   const sendCommand = useCallback(

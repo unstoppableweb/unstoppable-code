@@ -107,6 +107,45 @@ function monthDayLabel(
 }
 
 /**
+ * A clock time in the viewer's locale and zone: `9:00 AM`, `23:30`. For a
+ * schedule's time of day, such as a cron expression's hour and minute.
+ */
+export function formatClockTime(
+  hour: number,
+  minute: number,
+  locale?: string,
+): string {
+  // Any day works; one far from a daylight saving change keeps every hour.
+  return clockLabel(new Date(2000, 0, 15, hour, minute).getTime(), locale);
+}
+
+/** A clock time alone, `10:52 AM`, for a run within a day's section. */
+export function formatRunClock(timestamp: number, locale?: string): string {
+  if (!Number.isFinite(timestamp)) return '';
+  return clockLabel(timestamp, locale);
+}
+
+/**
+ * A Runs history section's day: `Today`, `Yesterday`, then the weekday and
+ * date, `Wed, Dec 16`.
+ */
+export function formatRunDay(
+  timestamp: number,
+  now: number,
+  locale?: string,
+): string {
+  if (!Number.isFinite(timestamp)) return '';
+  const offset = calendarDayOffset(timestamp, now, undefined);
+  if (offset === 0) return 'Today';
+  if (offset === -1) return 'Yesterday';
+  return formatter('weekday-month-day', locale, undefined, {
+    weekday: 'short',
+    month: 'short',
+    day: 'numeric',
+  }).format(timestamp);
+}
+
+/**
  * When a run started: `Today 10:52 AM`, `Yesterday 2:00 AM`, `Sun 4:31 PM`
  * within the last week, then `Sep 24`.
  */
@@ -147,11 +186,10 @@ export function formatNextRun(
     return `${weekdayLabel(timestamp, 'long', locale, timeZone)}, ${clock}`;
   }
   if (calendarYear(timestamp, timeZone) !== calendarYear(now, timeZone)) {
-    const date = new Intl.DateTimeFormat(locale, {
+    const date = formatter('month-day-year', locale, timeZone, {
       month: 'short',
       day: 'numeric',
       year: 'numeric',
-      ...(timeZone === undefined ? {} : { timeZone }),
     }).format(timestamp);
     return `${date}, ${clock}`;
   }

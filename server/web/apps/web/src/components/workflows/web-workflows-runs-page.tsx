@@ -130,7 +130,7 @@ export function WebWorkflowsRunsPage(): JSX.Element {
   return (
     // The web frame insets nothing at the top, as on the Feed.
     <main className="w-full pb-8 pt-8" data-testid="web-workflows-runs-page">
-      <PageColumn width="wide">
+      <PageColumn width="xwide">
         <WebWorkflowsHeader tab="workflows" />
         <div className="flex flex-col gap-4 pt-4" data-testid="workflows-runs">
           <WebWorkflowsConnectionNotice connection={connection} />
@@ -172,6 +172,7 @@ export function WebWorkflowsRunsPage(): JSX.Element {
               onBrowseMarketplace={(): void =>
                 router.push(marketplaceListPath('workflows'))
               }
+              layout="sectioned"
             />
           )}
         </div>

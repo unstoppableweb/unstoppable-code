@@ -12,6 +12,7 @@ import {
   listLiveSharesSharedWithMe,
   listLiveShareViewers,
   LiveShareError,
+  openLiveShareSharedWithMe,
   removeLiveShareViewer,
 } from '@/lib/live-share/live-share-service';
 import { loggerFor } from '@/lib/logger';
@@ -149,7 +150,14 @@ export const WEB_CORE_LIVE_SHARE_OPERATIONS = {
     'core.liveShare.viewer.list',
     Q['core.liveShare.viewer.list'],
     ({ session, params }) =>
-      guarded(() => listLiveShareViewers(session.user, params.shareId)),
+      guarded(() => listLiveShareViewers(session.user, params)),
+    desktopAvailable,
+  ),
+  'core.liveShare.sharedWithMe.open': defineWebCoreOperation(
+    'core.liveShare.sharedWithMe.open',
+    I['core.liveShare.sharedWithMe.open'],
+    ({ session, params }) =>
+      guarded(() => openLiveShareSharedWithMe(session.user, params.grantId)),
     desktopAvailable,
   ),
   'core.liveShare.sharedWithMe.list': defineWebCoreOperation(

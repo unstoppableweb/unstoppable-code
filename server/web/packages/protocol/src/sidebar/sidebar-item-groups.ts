@@ -1,10 +1,12 @@
 /** Browser-safe sidebar membership contracts; item order remains host-owned. */
-import { SIDEBAR_ITEM_GROUP_COLORS } from '../canopy-core/sidebar-values';
+import {
+  SIDEBAR_ITEM_GROUP_COLORS,
+  SIDEBAR_ITEM_GROUP_LIMIT,
+} from '../canopy-core/sidebar-values';
 
-export { SIDEBAR_ITEM_GROUP_COLORS };
+export { SIDEBAR_ITEM_GROUP_COLORS, SIDEBAR_ITEM_GROUP_LIMIT };
 
 export type SidebarItemGroupColor = (typeof SIDEBAR_ITEM_GROUP_COLORS)[number];
-export const SIDEBAR_ITEM_GROUP_LIMIT = 100;
 export const SIDEBAR_ITEM_GROUP_NAME_LIMIT = 80;
 
 export interface SidebarItemGroup {
